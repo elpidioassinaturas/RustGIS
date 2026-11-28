@@ -16,6 +16,21 @@ fn put_profile(s: &mut Session, frame: u32, side: ProfileSide) -> u32 {
     l.add("Profile", p.rect(at), ElementKind::Profile(p))
 }
 
+/// A layout with a frame of the sample's map round (10, 50), a raster "DEM" of one degree's hundred
+/// metres of latitude over it, and the frame's id.
+fn with_dem() -> (Session, u32) {
+    let mut s = Session::new(sample::world_project());
+    let (n, cell) = (400usize, 0.05);
+    let data = (0..n * n).map(|i| ((60.0 - ((i / n) as f64 + 0.5) * cell) * 100.0) as f32).collect();
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 60.0, pixel_width: cell, pixel_height: -cell };
+    let r = Raster::new("dem", n as u32, n as u32, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    s.map_mut().add_raster("DEM", rustgis_map::RasterLayer::from_path(r, "dem.tif"));
+    s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
+    let frame = s.project.layouts[0].first_frame().unwrap();
+    s.run("layout.update", &json!({"element": frame, "center": [10, 50], "scale": 1e7})).unwrap();
+    (s, frame)
+}
+
 /// A profile's copy stays beside its frame, over the original, and says it took no offset.
 #[test]
 fn a_profiles_copy_keeps_beside_its_frame_and_says_so() {
@@ -48,6 +63,41 @@ fn a_box_given_to_a_profile_is_said_not_kept() {
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": frame, "x": 20})).unwrap();
     assert!(s.notices_since(mark).is_empty(), "the frame takes its profile along");
+}
+
+fn said(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().map(|n| n.text.clone()).collect()
+}
+
+/// A profile its page can't draw says so when the page is drawn: beside a tilted frame, one notice
+/// naming it and why, from a PNG, a PDF and the layout view's picture alike.
+#[test]
+fn a_profile_not_drawn_is_said() {
+    let (mut s, frame) = with_dem();
+    s.run("layout.addElement", &json!({"kind": "section", "at": [10, 50], "direction": "vertical"})).unwrap();
+    s.run("layout.update", &json!({"element": frame, "pitch": 40})).unwrap();
+    let id = put_profile(&mut s, frame, ProfileSide::Right);
+    let notes = vec![format!(
+        "1 profile(s) not drawn: 'Profile' ({id}): its frame is tilted or on the globe, where a line straight on the page isn't a section of the ground"
+    )];
+    let drawn: Vec<(&str, Box<dyn Fn(&mut Session)>)> = vec![
+        ("png", Box::new(|s| drop(crate::cmd::layout::layout_bytes(s, 0, false, 48.0, false).unwrap()))),
+        ("pdf", Box::new(|s| drop(crate::cmd::layout::layout_bytes(s, 0, true, 48.0, true).unwrap()))),
+        ("view", Box::new(|s| drop(crate::cmd::layout::layout_png(s, 0, 48.0, None).unwrap()))),
+    ];
+    let profile_notes = |s: &Session, mark: u64| said(s, mark).into_iter().filter(|n| n.contains("profile(s)")).collect::<Vec<_>>();
+    for (how, export) in &drawn {
+        let mark = s.notice_mark();
+        export(&mut s);
+        assert_eq!(profile_notes(&s, mark), notes, "{how}");
+    }
+    // Flat again, it is drawn, and nothing is said.
+    s.run("layout.update", &json!({"element": frame, "pitch": 0})).unwrap();
+    for (how, export) in &drawn {
+        let mark = s.notice_mark();
+        export(&mut s);
+        assert!(profile_notes(&s, mark).is_empty(), "{how}: {:?}", said(&s, mark));
+    }
 }
 
 /// The Mantiqueira of #2863: a vertical section line of a UTM 23S frame through the Pedra da Mina,

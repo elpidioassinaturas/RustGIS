@@ -1,5 +1,6 @@
 //! A raster's profile beside its map frame (#2863 part 2): its samples along a section line, read
-//! at each one's point of the page line through the frame's projection.
+//! at each one's point of the page line through the frame's projection, and what keeps one from
+//! being drawn.
 
 use rustgis_map::layout::{MAX_PROFILE_SAMPLES, Profile};
 
@@ -118,6 +119,84 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
         return Err(format!("its layer '{}' has no data along section line '{}'", layer.name, section.name));
     }
     Ok((out, section.clone()))
+}
+
+/// A profile its layout doesn't draw, or draws from fewer samples than its raster's cells along
+/// its section line ([`profile_samples`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProfileNote {
+    /// The layout it is in, named where several are said together (a report's); empty otherwise.
+    pub layout: String,
+    pub element: u32,
+    pub name: String,
+    /// Why it isn't drawn; `None` for one drawn from fewer samples than cells.
+    pub why: Option<String>,
+    /// With no `why`, the cells along its section line.
+    pub cells: usize,
+}
+
+/// What `layout`'s visible profiles say as the page is now: those not drawn, and why, and those
+/// read at fewer samples than their raster's cells along the line.
+pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
+    let profiles = layout.elements.iter().filter(|e| e.visible).filter_map(|e| match &e.kind {
+        ElementKind::Profile(p) => Some((e, p)),
+        _ => None,
+    });
+    profiles
+        .filter_map(|(e, p)| {
+            let (why, cells) = match profile_samples(layout, maps, p) {
+                Err(why) => (Some(why), 0),
+                Ok((s, _)) => (None, s.cells?),
+            };
+            Some(ProfileNote { layout: String::new(), element: e.id, name: e.name.clone(), why, cells })
+        })
+        .collect()
+}
+
+/// What an export of `pages` pages says of its profiles ([`profiles_not_drawn`]), each with the
+/// pages it is on: one notice for those not drawn, by reason, and one for those read at fewer
+/// samples than cells; the profiles counted, the first ten named.
+pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Vec<String> {
+    let on = |n: usize| if pages > 1 { format!(" on {n} of {pages} pages") } else { String::new() };
+    let list = |items: Vec<String>| {
+        let more = items.len().saturating_sub(10);
+        let mut named = items.into_iter().take(10).collect::<Vec<_>>().join("; ");
+        if more > 0 {
+            named.push_str(&format!("; and {more} more"));
+        }
+        named
+    };
+    // A profile can be missing for one reason on some pages and another on others: one profile still.
+    let mut missing: BTreeMap<(&str, u32, &str), Vec<String>> = BTreeMap::new();
+    let mut thinned: BTreeMap<(&str, u32, &str), usize> = BTreeMap::new();
+    for (n, count) in notes {
+        let key = (n.layout.as_str(), n.element, n.name.as_str());
+        match &n.why {
+            Some(why) => missing.entry(key).or_default().push(format!("{}: {why}", on(*count))),
+            None => {
+                let most = thinned.entry(key).or_default();
+                *most = (*most).max(n.cells);
+            }
+        }
+    }
+    let named = |(layout, id, name): (&str, u32, &str)| {
+        if layout.is_empty() { format!("'{name}' ({id})") } else { format!("'{name}' ({id}) in layout '{layout}'") }
+    };
+    let mut out = Vec::new();
+    if !missing.is_empty() {
+        let count = missing.len();
+        let items = missing.into_iter().map(|(key, why)| format!("{}{}", named(key), why.join(","))).collect();
+        out.push(format!("{count} profile(s) not drawn: {}", list(items)));
+    }
+    if !thinned.is_empty() {
+        let count = thinned.len();
+        let items = thinned.into_iter().map(|(key, cells)| format!("{}, across {cells} cells", named(key))).collect();
+        out.push(format!(
+            "{count} profile(s) read at {MAX_PROFILE_SAMPLES} samples, fewer than their raster's cells along the line: {}",
+            list(items)
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

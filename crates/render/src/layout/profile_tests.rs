@@ -133,6 +133,45 @@ fn the_page_line_is_not_a_straight_line_of_longitude_and_latitude() {
     assert!(s.values.iter().flatten().all(|v| (v - along).abs() < 0.05));
 }
 
+/// What keeps a profile from being drawn is said, one notice with each profile and why: a tilted
+/// frame, a section line running the other way, a band the raster hasn't, a raster read in place, a
+/// section line that isn't there, and no data along the line. A drawable one says nothing.
+#[test]
+fn a_profile_not_drawn_says_why() {
+    let notes = |l: &Layout, maps: &[Map]| {
+        let n = profiles_not_drawn(l, maps);
+        profiles_notice(&n.into_iter().map(|n| (n, 1)).collect(), 1)
+    };
+    let maps = vec![utm_map(dem(|_, n| n))];
+    let (l, _) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
+    assert!(notes(&l, &maps).is_empty(), "{:?}", notes(&l, &maps));
+    let (tilted, _) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 40.0));
+    let said = notes(&tilted, &maps);
+    assert!(said.len() == 1 && said[0].starts_with("1 profile(s) not drawn: 'Profile' (2): its frame is tilted"), "{said:?}");
+    let (across, _) = page(SectionLine::Horizontal(CENTER), ProfileSide::Right, (0.0, 0.0));
+    assert!(notes(&across, &maps)[0].contains("a horizontal section line's profile goes under or over its frame, not right"));
+    let change = |f: &dyn Fn(&mut Profile)| {
+        let (mut l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
+        if let Some(ElementKind::Profile(p)) = l.element_mut(id).map(|e| &mut e.kind) {
+            f(p);
+        }
+        notes(&l, &maps).join(" | ")
+    };
+    assert!(change(&|p| p.band = 2).contains("its layer 'DEM' has no band 2 (it has 1)"));
+    assert!(change(&|p| p.section = "B".into()).contains("its frame has no section line 'B'"));
+    assert!(change(&|p| p.layer = "Other".into()).contains("the frame's map has no raster layer 'Other'"));
+    let mut in_place = utm_map(dem(|_, n| n));
+    if let Some(r) = in_place.layers.first_mut().and_then(|l| l.raster.as_mut()) {
+        r.in_place = true;
+    }
+    assert!(notes(&l, &[in_place]).join("").contains("is read in place, a part at a time, not held whole"));
+    let empty = vec![utm_map(dem(|_, _| f64::NAN))];
+    assert!(notes(&l, &empty).join("").contains("has no data along section line 'A'"));
+    // Drawn, it draws its placeholder otherwise.
+    let mut maps = maps;
+    assert!(render(&tilted, &mut maps, 96.0, &PageInfo::default()).is_ok());
+}
+
 /// A gap of no data along the line leaves a gap in the samples, which breaks the curve: two runs,
 /// each drawn.
 #[test]
