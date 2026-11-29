@@ -195,7 +195,8 @@ impl Profile {
         self.thickness = finite_or(thickness, self.thickness);
         let (g, t) = (self.gap, self.thickness);
         self.clamp();
-        (g, t) != (self.gap, self.thickness)
+        // Read back off the frame's edges, a gap at its limit can be a rounding past it: no hold.
+        (g - self.gap).abs() > 1e-9 || (t - self.thickness).abs() > 1e-9
     }
 
     /// Its numbers and texts brought into range (a layout file is hostile input). Whether a text was

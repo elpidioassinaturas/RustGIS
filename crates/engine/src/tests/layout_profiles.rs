@@ -22,7 +22,7 @@ fn put_profile(s: &mut Session, frame: u32, side: ProfileSide) -> u32 {
 /// metres of latitude over it, and the frame's id.
 fn with_dem() -> (Session, u32) {
     let mut s = Session::new(sample::world_project());
-    let r = grid(Crs::LonLat, (0.0, 60.0), 0.05, (400, 400), |_, lat| lat * 100.0);
+    let r = grid(Crs::LonLat, (0.0, 60.0), 0.05, (400, 400), |_, lat| lat * 100.0).unwrap();
     s.map_mut().add_raster("DEM", rustgis_map::RasterLayer::from_path(r, "dem.tif"));
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
     let frame = s.project.layouts[0].first_frame().unwrap();
@@ -55,8 +55,14 @@ fn a_box_given_to_a_profile_sets_its_gap_and_thickness() {
     let id = put_profile(&mut s, frame, ProfileSide::Bottom);
     let box_of = |s: &Session| s.project.layouts[0].element(id).map(|e| (e.x, e.y, e.w, e.h));
     let (x, y, w, _) = box_of(&s).unwrap();
+    let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "x": 5, "h": 50})).unwrap();
     assert_eq!(box_of(&s), Some((x, y, w, 50.0)));
+    let notes: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(notes.iter().any(|n| n.contains("x 5 not used")), "the frame's x kept, said: {notes:?}");
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "x": x, "h": 45})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "its own x is no change");
     let err = s.run("layout.update", &json!({"element": id, "y": "far"})).unwrap_err();
     assert!(err.contains("y is a number of mm"), "{err}");
     let mark = s.notice_mark();
@@ -137,6 +143,22 @@ fn a_profile_is_added_follows_its_frame_and_is_undone() {
     s.run("layout.addElement", &json!({"kind": "profile"})).unwrap();
     let notes = said(&s, mark);
     assert!(notes.len() == 1 && notes[0].contains("1 profile(s) not drawn") && notes[0].contains("tilted"), "{notes:?}");
+}
+
+/// A profile left on a band its raster no longer has (a one-band file put in its place) is still
+/// renamed, hidden and locked; only a band or layer given is checked against the raster.
+#[test]
+fn a_profile_on_a_lost_band_still_takes_its_name_and_visibility() {
+    let (mut s, frame) = with_dem();
+    let id = put_profile(&mut s, frame, ProfileSide::Bottom);
+    if let Some(ElementKind::Profile(p)) = s.project.layouts[0].element_mut(id).map(|e| &mut e.kind) {
+        p.band = 2;
+    }
+    s.run("layout.update", &json!({"element": id, "name": "Perfil", "visible": false, "locked": true})).unwrap();
+    let e = s.project.layouts[0].element(id).unwrap();
+    assert_eq!((e.name.as_str(), e.visible, e.locked), ("Perfil", false, true));
+    let err = s.run("layout.update", &json!({"element": id, "locked": false, "band": 2})).unwrap_err();
+    assert!(err.contains("'DEM' has 1 band(s)"), "{err}");
 }
 
 /// A profile is changed with `layout.update`: dragged along its frame and away from it, only its
@@ -238,7 +260,7 @@ fn the_mantiqueira_profile_agrees_with_profile_create() {
     s.run("map.projection", &json!({"type": "EPSG:31983"})).unwrap();
     // Ridges and valleys a few kilometres across, some 2,000 m of relief, as the Mantiqueira's.
     let z = |e: f64, n: f64| 1500.0 + 600.0 * (e / 2_300.0).sin() * (n / 1_700.0).cos() + 300.0 * ((e + n) / 900.0).sin();
-    let r = mantiqueira(z);
+    let r = mantiqueira(z).unwrap();
     s.map_mut().add_raster("DEM", rustgis_map::RasterLayer::from_path(r, "dem.tif"));
     s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "blank"})).unwrap();
     s.run("layout.addFrame", &json!({})).unwrap();

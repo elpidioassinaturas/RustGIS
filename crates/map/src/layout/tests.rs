@@ -2075,6 +2075,12 @@ fn a_profile_keeps_to_its_frames_side() {
         // Into the frame, or too thin: held.
         assert!(p.take_rect(frame, if side.is_horizontal() { (x, 60.0, w, 2.0) } else { (100.0, y, 2.0, h) }));
         assert_eq!((p.gap, p.thickness), (PROFILE_GAPS.0, PROFILE_THICKNESSES.0), "{side:?}");
+        // At a limit already, given back its own box off a frame whose edges aren't round: nothing held.
+        let odd = (30.1, 0.1, 186.3, 112.7);
+        for gap in [PROFILE_GAPS.0, PROFILE_GAPS.1] {
+            p.gap = gap;
+            assert!(!p.take_rect(odd, p.rect(odd)), "{side:?} at gap {gap}");
+        }
     }
     assert!(ProfileSide::Bottom.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));
     assert!(!ProfileSide::Left.suits(SectionLine::Horizontal(Coord::new(0.0, 0.0))));

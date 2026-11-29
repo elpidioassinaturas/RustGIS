@@ -130,7 +130,8 @@ fn profile_params(s: &Session, l: &Layout, p: &Value, mut base: Profile) -> Resu
         }
         base.band = v as u32;
     }
-    if let Some(n) = bands_of(map, &base.layer).filter(|n| base.band as usize > *n) {
+    // Only a band or layer given is checked: one left on a band its raster lost still takes the rest.
+    if let Some(n) = bands_of(map, &base.layer).filter(|n| base.band as usize > *n && (gives(p, "band") || gives(p, "layer"))) {
         return Err(format!("'{}' has {n} band(s): band is 1 to {n}", base.layer));
     }
     let mut mm = |k: &str, range: (f64, f64), v: &mut f64| -> Result<(), String> {
@@ -270,6 +271,13 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
         if new.take_rect(frame_box, rect) {
             let ((g0, g1), (t0, t1)) = (PROFILE_GAPS, PROFILE_THICKNESSES);
             held.push(format!("its gap held to {} ({g0} to {g1} mm) and thickness to {} ({t0} to {t1} mm)", new.gap, new.thickness));
+        }
+        // Along its frame it keeps the frame's: what was given there and isn't that, said.
+        let along = if new.side.is_horizontal() { [("x", x), ("w", w)] } else { [("y", y), ("h", h)] };
+        for (k, kept) in along {
+            if let Some(v) = f(p, k).filter(|v| (v - kept).abs() > 1e-9) {
+                held.push(format!("{k} {v} not used: along its frame a profile keeps the frame's ({kept})"));
+            }
         }
     }
     let reread = ["section", "layer", "band", "side"].iter().any(|k| gives(p, k));

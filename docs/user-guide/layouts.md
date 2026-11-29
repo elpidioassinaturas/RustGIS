@@ -353,9 +353,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   and latitudes of its ends, which `profile.create` follows: on a map in UTM 37 km wide the two
   part by metres. The profile takes the frame's side along its length, and keeps to it when the
   frame is moved or resized; dragged, it moves away from the frame or nearer, and resized, it grows
-  thicker or thinner. It reads one band of any raster held whole (not one read in place, such as a
-  web address's cloud-optimised GeoTIFF, which gives only the overview the view draws), bilinearly,
-  a sample a cell up to 10,000, nothing smoothed; where the raster has no data the curve breaks.
+  thicker or thinner. It reads one band of any georeferenced raster held whole (not one read in
+  place, such as a web address's cloud-optimised GeoTIFF, which gives only the overview the view
+  draws), bilinearly, a sample a cell up to 10,000, nothing smoothed; where the raster has no data
+  the curve breaks. Read bilinearly, a raster of classes (land cover, soil types) gives values
+  between its codes, so it makes no curve worth reading: a profile is for a measured surface.
   The curve can be filled under it in one colour; its value axis has round numbers on guide lines
   (or the **min** and **max** given, so that two profiles share a scale), with a unit after them;
   its distance axis counts along the ground from the line's A end in the units a scale bar takes;
