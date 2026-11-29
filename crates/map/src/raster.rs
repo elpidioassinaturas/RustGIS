@@ -1515,7 +1515,13 @@ pub fn relief_hillshade(z: &[f64; 9], cell_x: f64, cell_y: f64, azimuth: f64, al
         return hillshade(z, cell_x, cell_y, azimuth, altitude, z_factor);
     }
     let (dzdx, dzdy) = horn(z, cell_x, cell_y);
-    hillshade(z, cell_x, cell_y, azimuth, altitude, z_factor * terrain_type_factor(terrain_type, dzdx.hypot(dzdy)))
+    let gradient = dzdx.hypot(dzdy);
+    // An infinite gradient stays infinite at any setting: lit as before, where its factor (0) would
+    // multiply infinity into a black cell.
+    if gradient.is_infinite() {
+        return hillshade(z, cell_x, cell_y, azimuth, altitude, z_factor);
+    }
+    hillshade(z, cell_x, cell_y, azimuth, altitude, z_factor * terrain_type_factor(terrain_type, gradient))
 }
 
 fn is_no_light(v: &f64) -> bool {
@@ -3773,6 +3779,15 @@ mod tests {
         let lit = |terrain_type: f64| relief_hillshade(&east, 50.0, 50.0, 270.0, 45.0, 1.0, terrain_type);
         assert!(lit(0.6) < lit(0.0) && lit(-0.6) > lit(0.0), "{} {} {}", lit(0.6), lit(0.0), lit(-0.6));
         assert_eq!(relief_hillshade(&[7.0; 9], 50.0, 50.0, 270.0, 45.0, 1.0, 1.0), hillshade(&[7.0; 9], 50.0, 50.0, 270.0, 45.0, 1.0));
+        // An infinite gradient (an infinite height in a float model) stays infinite at any setting,
+        // so it is lit as without one, never drawn black.
+        let mut wall = [0.0; 9];
+        wall[5] = f64::INFINITY;
+        for (terrain_type, azimuth) in [(0.6, 270.0), (0.6, 90.0), (-0.6, 90.0), (1.0, 0.0)] {
+            let want = hillshade(&wall, 50.0, 50.0, azimuth, 45.0, 2.0);
+            assert_eq!(relief_hillshade(&wall, 50.0, 50.0, azimuth, 45.0, 2.0, terrain_type), want, "{terrain_type} {azimuth}");
+        }
+        assert!(hillshade(&wall, 50.0, 50.0, 270.0, 45.0, 2.0) > 0, "lit without a terrain type");
     }
 
     /// A tower lit from the east, drawn as Shaded Relief with `shadow`.
