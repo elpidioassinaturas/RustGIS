@@ -1,4 +1,4 @@
-use rustgis_data::raster::Crs;
+use rustgis_data::raster::{Crs, Raster};
 use rustgis_map::Projection;
 use rustgis_map::layout::{FRAME_BORDER_COLOR, FRAME_BORDER_WIDTH, INDICATOR_COLOR, INDICATOR_WIDTH, ProfileSide};
 
