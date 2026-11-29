@@ -365,10 +365,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   exports say why. It follows its section line and layer when they are renamed, and goes with its
   frame. From a command:
   `layout.addElement={"kind":"profile","frame":1,"section":"A","layer":"DEM","side":"bottom","unit":"m"}`
-  (the section defaults to the frame's first, the layer to the top raster shown, the title to the
-  layer's name; `"band"`, `"gap"`, `"thickness"`, `"lineColor"`, `"lineWidth"`, `"fill"` (null for
-  none), `"min"`, `"max"`, `"units"`, `"guides"` and `"color"`, its ink, are its options), then
-  `layout.update` with the same keys.
+  (the section defaults to the frame's first, the layer to the top raster shown that it can read,
+  passing over one read in place, the title to the layer's name; `"band"`, `"gap"`, `"thickness"`,
+  `"lineColor"`, `"lineWidth"`, `"fill"` (null for none), `"min"`, `"max"`, `"units"`, `"guides"`
+  and `"color"`, its ink, are its options). `layout.update` changes them, the frame aside:
+  `layout.update={"element":7,"section":"B","thickness":40,"min":null}`.
 - **Measured grids**: a grid's **Type** is a **Graticule** (latitudes and longitudes, as above)
   or a **Measured grid**, as ArcGIS Pro has them: eastings and northings in a projected coordinate
   system, for maps read with UTM or national grid coordinates (a hiking map at 1:25,000 with a

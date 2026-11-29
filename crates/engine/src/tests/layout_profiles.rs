@@ -151,6 +151,14 @@ fn a_profile_is_changed_and_follows_its_names() {
     s.run("layout.update", &json!({"element": id, "x": 60, "y": at[1] + 4.0, "h": 40})).unwrap();
     let (p, moved) = profile(&s, id);
     assert_eq!((moved[0], p.gap, p.thickness), (at[0], 7.0, 40.0));
+    // Moved to a vertical line with only x given: it goes to the right side, 8 mm off, keeping its
+    // thickness, not taking the frame's width it had along the bottom.
+    s.run("layout.addElement", &json!({"kind": "section", "name": "B", "at": [10, 50], "direction": "vertical"})).unwrap();
+    let [fx, _, fw, _] = frame_box(&s, frame);
+    s.run("layout.update", &json!({"element": id, "section": "B", "x": fx + fw + 8.0})).unwrap();
+    let (p, _) = profile(&s, id);
+    assert_eq!((p.side, p.gap, p.thickness), (ProfileSide::Right, 8.0, 40.0));
+    s.run("layout.update", &json!({"element": id, "section": "A"})).unwrap();
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "thickness": 1000, "fill": null, "lineColor": "#1F5C84", "min": 0})).unwrap();
     assert!(said(&s, mark).iter().any(|n| n.contains("thickness 1000 held to 300")), "{:?}", said(&s, mark));

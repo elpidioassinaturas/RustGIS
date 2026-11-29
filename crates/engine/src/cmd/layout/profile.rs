@@ -263,8 +263,10 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
     let (mut new, mut held) = profile_params(s, l, p, current.clone())?;
     let (_, _, frame_box) = frame_parts(s, l, new.frame)?;
     if boxed {
+        // What isn't given is where it would sit now, on its side after this change.
+        let (x, y, w, h) = new.rect(frame_box);
         let at = |k: &str, now: f64| given_num(p, k, "a number of mm").map(|v| v.unwrap_or(now));
-        let rect = (at("x", e.x)?, at("y", e.y)?, at("w", e.w)?, at("h", e.h)?);
+        let rect = (at("x", x)?, at("y", y)?, at("w", w)?, at("h", h)?);
         if new.take_rect(frame_box, rect) {
             let ((g0, g1), (t0, t1)) = (PROFILE_GAPS, PROFILE_THICKNESSES);
             held.push(format!("its gap held to {} ({g0} to {g1} mm) and thickness to {} ({t0} to {t1} mm)", new.gap, new.thickness));
