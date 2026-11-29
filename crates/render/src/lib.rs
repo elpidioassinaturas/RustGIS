@@ -7560,7 +7560,8 @@ fn layer_masks(
                 Some(g) => raster::Place::Globe(g),
                 None => raster::Place::Flat(flat, key),
             };
-            let raster = map.layers.iter().find(|l| l.id != id && l.name.eq_ignore_ascii_case(&values.raster));
+            // A raster of that name, past any other layer named so, as a polygon mask finds polygons.
+            let raster = map.layers.iter().find(|l| l.id != id && l.is_raster() && l.name.eq_ignore_ascii_case(&values.raster));
             if let Some(rl) = raster.and_then(|l| l.raster.as_ref()) {
                 let shares = value_mask::shares(rl, &values, ctx.view, place, w, h, full_res)?;
                 for (a, s) in m.data_mut().iter_mut().zip(shares) {

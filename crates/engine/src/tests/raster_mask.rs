@@ -108,7 +108,9 @@ fn a_pasted_layer_takes_its_raster_mask_to_the_raster_of_that_name() {
     s.run("layer.mask", &json!({"layer": "Countries", "mask": range})).unwrap();
     let mask_of =
         |s: &Session, layer: &str| s.map().layer_by_name(layer).unwrap().raster_mask.clone().map(|m| (m.raster, m.min, m.feather));
+    let lost = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("lost its mask")).count();
     // With its raster, into the same map: the copy is masked by the copied raster.
+    let clean = s.notice_mark();
     s.run("group.add", &json!({"name": "Relief", "layers": ["Countries", dem]})).unwrap();
     s.run("layer.copy", &json!({"group": "Relief"})).unwrap();
     s.run("layer.paste", &Value::Null).unwrap();
@@ -117,6 +119,7 @@ fn a_pasted_layer_takes_its_raster_mask_to_the_raster_of_that_name() {
     s.run("layer.copy", &json!({"layer": "Countries"})).unwrap();
     s.run("layer.paste", &Value::Null).unwrap();
     assert_eq!(mask_of(&s, "Countries copy 2"), Some((dem.clone(), Some(250.0), 5.0)));
+    assert_eq!(lost(&s, clean), 0, "a mask that found its raster is said lost nowhere");
     // Into a map with no raster of that name: cleared, and said.
     s.run("map.new", &json!({"name": "Second"})).unwrap();
     let mark = s.notice_mark();
@@ -124,4 +127,25 @@ fn a_pasted_layer_takes_its_raster_mask_to_the_raster_of_that_name() {
     assert_eq!((r["unmasked"].clone(), mask_of(&s, "Countries")), (json!(["Countries"]), None));
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|n| n.contains("Countries lost its mask") && n.contains("no raster layer")), "{said:?}");
+}
+
+/// A pasted layer is never its own mask: renamed on paste to its mask's name, it isn't found as
+/// that raster in the destination, so with none other there its mask is cleared and said.
+#[test]
+fn a_pasted_layer_named_as_its_mask_isnt_masked_by_itself() {
+    let (mut s, dem) = with_dem();
+    let first = s.map().name.clone();
+    // A second map with the DEM alone, and in the first a copy of it masking the DEM.
+    s.run("layer.copy", &json!({"layer": dem})).unwrap();
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    s.run("map.activate", &json!({"name": first})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    s.run("layer.mask", &json!({"layer": dem, "mask": {"raster": format!("{dem} copy"), "min": 250}})).unwrap();
+    // The masked DEM pasted alone into the second map is renamed "<dem> copy", its mask's name.
+    s.run("layer.copy", &json!({"layer": dem})).unwrap();
+    s.run("map.activate", &json!({"name": "Second"})).unwrap();
+    let r = s.run("layer.paste", &Value::Null).unwrap();
+    let pasted = s.map().layer_by_name(&format!("{dem} copy")).unwrap();
+    assert_eq!((pasted.raster_mask.clone(), r["unmasked"].clone()), (None, json!([format!("{dem} copy")])));
 }

@@ -132,13 +132,8 @@ mod tests {
         assert_eq!(got, vec![0; 16]);
     }
 
-    /// A mask that can't be allocated fails the frame rather than drawing its layer whole.
-    #[test]
-    fn a_mask_that_cant_be_allocated_fails_the_frame() {
-        let mut map = rustgis_map::Map::new("masks");
-        let id = map.add_dataset(rustgis_data::Dataset::new("target", rustgis_data::GeometryType::Polygon, vec![]));
-        map.layer_mut(id).unwrap().raster_mask =
-            Some(ValueMask { raster: "v".into(), min: Some(1.0), max: None, inside: true, feather: 0.0 });
+    /// The masks `layer_masks` gives `map` over a `w` × 4 frame at 5° E 5° N.
+    fn masks_of(map: &mut rustgis_map::Map, w: u32) -> Option<Vec<(u32, tiny_skia::Mask)>> {
         let camera = Camera { center: lonlat_to_merc(Coord::new(5.0, 5.0)), res: 1000.0, bearing: 0.0, pitch: 0.0 };
         let view = View { width: 4.0, height: 4.0, pixels_per_point: 1.0, camera, sky: false };
         let ctx = crate::Ctx {
@@ -151,6 +146,34 @@ mod tests {
             bursts: Default::default(),
         };
         let (flat, scale) = (map.flat(), map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M);
-        assert!(crate::layer_masks(&mut map, &ctx, 0, 4, &flat, "test", scale, false, &mut None).is_none());
+        crate::layer_masks(map, &ctx, w, 4, &flat, "test", scale, false, &mut None)
+    }
+
+    /// A mask that can't be allocated fails the frame rather than drawing its layer whole.
+    #[test]
+    fn a_mask_that_cant_be_allocated_fails_the_frame() {
+        let mut map = rustgis_map::Map::new("masks");
+        let id = map.add_dataset(rustgis_data::Dataset::new("target", rustgis_data::GeometryType::Polygon, vec![]));
+        map.layer_mut(id).unwrap().raster_mask =
+            Some(ValueMask { raster: "v".into(), min: Some(1.0), max: None, inside: true, feather: 0.0 });
+        assert!(masks_of(&mut map, 0).is_none());
+    }
+
+    /// A raster mask reads the raster of its name, past a polygon layer of the same name before it.
+    #[test]
+    fn a_raster_mask_reads_its_raster_past_a_polygon_of_that_name() {
+        let mut map = rustgis_map::Map::new("masks");
+        map.add_dataset(rustgis_data::Dataset::new("v", rustgis_data::GeometryType::Polygon, vec![]));
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("v", 10, 10, vec![vec![10.0; 100]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        map.add_raster("v", RasterLayer::from_path(r, "v.tif"));
+        let id = map.add_dataset(rustgis_data::Dataset::new("target", rustgis_data::GeometryType::Polygon, vec![]));
+        // The polygon layer first, as the lookup meets it.
+        map.layers.sort_by_key(|l| l.is_raster());
+        map.layer_mut(id).unwrap().raster_mask =
+            Some(ValueMask { raster: "v".into(), min: Some(1000.0), max: None, inside: true, feather: 0.0 });
+        let masks = masks_of(&mut map, 4).unwrap();
+        let mask = masks.iter().find(|(m, _)| *m == id).map(|(_, m)| m.data().to_vec());
+        assert_eq!(mask, Some(vec![0; 16]), "no value of the raster is 1000 or more");
     }
 }

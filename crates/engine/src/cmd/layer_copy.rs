@@ -230,7 +230,7 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
     for id in &pasted {
         let Some((mask, raster)) = m.layer(*id).and_then(mask_name).map(|(n, r)| (n.clone(), r)) else { continue };
         let pasted_layers = copied.iter().filter_map(|(name, id)| m.layer(*id).map(|l| (name.as_str(), l)));
-        let found = mask_target(&mask, raster, pasted_layers, m).map(|l| l.id);
+        let found = mask_target(&mask, raster, pasted_layers, m, &pasted).map(|l| l.id);
         let target = found.and_then(|c| m.layer(c)).map(|l| l.name.clone());
         if let Some(l) = m.layer_mut(*id) {
             if target.is_none() {
@@ -328,12 +328,12 @@ fn paste_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     let map = s.project.maps.get(super::navigate::map_at(input, p)?).ok_or("no map")?;
     let group = p.get("group").filter(|v| !v.is_null()).map(|_| super::group::group_id(map, p)).transpose()?;
     let masks = clip.layers.iter().filter_map(mask_name).filter_map(|(name, raster)| {
-        let found = mask_target(name, raster, clip.layers.iter().map(|l| (l.name.as_str(), l)), map)?;
+        let found = mask_target(name, raster, clip.layers.iter().map(|l| (l.name.as_str(), l)), map, &[])?;
         map.layers.iter().find(|l| std::ptr::eq(*l, found))
     });
     let mut inputs = super::Inputs::layers(masks.map(|l| (map, l)));
     inputs.maps.push(map.instance_id());
-    inputs.state = json!({"group":group,"clipboard":clip.layers.iter().map(|l|(l.instance_id(),&l.name,&l.mask,l.raster_mask.as_ref().map(|r|&r.raster),crate::policy::input_source(l))).collect::<Vec<_>>(),"groups":clip.groups.iter().map(|g|(g.id,g.parent,&g.children)).collect::<Vec<_>>()});
+    inputs.state = json!({"group":group,"clipboard":clip.layers.iter().map(|l|(l.instance_id(),&l.name,&l.mask,&l.raster_mask,crate::policy::input_source(l))).collect::<Vec<_>>(),"groups":clip.groups.iter().map(|g|(g.id,g.parent,&g.children)).collect::<Vec<_>>()});
     Ok(inputs)
 }
 
@@ -343,17 +343,19 @@ fn mask_name(l: &Layer) -> Option<(&String, bool)> {
 }
 
 /// Copied polygons (or with `raster`, rasters) win over the destination's first matching one,
-/// exactly as paste remaps masks.
+/// exactly as paste remaps masks. The destination's are those it had: not the `pasted` layers,
+/// which a copy's new name could match.
 fn mask_target<'a>(
     name: &str,
     raster: bool,
     copied: impl IntoIterator<Item = (&'a str, &'a Layer)>,
     destination: &'a Map,
+    pasted: &[u32],
 ) -> Option<&'a Layer> {
     let masks = |l: &Layer| if raster { l.is_raster() } else { l.geometry_type() == GeometryType::Polygon };
     copied
         .into_iter()
         .find(|(was, l)| was.eq_ignore_ascii_case(name) && masks(l))
         .map(|(_, l)| l)
-        .or_else(|| destination.layers.iter().find(|l| l.name.eq_ignore_ascii_case(name) && masks(l)))
+        .or_else(|| destination.layers.iter().find(|l| !pasted.contains(&l.id) && l.name.eq_ignore_ascii_case(name) && masks(l)))
 }
