@@ -3,6 +3,7 @@
 
 use crate::{Session, sample};
 use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Data};
 use rustgis_geom::Coord;
 use rustgis_map::layout::{ElementKind, Profile, ProfileSide};
 use serde_json::json;
@@ -70,7 +71,8 @@ fn said(s: &Session, mark: u64) -> Vec<String> {
 }
 
 /// A profile its page can't draw says so when the page is drawn: beside a tilted frame, one notice
-/// naming it and why, from a PNG, a PDF and the layout view's picture alike.
+/// naming it and why, from a PNG, a PDF and the picture `view_map` draws alike, and from a report
+/// with its layout named.
 #[test]
 fn a_profile_not_drawn_is_said() {
     let (mut s, frame) = with_dem();
@@ -91,6 +93,20 @@ fn a_profile_not_drawn_is_said() {
         export(&mut s);
         assert_eq!(profile_notes(&s, mark), notes, "{how}");
     }
+    let layout = s.project.layouts[0].name.clone();
+    let mut shops = Dataset::new("Shops", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+    shops.push(Some(Geometry::Point(Coord::new(10.0, 50.0))), vec![Data::Float(1.0)]);
+    s.map_mut().add_dataset(shops);
+    s.run("report.new", &json!({"layer": "Shops", "name": "R"})).unwrap();
+    s.run("report.existingTemplate", &json!({"report": "R", "layout": layout, "end": true})).unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-2863c-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mark = s.notice_mark();
+    let exported = s.run("report.export", &json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36}));
+    std::fs::remove_dir_all(&dir).ok();
+    exported.unwrap();
+    let why = "its frame is tilted or on the globe, where a line straight on the page isn't a section of the ground";
+    assert_eq!(profile_notes(&s, mark), [format!("The report: 1 profile(s) not drawn: 'Profile' ({id}) in layout '{layout}': {why}")]);
     // Flat again, it is drawn, and nothing is said.
     s.run("layout.update", &json!({"element": frame, "pitch": 0})).unwrap();
     for (how, export) in &drawn {
