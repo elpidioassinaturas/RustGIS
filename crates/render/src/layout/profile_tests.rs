@@ -252,3 +252,22 @@ fn a_profile_with_gaps_says_how_many_samples_have_no_value() {
     // A line read whole says nothing.
     assert!(said(&[utm_map(dem(|_, _| 100.0))]).is_empty());
 }
+
+/// Over several pages, a profile read thinned or with gaps says on how many of them, as one not
+/// drawn does; on one page it says nothing of pages (#2863).
+#[test]
+fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
+    let note = |cells, blank| ProfileNote { layout: String::new(), element: 2, name: "Profile".into(), why: None, cells, blank };
+    let notes: BTreeMap<ProfileNote, usize> = [(note(12_000, (0, 10_000)), 2), (note(0, (133, 1242)), 1)].into_iter().collect();
+    assert_eq!(
+        profiles_notice(&notes, 3),
+        [
+            format!(
+                "1 profile(s) read at {MAX_PROFILE_SAMPLES} samples, fewer than their raster's cells along the line: 'Profile' (2), across 12000 cells on 2 of 3 pages"
+            ),
+            "1 profile(s) drawn with gaps, where the line has no data: 'Profile' (2), 133 of 1242 samples on 1 of 3 pages".to_string(),
+        ]
+    );
+    let one: BTreeMap<ProfileNote, usize> = [(note(0, (133, 1242)), 1)].into_iter().collect();
+    assert_eq!(profiles_notice(&one, 1), ["1 profile(s) drawn with gaps, where the line has no data: 'Profile' (2), 133 of 1242 samples"]);
+}

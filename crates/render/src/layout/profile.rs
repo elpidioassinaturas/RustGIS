@@ -162,8 +162,9 @@ pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
 }
 
 /// What an export of `pages` pages says of its profiles ([`profiles_not_drawn`]), each with the
-/// pages it is on: one notice for those not drawn, by reason, one for those read at fewer samples
-/// than cells, and one for those drawn with gaps; the profiles counted, the first ten named.
+/// pages it is on: one notice for those not drawn, each named with its reason, one for those read
+/// at fewer samples than cells, and one for those drawn with gaps, each with the pages it is on
+/// over several; the profiles counted, the first ten named.
 pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Vec<String> {
     let on = |n: usize| if pages > 1 { format!(" on {n} of {pages} pages") } else { String::new() };
     let list = |items: Vec<String>| {
@@ -176,20 +177,21 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
     };
     // A profile can be missing for one reason on some pages and another on others: one profile still.
     let mut missing: BTreeMap<(&str, u32, &str), Vec<String>> = BTreeMap::new();
-    let mut thinned: BTreeMap<(&str, u32, &str), usize> = BTreeMap::new();
-    let mut gaps: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
+    // The most a page says of each, and the pages saying it.
+    let mut thinned: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
+    let mut gaps: BTreeMap<(&str, u32, &str), ((usize, usize), usize)> = BTreeMap::new();
     for (n, count) in notes {
         let key = (n.layout.as_str(), n.element, n.name.as_str());
         match &n.why {
             Some(why) => missing.entry(key).or_default().push(format!("{}: {why}", on(*count))),
             None => {
                 if n.cells > 0 {
-                    let most = thinned.entry(key).or_default();
-                    *most = (*most).max(n.cells);
+                    let (most, on) = thinned.entry(key).or_default();
+                    (*most, *on) = ((*most).max(n.cells), *on + count);
                 }
                 if n.blank.0 > 0 {
-                    let most = gaps.entry(key).or_default();
-                    *most = (*most).max(n.blank);
+                    let (most, on) = gaps.entry(key).or_default();
+                    (*most, *on) = ((*most).max(n.blank), *on + count);
                 }
             }
         }
@@ -205,7 +207,7 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
     }
     if !thinned.is_empty() {
         let count = thinned.len();
-        let items = thinned.into_iter().map(|(key, cells)| format!("{}, across {cells} cells", named(key))).collect();
+        let items = thinned.into_iter().map(|(key, (cells, n))| format!("{}, across {cells} cells{}", named(key), on(n))).collect();
         out.push(format!(
             "{count} profile(s) read at {MAX_PROFILE_SAMPLES} samples, fewer than their raster's cells along the line: {}",
             list(items)
@@ -213,7 +215,7 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
     }
     if !gaps.is_empty() {
         let count = gaps.len();
-        let items = gaps.into_iter().map(|(key, (blank, all))| format!("{}, {blank} of {all} samples", named(key))).collect();
+        let items = gaps.into_iter().map(|(key, ((blank, all), n))| format!("{}, {blank} of {all} samples{}", named(key), on(n))).collect();
         out.push(format!("{count} profile(s) drawn with gaps, where the line has no data: {}", list(items)));
     }
     out
