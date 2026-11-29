@@ -98,3 +98,30 @@ fn a_layer_shows_only_where_the_rasters_values_are_in_its_range() {
     s.run("layer.mask", &json!({"layer": "Countries", "mask": {"raster": dem, "max": 1000}})).unwrap();
     assert!(frame(&mut s) == hidden, "no pixels: hidden, as no value is");
 }
+
+/// A pasted layer's raster mask follows its raster when that was pasted too, else the destination's
+/// raster of that name; with none, it is cleared and said, as a polygon mask is.
+#[test]
+fn a_pasted_layer_takes_its_raster_mask_to_the_raster_of_that_name() {
+    let (mut s, dem) = with_dem();
+    let range = json!({"raster": dem, "min": 250, "feather": 5});
+    s.run("layer.mask", &json!({"layer": "Countries", "mask": range})).unwrap();
+    let mask_of =
+        |s: &Session, layer: &str| s.map().layer_by_name(layer).unwrap().raster_mask.clone().map(|m| (m.raster, m.min, m.feather));
+    // With its raster, into the same map: the copy is masked by the copied raster.
+    s.run("group.add", &json!({"name": "Relief", "layers": ["Countries", dem]})).unwrap();
+    s.run("layer.copy", &json!({"group": "Relief"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    assert_eq!(mask_of(&s, "Countries copy"), Some((format!("{dem} copy"), Some(250.0), 5.0)));
+    // Alone, into the same map: still the map's raster of that name.
+    s.run("layer.copy", &json!({"layer": "Countries"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    assert_eq!(mask_of(&s, "Countries copy 2"), Some((dem.clone(), Some(250.0), 5.0)));
+    // Into a map with no raster of that name: cleared, and said.
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    let mark = s.notice_mark();
+    let r = s.run("layer.paste", &Value::Null).unwrap();
+    assert_eq!((r["unmasked"].clone(), mask_of(&s, "Countries")), (json!(["Countries"]), None));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.contains("Countries lost its mask") && n.contains("no raster layer")), "{said:?}");
+}
