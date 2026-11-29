@@ -2499,16 +2499,17 @@ flatter ground is. Its `size` is the drop. A **spike** or a **pit** is a cell mo
 far. A run of **out of range** values along a row lies below `lowest` (default −500) or above
 `highest` (default 9,000), such as −32768 or −9999 written for no-data; those values are left out
 of the rules above, so a hole of them isn't also a ring of pits. A **flat run** is a run of at
-least `runLength` (default 100) cells along a row at the band's lowest or highest value: a no-data
-of 0, or the sea held at 0. A lake held level at any other value is not one. A run's `size` is its
-length in cells, and it is placed on its middle cell. Heights are in the model's elevation unit.
-Cells at the edge, or next to no-data or a value out of range, can't follow every line, and the
-summary says how many; the spike and pit rule skips a cell missing one of its eight neighbours. The
-layer holds the first 100,000 findings, from the top row down; the rest are counted. On a 1-second
-SRTM tile of the Quadrilátero Ferrífero, 82% of the steps lie within a cell of where SRTM and the
-Copernicus 30 m model differ by more than 10 m, and 88% of the spikes and pits; the clean ANADEM
-terrain model of the Serra do Brigadeiro has 16 steps per million cells, and no spikes or pits. On
-the desktop it runs in the background with progress and Cancel.
+least `runLength` (default 100) cells along a row at the band's lowest or highest value in range: a
+no-data of 0, or the sea held at 0, which the summary names so that you look before masking it. A
+lake held level at any other value is not one. A run is placed on its middle cell; its `size` is
+its length in cells, and its `elevation` the run's first value. Heights are in the model's
+elevation unit. Cells at the edge, or next to no-data or a value out of range, can't follow every
+line, and the summary says how many; the spike and pit rule skips a cell missing one of its eight
+neighbours. The layer holds the first 100,000 findings, from the top row down; the rest are
+counted. On a 1-second SRTM tile of the Quadrilátero Ferrífero, 82% of the steps lie within a cell
+of where SRTM and the Copernicus 30 m model differ by more than 10 m, and 88% of the spikes and
+pits; the clean ANADEM terrain model of the Serra do Brigadeiro has 16 steps per million cells, and
+no spikes or pits. On the desktop it runs in the background with progress and Cancel.
 
 ## Zonal statistics and polygon clipping
 

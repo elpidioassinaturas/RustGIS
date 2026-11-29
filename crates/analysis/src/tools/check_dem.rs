@@ -415,6 +415,12 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
             total.partial
         ));
     }
+    if total.flat_runs > 0 {
+        messages.push(format!(
+            "The {} flat run(s) hold the band's lowest or highest value in range: a no-data the file doesn't declare, or water held at that level, such as the sea at 0. Look at them before masking them",
+            total.flat_runs
+        ));
+    }
     if let Some((fw, fh)) = r.overview {
         messages.push(format!(
             "'{name}' is held as an overview of its file ({} × {} of its {fw} × {fh} cells): a step, spike or pit a cell or two wide at full resolution may not show in it",
@@ -569,6 +575,8 @@ mod tests {
             said[0].contains("1 run(s) of values out of range (5 cells), 1 flat run(s) at the band's lowest or highest value (120 cells)"),
             "{said:?}"
         );
+        // Water at the band's lowest value is counted too, and the summary says so.
+        assert!(said.iter().any(|s| s.starts_with("The 1 flat run(s) hold") && s.contains("the sea at 0")), "{said:?}");
         // A run shorter than asked is not one, nor a value inside a wider range.
         assert!(found(&r, serde_json::json!({"runLength": 121}), 1).0.iter().all(|f| f.0 != "flat run"));
         assert!(found(&r, serde_json::json!({"lowest": -40000}), 1).0.iter().all(|f| f.0 != "out of range"));
