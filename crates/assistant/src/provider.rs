@@ -356,6 +356,12 @@ pub fn first_keyed(config: impl Fn(&str) -> Config) -> Option<&'static str> {
     PRESETS.iter().find(|p| !p.login && p.id != "ollama-cloud" && !config(p.id).key.is_empty()).map(|p| p.id)
 }
 
+/// Whether the web app can use the provider: a sign-in needs a server on this computer, and
+/// ollama.com refuses requests from web pages (its CORS preflight).
+pub fn works_in_browser(p: &Preset) -> bool {
+    !p.login && p.id != "ollama-cloud"
+}
+
 /// The provider a command-line run uses: the explicit choice, then the environment's choice, then
 /// the first provider with an environment key, then (only when `saved` has the desktop's
 /// preferences) the one the desktop app uses, else `ollama`. Environment credentials win over the

@@ -5627,6 +5627,14 @@ fn ollama_cloud_sends_chat_and_model_requests_to_ollama_com_with_a_bearer_key() 
 }
 
 #[test]
+fn the_web_app_offers_only_providers_a_web_page_can_reach() {
+    // ollama.com refuses the browser's CORS preflight, and a ChatGPT sign-in needs the desktop.
+    let offered: Vec<&str> = PRESETS.iter().filter(|p| works_in_browser(p)).map(|p| p.id).collect();
+    assert!(!offered.contains(&"ollama-cloud") && !offered.contains(&"chatgpt"), "{offered:?}");
+    assert!(["anthropic", "openai", "gemini", "openrouter", "ollama", "custom", "mistral"].iter().all(|id| offered.contains(id)));
+}
+
+#[test]
 fn ollama_cloud_runs_a_tool_call_and_answers() {
     let mut s = sample();
     let mut a = Agent::new(cfg("ollama-cloud"), &s);
