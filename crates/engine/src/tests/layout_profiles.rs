@@ -159,6 +159,13 @@ fn a_profile_on_a_lost_band_still_takes_its_name_and_visibility() {
     assert_eq!((e.name.as_str(), e.visible, e.locked), ("Perfil", false, true));
     let err = s.run("layout.update", &json!({"element": id, "locked": false, "band": 2})).unwrap_err();
     assert!(err.contains("'DEM' has 1 band(s)"), "{err}");
+    // Its frame's map deleted, the layout kept: it is still unlocked, renamed and shown.
+    if let Some(ElementKind::MapFrame { map, .. }) = s.project.layouts[0].element_mut(frame).map(|e| &mut e.kind) {
+        *map = "Gone".into();
+    }
+    s.run("layout.update", &json!({"element": id, "locked": false, "name": "Perfil A", "visible": true})).unwrap();
+    let e = s.project.layouts[0].element(id).unwrap();
+    assert_eq!((e.name.as_str(), e.visible, e.locked), ("Perfil A", true, false));
 }
 
 /// A profile is changed with `layout.update`: dragged along its frame and away from it, only its

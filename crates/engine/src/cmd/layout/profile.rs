@@ -261,25 +261,32 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
     if boxed && (gives(p, "gap") || gives(p, "thickness")) {
         return Err("give a profile a gap and thickness, or x, y, w and h, not both".into());
     }
-    let (mut new, mut held) = profile_params(s, l, p, current.clone())?;
-    let (_, _, frame_box) = frame_parts(s, l, new.frame)?;
-    if boxed {
-        // What isn't given is where it would sit now, on its side after this change.
-        let (x, y, w, h) = new.rect(frame_box);
-        let at = |k: &str, now: f64| given_num(p, k, "a number of mm").map(|v| v.unwrap_or(now));
-        let rect = (at("x", x)?, at("y", y)?, at("w", w)?, at("h", h)?);
-        if new.take_rect(frame_box, rect) {
-            let ((g0, g1), (t0, t1)) = (PROFILE_GAPS, PROFILE_THICKNESSES);
-            held.push(format!("its gap held to {} ({g0} to {g1} mm) and thickness to {} ({t0} to {t1} mm)", new.gap, new.thickness));
-        }
-        // Along its frame it keeps the frame's: what was given there and isn't that, said.
-        let along = if new.side.is_horizontal() { [("x", x), ("w", w)] } else { [("y", y), ("h", h)] };
-        for (k, kept) in along {
-            if let Some(v) = f(p, k).filter(|v| (v - kept).abs() > 1e-9) {
-                held.push(format!("{k} {v} not used: along its frame a profile keeps the frame's ({kept})"));
+    // Only its name, visibility, lock or background: its frame and map aren't read, so one whose
+    // map was deleted can still be unlocked, renamed or shown.
+    let (new, held) = if boxed || PROFILE_KEYS.iter().any(|k| p.get(*k).is_some()) {
+        let (mut new, mut held) = profile_params(s, l, p, current.clone())?;
+        let (_, _, frame_box) = frame_parts(s, l, new.frame)?;
+        if boxed {
+            // What isn't given is where it would sit now, on its side after this change.
+            let (x, y, w, h) = new.rect(frame_box);
+            let at = |k: &str, now: f64| given_num(p, k, "a number of mm").map(|v| v.unwrap_or(now));
+            let rect = (at("x", x)?, at("y", y)?, at("w", w)?, at("h", h)?);
+            if new.take_rect(frame_box, rect) {
+                let ((g0, g1), (t0, t1)) = (PROFILE_GAPS, PROFILE_THICKNESSES);
+                held.push(format!("its gap held to {} ({g0} to {g1} mm) and thickness to {} ({t0} to {t1} mm)", new.gap, new.thickness));
+            }
+            // Along its frame it keeps the frame's: what was given there and isn't that, said.
+            let along = if new.side.is_horizontal() { [("x", x), ("w", w)] } else { [("y", y), ("h", h)] };
+            for (k, kept) in along {
+                if let Some(v) = f(p, k).filter(|v| (v - kept).abs() > 1e-9) {
+                    held.push(format!("{k} {v} not used: along its frame a profile keeps the frame's ({kept})"));
+                }
             }
         }
-    }
+        (new, held)
+    } else {
+        (current.clone(), Vec::new())
+    };
     let reread = ["section", "layer", "band", "side"].iter().any(|k| gives(p, k));
     let l = s.project.layouts.get_mut(li).ok_or("no layout")?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
