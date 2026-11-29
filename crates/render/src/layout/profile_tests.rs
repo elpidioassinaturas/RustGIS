@@ -235,3 +235,20 @@ fn a_line_across_the_antimeridian_counts_the_cells_it_crosses() {
     assert!(s.cells.is_none() && (5..=20).contains(&s.values.len()), "{} samples, {:?} cells", s.values.len(), s.cells);
     assert!(s.values.iter().all(|v| v.is_some_and(|v| (v - 1.0).abs() < 1e-9)), "{:?}", s.values);
 }
+
+/// A profile drawn with gaps, where its line runs off its raster or over no data, says so, with how
+/// many of its samples have no value: a broken curve is not left unexplained (#2863).
+#[test]
+fn a_profile_with_gaps_says_how_many_samples_have_no_value() {
+    let mid = Crs::from_epsg(31983).unwrap().transformer().unwrap().from_lonlat(CENTER).unwrap().x;
+    let gap = vec![utm_map(dem(move |e, _| if (e - mid).abs() < 2_000.0 { f64::NAN } else { 100.0 }))];
+    let (l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
+    let said = |maps: &[Map]| profiles_notice(&profiles_not_drawn(&l, maps).into_iter().map(|n| (n, 1)).collect(), 1);
+    let (s, _) = profile_samples(&l, &gap, profile_of(&l, id)).unwrap();
+    let blank = s.values.iter().filter(|v| v.is_none()).count();
+    assert!(blank > 100, "{blank} of {}", s.values.len());
+    let want = format!("1 profile(s) drawn with gaps, where the line has no data: 'Profile' ({id}), {blank} of {} samples", s.values.len());
+    assert_eq!(said(&gap), vec![want]);
+    // A line read whole says nothing.
+    assert!(said(&[utm_map(dem(|_, _| 100.0))]).is_empty());
+}

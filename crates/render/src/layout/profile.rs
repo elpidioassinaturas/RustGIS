@@ -122,21 +122,23 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
 }
 
 /// A profile its layout doesn't draw, or draws from fewer samples than its raster's cells along
-/// its section line ([`profile_samples`]).
+/// its section line, or with gaps where the line has no data ([`profile_samples`]).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProfileNote {
     /// The layout it is in, named where several are said together (a report's); empty otherwise.
     pub layout: String,
     pub element: u32,
     pub name: String,
-    /// Why it isn't drawn; `None` for one drawn from fewer samples than cells.
+    /// Why it isn't drawn; `None` for one drawn.
     pub why: Option<String>,
-    /// With no `why`, the cells along its section line.
+    /// Drawn, the cells along its section line when they are more than its samples; 0 otherwise.
     pub cells: usize,
+    /// Drawn, its samples without a value (off its raster or over no data), and all of them.
+    pub blank: (usize, usize),
 }
 
-/// What `layout`'s visible profiles say as the page is now: those not drawn, and why, and those
-/// read at fewer samples than their raster's cells along the line.
+/// What `layout`'s visible profiles say as the page is now: those not drawn, and why, those read
+/// at fewer samples than their raster's cells along the line, and those drawn with gaps.
 pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
     let profiles = layout.elements.iter().filter(|e| e.visible).filter_map(|e| match &e.kind {
         ElementKind::Profile(p) => Some((e, p)),
@@ -144,18 +146,24 @@ pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
     });
     profiles
         .filter_map(|(e, p)| {
-            let (why, cells) = match profile_samples(layout, maps, p) {
-                Err(why) => (Some(why), 0),
-                Ok((s, _)) => (None, s.cells?),
+            let (why, cells, blank) = match profile_samples(layout, maps, p) {
+                Err(why) => (Some(why), 0, (0, 0)),
+                Ok((s, _)) => {
+                    let blank = (s.values.iter().filter(|v| v.is_none()).count(), s.values.len());
+                    if s.cells.is_none() && blank.0 == 0 {
+                        return None;
+                    }
+                    (None, s.cells.unwrap_or(0), blank)
+                }
             };
-            Some(ProfileNote { layout: String::new(), element: e.id, name: e.name.clone(), why, cells })
+            Some(ProfileNote { layout: String::new(), element: e.id, name: e.name.clone(), why, cells, blank })
         })
         .collect()
 }
 
 /// What an export of `pages` pages says of its profiles ([`profiles_not_drawn`]), each with the
-/// pages it is on: one notice for those not drawn, by reason, and one for those read at fewer
-/// samples than cells; the profiles counted, the first ten named.
+/// pages it is on: one notice for those not drawn, by reason, one for those read at fewer samples
+/// than cells, and one for those drawn with gaps; the profiles counted, the first ten named.
 pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Vec<String> {
     let on = |n: usize| if pages > 1 { format!(" on {n} of {pages} pages") } else { String::new() };
     let list = |items: Vec<String>| {
@@ -169,13 +177,20 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
     // A profile can be missing for one reason on some pages and another on others: one profile still.
     let mut missing: BTreeMap<(&str, u32, &str), Vec<String>> = BTreeMap::new();
     let mut thinned: BTreeMap<(&str, u32, &str), usize> = BTreeMap::new();
+    let mut gaps: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
     for (n, count) in notes {
         let key = (n.layout.as_str(), n.element, n.name.as_str());
         match &n.why {
             Some(why) => missing.entry(key).or_default().push(format!("{}: {why}", on(*count))),
             None => {
-                let most = thinned.entry(key).or_default();
-                *most = (*most).max(n.cells);
+                if n.cells > 0 {
+                    let most = thinned.entry(key).or_default();
+                    *most = (*most).max(n.cells);
+                }
+                if n.blank.0 > 0 {
+                    let most = gaps.entry(key).or_default();
+                    *most = (*most).max(n.blank);
+                }
             }
         }
     }
@@ -195,6 +210,11 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
             "{count} profile(s) read at {MAX_PROFILE_SAMPLES} samples, fewer than their raster's cells along the line: {}",
             list(items)
         ));
+    }
+    if !gaps.is_empty() {
+        let count = gaps.len();
+        let items = gaps.into_iter().map(|(key, (blank, all))| format!("{}, {blank} of {all} samples", named(key))).collect();
+        out.push(format!("{count} profile(s) drawn with gaps, where the line has no data: {}", list(items)));
     }
     out
 }

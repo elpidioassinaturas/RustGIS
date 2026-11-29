@@ -120,7 +120,7 @@ pub struct LayoutView {
     /// The last notice of the section lines the page's frames don't draw.
     section_warning: Option<String>,
     /// The last notices of the profiles the page doesn't draw, or draws from fewer samples than
-    /// cells (#2863).
+    /// cells or with gaps (#2863).
     profile_warning: Vec<String>,
     /// The texts of the layout drawn (by its index) cut off on its page, with their lines left
     /// out of their box, as the Format pane tells them (#2346).
