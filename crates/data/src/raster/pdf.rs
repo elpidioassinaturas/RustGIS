@@ -177,9 +177,11 @@ struct Group {
 }
 
 /// The PDF's layers, in the order a reader lists them (the top first), with their names.
-fn groups(pdf: &Pdf) -> Vec<Group> {
+fn groups(pdf: &Pdf) -> (Vec<Group>, usize) {
     let xref = pdf.xref();
-    let Some(props) = xref.get::<Dict>(xref.root_id()).and_then(|c| c.get::<Dict>(b"OCProperties".as_slice())) else { return Vec::new() };
+    let Some(props) = xref.get::<Dict>(xref.root_id()).and_then(|c| c.get::<Dict>(b"OCProperties".as_slice())) else {
+        return (Vec::new(), 0);
+    };
     let refs = |d: &Dict, key: &[u8]| -> Vec<ObjectIdentifier> {
         d.get::<Array>(key).map(|a| a.raw_iter().filter_map(|i| i.as_obj_ref()).map(Into::into).collect()).unwrap_or_default()
     };
@@ -196,13 +198,15 @@ fn groups(pdf: &Pdf) -> Vec<Group> {
     }
     for id in all {
         if seen.insert(id) {
-            named.push((id, group_name(xref, id)));
+            let (name, cut) = group_name(xref, id);
+            named.push((id, name, cut));
         }
     }
     // A name a group shares with one before it is numbered, so each layer opens again as itself.
     // Each name's count goes on from its last number, so a run of one name is numbered in linear time.
     let (mut groups, mut taken, mut next) = (Vec::with_capacity(named.len()), HashSet::new(), HashMap::new());
-    for (id, first) in named {
+    let cut = named.iter().filter(|(_, _, cut)| *cut).count();
+    for (id, first, _) in named {
         let mut n = next.get(&first).copied().unwrap_or(1);
         let mut name = first.clone();
         while !taken.insert(name.clone()) {
@@ -212,22 +216,24 @@ fn groups(pdf: &Pdf) -> Vec<Group> {
         next.insert(first, n);
         groups.push(Group { id, name, on: !off.contains(&id) && (base || on.contains(&id)) });
     }
-    groups
+    (groups, cut)
 }
 
 /// A group's `/Name`, or "Unnamed" when it has none or an empty one (whose subdataset would be
 /// [`OUTSIDE`]'s).
-fn group_name(xref: &XRef, id: ObjectIdentifier) -> String {
+fn group_name(xref: &XRef, id: ObjectIdentifier) -> (String, bool) {
     let name = xref.get::<Dict>(id).and_then(|g| g.get::<PdfString>(b"Name".as_slice())).map(|n| text(n.as_bytes()));
-    name.filter(|n| !n.is_empty()).map_or_else(|| "Unnamed".into(), |n| clip(&n))
+    name.filter(|n| !n.is_empty()).map_or_else(|| ("Unnamed".into(), false), |n| clip(&n))
 }
 
 /// `name` cut to [`MAX_NAME`] characters, with "…" where it is cut, so names nested under long
 /// labels stay short however deep they are.
-fn clip(name: &str) -> String {
+/// Whether it was cut is given too: a cut label or name always makes the full name it is in too
+/// long, so the full name's cut tells it.
+fn clip(name: &str) -> (String, bool) {
     match name.char_indices().nth(MAX_NAME) {
-        Some((at, _)) => format!("{}\u{2026}", name.get(..at).unwrap_or_default()),
-        None => name.to_string(),
+        Some((at, _)) => (format!("{}\u{2026}", name.get(..at).unwrap_or_default()), true),
+        None => (name.to_string(), false),
     }
 }
 
@@ -239,7 +245,7 @@ fn walk(
     xref: &XRef,
     all: &HashSet<ObjectIdentifier>,
     prefix: &str,
-    (named, seen): (&mut Vec<(ObjectIdentifier, String)>, &mut HashSet<ObjectIdentifier>),
+    (named, seen): (&mut Vec<(ObjectIdentifier, String, bool)>, &mut HashSet<ObjectIdentifier>),
     depth: usize,
 ) {
     if depth > 32 {
@@ -251,9 +257,9 @@ fn walk(
             MaybeRef::Ref(r) => {
                 let id = r.into();
                 if all.contains(&id) && seen.insert(id) {
-                    let name = clip(&format!("{prefix}{}", group_name(xref, id)));
+                    let (name, cut) = clip(&format!("{prefix}{}", group_name(xref, id).0));
                     parent = Some(format!("{name} / "));
-                    named.push((id, name));
+                    named.push((id, name, cut));
                 }
             }
             MaybeRef::NotRef(o) => {
@@ -263,7 +269,7 @@ fn walk(
                     let under = if labelled { None } else { parent.as_deref() };
                     walk(&a, xref, all, under.unwrap_or(&prefix), (&mut *named, &mut *seen), depth + 1);
                 } else if let Some(label) = o.into_string().filter(|_| i == 0) {
-                    prefix = format!("{} / ", clip(&format!("{prefix}{}", clip(&text(label.as_bytes())))));
+                    prefix = format!("{} / ", clip(&format!("{prefix}{}", clip(&text(label.as_bytes())).0)).0);
                 }
             }
         }
@@ -302,9 +308,12 @@ fn pdf_doc(c: u8) -> char {
 /// when all are, and kept when empty.
 fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, only: Option<&str>) -> Result<PdfLayers> {
     let (pdf, number, count) = open(bytes, page)?;
-    let mut groups = groups(&pdf);
+    let (mut groups, cut) = groups(&pdf);
     let mut out = PdfLayers { layers: Vec::new(), lost: crate::loss::Notes::new() };
     out.lost.extend(more_pages(number, count));
+    if cut > 0 {
+        out.lost.push(format!("{cut} PDF layer names are cut to {MAX_NAME} characters"));
+    }
     // Past the first MAX_LAYERS, groups are left to the content in none, as the PDF opens them.
     let ids: Vec<ObjectIdentifier> = groups.iter().map(|g| g.id).collect();
     let rest: Vec<ObjectIdentifier> = groups.iter().skip(MAX_LAYERS).filter(|g| g.on).map(|g| g.id).collect();
@@ -340,7 +349,7 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
     let draw_with = |on: Option<ObjectIdentifier>| -> Result<Pixmap> {
         crate::progress::check()?;
         let on: Vec<ObjectIdentifier> = on.into_iter().chain(rest.iter().copied()).collect();
-        let copy = Pdf::new(with_only(pdf.data().as_ref(), pdf.xref().root_id(), pages.into(), &ids, &on)).ok();
+        let copy = with_only(pdf.data().as_ref(), pdf.xref().root_id(), pages.into(), &ids, &on).and_then(|b| Pdf::new(b).ok());
         let drawn = copy.as_ref().filter(|c| only_on(c)).and_then(|c| c.pages().get(number - 1).map(|p| render(p, scale, TRANSPARENT)));
         drawn.ok_or_else(|| DataError::Format("its PDF layers can't be drawn one by one: open it with \"pdfLayers\": false".into()))
     };
@@ -379,13 +388,23 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
 }
 
 /// `bytes`, a PDF whose catalog is `root`, with an update at its end giving it a catalog of only
-/// its page tree `pages` and its PDF layers `all`, all off but those `on`.
-fn with_only(bytes: &[u8], root: ObjectIdentifier, pages: ObjectIdentifier, all: &[ObjectIdentifier], on: &[ObjectIdentifier]) -> Vec<u8> {
+/// its page tree `pages` and its PDF layers `all`, all off but those `on`; none when what follows
+/// its last `startxref` isn't a number (the update's `/Prev` is only ever one).
+fn with_only(
+    bytes: &[u8],
+    root: ObjectIdentifier,
+    pages: ObjectIdentifier,
+    all: &[ObjectIdentifier],
+    on: &[ObjectIdentifier],
+) -> Option<Vec<u8>> {
     let r = |id: &ObjectIdentifier| format!("{} {} R", id.obj_number, id.gen_number);
-    let prev = bytes.windows(9).rposition(|w| w == b"startxref").map(|at| {
-        let tail = String::from_utf8_lossy(bytes.get(at + 9..bytes.len().min(at + 40)).unwrap_or_default()).into_owned();
-        tail.split_whitespace().next().unwrap_or("0").to_string()
-    });
+    let prev = match bytes.windows(9).rposition(|w| w == b"startxref") {
+        Some(at) => {
+            let tail = String::from_utf8_lossy(bytes.get(at + 9..bytes.len().min(at + 40)).unwrap_or_default()).into_owned();
+            Some(tail.split_whitespace().next()?.parse::<u64>().ok()?)
+        }
+        None => None,
+    };
     let mut out = bytes.to_vec();
     out.push(b'\n');
     let at = out.len();
@@ -409,7 +428,7 @@ fn with_only(bytes: &[u8], root: ObjectIdentifier, pages: ObjectIdentifier, all:
         format!("xref\n{} 1\n{entry}trailer\n<< /Size {size} /Root {}{prev} >>\nstartxref\n{xref}\n%%EOF\n", root.obj_number, r(&root))
             .bytes(),
     );
-    out
+    Some(out)
 }
 
 /// Whether hayro reads the catalog [`with_only`] wrote (not one a broken file's repair found).
@@ -893,6 +912,12 @@ mod tests {
 
     #[test]
     fn hostile_pdfs_are_refused_or_drawn_small_never_a_panic() {
+        // What follows the last `startxref` isn't a number: no copy is made from it, and that is said.
+        let good = String::from_utf8(layered_pdf("<< >>")).unwrap();
+        let at = good.rfind("startxref\n").unwrap() + "startxref\n".len();
+        let bad = format!("{}1>>/Root 9 0 R\n%%EOF\n", &good[..at]);
+        let e = read_layers(bad.into_bytes().into(), None, true).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("can't be drawn one by one"), "{e}");
         assert!(read_bytes("x", b"not a pdf".to_vec(), None, true).unwrap_err().to_string().contains("not a PDF"));
         // Cut short: whatever it reads, it doesn't panic.
         let whole = tiny_pdf("0 0 72 36", "");
@@ -959,6 +984,12 @@ mod tests {
         objects[4] = "<< /Type /OCG /Name <526F616473208A204D616A6F72> >>".into();
         objects[6] = "<< /Type /OCG /Name <EFBBBFC38167756120> >>".into();
         assert_eq!(layer_names(&objects), ["Roads \u{2212} Major", "Água", "Água ", OUTSIDE]);
+        // A name longer than MAX_NAME characters is cut, and said once with the count.
+        objects[4] = format!("<< /Type /OCG /Name ({}) >>", "A".repeat(300));
+        let all = read_layers(build(&objects).into(), None, true).unwrap();
+        assert_eq!(all.layers[0].name.chars().count(), MAX_NAME + 1);
+        let said = format!("1 PDF layer names are cut to {MAX_NAME} characters");
+        assert!(all.lost.says(&said), "{:?}", all.lost);
     }
 
     #[test]
@@ -1084,7 +1115,7 @@ mod tests {
         objects.extend((0..n).map(|_| "<< /Type /OCG /Name (Rio) >>".to_string()));
         let pdf = Pdf::new(build(&objects)).unwrap();
         let start = std::time::Instant::now();
-        let names: Vec<String> = groups(&pdf).into_iter().map(|g| g.name).collect();
+        let names: Vec<String> = groups(&pdf).0.into_iter().map(|g| g.name).collect();
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
         assert_eq!((names.len(), names[0].as_str(), names[1].as_str(), names[n - 1].as_str()), (n, "Rio", "Rio (2)", "Rio (30000)"));
     }
@@ -1103,9 +1134,10 @@ mod tests {
         objects.extend((0..n).map(|_| "<< /Type /OCG /Name (Rio) >>".to_string()));
         let pdf = Pdf::new(build(&objects)).unwrap();
         let start = std::time::Instant::now();
-        let names: Vec<String> = groups(&pdf).into_iter().map(|g| g.name).collect();
+        let (groups, cut) = groups(&pdf);
+        let names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
-        assert_eq!(names.len(), n);
+        assert_eq!((names.len(), cut), (n, n));
         let longest = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
         // The cut text, its "…", and the number a repeated name gets.
         assert!(longest <= MAX_NAME + 1 + " (30000)".len(), "{longest} characters");
