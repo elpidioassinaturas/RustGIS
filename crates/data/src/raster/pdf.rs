@@ -5,7 +5,7 @@
 //! The whole page is drawn, its title and legend too, and the map frame's coordinates run across
 //! it, as readers of GeoPDFs do.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use hayro::hayro_interpret::InterpreterSettings;
@@ -198,13 +198,16 @@ fn groups(pdf: &Pdf) -> Vec<Group> {
         }
     }
     // A name a group shares with one before it is numbered, so each layer opens again as itself.
-    let (mut groups, mut taken) = (Vec::with_capacity(named.len()), HashSet::new());
+    // Each name's count goes on from its last number, so a run of one name is numbered in linear time.
+    let (mut groups, mut taken, mut next) = (Vec::with_capacity(named.len()), HashSet::new(), HashMap::new());
     for (id, first) in named {
-        let (mut name, mut n) = (first.clone(), 1);
+        let mut n = next.get(&first).copied().unwrap_or(1);
+        let mut name = first.clone();
         while !taken.insert(name.clone()) {
             n += 1;
             name = format!("{first} ({n})");
         }
+        next.insert(first, n);
         groups.push(Group { id, name, on: !off.contains(&id) && (base || on.contains(&id)) });
     }
     groups
@@ -330,13 +333,14 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
         let drawn = copy.as_ref().filter(|c| only_on(c)).and_then(|c| c.pages().get(number - 1).map(|p| render(p, scale, TRANSPARENT)));
         drawn.ok_or_else(|| DataError::Format("its PDF layers can't be drawn one by one: open it with \"pdfLayers\": false".into()))
     };
-    // A layer kept when it has something, or when asked for by name.
-    let add = |out: &mut PdfLayers, key: &str, visible: bool, (r, any): (Raster, bool)| {
+    // A layer kept when it has something, or when asked for by name; else its name kept in `empty`.
+    let mut empty = Vec::new();
+    let mut add = |out: &mut PdfLayers, key: &str, visible: bool, (r, any): (Raster, bool)| {
         if any || only.is_some() {
             let (name, raster) = (r.name.clone(), if place { place_by_viewport(r, page, scale) } else { r });
             out.layers.push(PdfLayer { name, visible, subdataset: format!("{number}{LAYER_MARK}{key}"), raster });
         } else if !key.is_empty() {
-            out.lost.push(format!("its PDF layer '{key}' has nothing on this page: left out"));
+            empty.push(format!("'{key}'"));
         }
     };
     let none = draw_with(None)?;
@@ -345,6 +349,17 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
     }
     if only.is_none_or(str::is_empty) {
         add(&mut out, "", true, rgba(&none, None, OUTSIDE)?);
+    }
+    // Nothing drawn at all (a copy that can't be decrypted, say): the caller reads a picture.
+    if out.layers.is_empty() && only.is_none() {
+        out.lost.push("its PDF layers couldn't be drawn; the page is read as one picture");
+    } else if let [one] = empty.as_slice() {
+        out.lost.push(format!("its PDF layer {one} has nothing on this page: left out"));
+    } else if empty.len() > 1 {
+        let more = empty.len().saturating_sub(NAMED_PAGES);
+        let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
+        let shown = empty.iter().take(NAMED_PAGES).cloned().collect::<Vec<_>>().join(", ");
+        out.lost.push(format!("{} of its PDF layers have nothing on this page, left out: {shown}{tail}", empty.len()));
     }
     // Where the page is placed is said once, for all its layers.
     let said = out.layers.iter_mut().map(|l| std::mem::take(&mut l.raster.lost)).last();
@@ -949,7 +964,15 @@ mod tests {
         assert_eq!(all.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Relevo", OUTSIDE]);
         let said = format!("it has 70 PDF layers: the first {MAX_LAYERS} are layers of their own, the other 6 are drawn in '{OUTSIDE}'");
         assert!(all.lost.says(&said), "{:?}", all.lost);
-        assert_eq!(all.lost.iter().filter(|t| t.contains("has nothing on this page")).count(), MAX_LAYERS - 1);
+        // The 63 empty ones in one notice, the first 20 named.
+        let empty: Vec<&str> = all.lost.texts().filter(|t| t.contains("nothing on this page")).collect();
+        assert_eq!(empty.len(), 1, "{empty:?}");
+        assert!(
+            empty[0].starts_with("63 of its PDF layers have nothing on this page, left out: 'Água', 'Quadro', 'Vazio', 'G9', ")
+                && empty[0].ends_with("'G25', and 43 more"),
+            "{}",
+            empty[0]
+        );
         let outside = &all.layers[1].raster;
         let at = |b: usize| outside.bands[b].data[20 * outside.width as usize + 10];
         assert_eq!([at(0), at(1), at(2), at(3)], [255.0, 0.0, 255.0, 255.0]);
@@ -1034,5 +1057,24 @@ mod tests {
         let all = read_layers_limited(layered_pdf("<< >>").into(), None, true, 30_000).unwrap();
         assert!(all.layers.iter().all(|l| l.raster.width * l.raster.height * 4 * 5 <= 30_000), "{}", all.layers[0].raster.width);
         assert_eq!(all.lost.iter().filter(|t| t.contains("dots an inch, not 150")).count(), 1, "{:?}", all.lost);
+        // Groups, and nothing drawn (as when a copy can't be decrypted): said, and read as a picture.
+        let all = read_layers(layered("", "<< >>").into(), None, true).unwrap();
+        assert!(all.layers.is_empty());
+        assert_eq!(all.lost, ["its PDF layers couldn't be drawn; the page is read as one picture"]);
+    }
+
+    #[test]
+    fn many_groups_of_one_name_are_numbered_in_linear_time() {
+        let n = 30_000;
+        let mut objects = layered_objects("", "<< >>");
+        objects.truncate(4);
+        let refs: Vec<String> = (5..5 + n).map(|i| format!("{i} 0 R")).collect();
+        objects[0] = format!("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{}] /D << >> >> >>", refs.join(" "));
+        objects.extend((0..n).map(|_| "<< /Type /OCG /Name (Rio) >>".to_string()));
+        let pdf = Pdf::new(build(&objects)).unwrap();
+        let start = std::time::Instant::now();
+        let names: Vec<String> = groups(&pdf).into_iter().map(|g| g.name).collect();
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert_eq!((names.len(), names[0].as_str(), names[1].as_str(), names[n - 1].as_str()), (n, "Rio", "Rio (2)", "Rio (30000)"));
     }
 }
