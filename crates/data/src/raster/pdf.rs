@@ -843,8 +843,15 @@ mod tests {
     /// (objects 5 to 7), and a group "Vazio" (8) with nothing in it; `d` is the default
     /// configuration's dictionary.
     fn layered_pdf(d: &str) -> Vec<u8> {
-        let content = "1 0 0 rg 0 0 10 10 re f /OC /a BDC 0 1 0 rg 20 0 10 10 re f EMC \
-                       /OC /b BDC 0 0 1 rg 40 0 10 10 re f EMC /OC /c BDC 1 1 0 rg 60 0 10 10 re f EMC";
+        layered(
+            "1 0 0 rg 0 0 10 10 re f /OC /a BDC 0 1 0 rg 20 0 10 10 re f EMC \
+             /OC /b BDC 0 0 1 rg 40 0 10 10 re f EMC /OC /c BDC 1 1 0 rg 60 0 10 10 re f EMC",
+            d,
+        )
+    }
+
+    /// [`layered_pdf`]'s groups with this `content` drawn on the page.
+    fn layered(content: &str, d: &str) -> Vec<u8> {
         build(&[
             format!("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R 7 0 R 8 0 R] /D {d} >> >>"),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
@@ -857,6 +864,23 @@ mod tests {
             "<< /Type /OCG /Name (Quadro) >>".to_string(),
             "<< /Type /OCG /Name (Vazio) >>".to_string(),
         ])
+    }
+
+    #[test]
+    fn a_layer_over_content_of_its_own_colour_leaves_it_to_the_layer_under_it() {
+        // A black frame outside every group, and black text (a square) in "Relevo" lying half on
+        // it, half beside it. A layer is what changes when its group is turned on: where the
+        // group draws the colour already there, it is left to "Not in a PDF layer", so the
+        // layers stacked still give the page, but hiding that layer hides it too (a known limit:
+        // hayro always draws what is in no group, so a group can't be drawn alone).
+        let content = "0 0 0 rg 0 0 30 20 re f /OC /a BDC 0 0 0 rg 20 0 20 10 re f EMC";
+        let all = read_layers(layered(content, "<< >>").into(), None, true).unwrap();
+        let names: Vec<&str> = all.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Relevo", OUTSIDE]);
+        let (black, none) = ([0.0, 0.0, 0.0, 255.0], [0.0; 4]);
+        // Its square beside the frame, at 30–40 points, is in the layer; on the frame, it is not.
+        assert_eq!([20.0, 30.0].map(|at| square(&all.layers[0].raster, at)), [none, black]);
+        assert_eq!([20.0, 30.0].map(|at| square(&all.layers[1].raster, at)), [black, none]);
     }
 
     /// Red, green, blue and alpha under the middle of the square `at` points from the page's
