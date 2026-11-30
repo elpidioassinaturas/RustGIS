@@ -34,6 +34,8 @@ pub const MAX_BYTES: u64 = 1 << 30;
 const NAMED_PAGES: usize = 20;
 /// The most PDF layers a page is read as: the others are drawn with what is in none.
 const MAX_LAYERS: usize = 64;
+/// The longest a PDF layer's name is, in characters, with the names it is nested in.
+const MAX_NAME: usize = 200;
 
 /// Reads page `page` of the PDF at `path` (its number, from 1; the first when `None`), placed by
 /// its coordinates when `place` (else a scan, as `"as": "scan"` opens it).
@@ -217,7 +219,16 @@ fn groups(pdf: &Pdf) -> Vec<Group> {
 /// [`OUTSIDE`]'s).
 fn group_name(xref: &XRef, id: ObjectIdentifier) -> String {
     let name = xref.get::<Dict>(id).and_then(|g| g.get::<PdfString>(b"Name".as_slice())).map(|n| text(n.as_bytes()));
-    name.filter(|n| !n.is_empty()).unwrap_or_else(|| "Unnamed".into())
+    name.filter(|n| !n.is_empty()).map_or_else(|| "Unnamed".into(), |n| clip(&n))
+}
+
+/// `name` cut to [`MAX_NAME`] characters, with "…" where it is cut, so names nested under long
+/// labels stay short however deep they are.
+fn clip(name: &str) -> String {
+    match name.char_indices().nth(MAX_NAME) {
+        Some((at, _)) => format!("{}\u{2026}", name.get(..at).unwrap_or_default()),
+        None => name.to_string(),
+    }
 }
 
 /// The groups of `all` an `/Order` array lists, after `prefix` ("Mapa / "): a group followed by
@@ -240,7 +251,7 @@ fn walk(
             MaybeRef::Ref(r) => {
                 let id = r.into();
                 if all.contains(&id) && seen.insert(id) {
-                    let name = format!("{prefix}{}", group_name(xref, id));
+                    let name = clip(&format!("{prefix}{}", group_name(xref, id)));
                     parent = Some(format!("{name} / "));
                     named.push((id, name));
                 }
@@ -252,7 +263,7 @@ fn walk(
                     let under = if labelled { None } else { parent.as_deref() };
                     walk(&a, xref, all, under.unwrap_or(&prefix), (&mut *named, &mut *seen), depth + 1);
                 } else if let Some(label) = o.into_string().filter(|_| i == 0) {
-                    prefix = format!("{prefix}{} / ", text(label.as_bytes()));
+                    prefix = format!("{} / ", clip(&format!("{prefix}{}", clip(&text(label.as_bytes())))));
                 }
             }
         }
@@ -1076,5 +1087,28 @@ mod tests {
         let names: Vec<String> = groups(&pdf).into_iter().map(|g| g.name).collect();
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
         assert_eq!((names.len(), names[0].as_str(), names[1].as_str(), names[n - 1].as_str()), (n, "Rio", "Rio (2)", "Rio (30000)"));
+    }
+
+    #[test]
+    fn long_labels_nested_in_the_order_give_names_of_a_bounded_length() {
+        // 30 collections, one in another, each labelled with 16 KiB of text, round 30,000 groups:
+        // a name spelled out in full would be 480 KiB long, for each of the groups.
+        let n = 30_000;
+        let label = "L".repeat(16 << 10);
+        let refs: Vec<String> = (5..5 + n).map(|i| format!("{i} 0 R")).collect();
+        let order = format!("{}{}{}", format!("[({label}) ").repeat(30), refs.join(" "), "]".repeat(30));
+        let mut objects = layered_objects("", "<< >>");
+        objects.truncate(4);
+        objects[0] = format!("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{}] /D << /Order {order} >> >> >>", refs.join(" "));
+        objects.extend((0..n).map(|_| "<< /Type /OCG /Name (Rio) >>".to_string()));
+        let pdf = Pdf::new(build(&objects)).unwrap();
+        let start = std::time::Instant::now();
+        let names: Vec<String> = groups(&pdf).into_iter().map(|g| g.name).collect();
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert_eq!(names.len(), n);
+        let longest = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
+        // The cut text, its "…", and the number a repeated name gets.
+        assert!(longest <= MAX_NAME + 1 + " (30000)".len(), "{longest} characters");
+        assert!(names[0].starts_with("LLL") && names[0].ends_with('…'), "{}", &names[0][..40]);
     }
 }
