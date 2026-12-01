@@ -256,10 +256,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         match l.element(id).map(|e| &e.kind) {
             Some(ElementKind::Colorbar { frame, .. }) => {
-                let layer = match given_layer_in(frame_map(s, l, *frame)?, p, "a raster layer's name")? {
-                    Some(n) if n.trim().is_empty() => Some(None),
-                    Some(n) => Some(colorbar_layer(s, l, *frame, Some(n))?),
+                // The frame's map is read only for a layer given: a colorbar whose map is gone still
+                // takes its other changes, and empty sets it back to the map's default.
+                let layer = match p.get("layer").filter(|v| !v.is_null()) {
                     None => None,
+                    Some(Value::String(n)) if n.trim().is_empty() => Some(None),
+                    Some(_) => {
+                        let named = given_layer_in(frame_map(s, l, *frame)?, p, "a raster layer's name")?;
+                        Some(colorbar_layer(s, l, *frame, named)?)
+                    }
                 };
                 Some((layer, orientation(p)?, tick_side(p)?, ticks(p)?))
             }

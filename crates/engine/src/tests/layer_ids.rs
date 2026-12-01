@@ -268,6 +268,7 @@ fn a_web_layer_is_replaced_from_a_layer_given_by_id() {
     let zip = std::env::temp_dir().join(format!("rustgis-3509-web-{}.zip", std::process::id())).to_string_lossy().into_owned();
     let share = [("share.webLayer", json!({"layer": "Countries", "path": zip}))];
     let [named, by_id] = by_name_and_id(cities, &share, "share.replaceWebLayer", json!({}));
+    let _ = std::fs::remove_file(&zip);
     assert_eq!(named, by_id);
 }
 
@@ -293,4 +294,39 @@ fn a_layout_profile_takes_its_raster_by_id() {
         json!(s.project.layouts)
     });
     assert_eq!(named, by_id);
+}
+
+#[test]
+fn a_colorbar_whose_map_is_gone_still_takes_changes_beside_its_layer() {
+    let (mut s, _) = with_dem();
+    s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
+    let bar = s.run("layout.addElement", &json!({"kind": "colorbar"})).unwrap()["element"].clone();
+    let gone = s.map().name.clone();
+    s.run("map.new", &json!({"name": "Other"})).unwrap();
+    s.run("map.remove", &json!({"name": gone})).unwrap();
+    s.run("layout.update", &json!({"element": bar, "title": "Height"})).unwrap();
+    // An empty layer still sets it back to the map's default.
+    s.run("layout.update", &json!({"element": bar, "layer": ""})).unwrap();
+}
+
+#[test]
+fn a_layer_that_is_neither_text_nor_a_number_is_refused() {
+    let (mut s, _) = with_dem();
+    let zip = std::env::temp_dir().join(format!("rustgis-3509-kinds-{}.zip", std::process::id())).to_string_lossy().into_owned();
+    s.run("share.webLayer", &json!({"layer": "Countries", "path": zip})).unwrap();
+    for v in [json!(true), json!([]), json!({})] {
+        for command in ["map.terrain", "share.replaceWebLayer", "raster.measure"] {
+            let error = s.run(command, &json!({"layer": v, "kind": "distance", "points": LINE})).unwrap_err();
+            assert!(error.contains("layer is a layer's name or id"), "{command} {v}: {error}");
+        }
+    }
+    let _ = std::fs::remove_file(&zip);
+}
+
+#[test]
+fn terrain_refuses_an_id_whose_name_another_layer_has() {
+    // Terrain refuses a name two layers have on its own; the id is refused before it gets there.
+    let (mut s, _, other) = twice_named("dem", json!({"fileName": "dem.tif", "data": dem_b64()}));
+    let error = s.run("map.terrain", &json!({"layer": other})).unwrap_err();
+    assert!(error.contains("two layers are named 'dem'"), "{error}");
 }
