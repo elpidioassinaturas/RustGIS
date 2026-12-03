@@ -6504,6 +6504,9 @@ impl RustGisApp {
             // A byte range of a GRIB file (`"bytes"`), checked as the command checks it: only that
             // range is downloaded (below), never probed, and read as the file.
             let range = rustgis_engine::cmd::layer::byte_range(p, url)?;
+            // "fields" (#3539), checked as the command checks it, so one it would refuse is
+            // refused before anything is probed or fetched.
+            rustgis_engine::cmd::layer::url_fields_heard(p, url)?;
             // A window of a cloud-optimised GeoTIFF is read off the frame (below), with no
             // probe: it is refused unless it is one. In the browser the command refuses it.
             // With a range, the rows of the box of a GRIB record are read off the frame the same
@@ -6546,9 +6549,7 @@ impl RustGisApp {
                     use rustgis_engine::data::source::{parquet, remote::READ_WHOLE};
                     let tell = move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                     // A Parquet table: read by range once the probe lands, with only the columns
-                    // asked for (#3539), read as the command reads them, so a malformed value is
-                    // refused before anything is fetched.
-                    rustgis_engine::cmd::layer::chosen_fields(p)?;
+                    // asked for (#3539).
                     let (table, tables) = (address.clone(), self.ui.probed_tables.clone());
                     rustgis_engine::data::source::open_url(
                         &address,
@@ -6980,8 +6981,8 @@ impl RustGisApp {
         self.session.notify(why, false);
     }
 
-    /// Reads the Parquet table at `url` by range on another thread, with only the columns `params`
-    /// asks for, to add it as `layer.addDownload` with `params` once read (`id`, a download's).
+    /// Reads the Parquet table at `url` by range on a thread of its own (in the browser, its first
+    /// read runs in place), with only the columns `params` asks for, to add it as `layer.addDownload` with `params` once read (`id`, a download's).
     /// Cancel stops its fetches at the next round ([`Self::cancel_download`]).
     fn start_table_read(&mut self, id: u64, url: String, probe: Value, params: Value) -> Result<Value, String> {
         use rustgis_engine::data::source::remote;
@@ -6989,9 +6990,11 @@ impl RustGisApp {
         // Its probe said "Reading" already.
         let slot: Slot<TableReadResult> = Slot::default();
         let land = slot.clone();
-        // Wanted while `table_reads` holds its slot.
+        // Wanted while `table_reads` holds its slot, and while the request it was claimed under
+        // stands (a thread of its own doesn't inherit it).
         let watch = std::sync::Arc::downgrade(&slot);
-        let wanted: remote::Still = std::sync::Arc::new(move || watch.strong_count() > 1);
+        let claim = remote::current_still();
+        let wanted: remote::Still = std::sync::Arc::new(move || watch.strong_count() > 1 && claim.as_ref().is_none_or(|still| still()));
         let address = url.clone();
         let read = move || {
             remote::with_still(wanted, || {
@@ -10194,8 +10197,12 @@ mod record_tests {
     /// A table of 8,000 rows with a column "a" of numbers and a column "b" of long text, served
     /// by range, with the app that asked for it by address with `"fields": ["a"]`, its probe
     /// landed and polled: its read by range started (the server holding its requests, `hold`).
+    /// With `live`, an agent's request asked for it, as long as `live` allows.
     #[cfg(not(target_arch = "wasm32"))]
-    fn table_read_started(hold: bool) -> (crate::fetching::SlowRanges, RustGisApp) {
+    fn table_read_started(
+        hold: bool,
+        live: Option<std::sync::Arc<dyn rustgis_engine::policy::Revocation>>,
+    ) -> (crate::fetching::SlowRanges, RustGisApp) {
         use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as Cell};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
         let mut seed = 7u64;
@@ -10212,18 +10219,28 @@ mod record_tests {
         }
         let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
         let mut app = RustGisApp::with_sample();
-        app.run("ui.addUrl", json!({"url": format!("{}/ranged.parquet", slow.origin), "fields": ["a"]})).unwrap();
+        let p = json!({"url": format!("{}/ranged.parquet", slow.origin), "fields": ["a"]});
+        if let Some(live) = live {
+            let scope = rustgis_engine::policy::Scope::agent(rustgis_engine::policy::AgentAccess::Allow, false, "table-read", None, live);
+            app.session.with_scope(scope, |s| s.request_url(&p)).unwrap().unwrap();
+            let request = app.session.take_url_requests().pop().unwrap();
+            app.add_url(request.params(), Some(&request), None).unwrap();
+        } else {
+            app.run("ui.addUrl", p).unwrap();
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.ui.cog_probes.iter().any(|(_, _, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).is_none()) {
             assert!(std::time::Instant::now() < deadline, "the probe didn't land");
             std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the probe's fetches land off the frame
         }
-        slow.open.store(!hold, std::sync::atomic::Ordering::Relaxed);
+        // Held while the read is looked at, so it can't land before.
+        slow.open.store(false, std::sync::atomic::Ordering::Relaxed);
         app.poll_data_downloads();
         assert_eq!(app.ui.table_reads.len(), 1, "{:?}", app.session.notices);
         // Under way as a download is, and nothing downloaded.
         assert_eq!(app.downloads_under_way().len(), 1);
         assert!(app.ui.downloads.is_empty());
+        slow.open.store(!hold, std::sync::atomic::Ordering::Relaxed);
         (slow, app)
     }
 
@@ -10235,7 +10252,7 @@ mod record_tests {
     fn a_parquet_table_by_address_is_read_off_the_frame() {
         use std::sync::atomic::Ordering;
         let _turn = crate::fetching::turn();
-        let (slow, mut app) = table_read_started(false);
+        let (slow, mut app) = table_read_started(false, None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.ui.table_reads.iter().any(|t| t.slot.lock().unwrap_or_else(|e| e.into_inner()).is_none()) {
             assert!(std::time::Instant::now() < deadline, "the table wasn't read");
@@ -10269,7 +10286,7 @@ mod record_tests {
         use std::sync::atomic::Ordering;
         let _turn = crate::fetching::turn();
         // Held from the start of the read, so Cancel comes while its chunks are fetched.
-        let (slow, mut app) = table_read_started(true);
+        let (slow, mut app) = table_read_started(true, None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while slow.held.load(Ordering::Relaxed) == 0 {
             assert!(std::time::Instant::now() < deadline, "no chunk was asked for");
@@ -10298,6 +10315,10 @@ mod record_tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn a_table_read_past_its_budget_is_said_and_downloaded_whole() {
         let _turn = crate::fetching::turn();
+        // Its download is held: nothing is fetched, nor lands before it is looked at.
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hold = held.clone();
+        rustgis_engine::render::rustgis_tiles::cache::set_fetcher(move |_, done| hold.lock().unwrap().push(done));
         let mut app = RustGisApp::with_sample();
         let url = "http://127.0.0.1:9/big.parquet".to_string();
         let id = app.session.download_started();
@@ -10319,21 +10340,93 @@ mod record_tests {
         let downloads: Vec<(u64, &str)> = app.ui.downloads.iter().map(|d| (d.id, d.url.as_str())).collect();
         assert_eq!(downloads, [(id, url.as_str())], "{:?}", app.session.notices);
         assert!(app.ui.table_reads.is_empty());
+        assert_eq!(held.lock().unwrap().len(), 1, "its download asked for the file");
+    }
+
+    /// A table read by range is shown in the status bar with its Cancel, as a download is (#3539).
+    #[test]
+    fn a_table_read_shows_in_the_status_bar() {
+        let mut app = RustGisApp::with_sample();
+        assert!(!app.background_busy());
+        let url = "https://example.com/t.parquet".to_string();
+        let id = app.session.download_started();
+        let params = json!({"url": url, "fields": ["a"]});
+        app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default() });
+        assert!(app.background_busy());
+    }
+
+    /// An agent's request for a table read by range stops its fetches once the agent's grant is
+    /// revoked, as its download would, and nothing is added (#3539).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_revoked_request_stops_its_table_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Live(AtomicBool);
+        impl rustgis_engine::policy::Revocation for Live {
+            fn allows(&self, _: rustgis_engine::policy::Effects) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let _turn = crate::fetching::turn();
+        let live = std::sync::Arc::new(Live(AtomicBool::new(true)));
+        let (slow, mut app) = table_read_started(true, Some(live.clone()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while slow.held.load(Ordering::Relaxed) == 0 {
+            assert!(std::time::Instant::now() < deadline, "no chunk was asked for");
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the read asks for its chunks
+        }
+        let read = app.ui.table_reads.first().expect("the read").slot.clone();
+        live.0.store(false, Ordering::SeqCst);
+        slow.open.store(true, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while read.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            assert!(std::time::Instant::now() < deadline, "the read didn't end");
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the read ends at its next round
+        }
+        let ended = read.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(Result::is_err);
+        assert_eq!(ended, Some(true), "stopped, not read to its end");
+        app.poll_data_downloads();
+        assert!(app.session.project.tables.iter().all(|t| t.name != "ranged"), "nothing is added");
     }
 
     /// `"fields"` is read by the app as the command reads it (#3539): a value that isn't a list of
     /// names is refused before anything is probed or fetched, and a null one is no choice.
     #[test]
     fn a_parquet_address_with_malformed_fields_is_refused_before_its_probe() {
+        let _turn = crate::fetching::turn();
+        // The probe of the null one is held: nothing is fetched.
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hold = held.clone();
+        rustgis_engine::render::rustgis_tiles::cache::set_fetcher(move |_, done| hold.lock().unwrap().push(done));
         let mut app = RustGisApp::with_sample();
         let url = "http://127.0.0.1:9/t.parquet";
         for bad in [json!("a"), json!(false), json!([1])] {
             let e = app.run("ui.addUrl", json!({"url": url, "fields": bad})).unwrap_err();
-            assert_eq!(e, "\"fields\" is a list of column names", "{bad}");
+            assert_eq!(e, format!("{url}: \"fields\" is a list of column names"), "{bad}");
             assert!(app.ui.cog_probes.is_empty(), "{bad}");
         }
         app.run("ui.addUrl", json!({"url": url, "fields": null})).unwrap();
         assert_eq!(app.ui.cog_probes.len(), 1);
+    }
+
+    /// `"fields"` with a key that sends the address to another reader, or on a file that isn't
+    /// Parquet, is refused as `layer.addUrl` refuses it, before anything is probed (#3539).
+    #[test]
+    fn parquet_fields_another_reader_would_leave_unheard_are_refused_before_the_probe() {
+        let mut app = RustGisApp::with_sample();
+        let refused = |url: &str| format!("{url}: \"fields\" reads chosen columns of a Parquet file with no geometry column only");
+        let url = "http://127.0.0.1:9/t.parquet";
+        for key in ["service", "cog", "cube", "coverage"] {
+            let mut p = json!({"url": url, "fields": ["a"]});
+            p[key] = json!(true);
+            let e = app.run("ui.addUrl", p).unwrap_err();
+            assert_eq!(e, refused(url), "{key}");
+        }
+        let other = "http://127.0.0.1:9/t.fgb";
+        let e = app.run("ui.addUrl", json!({"url": other, "fields": ["a"]})).unwrap_err();
+        assert_eq!(e, refused(other), "a FlatGeobuf");
+        assert!(app.ui.cog_probes.is_empty());
+        assert!(app.downloads_under_way().is_empty());
     }
 }
 
