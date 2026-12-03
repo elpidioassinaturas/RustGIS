@@ -853,6 +853,15 @@ pub fn open_url_blocking(url: &str) -> Result<Box<dyn FeatureSource>> {
     remote::drive_blocking(file, std::sync::Arc::new(move || open_file_now(f.clone())))
 }
 
+/// A Parquet table by its web address, read by range with only the columns `fields` names, off
+/// the caller's thread ([`parquet::read_table_now`], #3539): fetched and decoded as the fetches
+/// land, so the app adds it as read. `done` gets `None` for a file with a geometry column.
+pub fn read_table_url(url: &str, fields: Option<Vec<String>>, done: Box<dyn FnOnce(Result<Option<(Dataset, ReadReport)>>) + Send>) {
+    let file = remote::file(url);
+    let (f, name) = (file.clone(), url_name(file.url()));
+    remote::drive(file, std::sync::Arc::new(move || parquet::read_table_now(&f, &name, fields.as_deref())), done);
+}
+
 /// A Parquet table by its web address, read by range with only the columns `fields` names, waiting
 /// for it ([`parquet::read_table_now`], #3539): `None` for a file with a geometry column.
 #[cfg(not(target_arch = "wasm32"))]
@@ -860,23 +869,6 @@ pub fn read_table_url_blocking(url: &str, fields: Option<Vec<String>>) -> Result
     let file = remote::file(url);
     let (f, name) = (file.clone(), url_name(file.url()));
     remote::drive_blocking(file, std::sync::Arc::new(move || parquet::read_table_now(&f, &name, fields.as_deref())))
-}
-
-/// Fetches what [`read_table_url_now`] reads of a Parquet table by its web address, off the
-/// caller's thread ([`parquet::fetch_table_now`]): the footer and the chunks of the columns
-/// `fields` names. `done` gets whether the file is a table. The app fetches so, then the command
-/// reads the table from what was fetched, without waiting (#3539).
-pub fn fetch_table_url(url: &str, fields: Option<Vec<String>>, done: Box<dyn FnOnce(Result<bool>) + Send>) {
-    let file = remote::file(url);
-    let (f, name) = (file.clone(), url_name(file.url()));
-    remote::drive(file, std::sync::Arc::new(move || parquet::fetch_table_now(&f, &name, fields.as_deref())), done);
-}
-
-/// One attempt at reading a Parquet table by its web address from what is fetched of it so far
-/// ([`fetch_table_url`]): fails with [`remote::NEED`] until it is in.
-pub fn read_table_url_now(url: &str, fields: Option<&[String]>) -> Result<Option<(Dataset, ReadReport)>> {
-    let file = remote::file(url);
-    parquet::read_table_now(&file, &url_name(file.url()), fields)
 }
 
 /// What a [`query_url`] read: the fields (the file's, then the nested columns asked for) and the

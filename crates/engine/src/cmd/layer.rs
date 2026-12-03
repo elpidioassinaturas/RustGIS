@@ -2719,7 +2719,8 @@ pub(super) fn fields_given(p: &Value) -> Option<&Value> {
 }
 
 /// The columns `layer.addData`'s `"fields"` names, to read only those of a Parquet table (#3539).
-fn chosen_fields(p: &Value) -> Result<Option<Vec<String>>, String> {
+/// The app reads them so too, before it reads a table by its web address.
+pub fn chosen_fields(p: &Value) -> Result<Option<Vec<String>>, String> {
     let Some(v) = fields_given(p) else { return Ok(None) };
     let names: Option<Vec<String>> = v.as_array().and_then(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect());
     names.map(Some).ok_or_else(|| "\"fields\" is a list of column names".to_string())
@@ -5630,21 +5631,15 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         match opened {
             Ok(src) => return add_remote(s, p, url, src),
             // A Parquet table: by range, only the chunks of its columns read (#3539). In the
-            // browser nothing may wait: the app has fetched them already (`fetch_table_url`).
+            // browser, and in the app (which downloads what it can't read in place), downloaded.
+            #[cfg(not(target_arch = "wasm32"))]
             Err(e) if e.to_string().contains(rustgis_data::source::parquet::TABLE_BY_ADDRESS) => {
-                #[cfg(target_arch = "wasm32")]
-                let read = rustgis_data::source::read_table_url_now(url, chosen_fields(p)?.as_deref());
-                #[cfg(not(target_arch = "wasm32"))]
-                let read =
-                    rustgis_data::source::read_table_url_blocking(&crate::service_logins::fetch_url(anonymous, url), chosen_fields(p)?);
-                match read {
+                let address = crate::service_logins::fetch_url(anonymous, url);
+                match rustgis_data::source::read_table_url_blocking(&address, chosen_fields(p)?) {
                     Ok(Some(read)) => return add_read(s, p, read, b(p, "zoom")),
                     Ok(None) => {}
-                    // A server that stops answering ranges partway, or chunks the browser hasn't
-                    // fetched: downloaded, as below.
-                    Err(e)
-                        if e.to_string().contains(rustgis_data::source::remote::READ_WHOLE)
-                            || e.to_string() == rustgis_data::source::remote::NEED => {}
+                    // A server that stops answering ranges partway: downloaded, as below.
+                    Err(e) if e.to_string().contains(rustgis_data::source::remote::READ_WHOLE) => {}
                     Err(e) => {
                         let e = e.to_string();
                         return Err(if e.starts_with(url) { e } else { format!("{url}: {e}") });
