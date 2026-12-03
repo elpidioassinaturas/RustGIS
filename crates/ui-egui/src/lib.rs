@@ -3756,10 +3756,16 @@ impl RustGisApp {
         self.retire_cog_probes();
     }
 
-    /// Reports pending header reads retired by either ordinary or peer project replacement.
+    /// Reports pending header reads, and Parquet tables being read by range, retired by either
+    /// ordinary or peer project replacement: dropped, a table's fetches stop at their next round.
     fn retire_cog_probes(&mut self) {
         self.ui.probed_tables.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        for (p, _, _) in std::mem::take(&mut self.ui.cog_probes) {
+        let tables = std::mem::take(&mut self.ui.table_reads).into_iter().map(|t| {
+            rustgis_engine::data::source::remote::forget_file(&t.url);
+            t.params
+        });
+        let probes: Vec<Value> = std::mem::take(&mut self.ui.cog_probes).into_iter().map(|(p, ..)| p).chain(tables).collect();
+        for p in probes {
             let url = p.get("url").and_then(Value::as_str).unwrap_or("");
             let url = rustgis_engine::sources::address_in_message(url);
             let why = i18n::fmt("{url}: its project was closed while it was read, so it wasn't added", &[("url", &url)]);
@@ -6958,6 +6964,7 @@ impl RustGisApp {
         let cancelled = cancelled.or_else(|| {
             let i = self.ui.table_reads.iter().position(|t| t.id == id)?;
             let t = self.ui.table_reads.remove(i);
+            rustgis_engine::data::source::remote::forget_file(&t.url);
             Some((t.url, t.params))
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -6995,8 +7002,9 @@ impl RustGisApp {
     }
 
     /// Reads the Parquet table at `url` by range on a thread of its own (in the browser, its first
-    /// read runs in place), with only the columns `params` asks for, to add it as `layer.addDownload` with `params` once read (`id`, a download's).
-    /// Cancel stops its fetches at the next round ([`Self::cancel_download`]).
+    /// read runs in place), with only the columns `params` asks for, to add it as
+    /// `layer.addDownload` with `params` once read (`id`, a download's). Cancel stops its fetches
+    /// at the next round ([`Self::cancel_download`]).
     fn start_table_read(&mut self, id: u64, url: String, probe: Value, params: Value) -> Result<Value, String> {
         use rustgis_engine::data::source::remote;
         let fields = rustgis_engine::cmd::layer::chosen_fields(&params)?;
@@ -10292,6 +10300,37 @@ mod record_tests {
         // Read by range, as asked: no word of downloading it whole.
         assert!(app.session.notices.iter().all(|n| !n.text.contains("downloading the whole file")), "{:?}", app.session.notices);
         slow.open.store(true, Ordering::Relaxed);
+    }
+
+    /// Table reads under way when another project opens are dropped and said, so they don't keep
+    /// the new project's reads past the cap (#3539).
+    #[test]
+    fn table_reads_of_a_closed_project_leave_room_for_the_next() {
+        let mut app = RustGisApp::with_sample();
+        for n in 0..crate::MAX_TABLE_READS {
+            let url = format!("https://example.com/old{n}.parquet");
+            let params = json!({"url": url});
+            let id = app.session.download_started();
+            app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default() });
+        }
+        let held = std::sync::Arc::downgrade(&app.ui.table_reads.first().expect("a read").slot);
+        app.run("project.new", json!({})).unwrap();
+        assert!(app.ui.table_reads.is_empty());
+        assert_eq!(held.strong_count(), 0, "the read is no longer wanted");
+        let said = "https://example.com/old0.parquet: its project was closed while it was read, so it wasn't added";
+        assert!(app.session.notices.iter().any(|n| n.text == said), "{said:?} in {:?}", app.session.notices);
+        // The new project's table is read, not refused.
+        let url = "https://example.com/new.parquet";
+        let table: crate::Slot<Result<bool, String>> = std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(true))));
+        app.ui.probed_tables.lock().unwrap().push(std::sync::Arc::downgrade(&table));
+        app.ui.cog_probes.push((json!({"url": url}), None, table));
+        let _turn = crate::fetching::turn();
+        // Its read's fetches are held: nothing connects.
+        let fetches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hold = fetches.clone();
+        rustgis_engine::render::rustgis_tiles::cache::set_fetcher(move |_, done| hold.lock().unwrap().push(done));
+        app.poll_data_downloads();
+        assert_eq!(app.ui.table_reads.len(), 1, "{:?}", app.session.notices);
     }
 
     /// Two probes of one address that found different things each go their own way: the one that
