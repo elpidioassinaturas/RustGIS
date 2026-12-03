@@ -7722,9 +7722,13 @@ impl RustGisApp {
         if self.session.plugin_retries_waiting() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        // A window's read, or a PDF page's drawing, lands with nothing to wake the frame.
+        // A window's read, a PDF page's drawing or a table's read lands with nothing to wake the
+        // frame.
         #[cfg(not(target_arch = "wasm32"))]
         if !self.ui.window_reads.is_empty() || !self.ui.page_reads.is_empty() || !self.ui.page_queue.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if !self.ui.table_reads.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         // Zarr steps the time slider moved to, read off the frame, show once they land.
@@ -10302,6 +10306,37 @@ mod record_tests {
         slow.open.store(true, Ordering::Relaxed);
     }
 
+    /// A table read by range under way keeps the frame coming, as a window's read does, so it
+    /// is added when it lands even with nothing else on screen asking for frames (#3539).
+    #[test]
+    fn a_table_read_under_way_wakes_the_frame() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut app = RustGisApp::with_sample();
+        app.ui.backstage = true;
+        let ctx = egui::Context::default();
+        let asked = std::sync::Arc::new(AtomicBool::new(false));
+        let soon = asked.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay <= std::time::Duration::from_millis(100) {
+                soon.store(true, Ordering::Relaxed);
+            }
+        });
+        let frame = |app: &mut RustGisApp| {
+            asked.store(false, Ordering::Relaxed);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+            output.textures_delta.clear();
+            asked.load(Ordering::Relaxed)
+        };
+        // Settled first: nothing under way asks for a frame.
+        let settled = (0..20).any(|_| !frame(&mut app));
+        assert!(settled, "the app settles with nothing under way");
+        let url = "https://example.com/t.parquet".to_string();
+        let params = json!({"url": url});
+        let id = app.session.download_started();
+        app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default() });
+        assert!(frame(&mut app), "a frame comes soon while the table is read");
+    }
+
     /// Table reads under way when another project opens are dropped and said, so they don't keep
     /// the new project's reads past the cap (#3539).
     #[test]
@@ -10314,8 +10349,10 @@ mod record_tests {
             app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default() });
         }
         let held = std::sync::Arc::downgrade(&app.ui.table_reads.first().expect("a read").slot);
+        let ids: Vec<u64> = app.ui.table_reads.iter().map(|t| t.id).collect();
         app.run("project.new", json!({})).unwrap();
         assert!(app.ui.table_reads.is_empty());
+        assert!(ids.iter().all(|id| !app.session.download_is_pending(*id)), "their downloads are over");
         assert_eq!(held.strong_count(), 0, "the read is no longer wanted");
         let said = "https://example.com/old0.parquet: its project was closed while it was read, so it wasn't added";
         assert!(app.session.notices.iter().any(|n| n.text == said), "{said:?} in {:?}", app.session.notices);
