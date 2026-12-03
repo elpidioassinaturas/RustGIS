@@ -865,7 +865,8 @@ fn table_work(url: &str, fields: Option<Vec<String>>) -> (std::sync::Arc<remote:
 /// A Parquet table by its web address, read by range with only the columns `fields` names
 /// ([`parquet::read_table_now`], #3539). As [`remote::drive`] runs it, the first read (parts
 /// already fetched decoded) is on the caller's thread, and the reads after it as the fetches land.
-/// `done` gets `None` for a file with a geometry column.
+/// A read's decode runs to its end once started: a `remote::Still` stops only the fetches between
+/// reads. `done` gets `None` for a file with a geometry column.
 pub fn read_table_url(url: &str, fields: Option<Vec<String>>, done: Box<dyn FnOnce(Result<Option<(Dataset, ReadReport)>>) + Send>) {
     let (file, work) = table_work(url, fields);
     remote::drive(file, work, done);
