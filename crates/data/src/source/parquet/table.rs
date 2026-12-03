@@ -13,6 +13,10 @@ use rustgis_geom::Extent;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// What a read by web address whose columns are more than one read takes says ([`remote::READ_BUDGET`]):
+/// the app downloads such a file whole instead.
+pub const OVER_BUDGET: &str = "more than one read takes";
+
 /// The format a [`ParquetTable`]'s [`SourceInfo`] gives, which tells it from a GeoParquet.
 pub const TABLE_FORMAT: &str = "Parquet";
 
@@ -79,6 +83,31 @@ impl ParquetTable {
     pub(super) fn by_address(reader: Arc<dyn FileReader>, name: &str, file: Arc<Remote>) -> Self {
         ParquetTable { remote: Some(file), ..ParquetTable::new(reader, name, None) }
     }
+
+    /// By its web address, whether the kept columns' chunks of the row groups a read of `limit`
+    /// rows takes are fetched, asking for those that aren't. Refused past one read's budget
+    /// ([`OVER_BUDGET`]). Always true for a local file.
+    pub(super) fn chunks_in(&self, limit: usize) -> Result<bool> {
+        let Some(file) = &self.remote else { return Ok(true) };
+        let md = self.reader.metadata();
+        let (mut left, mut used) = (limit, Vec::new());
+        for g in 0..md.num_row_groups() {
+            if left == 0 {
+                break;
+            }
+            used.push(g);
+            left = left.saturating_sub(usize::try_from(md.row_group(g).num_rows()).unwrap_or(usize::MAX));
+        }
+        let cost: u64 = used.iter().map(|&g| chunks_size(md, g, &self.field_cols)).sum();
+        if cost > remote::READ_BUDGET {
+            return Err(DataError::Format(format!(
+                "{}: the columns read are {} MB of the file, {OVER_BUDGET}: name fewer in \"fields\", or download the file",
+                self.info.name,
+                cost >> 20
+            )));
+        }
+        want_chunks(file, md, &used, &self.field_cols)
+    }
 }
 
 impl FeatureSource for ParquetTable {
@@ -132,26 +161,8 @@ impl FeatureSource for ParquetTable {
         let limit = clamp_limit(req.limit);
         let md = self.reader.metadata();
         // By its web address: the kept columns' chunks of the row groups read, fetched first.
-        if let Some(file) = &self.remote {
-            let (mut left, mut used) = (limit, Vec::new());
-            for g in 0..md.num_row_groups() {
-                if left == 0 {
-                    break;
-                }
-                used.push(g);
-                left = left.saturating_sub(usize::try_from(md.row_group(g).num_rows()).unwrap_or(usize::MAX));
-            }
-            let cost: u64 = used.iter().map(|&g| chunks_size(md, g, &self.field_cols)).sum();
-            if cost > remote::READ_BUDGET {
-                return Err(DataError::Format(format!(
-                    "{}: the columns read are {} MB of the file, more than one read takes: name fewer in \"fields\", or download the file",
-                    self.info.name,
-                    cost >> 20
-                )));
-            }
-            if !want_chunks(file, md, &used, &self.field_cols)? {
-                return Err(remote::need());
-            }
+        if !self.chunks_in(limit)? {
+            return Err(remote::need());
         }
         let (mut base, mut held) = (0u64, 0u64);
         for g in 0..md.num_row_groups() {
@@ -349,5 +360,23 @@ mod tests {
         let mut t = ParquetTable::new(reader, "t", None);
         t.keep_fields(&["big".into(), "small".into()]).unwrap();
         assert_eq!(said(&t), [format!("1 decimal column may be read rounded ('big'): {rule}")]);
+    }
+
+    /// What the browser reads a table by its web address from (#3539): nothing before its chunks are
+    /// fetched, then the columns asked for, with nothing more to fetch.
+    #[test]
+    fn a_table_fetched_by_address_is_read_without_waiting() {
+        let url = "https://test.example/fetched-table.parquet";
+        let (ds, _) = crate::source::materialize(&abc()).unwrap();
+        remote::testing::serve(url, super::super::write(&ds).unwrap());
+        let fields = Some(vec!["b".to_string()]);
+        let now = || crate::source::read_table_url_now(url, fields.as_deref());
+        assert_eq!(now().map(|_| ()).unwrap_err().to_string(), remote::NEED);
+        let (file, f, chosen) = (remote::file(url), remote::file(url), fields.clone());
+        let fetched = remote::drive_blocking(file, Arc::new(move || super::super::fetch_table_now(&f, "t", chosen.as_deref())));
+        assert!(fetched.unwrap());
+        let (ds, _) = now().unwrap().expect("a table");
+        let names: Vec<&str> = ds.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["b"]);
     }
 }

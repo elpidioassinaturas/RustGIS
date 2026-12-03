@@ -14,7 +14,7 @@
 mod declared;
 mod table;
 
-pub use table::{ParquetTable, TABLE_FORMAT};
+pub use table::{OVER_BUDGET, ParquetTable, TABLE_FORMAT};
 
 use super::remote::{self, Remote};
 use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit};
@@ -294,6 +294,22 @@ pub const TABLE_BY_ADDRESS: &str = "a Parquet file with no geometry column (a ta
 /// footer, then only the chunks of the columns `fields` names (all without), #3539. `None` for a
 /// file with a geometry column, which is a layer. Fails with [`remote::NEED`] until fetched.
 pub fn read_table_now(file: &Arc<Remote>, name: &str, fields: Option<&[String]>) -> Result<Option<(crate::Dataset, crate::ReadReport)>> {
+    table_by_address(file, name, fields)?.map(|table| super::materialize(&table)).transpose()
+}
+
+/// One attempt at fetching what [`read_table_now`] reads, decoding nothing: the footer, then the
+/// chunks of the columns kept, failing with [`remote::NEED`] until they are in. Whether the file
+/// is a table (`false` for one with a geometry column, nothing fetched past its footer).
+pub fn fetch_table_now(file: &Arc<Remote>, name: &str, fields: Option<&[String]>) -> Result<bool> {
+    match table_by_address(file, name, fields)? {
+        Some(table) if !table.chunks_in(super::MAX_LIMIT)? => Err(remote::need()),
+        table => Ok(table.is_some()),
+    }
+}
+
+/// A file by its web address as a table with the columns `fields` names, from its footer: `None`
+/// for a file with a geometry column.
+fn table_by_address(file: &Arc<Remote>, name: &str, fields: Option<&[String]>) -> Result<Option<ParquetTable>> {
     let reader = remote_reader(file)?;
     // A declaration that names no column (or a version not read) says so, as for a layer.
     match declared::Column::find(reader.metadata()) {
@@ -305,7 +321,7 @@ pub fn read_table_now(file: &Arc<Remote>, name: &str, fields: Option<&[String]>)
     if let Some(names) = fields {
         table.keep_fields(names)?;
     }
-    super::materialize(&table).map(Some)
+    Ok(Some(table))
 }
 
 /// The metadata of a file by its web address, from its footer: fails with [`remote::NEED`] until

@@ -6516,15 +6516,31 @@ impl RustGisApp {
                 let slot: Slot<Result<bool, String>> = Slot::default();
                 let land = slot.clone();
                 if remote {
+                    use rustgis_engine::data::source::{parquet, remote::READ_WHOLE};
+                    let tell = move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                    // A Parquet table: the chunks of the columns read are fetched here too, so the
+                    // command reads it from them without waiting (#3539). One the server won't
+                    // answer by range, or whose columns are more than one read takes, is
+                    // downloaded whole.
+                    let (table, fields) =
+                        (address.clone(), p.get("fields").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()));
                     rustgis_engine::data::source::open_url(
                         &address,
-                        Box::new(move |r| {
-                            let r = match r {
-                                Ok(_) => Ok(true),
-                                Err(e) if e.to_string().contains(rustgis_engine::data::source::remote::READ_WHOLE) => Ok(false),
-                                Err(e) => Err(e.to_string()),
-                            };
-                            *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                        Box::new(move |r| match r {
+                            Ok(_) => tell(Ok(true)),
+                            Err(e) if e.to_string().contains(parquet::TABLE_BY_ADDRESS) => rustgis_engine::data::source::fetch_table_url(
+                                &table,
+                                fields,
+                                Box::new(move |r| {
+                                    tell(match r {
+                                        Ok(_) => Ok(true),
+                                        Err(e) if [READ_WHOLE, parquet::OVER_BUDGET].iter().any(|w| e.to_string().contains(w)) => Ok(false),
+                                        Err(e) => Err(e.to_string()),
+                                    })
+                                }),
+                            ),
+                            Err(e) if e.to_string().contains(READ_WHOLE) => tell(Ok(false)),
+                            Err(e) => tell(Err(e.to_string())),
                         }),
                     );
                 } else {
@@ -10056,6 +10072,40 @@ mod record_tests {
         let table = app.session.project.tables.iter().find(|t| t.name == "kept").expect("the table");
         let names: Vec<&str> = table.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["b"]);
+    }
+
+    /// A Parquet table by its web address is read by range off the frame (#3539): the probe fetches
+    /// the chunks of the columns asked for, and the command adds the table from them, asking the
+    /// server for nothing more.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_parquet_table_by_address_is_fetched_off_the_frame() {
+        use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as Cell};
+        use std::sync::atomic::Ordering;
+        let _turn = crate::fetching::turn();
+        let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
+        for i in 1..=8_000u64 {
+            // Text past the footer's first fetch, so the columns' chunks are fetched apart.
+            let b = format!("{:064}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            ds.features.push(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
+        }
+        let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.addUrl", json!({"url": format!("{}/ranged.parquet", slow.origin), "fields": ["a"]})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.ui.cog_probes.iter().any(|(_, _, slot)| slot.lock().unwrap_or_else(|e| e.into_inner()).is_none()) {
+            assert!(std::time::Instant::now() < deadline, "the probe didn't land");
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the probe's fetches land off the frame
+        }
+        // From here the server holds every request: the table is read from what was fetched.
+        slow.open.store(false, Ordering::Relaxed);
+        app.poll_data_downloads();
+        let table = app.session.project.tables.iter().find(|t| t.name == "ranged").expect("the table");
+        let names: Vec<&str> = table.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!((names, table.features.len()), (vec!["a"], 8_000));
+        assert_eq!(slow.held.load(Ordering::Relaxed), 0, "nothing more is asked of the server");
+        assert!(app.ui.downloads.is_empty());
+        slow.open.store(true, Ordering::Relaxed);
     }
 }
 

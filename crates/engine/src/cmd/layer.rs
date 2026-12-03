@@ -5630,15 +5630,21 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         match opened {
             Ok(src) => return add_remote(s, p, url, src),
             // A Parquet table: by range, only the chunks of its columns read (#3539). In the
-            // browser, and in the app (which downloads what it can't read in place), downloaded.
-            #[cfg(not(target_arch = "wasm32"))]
+            // browser nothing may wait: the app has fetched them already (`fetch_table_url`).
             Err(e) if e.to_string().contains(rustgis_data::source::parquet::TABLE_BY_ADDRESS) => {
-                let address = crate::service_logins::fetch_url(anonymous, url);
-                match rustgis_data::source::read_table_url_blocking(&address, chosen_fields(p)?) {
+                #[cfg(target_arch = "wasm32")]
+                let read = rustgis_data::source::read_table_url_now(url, chosen_fields(p)?.as_deref());
+                #[cfg(not(target_arch = "wasm32"))]
+                let read =
+                    rustgis_data::source::read_table_url_blocking(&crate::service_logins::fetch_url(anonymous, url), chosen_fields(p)?);
+                match read {
                     Ok(Some(read)) => return add_read(s, p, read, b(p, "zoom")),
                     Ok(None) => {}
-                    // A server that stops answering ranges partway: downloaded, as below.
-                    Err(e) if e.to_string().contains(rustgis_data::source::remote::READ_WHOLE) => {}
+                    // A server that stops answering ranges partway, or chunks the browser hasn't
+                    // fetched: downloaded, as below.
+                    Err(e)
+                        if e.to_string().contains(rustgis_data::source::remote::READ_WHOLE)
+                            || e.to_string() == rustgis_data::source::remote::NEED => {}
                     Err(e) => {
                         let e = e.to_string();
                         return Err(if e.starts_with(url) { e } else { format!("{url}: {e}") });
