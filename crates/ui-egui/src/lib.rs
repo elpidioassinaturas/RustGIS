@@ -6746,7 +6746,8 @@ impl RustGisApp {
         let mut probed = Vec::new();
         self.ui.cog_probes.retain(|(p, claim, slot)| match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
             Some(r) => {
-                probed.push((p.clone(), *claim, r, std::sync::Arc::as_ptr(slot)));
+                // The slot itself, held until its probe is looked at: its address is then no other's.
+                probed.push((p.clone(), *claim, r, slot.clone()));
                 false
             }
             None => true,
@@ -6765,7 +6766,7 @@ impl RustGisApp {
             // A Parquet table, this probe found: read by range instead of downloaded (`add_url`).
             let table = {
                 let mut tables = self.ui.probed_tables.lock().unwrap_or_else(|e| e.into_inner());
-                tables.iter().position(|at| at.as_ptr() == probe).map(|i| tables.remove(i)).is_some()
+                tables.iter().position(|at| at.as_ptr() == std::sync::Arc::as_ptr(&probe)).map(|i| tables.remove(i)).is_some()
             };
             match r {
                 Ok(true) if !table => {
@@ -6792,7 +6793,8 @@ impl RustGisApp {
                         }
                     }
                 }
-                Ok(_) => {
+                // Downloaded whole, or (`table`) read by range.
+                Ok(false) | Ok(true) => {
                     p["whole"] = json!(true);
                     let pending = p.clone();
                     // Downloaded whole: the line waits for the download (`add_download`).
@@ -7008,11 +7010,12 @@ impl RustGisApp {
     fn start_table_read(&mut self, id: u64, url: String, probe: Value, params: Value) -> Result<Value, String> {
         use rustgis_engine::data::source::remote;
         let fields = rustgis_engine::cmd::layer::chosen_fields(&params)?;
-        // Its probe said "Reading" already.
+        // No "Reading" notice here: its probe gave one already.
         let slot: Slot<TableReadResult> = Slot::default();
         let land = slot.clone();
         // Wanted while `table_reads` holds its slot, and while the request it was claimed under
-        // stands (a thread of its own doesn't inherit it).
+        // stands (a thread of its own doesn't inherit it). The slot's only other holder is the
+        // read's own callback (`land`), so more than one strong count means it is still listed.
         let watch = std::sync::Arc::downgrade(&slot);
         let claim = remote::current_still();
         let wanted: remote::Still = std::sync::Arc::new(move || watch.strong_count() > 1 && claim.as_ref().is_none_or(|still| still()));
@@ -10368,6 +10371,8 @@ mod record_tests {
         rustgis_engine::render::rustgis_tiles::cache::set_fetcher(move |_, done| hold.lock().unwrap().push(done));
         app.poll_data_downloads();
         assert_eq!(app.ui.table_reads.len(), 1, "{:?}", app.session.notices);
+        // Its held fetches are let go, so its read ends with the test.
+        fetches.lock().unwrap().drain(..).for_each(|done| done(Err("the test ended".into())));
     }
 
     /// Two probes of one address that found different things each go their own way: the one that
