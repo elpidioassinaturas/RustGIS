@@ -3312,6 +3312,10 @@ mod native {
             let first_origin = crate::logins::origin(&at);
             let mut same_origin = true;
             let mut ceiling = initial;
+            // The credentials of the address asked for and of each hop it led to (#3892).
+            let (mut sent, mut keys) = (address_password(url), address_keys(url));
+            remember(&mut sent, address_password(&at));
+            remember(&mut keys, address_keys(&at));
             for redirects in 0..=5 {
                 // The login goes to its own origin only: once a redirect leaves it, never again.
                 let bound = crate::logins::inherit(url, &at);
@@ -3347,6 +3351,9 @@ mod native {
                         return Err(rustgis_data::diagnostics::message_with_address(&next, DOWNGRADE_REDIRECT).into());
                     }
                     same_origin &= crate::logins::origin(&next) == first_origin;
+                    // Every hop's own credentials are looked for in a later refusal (#3892).
+                    remember(&mut sent, address_password(&next));
+                    remember(&mut keys, address_keys(&next));
                     at = next;
                     continue;
                 }
@@ -3365,11 +3372,9 @@ mod native {
                         .filter(|(k, _)| crate::failure::KEPT_HEADERS.contains(&k.as_str()))
                         .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
                         .collect();
-                    // A kept header that repeats the address's own credential is left out, as
-                    // for a GET (#3892).
-                    let mut secrets = address_secrets(url);
-                    remember(&mut secrets, address_secrets(&at));
-                    return Err(Failure::answered("", resp.status().as_u16(), &headers, &[]).without_echo(&[], &secrets));
+                    // A kept header that repeats any hop's own credential is left out, as for a
+                    // GET (#3892).
+                    return Err(Failure::answered("", resp.status().as_u16(), &headers, &[]).without_echo(&[], &sent, &keys));
                 }
                 crate::logins::check(url).map_err(str::to_string)?;
                 return Ok(super::Head {
@@ -3698,7 +3703,7 @@ mod native {
     /// excerpt left out when the answer repeats any of `secrets`, the credentials the request
     /// sent (#3892). A request that carried a `login` keeps no headers, as before: diagnostics
     /// record them, and a header may repeat the login.
-    fn refused(resp: &mut ureq::http::Response<ureq::Body>, secrets: &[String], login: bool) -> Failure {
+    fn refused(resp: &mut ureq::http::Response<ureq::Body>, sent: &[String], keys: &[String], login: bool) -> Failure {
         use std::io::Read;
         let headers: Vec<(String, String)> = resp
             .headers()
@@ -3713,14 +3718,21 @@ mod native {
             // up once the request is no longer wanted (a Cancel), as its other reads do. Only a
             // file's first read gets here (`reads_answer`).
             let mut body = Vec::new();
-            if Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body).is_err() {
-                body.clear();
+            match Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body) {
+                Ok(_) => Ok(body),
+                Err(_) => Err(crate::failure::CUT),
             }
-            body
         } else {
             answer_within(std::mem::replace(resp.body_mut(), ureq::Body::builder().data(Vec::<u8>::new())))
         };
-        let mut failure = Failure::answered("", resp.status().as_u16(), &headers, &body).sent_as(USER_AGENT).without_echo(&body, secrets);
+        let read = body.as_deref().unwrap_or_default();
+        let mut failure = Failure::answered("", resp.status().as_u16(), &headers, read).sent_as(USER_AGENT).without_echo(read, sent, keys);
+        // An answer not read says so, not as if the status were all the server said.
+        if let (Err(note), Some(answer)) = (&body, failure.answer.as_mut())
+            && answer.withheld.is_none()
+        {
+            answer.withheld = Some(note);
+        }
         if let Some(answer) = failure.answer.as_mut().filter(|_| login) {
             answer.headers.clear();
         }
@@ -3745,37 +3757,33 @@ mod native {
     static READING_ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// A refusal's `body`, the first [`crate::failure::MAX_BODY`] of it, if it all came within
-    /// [`ANSWER_WAIT`] (#3892); otherwise nothing, and the error keeps its status alone. It is
-    /// read on a thread of its own, which ends when the body does or the download's timeout
-    /// closes it; at most [`ANSWER_READERS`] at once, past which (or when the system refuses a
-    /// thread) the body isn't read.
-    fn answer_within(body: ureq::Body) -> Vec<u8> {
+    /// [`ANSWER_WAIT`] (#3892); otherwise what the error says instead ([`crate::failure::LATE`],
+    /// [`crate::failure::CUT`]). It is read on a thread of its own, which ends when the body does
+    /// or the download's timeout closes it; at most [`ANSWER_READERS`] at once, past which (or
+    /// when the system refuses a thread) the body isn't read ([`crate::failure::UNREAD`]).
+    fn answer_within(body: ureq::Body) -> Result<Vec<u8>, &'static str> {
         use std::io::Read;
         use std::sync::atomic::Ordering;
         if READING_ANSWERS.fetch_add(1, Ordering::SeqCst) >= ANSWER_READERS {
             READING_ANSWERS.fetch_sub(1, Ordering::SeqCst);
-            return Vec::new();
+            return Err(crate::failure::UNREAD);
         }
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, &'static str>>();
         let reading = std::thread::Builder::new().name("rustgis-refusal-answer".into()).spawn(move || {
             let mut read = Vec::new();
             let whole = body.into_reader().take(crate::failure::MAX_BODY).read_to_end(&mut read).is_ok();
             READING_ANSWERS.fetch_sub(1, Ordering::SeqCst);
-            if whole {
-                let _ = tx.send(read);
-            }
+            let _ = tx.send(if whole { Ok(read) } else { Err(crate::failure::CUT) });
         });
         if reading.is_err() {
             READING_ANSWERS.fetch_sub(1, Ordering::SeqCst);
-            return Vec::new();
+            return Err(crate::failure::UNREAD);
         }
-        rx.recv_timeout(ANSWER_WAIT).unwrap_or_default()
+        rx.recv_timeout(ANSWER_WAIT).unwrap_or(Err(crate::failure::LATE))
     }
 
-    /// The credentials an address carries itself (#3892): the password of its user, and the
-    /// values of its query parameters named as credentials are, or that can't be told
-    /// ([`rustgis_data::address::name_class`]).
-    fn address_secrets(url: &str) -> Vec<String> {
+    /// The password of an address's user, which goes with its request (#3892).
+    fn address_password(url: &str) -> Vec<String> {
         let address = url.split_once('#').map_or(url, |(a, _)| a);
         let mut out = Vec::new();
         if let Some((_, rest)) = address.split_once("://")
@@ -3785,6 +3793,15 @@ mod native {
         {
             out.push(rustgis_data::address::percent_decode(password));
         }
+        out
+    }
+
+    /// The values of an address's query parameters named as credentials are, or that can't be
+    /// told (#3892): a `pageToken` is named as one too, so these are looked for in an answer but
+    /// aren't known to be logins.
+    fn address_keys(url: &str) -> Vec<String> {
+        let address = url.split_once('#').map_or(url, |(a, _)| a);
+        let mut out = Vec::new();
         if let Some((_, query)) = address.split_once('?') {
             // Named in the query's own context: an OAuth `code` is one beside a `state`.
             let context = rustgis_data::address::QueryNames::of(query);
@@ -3919,7 +3936,9 @@ mod native {
         let mut carried_login = false;
         // The credentials any try sent, as it sent them: a refusal that repeats one leaves out the
         // server's answer (#3892), even once the login is revoked.
-        let mut secrets: Vec<String> = Vec::new();
+        let mut sent: Vec<String> = Vec::new();
+        // And the address's credential-named query values, which aren't known to be logins.
+        let mut keys: Vec<String> = Vec::new();
         // Local file failures are not network traffic.
         let local = crate::mbtiles::is_tile(url) || url.starts_with(LOCAL);
         let mut diagnostics = super::RequestDiagnostics::new(url, "GET");
@@ -3970,9 +3989,10 @@ mod native {
                 let bound = crate::logins::inherit(url, &at);
                 let login = if !bare && same_origin { crate::logins::apply(&bound)? } else { None };
                 carried_login |= login.is_some();
-                remember(&mut secrets, address_secrets(&at));
+                remember(&mut sent, address_password(&at));
+                remember(&mut keys, address_keys(&at));
                 if let Some(applied) = &login {
-                    remember(&mut secrets, applied.carried.iter().cloned());
+                    remember(&mut sent, applied.carried.iter().cloned());
                 }
                 let sending = if ceiling == Reach::Public && initial != Reach::Public { public } else { agent };
                 let mut req = sending.get(login.as_ref().map_or(at.as_str(), |a| a.url.as_str()));
@@ -3997,7 +4017,7 @@ mod native {
                 // `echo`: the token may come back in a refusal, whose headers are then left out.
                 for (name, auth, echo) in sign_ins(bare, login.as_ref(), &at) {
                     carried_login |= echo;
-                    remember(&mut secrets, crate::logins::credential_forms(&auth));
+                    remember(&mut sent, crate::logins::credential_forms(&auth));
                     req = req.header(name, &auth);
                 }
                 diagnostics.sending();
@@ -4056,7 +4076,7 @@ mod native {
                     // A status the caller expects (an optional part that isn't there) is an
                     // answer, not a refusal to explain: its body isn't waited for.
                     return Err(if detail && !prepared.signed && !omit.contains(&status) {
-                        refused(&mut resp, &secrets, carried_login)
+                        refused(&mut resp, &sent, &keys, carried_login)
                     } else {
                         Failure::without_answer(
                             "",
@@ -4996,6 +5016,44 @@ mod tests {
         let details = &records[0].details;
         assert!(details.contains("retry-after: 30"), "{details:?}");
         assert!(!details.to_lowercase().contains("headkey77881122"), "{details:?}");
+    }
+
+    /// A HEAD that a redirect led through a hop with its own key keeps no header repeating that
+    /// key, at a later hop's refusal (#3892).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_head_keeps_no_header_repeating_a_hops_key() {
+        let _turn = turn();
+        let history = rustgis_data::diagnostics::History::default();
+        let _scope = history.enter();
+        let base = serve(vec![
+            "HTTP/1.1 302 Found
+Location: /middle?api_key=midkey55667788
+Content-Length: 0
+Connection: close
+
+"
+            .into(),
+            "HTTP/1.1 302 Found
+Location: /final
+Content-Length: 0
+Connection: close
+
+"
+            .into(),
+            "HTTP/1.1 403 Forbidden
+Retry-After: 30
+X-Request-Id: for MIDKEY55667788
+Content-Length: 0
+Connection: close
+
+"
+            .into(),
+        ]);
+        native::head_with(&native::agent(), &format!("{base}/start")).unwrap_err();
+        let details: String = history.records().into_iter().filter(|r| r.network.is_some()).map(|r| r.details).collect();
+        assert!(details.contains("retry-after: 30"), "{details:?}");
+        assert!(!details.to_lowercase().contains("midkey55667788"), "{details:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -8657,7 +8715,7 @@ Connection: close
         });
         // The download's own timeout is a minute: the answer's wait is seconds.
         let asked = Instant::now();
-        assert_eq!(download_blocking(&format!("{base}/a.zip")).unwrap_err(), "http status: 400");
+        assert_eq!(download_blocking(&format!("{base}/a.zip")).unwrap_err(), format!("http status: 400: {}", crate::failure::LATE));
         assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
         done_tx.send(()).unwrap();
         server.join().unwrap();

@@ -72,6 +72,18 @@ pub struct Answer {
 /// credential the request sent (#3892).
 pub const WITHHELD: &str = "the server's answer is left out, as it repeats a credential this request sent";
 
+/// What a refusal's text says when the server's answer was cut short (the request's timeout,
+/// a Cancel) and so left out (#3892).
+pub const CUT: &str = "the server's answer was cut short and is left out";
+
+/// What a refusal's text says when the server's answer didn't come within the wait a command
+/// gives it (#3892).
+pub const LATE: &str = "the server's answer didn't come within 3 s and is left out";
+
+/// What a refusal's text says when the server's answer wasn't read, as too many others were
+/// being read at the time, or the system refused a thread to read it on (#3892).
+pub const UNREAD: &str = "the server's answer isn't read, as too many others are being read now";
+
 /// What a refusal's text says in place of the server's answer when a credential the request
 /// sent has too few letters and digits to tell whether the answer repeats it (#3892).
 pub const TOO_SHORT: &str = "the server's answer is left out, as a credential this request sent is too short to look for in it";
@@ -118,17 +130,22 @@ impl Failure {
         }
     }
 
-    /// The failure with its excerpt left out when the answer repeats any of `secrets`, the
-    /// credentials its request sent (#3892): in the first [`MAX_BODY`] of the `body` or in the
-    /// excerpt, raw or written with percent, JSON or HTML escapes, or with other characters
-    /// around its letters and digits ([`echoes`]). Dropped whole rather than masked: a server
-    /// that echoes a credential may echo it in a form no pattern matches. A kept header that
-    /// repeats one is left out too.
-    pub fn without_echo(mut self, body: &[u8], secrets: &[String]) -> Self {
-        // A credential of fewer than [`ECHO_RUN`] letters and digits, in any of its decodings,
-        // would be found in almost any text: the answer is left out, saying why, and a header
-        // that holds it (case aside) goes.
-        let short: Vec<String> = secrets
+    /// The failure with its excerpt left out when the answer repeats any of the credentials its
+    /// request sent (#3892): `sent`, the login, sign-in tokens and password that went with it,
+    /// and `keys`, the values of the address's credential-named query parameters. Looked for in
+    /// the first [`MAX_BODY`] of the `body` and in the excerpt, raw or written with percent, JSON
+    /// or HTML escapes, or with other characters around its letters and digits ([`echoes`]).
+    /// Dropped whole rather than masked: a server that echoes a credential may echo it in a form
+    /// no pattern matches. A kept header that repeats one is left out too.
+    pub fn without_echo(mut self, body: &[u8], sent: &[String], keys: &[String]) -> Self {
+        let secrets: Vec<String> = sent.iter().chain(keys).cloned().collect();
+        let secrets = secrets.as_slice();
+        // A sent credential of fewer than [`ECHO_RUN`] letters and digits, in any of its
+        // decodings, would be found in almost any text: the answer is left out, saying why, and
+        // a header that holds it (case aside) goes. An address's key isn't known to be one (a
+        // `pageToken` is named as one): one that short is looked for whole, or not at all
+        // ([`echoes`]).
+        let short: Vec<String> = sent
             .iter()
             .filter(|s| !s.is_empty())
             .flat_map(|s| decodings(s))
@@ -520,12 +537,17 @@ fn entities(s: &str) -> String {
         .replace("&nbsp;", " ")
         .replace("&#8212;", "—")
         .replace("&mdash;", "—")
+        // The one named reference that stands for ASCII letters.
+        .replace("&fjlig;", "fj")
 }
 
 /// The run of a long credential's letters and digits that, found in an answer, counts as the
 /// credential echoed: a server that repeats only part of a token, or an excerpt cut in the middle
 /// of one, still shows that much of it.
 const ECHO_RUN: usize = 10;
+
+/// The fewest letters and digits a credential has for [`echoes`] to look for it, whole.
+const MIN_LOOKED: usize = 4;
 
 /// Whether any of `texts` repeats any of `secrets` (#3892). Each is read with its percent
 /// (`%2F`), JSON (`A`, `\/`) and HTML (`&#65;`, `&amp;`) escapes decoded, a few times over, then
@@ -539,33 +561,27 @@ const ECHO_RUN: usize = 10;
 /// `%25%61%62…`). Over-matching only leaves out an answer that didn't need to be.
 pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
     use std::collections::{BTreeMap, HashSet};
-    // Each credential at each stage of decoding: one of punctuation alone whole; any other by its
+    // Each credential at each stage of decoding, as written and as its base64 and hex, by its
     // runs of letters and digits, gathered once for all, by run length (a short one's is its
-    // whole length).
-    let mut wholes = Vec::new();
+    // whole length). One with fewer than [`MIN_LOOKED`] isn't looked for: it would be found in
+    // almost any answer ([`Failure::without_echo`] leaves the answer out for a sent one).
     let mut runs: BTreeMap<usize, HashSet<Vec<char>>> = BTreeMap::new();
-    for (form, letters) in secrets
-        .iter()
-        .filter(|s| !s.is_empty())
-        .flat_map(|s| decodings(s))
-        .flat_map(|s| spellings(&s))
-        .flat_map(|s| [(s.clone(), skeleton(&s)), (s.clone(), letters(&s))])
-    {
-        if letters.is_empty() {
-            wholes.push(form);
+    for decoded in secrets.iter().filter(|s| !s.is_empty()).flat_map(|s| decodings(s)) {
+        if skeleton(&decoded).len().max(letters(&decoded).len()) < MIN_LOOKED {
             continue;
         }
-        let run = letters.len().min(ECHO_RUN);
-        runs.entry(run).or_default().extend(letters.windows(run).map(<[char]>::to_vec));
+        for spelled in spellings(&decoded) {
+            for seen in [skeleton(&spelled), letters(&spelled)].into_iter().filter(|l| l.len() >= MIN_LOOKED) {
+                let run = seen.len().min(ECHO_RUN);
+                runs.entry(run).or_default().extend(seen.windows(run).map(<[char]>::to_vec));
+            }
+        }
     }
-    if wholes.is_empty() && runs.is_empty() {
+    if runs.is_empty() {
         return false;
     }
     // Each stage of each text is walked once per run length, its windows looked up.
     texts.iter().flat_map(|text| decodings(text)).any(|text| {
-        if wholes.iter().any(|w| text.contains(w.as_str())) {
-            return true;
-        }
         // Named references set aside, and kept as written: `&Z9q7X6p5K4n3;` is no reference.
         [skeleton(&text), letters(&text)].iter().any(|seen| runs.iter().any(|(&run, set)| seen.windows(run).any(|w| set.contains(w))))
     })
@@ -828,7 +844,7 @@ mod tests {
                 &[("x-request-id".into(), "R-77 for PIN1".into()), ("retry-after".into(), "30".into())],
                 b"Access denied for 1 user",
             )
-            .without_echo(b"Access denied for 1 user", &[secret.to_string()])
+            .without_echo(b"Access denied for 1 user", &[secret.to_string()], &[])
         };
         for short in ["1", "pin1", "+", "%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F"] {
             let f = refusal(short);
@@ -838,6 +854,19 @@ mod tests {
         let headers = &f.answer.as_ref().unwrap().headers;
         assert_eq!(headers, &[("retry-after".to_string(), "30".to_string())]);
         assert_eq!(refusal("a-long-token-998877").text(), "http status: 403: Access denied for 1 user");
+        // An address's key that short isn't known to be a login (a `pageToken=2`): not looked
+        // for under 4 letters and digits, and only whole from 4; the answer and headers stay.
+        let keyed = |key: &str, body: &[u8]| {
+            Failure::answered("https://x.org/a", 403, &[("x-request-id".into(), "R-77 for PIN1".into())], body).without_echo(
+                body,
+                &[],
+                &[key.to_string()],
+            )
+        };
+        let f = keyed("2", b"Access denied for 2 users");
+        assert_eq!((f.text().as_str(), f.header("x-request-id")), ("http status: 403: Access denied for 2 users", Some("R-77 for PIN1")));
+        assert_eq!(keyed("pin7", b"Access denied").text(), "http status: 403: Access denied");
+        assert_eq!(keyed("pin7", b"Bad pin7").text(), format!("http status: 403: {WITHHELD}"));
     }
 
     fn secrets(list: &[&str]) -> Vec<String> {
@@ -906,21 +935,21 @@ mod tests {
             "bad token (ab)/(cd)-7788-tok…",
             "starts bcd-7788-toke",
         ] {
-            let f = Failure::answered("", 401, &[], echoed.as_bytes()).without_echo(echoed.as_bytes(), &sent);
+            let f = Failure::answered("", 401, &[], echoed.as_bytes()).without_echo(echoed.as_bytes(), &sent, &[]);
             assert!(f.excerpt().is_none(), "{echoed}");
             assert_eq!(f.text(), format!("http status: 401: {WITHHELD}"), "{echoed}");
         }
         for clean in ["the token has expired", "bad token ab/cd", r"%41%zz \u12 &#;"] {
-            let f = Failure::answered("", 401, &[], clean.as_bytes()).without_echo(clean.as_bytes(), &sent);
+            let f = Failure::answered("", 401, &[], clean.as_bytes()).without_echo(clean.as_bytes(), &sent, &[]);
             assert_eq!(f.excerpt(), Some(clean), "{clean}");
         }
         // A header that repeats it goes; the others stay.
         let headers = h(&[("server", "nginx"), ("x-request-id", "ab%2Fcd-7788-token")]);
-        let f = Failure::answered("", 401, &headers, b"expired").without_echo(b"expired", &sent);
+        let f = Failure::answered("", 401, &headers, b"expired").without_echo(b"expired", &sent, &[]);
         assert_eq!((f.header("server"), f.header("x-request-id"), f.excerpt()), (Some("nginx"), None, Some("expired")));
         // Past the excerpt, in the body read: still left out.
         let long = format!("{} ab/cd-7788-token", "x ".repeat(300));
-        assert!(Failure::answered("", 400, &[], long.as_bytes()).without_echo(long.as_bytes(), &sent).excerpt().is_none());
+        assert!(Failure::answered("", 400, &[], long.as_bytes()).without_echo(long.as_bytes(), &sent, &[]).excerpt().is_none());
         // A named reference for a letter the credential has: its ASCII letters and digits are
         // still in order. A refusal that doesn't repeat it keeps its answer.
         let cafe = secrets(&[&rustgis_data::address::percent_decode("caf%C3%A942")]);
@@ -940,20 +969,18 @@ mod tests {
         assert!(echoes(&["bad key %abKey42"], &secrets(&["abKey42"])));
         // Each stage between: `%25%61%62…` reads as `%abKey42` before `%ab` is read again.
         assert!(echoes(&["bad key %25%61%62%4B%65%79%34%32"], &secrets(&["abKey42"])));
-        // JSON's `\/` read: a credential of punctuation cut at the excerpt is found in the body.
-        assert!(echoes(&[r#"{"k":"!\/!"}"#], &secrets(&["!/!"])));
-        // A short credential only whole; one of punctuation only as written, escapes read.
-        assert!(echoes(&["key abc"], &secrets(&["abc"])));
-        assert!(!echoes(&["key ab"], &secrets(&["abc"])));
-        assert!(echoes(&["said !!!"], &secrets(&["!!!"])));
-        assert!(echoes(&["said %21%21%21"], &secrets(&["!!!"])));
-        assert!(echoes(&["said &#33;!\\u0021"], &secrets(&["!!!"])));
-        assert!(!echoes(&["said !!"], &secrets(&["!!!"])));
-        // A letter as a JSON escape; a character outside the basic plane as a surrogate pair.
-        assert!(echoes(&["said \\u0061bc"], &secrets(&["abc"])));
-        assert!(!echoes(&["said \\u0061b"], &secrets(&["abc"])));
-        assert!(echoes(&["said \\ud83d\\ude00"], &secrets(&["\u{1f600}"])));
-        assert!(!echoes(&["said \\ud83d \\ude00"], &secrets(&["\u{1f600}"])));
+        // The one named reference that stands for ASCII letters is read.
+        assert!(echoes(&["seed&fjlig;42xyz0123"], &secrets(&["seedfj42xyz0123"])));
+        assert!(!echoes(&["seed&eacute;42 later"], &secrets(&["seedfj42xyz0123"])));
+        // From 4 letters and digits, whole; a letter as a JSON escape is read.
+        assert!(echoes(&["key abcd"], &secrets(&["abcd"])));
+        assert!(!echoes(&["key abc"], &secrets(&["abcd"])));
+        assert!(echoes(&["said \\u0061bcd"], &secrets(&["abcd"])));
+        assert!(!echoes(&["said \\u0061bc"], &secrets(&["abcd"])));
+        // Fewer, or punctuation alone, isn't looked for here ([`Failure::without_echo`] leaves
+        // the answer out for a sent one).
+        assert!(!echoes(&["said !!!"], &secrets(&["!!!"])));
+        assert!(!echoes(&["page 2"], &secrets(&["2"])));
         assert!(!echoes(&["anything"], &[]));
     }
 }
