@@ -1569,7 +1569,9 @@ fn fetch_tile(url: String, host: String, want: Want, omit: &'static [u16], epoch
                 // The browser's decoder may answer after the initiating owner was retired.
                 Err(e) if !keep_failure(&e, &still) => return,
                 Err(e) => {
-                    log::debug!("{}", crate::logins::scrub_error(&rustgis_data::diagnostics::message_with_address(&answer.key, &e)));
+                    // The log keeps no server's answer (#3892).
+                    let logged = rustgis_data::diagnostics::message_with_address(&answer.key, &without_answer(&e));
+                    log::debug!("{}", crate::logins::scrub_error(&logged));
                     // Refused until a time its server gave: the map draws again then.
                     if let Some(wait) = retry_after(&e) {
                         notify_at(Instant::now() + wait);
@@ -1852,6 +1854,25 @@ pub fn http_status(error: &str) -> Option<u16> {
     (known && code.bytes().all(|b| b.is_ascii_digit())).then(|| code.parse().ok()).flatten()
 }
 
+/// `error` without what a refusing server answered ([`Failure::text`], #3892): its status and the
+/// rest of its text, as the error was before the answer was added. Code that tells errors apart
+/// by their words reads this, so a server's words (`timeout must be under 60`, a request id with
+/// `429` in it) can't pass for a timeout, a size limit or a busy server. The answer follows
+/// `http status: NNN: ` and holds no parenthesis, so it ends at the text's next ` (` (the wait the
+/// server asked for, a hint added after it) or at its end.
+pub fn without_answer(error: &str) -> std::borrow::Cow<'_, str> {
+    const STATUS: &str = "http status: ";
+    let Some(at) = error.find(STATUS).map(|i| i + STATUS.len()) else { return std::borrow::Cow::Borrowed(error) };
+    let start = at + 3;
+    let said = error.get(at..start).is_some_and(|code| code.bytes().all(|b| b.is_ascii_digit()))
+        && error.get(start..).is_some_and(|rest| rest.starts_with(": "));
+    if !said {
+        return std::borrow::Cow::Borrowed(error);
+    }
+    let end = error[start..].find(" (").map_or(error.len(), |i| start + i);
+    std::borrow::Cow::Owned(format!("{}{}", &error[..start], &error[end..]))
+}
+
 /// Downloads a file the user named (data added by its web address): up to [`MAX_DOWNLOAD`]
 /// bytes, uncached, off the frame (a thread natively, the browser's fetch on the web), counted as
 /// a fetch under way.
@@ -2054,7 +2075,8 @@ pub fn download_blocking_omitting_at(url: &str, omit: &'static [u16], ceiling: c
 /// A waited-for download's error, with where a large file goes instead when it timed out.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn large_file_hint(e: String) -> String {
-    if e.contains("timeout") || e.contains("timed out") {
+    let told = without_answer(&e);
+    if told.contains("timeout") || told.contains("timed out") {
         format!("{e} (a large file: add it with Home › Add › Add Data › From URL, which downloads in the background)")
     } else {
         e
@@ -3679,7 +3701,8 @@ mod native {
     }
 
     /// The credentials an address carries itself (#3892): the password of its user, and the
-    /// values of its query parameters named as credentials are ([`rustgis_data::address::secret_key`]).
+    /// values of its query parameters named as credentials are, or that can't be told
+    /// ([`rustgis_data::address::name_class`]).
     fn address_secrets(url: &str) -> Vec<String> {
         let address = url.split_once('#').map_or(url, |(a, _)| a);
         let mut out = Vec::new();
@@ -3691,8 +3714,10 @@ mod native {
             out.push(rustgis_data::address::percent_decode(password));
         }
         if let Some((_, query)) = address.split_once('?') {
+            // Named in the query's own context: an OAuth `code` is one beside a `state`.
+            let context = rustgis_data::address::QueryNames::of(query);
             for (name, value) in query.split(['&', ';']).filter_map(|pair| pair.split_once('=')) {
-                if !value.is_empty() && rustgis_data::address::secret_key(name) {
+                if !value.is_empty() && rustgis_data::address::name_class(name, &context) != rustgis_data::address::NameClass::Plain {
                     out.push(rustgis_data::address::form_decode(value));
                 }
             }
@@ -3956,7 +3981,9 @@ mod native {
                     // A signed request's refusal is status-only. Any other keeps what the server
                     // answered, unless it repeats a credential any hop sent (#3892): a server may
                     // echo one even after a cross-origin redirect or revocation.
-                    return Err(if detail && !prepared.signed {
+                    // A status the caller expects (an optional part that isn't there) is an
+                    // answer, not a refusal to explain: its body isn't waited for.
+                    return Err(if detail && !prepared.signed && !omit.contains(&status) {
                         refused(&mut resp, &secrets, carried_login)
                     } else {
                         Failure::without_answer(
@@ -5239,6 +5266,17 @@ mod tests {
         assert_eq!(http_status("http status: 503: busy [retry after 9 s] (retry after 30 s)"), Some(503));
         assert_eq!(retry_after("http status: 503: busy [retry after 9 s] (retry after 30 s)"), Some(Duration::from_secs(30)));
         assert_eq!(http_status("http status: 400:no space"), None);
+        // What tells errors apart reads them without the server's answer.
+        assert_eq!(without_answer("http status: 400: timeout must be under 60"), "http status: 400");
+        assert_eq!(
+            without_answer("https://x.org/a: http status: 503: id 429 [x] (retry after 30 s) (a large file: …)"),
+            "https://x.org/a: http status: 503 (retry after 30 s) (a large file: …)"
+        );
+        for kept in ["timed out", "http status: 404", "http status: 500 (retry after 3 s)", "http status: 5x0: a", "HTTP 400"] {
+            assert_eq!(without_answer(kept), kept);
+        }
+        assert!(!large_file_hint("http status: 400: timeout must be under 60".into()).contains("a large file"));
+        assert!(large_file_hint("timeout: global".into()).contains("a large file"));
         assert_eq!(retry_after("http status: 503 (retry after 30 s)"), Some(Duration::from_secs(30)));
         assert_eq!(retry_after("http status: 503"), None);
         assert_eq!(retry_after("x (retry after 18446744073709551615 s)"), Some(Duration::from_secs(3600)), "bounded, never overflowing");
@@ -8472,6 +8510,31 @@ Connection: close
         }
     }
 
+    /// An expected status (an optional part that isn't there) isn't waited on for its answer
+    /// (#3892): a server that sends the headers and holds the body back doesn't take the time a
+    /// download's later parts need.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_expected_status_is_not_waited_on() {
+        #![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\n\r\nnot").unwrap();
+            // test-wait: the body is held back until the download has answered (or the deadline).
+            let _ = done_rx.recv_timeout(Duration::from_secs(30));
+        });
+        let asked = Instant::now();
+        assert_eq!(download_blocking_omitting(&format!("{base}/a.prj"), &[404]).unwrap_err(), "http status: 404");
+        assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+
     /// A refused download says what the server answered (#3892): anonymous, and with a login the
     /// answer doesn't repeat. An answer that repeats the login, in any spelling, or the address's
     /// own key, is left out whole, and the text says so. Diagnostics keep no answer, and with a
@@ -8482,6 +8545,8 @@ Connection: close
         use crate::failure::WITHHELD;
         use crate::logins::{self, Method};
         use rustgis_data::diagnostics::{Filter, History};
+        // Revoking a login clears the shared cache, which other fixtures hold this turn to use.
+        let _turn = turn();
         let answer = |status: &str, headers: &str, body: &str| {
             format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
         };
@@ -8527,6 +8592,18 @@ Connection: close
                 assert!(logins::deactivate(&binding));
             }
         }
+
+        // A query login's value is the credential whole: an answer with one of its words keeps
+        // its excerpt.
+        let base = serve_bytes(vec![answer("503 Service Unavailable", "", "Service offline")]);
+        let binding = logins::activate(&base, "refusal-excerpt/words", Method::Query("acct".into()), "acct offline", true).unwrap();
+        assert_eq!(download_blocking(&logins::bind(&binding, &base).unwrap()).unwrap_err(), "http status: 503: Service offline");
+        assert!(logins::deactivate(&binding));
+
+        // An OAuth `code` beside a `state` is a credential of the address.
+        let base = serve_bytes(vec![answer("400 Bad Request", "", "code example-code-4417 was used")]);
+        let e = download_blocking(&format!("{base}/cb?state=pending&code=example-code-4417")).unwrap_err();
+        assert_eq!(e, format!("http status: 400: {WITHHELD}"));
 
         // The address's own key, repeated.
         let base = serve_bytes(vec![answer("403 Forbidden", "", "key abcdef123456 refused")]);

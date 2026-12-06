@@ -279,7 +279,7 @@ fn add_redactions(redactions: &mut Vec<Redaction>, value: &str) {
     }
 }
 
-/// A credential `value` and the forms a server may repeat it in (#3892): the value as sent; after
+/// A credential header's `value` and the forms a server may repeat it in (#3892): the value as sent; after
 /// an authorization scheme (`Bearer `, `Basic `), the token alone; and a Basic header's decoded
 /// `user:password` and password. Its escaped spellings are read where it is looked for
 /// ([`crate::failure::echoes`]).
@@ -434,13 +434,14 @@ fn apply_at(address: &str, now: Option<i64>) -> Result<Option<Applied>, &'static
             url: set_query_parameter(b.url, name, Some(entry.value.expose())),
             header: None,
             arcgis: false,
-            carried: credential_forms(entry.value.expose()),
+            // A query's value is the credential whole: no scheme to split it by.
+            carried: vec![entry.value.expose().to_string()],
         },
         Method::Arcgis { .. } => Applied {
             url: set_query_parameter(b.url, "token", Some(entry.value.expose())),
             header: None,
             arcgis: true,
-            carried: credential_forms(entry.value.expose()),
+            carried: vec![entry.value.expose().to_string()],
         },
     };
     Ok(Some(applied))

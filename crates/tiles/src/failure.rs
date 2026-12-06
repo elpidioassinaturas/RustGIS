@@ -349,6 +349,27 @@ fn json_said(text: &str) -> Option<String> {
     (!said.is_empty()).then_some(said)
 }
 
+/// `text` without its markup tags (`<b>`, `</p>`, `<br/>`): a `<` that opens no tag (`x < y`)
+/// stays, with what follows it.
+fn tags_out(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let opens = after.strip_prefix('/').unwrap_or(after).chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '!');
+        match after.find('>').filter(|_| opens) {
+            Some(end) if !after[..end].contains('<') => rest = &after[end + 1..],
+            _ => {
+                out.push('<');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The values under `value`, each after its `path`, joined with `; `, until there is more than
 /// an excerpt holds.
 fn leaves(value: &serde_json::Value, path: &str, said: &mut String) {
@@ -370,7 +391,7 @@ fn leaves(value: &serde_json::Value, path: &str, said: &mut String) {
         Value::Null => {}
         Value::Bool(b) => say(&b.to_string()),
         Value::Number(n) => say(&n.to_string()),
-        Value::String(s) => say(s),
+        Value::String(s) => say(&tags_out(s)),
         Value::Array(items) => items.iter().for_each(|v| leaves(v, path, said)),
         Value::Object(fields) => {
             for (k, v) in fields {
@@ -443,17 +464,19 @@ fn entities(s: &str) -> String {
 const ECHO_RUN: usize = 10;
 
 /// Whether any of `texts` repeats any of `secrets` (#3892). Each is read with its percent
-/// (`%2F`), JSON (`A`) and HTML (`&#65;`, `&amp;`) escapes decoded, a few times over, then
+/// (`%2F`), JSON (`A`, `\/`) and HTML (`&#65;`, `&amp;`) escapes decoded, a few times over, then
 /// compared by its letters and digits alone, case aside: a credential spelled with other
 /// separators, spaces or brackets around its characters is still found. A credential longer than
 /// [`ECHO_RUN`] letters and digits is found by any run of that many of them; a shorter one only
-/// whole. Over-matching only leaves out an answer that didn't need to be.
+/// whole. Each is also compared as written, as decoding can eat a credential's start (`%abKey42`
+/// read as `%ab` and `Key42`). Over-matching only leaves out an answer that didn't need to be.
 pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
+    // Each credential as written and as decoded, whole and by its letters and digits.
     let secrets: Vec<(String, Vec<char>)> = secrets
         .iter()
         .filter(|s| !s.is_empty())
+        .flat_map(|s| [s.clone(), decoded(s)])
         .map(|s| {
-            let s = decoded(s);
             let letters = skeleton(&s);
             (s, letters)
         })
@@ -461,12 +484,11 @@ pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
     if secrets.is_empty() {
         return false;
     }
-    texts.iter().any(|text| {
-        let text = decoded(text);
+    texts.iter().flat_map(|text| [text.to_string(), decoded(text)]).any(|text| {
         let letters = skeleton(&text);
         secrets.iter().any(|(whole, secret)| {
             if secret.is_empty() {
-                // A credential of punctuation alone has no letters to compare: whole, as decoded.
+                // A credential of punctuation alone has no letters to compare: whole.
                 return text.contains(whole.as_str());
             }
             let run = secret.len().min(ECHO_RUN);
@@ -495,7 +517,8 @@ fn decoded(text: &str) -> String {
     text
 }
 
-/// `text` with `%XX`, `\uXXXX` (a surrogate pair as one character) and `&#N;`/`&#xN;` read.
+/// `text` with `%XX`, JSON's `\uXXXX` (a surrogate pair as one character), `\/`, `\"` and `\\`,
+/// and `&#N;`/`&#xN;` read.
 /// What isn't a whole escape stays as it is.
 fn unescaped(text: &str) -> String {
     let b = text.as_bytes();
@@ -530,6 +553,13 @@ fn unescaped(text: &str) -> String {
                     i += 6;
                 }
             }
+            continue;
+        }
+        if b[i] == b'\\'
+            && let Some(&c) = b.get(i + 1).filter(|c| matches!(c, b'/' | b'"' | b'\\'))
+        {
+            out.push(c);
+            i += 2;
             continue;
         }
         if b[i] == b'&'
@@ -703,6 +733,12 @@ mod tests {
         assert_eq!(page.text(), "http status: 403: Access denied");
         assert_eq!(Failure::answered("", 404, &[], b"").text(), "http status: 404");
         assert_eq!(Failure::new("", "http status: 500").text(), "http status: 500");
+        // A JSON value's markup goes, written or escaped; a `<` that opens no tag stays.
+        let tagged = |body: &[u8]| Failure::answered("", 403, &[], body).excerpt().map(str::to_string);
+        assert_eq!(tagged(br#"{"message":"<b>Access denied</b>"}"#).as_deref(), Some("message: Access denied"));
+        assert_eq!(tagged(br#"{"message":"<b>Access</b> denied"}"#).as_deref(), Some("message: Access denied"));
+        assert_eq!(tagged(br#"{"message":"x < y and y > z"}"#).as_deref(), Some("message: x < y and y > z"));
+        assert_eq!(tagged(br#"{"message":"a <b"}"#).as_deref(), Some("message: a <b"));
         // JSON as words, nested names joined; JSON cut short as it came.
         let nested = Failure::answered("", 400, &[], br#"[{"error":{"code":7,"ok":false,"why":null,"msgs":["a","b"]}}]"#);
         assert_eq!(nested.excerpt(), Some("error.code: 7; error.msgs: a; error.msgs: b; error.ok: false"));
@@ -754,6 +790,10 @@ mod tests {
         // Past the excerpt, in the body read: still left out.
         let long = format!("{} ab/cd-7788-token", "x ".repeat(300));
         assert!(Failure::answered("", 400, &[], long.as_bytes()).without_echo(long.as_bytes(), &sent).excerpt().is_none());
+        // As written too: decoding `%ab` mustn't hide `abKey42`.
+        assert!(echoes(&["bad key %abKey42"], &secrets(&["abKey42"])));
+        // JSON's `\/` read: a credential of punctuation cut at the excerpt is found in the body.
+        assert!(echoes(&[r#"{"k":"!\/!"}"#], &secrets(&["!/!"])));
         // A short credential only whole; one of punctuation only as written, escapes read.
         assert!(echoes(&["key abc"], &secrets(&["abc"])));
         assert!(!echoes(&["key ab"], &secrets(&["abc"])));

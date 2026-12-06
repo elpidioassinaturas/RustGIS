@@ -66,7 +66,9 @@ token, or the password and credential-named query values of the address itself. 
 read and the excerpt are both looked at, with their percent, JSON and HTML escapes decoded, by
 their letters and digits alone (case aside), and any run of 10 of a longer credential's letters
 and digits counts. Then the error says `the server's answer is left out, as it repeats a
-credential this request sent` instead: the answer is left out whole, never partly hidden. A
+credential this request sent` instead: the answer is left out whole, never partly hidden. An
+Earthdata or Copernicus Data Space data host that refuses a signed-in request with 401 gets a
+sign-in explanation instead of its answer. A
 credential elsewhere in the address, such as a key in its path, isn't looked for. A refusal of
 a request that carried a service login or a Copernicus Data Space token keeps none of the
 server's headers; of any other, a kept header that repeats a credential is left out. The network diagnostic record
