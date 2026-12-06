@@ -3684,20 +3684,53 @@ mod native {
     /// sent (#3892). A request that carried a `login` keeps no headers, as before: diagnostics
     /// record them, and a header may repeat the login.
     fn refused(resp: &mut ureq::http::Response<ureq::Body>, secrets: &[String], login: bool) -> Failure {
-        use std::io::Read;
         let headers: Vec<(String, String)> = resp
             .headers()
             .iter()
             .filter(|(k, _)| crate::failure::KEPT_HEADERS.contains(&k.as_str()))
             .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
-        let mut body = Vec::new();
-        let _ = resp.body_mut().as_reader().take(crate::failure::MAX_BODY).read_to_end(&mut body);
+        let body = answer_within(std::mem::replace(resp.body_mut(), ureq::Body::builder().data(Vec::<u8>::new())));
         let mut failure = Failure::answered("", resp.status().as_u16(), &headers, &body).sent_as(USER_AGENT).without_echo(&body, secrets);
         if let Some(answer) = failure.answer.as_mut().filter(|_| login) {
             answer.headers.clear();
         }
         failure
+    }
+
+    /// How long a refusal's answer is waited for (#3892): a server that sends its status and holds
+    /// the body back doesn't keep a shared worker, or a download, until the request's timeout.
+    const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// The first [`crate::failure::MAX_BODY`] of a refusal's `body`, as much as came within
+    /// [`ANSWER_WAIT`] (#3892). It is read on a thread of its own, which ends when the body does or
+    /// the request's timeout closes it; a thread the system refuses leaves the answer out.
+    fn answer_within(body: ureq::Body) -> Vec<u8> {
+        use std::io::Read;
+        use std::sync::{Arc, Mutex};
+        let read = Arc::new(Mutex::new((Vec::new(), false)));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let filling = Arc::clone(&read);
+        let reading = std::thread::Builder::new().name("refusal answer".into()).spawn(move || {
+            let mut reader = body.into_reader().take(crate::failure::MAX_BODY);
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = reader.read(&mut chunk).unwrap_or(0);
+                let mut read = filling.lock().unwrap_or_else(|e| e.into_inner());
+                if n == 0 {
+                    read.1 = true;
+                    break;
+                }
+                read.0.extend_from_slice(&chunk[..n]);
+            }
+            let _ = done_tx.send(());
+        });
+        if reading.is_err() {
+            return Vec::new();
+        }
+        let _ = done_rx.recv_timeout(ANSWER_WAIT);
+        let read = read.lock().unwrap_or_else(|e| e.into_inner());
+        read.0.clone()
     }
 
     /// The credentials an address carries itself (#3892): the password of its user, and the
@@ -8533,6 +8566,33 @@ Connection: close
         assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
         done_tx.send(()).unwrap();
         server.join().unwrap();
+    }
+
+    /// A refusal's answer is waited for briefly (#3892): a server that sends part of it and holds
+    /// the rest back gets what came, within seconds, not the request's timeout. A shared worker's
+    /// read of a file's range reads the refusal the same way (`refused`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_held_answer_is_not_waited_on() {
+        #![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
+        use std::io::Write;
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request(&mut stream);
+                stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\nBad window").unwrap();
+                // test-wait: the rest of the body is held back until the read has answered (or the deadline).
+                let _ = done_rx.recv_timeout(Duration::from_secs(30));
+            });
+            let asked = Instant::now();
+            assert_eq!(download_blocking(&format!("{base}/a.zip")).unwrap_err(), "http status: 400: Bad window");
+            assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
+            done_tx.send(()).unwrap();
+            server.join().unwrap();
+        }
     }
 
     /// A refused download says what the server answered (#3892): anonymous, and with a login the

@@ -350,16 +350,24 @@ fn json_said(text: &str) -> Option<String> {
 }
 
 /// `text` without its markup tags (`<b>`, `</p>`, `<br/>`): a `<` that opens no tag (`x < y`)
-/// stays, with what follows it.
+/// stays, with what follows it. A tag that breaks a line or a block (`<br/>`, `<p>`, `<li>`)
+/// leaves a space, so the words either side stay apart; an inline one (`<b>`) leaves nothing.
 fn tags_out(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('<') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
-        let opens = after.strip_prefix('/').unwrap_or(after).chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '!');
+        let name = after.strip_prefix('/').unwrap_or(after);
+        let opens = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '!');
         match after.find('>').filter(|_| opens) {
-            Some(end) if !after[..end].contains('<') => rest = &after[end + 1..],
+            Some(end) if !after[..end].contains('<') => {
+                let name: String = name.chars().take_while(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+                if BREAKS.contains(&name.as_str()) && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                rest = &after[end + 1..];
+            }
             _ => {
                 out.push('<');
                 rest = after;
@@ -369,6 +377,36 @@ fn tags_out(text: &str) -> String {
     out.push_str(rest);
     out
 }
+
+/// Tags that break a line or a block: removed, they leave a space.
+const BREAKS: &[&str] = &[
+    "br",
+    "p",
+    "div",
+    "li",
+    "ul",
+    "ol",
+    "tr",
+    "td",
+    "th",
+    "table",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "pre",
+    "blockquote",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "dd",
+    "dt",
+    "dl",
+];
 
 /// The values under `value`, each after its `path`, joined with `; `, until there is more than
 /// an excerpt holds.
@@ -468,14 +506,15 @@ const ECHO_RUN: usize = 10;
 /// compared by its letters and digits alone, case aside: a credential spelled with other
 /// separators, spaces or brackets around its characters is still found. A credential longer than
 /// [`ECHO_RUN`] letters and digits is found by any run of that many of them; a shorter one only
-/// whole. Each is also compared as written, as decoding can eat a credential's start (`%abKey42`
-/// read as `%ab` and `Key42`). Over-matching only leaves out an answer that didn't need to be.
+/// whole. Each is compared at every stage of decoding, as written included, as a later pass can
+/// eat a credential's start (`%abKey42` read as `%ab` and `Key42`, also when it came as
+/// `%25%61%62…`). Over-matching only leaves out an answer that didn't need to be.
 pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
-    // Each credential as written and as decoded, whole and by its letters and digits.
+    // Each credential at each stage of decoding, whole and by its letters and digits.
     let secrets: Vec<(String, Vec<char>)> = secrets
         .iter()
         .filter(|s| !s.is_empty())
-        .flat_map(|s| [s.clone(), decoded(s)])
+        .flat_map(|s| decodings(s))
         .map(|s| {
             let letters = skeleton(&s);
             (s, letters)
@@ -484,7 +523,7 @@ pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
     if secrets.is_empty() {
         return false;
     }
-    texts.iter().flat_map(|text| [text.to_string(), decoded(text)]).any(|text| {
+    texts.iter().flat_map(|text| decodings(text)).any(|text| {
         let letters = skeleton(&text);
         secrets.iter().any(|(whole, secret)| {
             if secret.is_empty() {
@@ -503,18 +542,18 @@ fn skeleton(text: &str) -> Vec<char> {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// `text` with its percent, JSON and HTML escapes decoded, until nothing more decodes (at most
-/// a few times: an escape escaped again is still read).
-fn decoded(text: &str) -> String {
-    let mut text = text.to_string();
+/// `text` as written, then after each pass that decodes its percent, JSON and HTML escapes, until
+/// nothing more decodes (at most a few passes: an escape escaped again is still read).
+fn decodings(text: &str) -> Vec<String> {
+    let mut stages = vec![text.to_string()];
     for _ in 0..4 {
-        let next = entities(&unescaped(&text));
-        if next == text {
+        let next = entities(&unescaped(&stages[stages.len() - 1]));
+        if stages.contains(&next) {
             break;
         }
-        text = next;
+        stages.push(next);
     }
-    text
+    stages
 }
 
 /// `text` with `%XX`, JSON's `\uXXXX` (a surrogate pair as one character), `\/`, `\"` and `\\`,
@@ -739,6 +778,11 @@ mod tests {
         assert_eq!(tagged(br#"{"message":"<b>Access</b> denied"}"#).as_deref(), Some("message: Access denied"));
         assert_eq!(tagged(br#"{"message":"x < y and y > z"}"#).as_deref(), Some("message: x < y and y > z"));
         assert_eq!(tagged(br#"{"message":"a <b"}"#).as_deref(), Some("message: a <b"));
+        // A line or block break leaves a space: two scopes stay two words.
+        assert_eq!(
+            tagged(br#"{"message":"Required scopes:<br/>read<BR>download<p>more</p>"}"#).as_deref(),
+            Some("message: Required scopes: read download more")
+        );
         // JSON as words, nested names joined; JSON cut short as it came.
         let nested = Failure::answered("", 400, &[], br#"[{"error":{"code":7,"ok":false,"why":null,"msgs":["a","b"]}}]"#);
         assert_eq!(nested.excerpt(), Some("error.code: 7; error.msgs: a; error.msgs: b; error.ok: false"));
@@ -792,6 +836,8 @@ mod tests {
         assert!(Failure::answered("", 400, &[], long.as_bytes()).without_echo(long.as_bytes(), &sent).excerpt().is_none());
         // As written too: decoding `%ab` mustn't hide `abKey42`.
         assert!(echoes(&["bad key %abKey42"], &secrets(&["abKey42"])));
+        // Each stage between: `%25%61%62…` reads as `%abKey42` before `%ab` is read again.
+        assert!(echoes(&["bad key %25%61%62%4B%65%79%34%32"], &secrets(&["abKey42"])));
         // JSON's `\/` read: a credential of punctuation cut at the excerpt is found in the body.
         assert!(echoes(&[r#"{"k":"!\/!"}"#], &secrets(&["!/!"])));
         // A short credential only whole; one of punctuation only as written, escapes read.

@@ -967,7 +967,7 @@ pub(crate) fn fetch_detailed_into(url: &str) -> Slot<Result<Vec<u8>, Failure>> {
     fetch_document_as(url, |failure| failure)
 }
 
-/// [`fetch_detailed_into`], with a failure's message alone.
+/// [`fetch_detailed_into`], with a failure's text: its status and what the server answered.
 pub(crate) fn fetch_document_into(url: &str) -> Slot<Result<Vec<u8>, String>> {
     fetch_document_as(url, |failure| failure.text())
 }

@@ -72,8 +72,10 @@ sign-in explanation instead of its answer. A
 credential elsewhere in the address, such as a key in its path, isn't looked for. A refusal of
 a request that carried a service login or a Copernicus Data Space token keeps none of the
 server's headers; of any other, a kept header that repeats a credential is left out. The network diagnostic record
-holds no answer's excerpt, only the status (and, for a request without a login, the headers it
-always kept); the command's error, and the notice that shows it, do hold it.
+holds no answer's excerpt, only the status (and, for a request without a login, the few
+headers that say who refused, such as `Server`, `Content-Type` and `Retry-After`, for any read
+that ends in a refusal, a file's ranges included); the command's error, and the notice that shows it, do hold it. A refusal's answer
+is waited for two seconds at most: what came by then is what the error holds.
 
 Notices and request errors redact a known address before attaching its failure reason, so a
 token or signature does not hide the HTTP status or other explanation. The complete query and
