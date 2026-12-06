@@ -969,7 +969,7 @@ pub(crate) fn fetch_detailed_into(url: &str) -> Slot<Result<Vec<u8>, Failure>> {
 
 /// [`fetch_detailed_into`], with a failure's message alone.
 pub(crate) fn fetch_document_into(url: &str) -> Slot<Result<Vec<u8>, String>> {
-    fetch_document_as(url, |failure| failure.message)
+    fetch_document_as(url, |failure| failure.text())
 }
 
 /// [`fetch_detailed_into`], its failure told as `told` gives it.
@@ -1028,7 +1028,7 @@ pub(crate) fn fetch_document_reaching(url: &str) -> Slot<Result<(Vec<u8>, Reach)
         url,
         cache::MAX_DOWNLOAD,
         Box::new(move |r| {
-            let r = r.map_err(|failure| failure.message).map(|fetched| {
+            let r = r.map_err(|failure| failure.text()).map(|fetched| {
                 let reach = fetched.origin.reach();
                 if reach == Reach::Public {
                     cache::restrict_to_public(&asked);
@@ -5606,7 +5606,7 @@ impl RustGisApp {
                         rustgis_engine::render::rustgis_tiles::cache::MAX_DOWNLOAD
                     },
                     Box::new(move |r| {
-                        let r = r.map(|fetched| (fetched.bytes, fetched.origin.reach())).map_err(|failure| failure.message);
+                        let r = r.map(|fetched| (fetched.bytes, fetched.origin.reach())).map_err(|failure| failure.text());
                         *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                     }),
                 );
@@ -7234,7 +7234,7 @@ impl RustGisApp {
                                         *read_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(fetched.origin.reach());
                                         fetched.bytes
                                     })
-                                    .map_err(|failure| failure.message);
+                                    .map_err(|failure| failure.text());
                                 *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                             }),
                         );

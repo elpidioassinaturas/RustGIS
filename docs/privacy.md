@@ -52,6 +52,25 @@ when the next word looks like base64: it has a digit or punctuation (a sentence-
 `.,!?;:)` at its end doesn't count), has 16 characters or more, or has 8 or more with a capital
 after the first letter. So a very short Basic credential such as `YTpi` is kept.
 
+On the desktop and the command line, a download a command waits for or leaves to the app (a
+file added by its address, a service's document, a plugin's `host.fetch`) says what a refusing
+server answered after its status: `http status: 400: <excerpt>`, the excerpt being the answer's
+page title or its first 200 characters as plain text (a JSON answer as its names and values), read
+from at most its first 16 KiB. Map tiles keep the status alone. A signed S3 request keeps the
+status alone. Any other request, with a login or a sign-in's token or not, keeps the excerpt
+unless the answer repeats a credential the request sent: a service login's key, token or
+password (a Basic login's decoded password too), an Earthdata, Copernicus Data Space or ArcGIS
+token, or the password and credential-named query values of the address itself. The first 16 KiB
+read and the excerpt are both looked at, with their percent, JSON and HTML escapes decoded, by
+their letters and digits alone (case aside), and any run of 10 of a longer credential's letters
+and digits counts. Then the error says `the server's answer is left out, as it repeats a
+credential this request sent` instead: the answer is left out whole, never partly hidden. A
+credential elsewhere in the address, such as a key in its path, isn't looked for. A refusal of
+a request that carried a service login or a Copernicus Data Space token keeps none of the
+server's headers; of any other, a kept header that repeats a credential is left out. The network diagnostic record
+holds no answer's excerpt, only the status (and, for a request without a login, the headers it
+always kept); the command's error, and the notice that shows it, do hold it.
+
 Notices and request errors redact a known address before attaching its failure reason, so a
 token or signature does not hide the HTTP status or other explanation. The complete query and
 fragment are omitted, including values with unescaped spaces. For an unknown URL embedded in
