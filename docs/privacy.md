@@ -56,9 +56,9 @@ On the desktop and the command line, a download a command waits for or leaves to
 file added by its address, a service's document, a plugin's `host.fetch`) says what a refusing
 server answered after its status: `http status: 400: <excerpt>`, the excerpt being the answer's
 page title or its first 200 characters as plain text (a JSON answer as its names and values), read
-from at most its first 16 KiB. So does a part of a file read in place (a cloud-optimized
-GeoTIFF's or a PMTiles archive's ranges, its tiles too). A tile service's map tiles keep the
-status alone. A signed S3 request keeps the
+from at most its first 16 KiB. So does the first read of a file read in place (a cloud-optimized
+GeoTIFF's or a PMTiles archive's header). Its later ranges, such as its tiles, and a tile
+service's map tiles keep the status alone, without waiting for the answer. A signed S3 request keeps the
 status alone. Any other request, with a login or a sign-in's token or not, keeps the excerpt
 unless the answer repeats a credential the request sent: a service login's key, token or
 password (a Basic login's decoded password too), an Earthdata, Copernicus Data Space or ArcGIS
@@ -73,9 +73,9 @@ credential elsewhere in the address, such as a key in its path, isn't looked for
 a request that carried a service login or a Copernicus Data Space token keeps none of the
 server's headers; of any other, a kept header that repeats a credential is left out. The network diagnostic record
 holds no answer's excerpt, only the status (and, for a request without a login, the few
-headers that say who refused, such as `Server`, `Content-Type` and `Retry-After`, for any read
-that ends in a refusal, a file's ranges included); the command's error, and the notice that shows it, do hold it. A refusal's answer
-is waited for two seconds at most: what came by then is what the error holds.
+headers that say who refused, such as `Server`, `Content-Type` and `Retry-After`, for a read
+that says the answer); the command's error, and the notice that shows it, do hold it. An answer
+cut short by the request's timeout is left out whole.
 
 Notices and request errors redact a known address before attaching its failure reason, so a
 token or signature does not hide the HTTP status or other explanation. The complete query and

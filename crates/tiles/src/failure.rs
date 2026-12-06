@@ -510,30 +510,31 @@ const ECHO_RUN: usize = 10;
 /// eat a credential's start (`%abKey42` read as `%ab` and `Key42`, also when it came as
 /// `%25%61%62…`). Over-matching only leaves out an answer that didn't need to be.
 pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
-    // Each credential at each stage of decoding, whole and by its letters and digits.
-    let secrets: Vec<(String, Vec<char>)> = secrets
-        .iter()
-        .filter(|s| !s.is_empty())
-        .flat_map(|s| decodings(s))
-        .map(|s| {
-            let letters = skeleton(&s);
-            (s, letters)
-        })
-        .collect();
-    if secrets.is_empty() {
+    use std::collections::{BTreeMap, HashSet};
+    // Each credential at each stage of decoding: one of punctuation alone whole; any other by its
+    // runs of letters and digits, gathered once for all, by run length (a short one's is its
+    // whole length).
+    let mut wholes = Vec::new();
+    let mut runs: BTreeMap<usize, HashSet<Vec<char>>> = BTreeMap::new();
+    for form in secrets.iter().filter(|s| !s.is_empty()).flat_map(|s| decodings(s)) {
+        let letters = skeleton(&form);
+        if letters.is_empty() {
+            wholes.push(form);
+            continue;
+        }
+        let run = letters.len().min(ECHO_RUN);
+        runs.entry(run).or_default().extend(letters.windows(run).map(<[char]>::to_vec));
+    }
+    if wholes.is_empty() && runs.is_empty() {
         return false;
     }
+    // Each stage of each text is walked once per run length, its windows looked up.
     texts.iter().flat_map(|text| decodings(text)).any(|text| {
+        if wholes.iter().any(|w| text.contains(w.as_str())) {
+            return true;
+        }
         let letters = skeleton(&text);
-        secrets.iter().any(|(whole, secret)| {
-            if secret.is_empty() {
-                // A credential of punctuation alone has no letters to compare: whole.
-                return text.contains(whole.as_str());
-            }
-            let run = secret.len().min(ECHO_RUN);
-            let runs: std::collections::HashSet<&[char]> = letters.windows(run).collect();
-            secret.windows(run).any(|w| runs.contains(w))
-        })
+        runs.iter().any(|(&run, set)| letters.windows(run).any(|w| set.contains(w)))
     })
 }
 
