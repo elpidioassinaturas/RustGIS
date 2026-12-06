@@ -64,8 +64,10 @@ unless the answer repeats a credential the request sent: a service login's key, 
 password (a Basic login's decoded password too), an Earthdata, Copernicus Data Space or ArcGIS
 token, or the password and credential-named query values of the address itself. The first 16 KiB
 read and the excerpt are both looked at, with their percent, JSON and HTML escapes decoded, by
-their letters and digits alone (case aside), and any run of 10 of a longer credential's letters
-and digits counts. Then the error says `the server's answer is left out, as it repeats a
+their ASCII letters and digits alone (case aside, other characters and named HTML references set
+aside), for the credential as sent and as its base64 and hex; any run of 10 of a longer
+credential's letters and digits counts. The match is by these spellings: an answer that repeats
+a credential in another encoding (encrypted, or hashed, say) isn't recognized. Then the error says `the server's answer is left out, as it repeats a
 credential this request sent` instead: the answer is left out whole, never partly hidden. An
 Earthdata or Copernicus Data Space data host that refuses a signed-in request with 401 gets a
 sign-in explanation instead of its answer. A
@@ -74,8 +76,8 @@ a request that carried a service login or a Copernicus Data Space token keeps no
 server's headers; of any other, a kept header that repeats a credential is left out. The network diagnostic record
 holds no answer's excerpt, only the status (and, for a request without a login, the few
 headers that say who refused, such as `Server`, `Content-Type` and `Retry-After`, for a read
-that says the answer); the command's error, and the notice that shows it, do hold it. An answer
-cut short by the request's timeout is left out whole.
+that says the answer and for a HEAD request, a header that repeats a credential left out); the command's error, and the notice that shows it, do hold it. An answer
+cut short by the request's timeout, or by a Cancel, is left out whole.
 
 Notices and request errors redact a known address before attaching its failure reason, so a
 token or signature does not hide the HTTP status or other explanation. The complete query and

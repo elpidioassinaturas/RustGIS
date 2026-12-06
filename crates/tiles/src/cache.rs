@@ -3365,7 +3365,11 @@ mod native {
                         .filter(|(k, _)| crate::failure::KEPT_HEADERS.contains(&k.as_str()))
                         .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
                         .collect();
-                    return Err(Failure::answered("", resp.status().as_u16(), &headers, &[]));
+                    // A kept header that repeats the address's own credential is left out, as
+                    // for a GET (#3892).
+                    let mut secrets = address_secrets(url);
+                    remember(&mut secrets, address_secrets(&at));
+                    return Err(Failure::answered("", resp.status().as_u16(), &headers, &[]).without_echo(&[], &secrets));
                 }
                 crate::logins::check(url).map_err(str::to_string)?;
                 return Ok(super::Head {
@@ -3701,11 +3705,12 @@ mod native {
             .filter(|(k, _)| crate::failure::KEPT_HEADERS.contains(&k.as_str()))
             .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
-        // Read in the request's own time, keeping its worker and host slot. A body that fails
-        // part way (the request's timeout) is left out whole: a cut answer isn't shown as the
-        // server's reply.
+        // Read in the request's own time, keeping its worker and host slot, and given up once
+        // the request is no longer wanted (a download's Cancel), as its other reads are. A body
+        // that fails part way (the request's timeout, a Cancel) is left out whole: a cut answer
+        // isn't shown as the server's reply.
         let mut body = Vec::new();
-        if resp.body_mut().as_reader().take(crate::failure::MAX_BODY).read_to_end(&mut body).is_err() {
+        if Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body).is_err() {
             body.clear();
         }
         let mut failure = Failure::answered("", resp.status().as_u16(), &headers, &body).sent_as(USER_AGENT).without_echo(&body, secrets);
@@ -4921,6 +4926,26 @@ mod tests {
         assert!(!details.contains("private-realm"), "{details:?}");
     }
 
+    /// An anonymous HEAD's refusal keeps no header that repeats the address's own key (#3892).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_head_keeps_no_header_repeating_the_address_key() {
+        let _turn = turn();
+        let history = rustgis_data::diagnostics::History::default();
+        let _scope = history.enter();
+        let base = serve(vec![
+            "HTTP/1.1 403 Forbidden\r\nRetry-After: 30\r\nX-Request-Id: for HEADKEY77881122\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let url = format!("{base}/refused?api_key=headkey77881122");
+        native::head_with(&native::agent(), &url).unwrap_err();
+        // The record's address has its query values redacted: every network record is this one.
+        let records: Vec<_> = history.records().into_iter().filter(|r| r.network.is_some()).collect();
+        assert_eq!(records.len(), 1);
+        let details = &records[0].details;
+        assert!(details.contains("retry-after: 30"), "{details:?}");
+        assert!(!details.to_lowercase().contains("headkey77881122"), "{details:?}");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn network_diagnostics_skip_routine_tile_404s_and_keep_other_statuses() {
@@ -5263,6 +5288,15 @@ mod tests {
         assert_eq!(fetched.validators.etag.as_deref(), Some("\"\u{80}\u{ff}\""));
     }
 
+    /// The large-file hint reads the error without the server's answer (#3892): a refusal that
+    /// says `timeout` gets none.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_large_file_hint_reads_no_answer() {
+        assert!(!large_file_hint("http status: 400: timeout must be under 60".into()).contains("a large file"));
+        assert!(large_file_hint("timeout: global".into()).contains("a large file"));
+    }
+
     #[test]
     fn http_statuses_from_whole_messages() {
         assert_eq!(http_status("http status: 404"), Some(404));
@@ -5290,8 +5324,6 @@ mod tests {
         for kept in ["timed out", "http status: 404", "http status: 500 (retry after 3 s)", "http status: 5x0: a", "HTTP 400"] {
             assert_eq!(without_answer(kept), kept);
         }
-        assert!(!large_file_hint("http status: 400: timeout must be under 60".into()).contains("a large file"));
-        assert!(large_file_hint("timeout: global".into()).contains("a large file"));
         assert_eq!(retry_after("http status: 503 (retry after 30 s)"), Some(Duration::from_secs(30)));
         assert_eq!(retry_after("http status: 503"), None);
         assert_eq!(retry_after("x (retry after 18446744073709551615 s)"), Some(Duration::from_secs(3600)), "bounded, never overflowing");

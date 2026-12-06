@@ -503,8 +503,10 @@ const ECHO_RUN: usize = 10;
 
 /// Whether any of `texts` repeats any of `secrets` (#3892). Each is read with its percent
 /// (`%2F`), JSON (`A`, `\/`) and HTML (`&#65;`, `&amp;`) escapes decoded, a few times over, then
-/// compared by its letters and digits alone, case aside: a credential spelled with other
-/// separators, spaces or brackets around its characters is still found. A credential longer than
+/// compared by its ASCII letters and digits alone, case aside, any other named reference
+/// (`&eacute;`) set aside: a credential spelled with other separators, escapes, spaces or brackets
+/// around its characters is still found. Each credential is also looked for as its base64 and its
+/// hex. A credential longer than
 /// [`ECHO_RUN`] letters and digits is found by any run of that many of them; a shorter one only
 /// whole. Each is compared at every stage of decoding, as written included, as a later pass can
 /// eat a credential's start (`%abKey42` read as `%ab` and `Key42`, also when it came as
@@ -516,7 +518,7 @@ pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
     // whole length).
     let mut wholes = Vec::new();
     let mut runs: BTreeMap<usize, HashSet<Vec<char>>> = BTreeMap::new();
-    for form in secrets.iter().filter(|s| !s.is_empty()).flat_map(|s| decodings(s)) {
+    for form in secrets.iter().filter(|s| !s.is_empty()).flat_map(|s| decodings(s)).flat_map(|s| spellings(&s)) {
         let letters = skeleton(&form);
         if letters.is_empty() {
             wholes.push(form);
@@ -538,9 +540,34 @@ pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
     })
 }
 
-/// A text's letters and digits, lowercased.
+/// A text's ASCII letters and digits, lowercased, once its named character references (`&eacute;`)
+/// are taken out (#3892). Any spelling that keeps a credential's ASCII letters and digits in
+/// order, whatever it does to the rest (a named or unknown escape for an accented letter,
+/// separators, case), reads the same on both sides.
 fn skeleton(text: &str) -> Vec<char> {
-    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.extend(rest[..at].chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()));
+        let after = &rest[at + 1..];
+        let name = after.bytes().take(32).take_while(u8::is_ascii_alphanumeric).count();
+        rest = if name > 0 && after.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && after.as_bytes().get(name) == Some(&b';') {
+            &after[name + 1..]
+        } else {
+            after
+        };
+    }
+    out.extend(rest.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()));
+    out
+}
+
+/// A credential and the encodings of it a server may repeat that keep none of its letters in
+/// order (#3892): its base64 (the standard and URL-safe alphabets read the same once their
+/// punctuation is set aside) and its hex.
+fn spellings(secret: &str) -> [String; 3] {
+    use base64::Engine;
+    let hex: String = secret.bytes().map(|b| format!("{b:02x}")).collect();
+    [secret.to_string(), base64::engine::general_purpose::STANDARD.encode(secret), hex]
 }
 
 /// `text` as written, then after each pass that decodes its percent, JSON and HTML escapes, until
@@ -835,6 +862,17 @@ mod tests {
         // Past the excerpt, in the body read: still left out.
         let long = format!("{} ab/cd-7788-token", "x ".repeat(300));
         assert!(Failure::answered("", 400, &[], long.as_bytes()).without_echo(long.as_bytes(), &sent).excerpt().is_none());
+        // A named reference for a letter the credential has: its ASCII letters and digits are
+        // still in order. A refusal that doesn't repeat it keeps its answer.
+        let cafe = secrets(&[&rustgis_data::address::percent_decode("caf%C3%A942")]);
+        assert!(echoes(&[r#"{"message":"Invalid key: caf&eacute;42"}"#], &cafe));
+        assert!(!echoes(&[r#"{"message":"Invalid key"}"#], &cafe));
+        // Its base64 (either alphabet, padded or not) and its hex.
+        let token = secrets(&["tok-3f9a1c77e2b4"]);
+        assert!(echoes(&["key dG9rLTNmOWExYzc3ZTJiNA== rejected"], &token));
+        assert!(echoes(&["key dG9rLTNmOWExYzc3ZTJiNA rejected"], &token));
+        assert!(echoes(&["key 746f6b2d33663961316337376532623 rejected"], &token));
+        assert!(!echoes(&["key rejected: try again later"], &token));
         // As written too: decoding `%ab` mustn't hide `abKey42`.
         assert!(echoes(&["bad key %abKey42"], &secrets(&["abKey42"])));
         // Each stage between: `%25%61%62…` reads as `%abKey42` before `%ab` is read again.
