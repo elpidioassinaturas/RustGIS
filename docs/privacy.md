@@ -56,7 +56,9 @@ On the desktop and the command line, a download a command waits for or leaves to
 file added by its address, a service's document, a plugin's `host.fetch`) says what a refusing
 server answered after its status: `http status: 400: <excerpt>`, the excerpt being the answer's
 page title or its first 200 characters as plain text (a JSON answer as its names and values), read
-from at most its first 16 KiB. Map tiles keep the status alone. A signed S3 request keeps the
+from at most its first 16 KiB. So does a part of a file read in place (a cloud-optimized
+GeoTIFF's or a PMTiles archive's ranges, its tiles too). A tile service's map tiles keep the
+status alone. A signed S3 request keeps the
 status alone. Any other request, with a login or a sign-in's token or not, keeps the excerpt
 unless the answer repeats a credential the request sent: a service login's key, token or
 password (a Basic login's decoded password too), an Earthdata, Copernicus Data Space or ArcGIS

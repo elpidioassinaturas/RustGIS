@@ -449,16 +449,25 @@ const ECHO_RUN: usize = 10;
 /// [`ECHO_RUN`] letters and digits is found by any run of that many of them; a shorter one only
 /// whole. Over-matching only leaves out an answer that didn't need to be.
 pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
-    let secrets: Vec<(&str, Vec<char>)> = secrets.iter().filter(|s| !s.is_empty()).map(|s| (s.as_str(), skeleton(&decoded(s)))).collect();
+    let secrets: Vec<(String, Vec<char>)> = secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let s = decoded(s);
+            let letters = skeleton(&s);
+            (s, letters)
+        })
+        .collect();
     if secrets.is_empty() {
         return false;
     }
     texts.iter().any(|text| {
-        let letters = skeleton(&decoded(text));
-        secrets.iter().any(|(raw, secret)| {
+        let text = decoded(text);
+        let letters = skeleton(&text);
+        secrets.iter().any(|(whole, secret)| {
             if secret.is_empty() {
-                // A credential of punctuation alone has no letters to compare: only as written.
-                return text.contains(raw);
+                // A credential of punctuation alone has no letters to compare: whole, as decoded.
+                return text.contains(whole.as_str());
             }
             let run = secret.len().min(ECHO_RUN);
             let runs: std::collections::HashSet<&[char]> = letters.windows(run).collect();
@@ -745,13 +754,18 @@ mod tests {
         // Past the excerpt, in the body read: still left out.
         let long = format!("{} ab/cd-7788-token", "x ".repeat(300));
         assert!(Failure::answered("", 400, &[], long.as_bytes()).without_echo(long.as_bytes(), &sent).excerpt().is_none());
-        // A short credential only whole; one of punctuation only as written.
+        // A short credential only whole; one of punctuation only as written, escapes read.
         assert!(echoes(&["key abc"], &secrets(&["abc"])));
         assert!(!echoes(&["key ab"], &secrets(&["abc"])));
         assert!(echoes(&["said !!!"], &secrets(&["!!!"])));
+        assert!(echoes(&["said %21%21%21"], &secrets(&["!!!"])));
+        assert!(echoes(&["said &#33;!\\u0021"], &secrets(&["!!!"])));
         assert!(!echoes(&["said !!"], &secrets(&["!!!"])));
-        // A character outside the basic plane, as a JSON surrogate pair.
-        assert!(echoes(&[r#""pass😀word""#], &secrets(&["pass😀word"])));
+        // A letter as a JSON escape; a character outside the basic plane as a surrogate pair.
+        assert!(echoes(&["said \\u0061bc"], &secrets(&["abc"])));
+        assert!(!echoes(&["said \\u0061b"], &secrets(&["abc"])));
+        assert!(echoes(&["said \\ud83d\\ude00"], &secrets(&["\u{1f600}"])));
+        assert!(!echoes(&["said \\ud83d \\ude00"], &secrets(&["\u{1f600}"])));
         assert!(!echoes(&["anything"], &[]));
     }
 }

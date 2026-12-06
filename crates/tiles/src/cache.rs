@@ -3516,10 +3516,11 @@ mod native {
             let _scope = capture.enter();
             let result = super::with_optional_still(still.clone(), || {
                 super::check_current()?;
-                // A data download, a part of a file (a range: a COG's header, an archive's
-                // directory) or a connection's test tile says what a refusing server answered
-                // (#3892); a map tile's refusal is its status alone, as tiles a server doesn't
-                // have are routine.
+                // A data download, any range of a file (a COG's or PMTiles archive's header,
+                // directory and tiles) or a connection's test tile says what a refusing server
+                // answered (#3892): the file is one, and its server's refusal is the file's. A
+                // tile service's map tile keeps its status alone, as tiles a server doesn't have
+                // are routine.
                 let (plain, limit) = super::split_download_limit(&url);
                 let (plain, tail) = super::split_tail(plain);
                 let detail = limit.is_some() || tail.is_some() || super::split_range(plain).1.is_some();

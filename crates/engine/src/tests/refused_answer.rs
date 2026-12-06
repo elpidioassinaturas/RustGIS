@@ -1,5 +1,6 @@
 //! A refused download's error says what the server answered (#3892), through `layer.addUrl` and
 //! a plugin's `host.fetch`.
+#![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 use super::{fetch_mode, forward, plugin, world};
 use serde_json::json;
 
