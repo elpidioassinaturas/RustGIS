@@ -63,14 +63,18 @@ pub struct Answer {
     pub excerpt: Option<String>,
     /// The `User-Agent` the request went with (this app's).
     pub user_agent: Option<String>,
-    /// The answer repeated a credential the request sent, so its excerpt was left out
-    /// ([`Failure::without_echo`]).
-    pub withheld: bool,
+    /// Why the excerpt was left out ([`Failure::without_echo`]): [`WITHHELD`] or [`TOO_SHORT`],
+    /// said in its place.
+    pub withheld: Option<&'static str>,
 }
 
 /// What a refusal's text says in place of the server's answer when the answer repeated a
 /// credential the request sent (#3892).
 pub const WITHHELD: &str = "the server's answer is left out, as it repeats a credential this request sent";
+
+/// What a refusal's text says in place of the server's answer when a credential the request
+/// sent has too few letters and digits to tell whether the answer repeats it (#3892).
+pub const TOO_SHORT: &str = "the server's answer is left out, as a credential this request sent is too short to look for in it";
 
 impl Failure {
     /// A failure known only by its text: its status is read back from it (`http status: 403`,
@@ -110,7 +114,7 @@ impl Failure {
             // As ureq has always said it, so text that reads the status back still finds it.
             message: with_retry_after(format!("http status: {status}"), status, wait),
             reason: Reason::Status(status),
-            answer: Some(Box::new(Answer { headers: kept, excerpt: excerpt(body, html), user_agent: None, withheld: false })),
+            answer: Some(Box::new(Answer { headers: kept, excerpt: excerpt(body, html), user_agent: None, withheld: None })),
         }
     }
 
@@ -121,6 +125,28 @@ impl Failure {
     /// that echoes a credential may echo it in a form no pattern matches. A kept header that
     /// repeats one is left out too.
     pub fn without_echo(mut self, body: &[u8], secrets: &[String]) -> Self {
+        // A credential of fewer than [`ECHO_RUN`] letters and digits, in any of its decodings,
+        // would be found in almost any text: the answer is left out, saying why, and a header
+        // that holds it (case aside) goes.
+        let short: Vec<String> = secrets
+            .iter()
+            .filter(|s| !s.is_empty())
+            .flat_map(|s| decodings(s))
+            .filter(|d| skeleton(d).len().min(letters(d).len()) < ECHO_RUN)
+            .map(|d| d.to_lowercase())
+            .collect();
+        if !short.is_empty() {
+            if let Some(answer) = self.answer.as_mut() {
+                answer.headers.retain(|(_, value)| {
+                    let value = value.to_lowercase();
+                    !short.iter().any(|s| value.contains(s.as_str())) && !echoes(&[&value], secrets)
+                });
+                if answer.excerpt.take().is_some() {
+                    answer.withheld = Some(TOO_SHORT);
+                }
+            }
+            return self;
+        }
         if let Some(answer) = self.answer.as_mut() {
             answer.headers.retain(|(_, value)| !echoes(&[value], secrets));
         }
@@ -130,7 +156,7 @@ impl Failure {
             let body = String::from_utf8_lossy(body.get(..usize::try_from(MAX_BODY).unwrap_or(usize::MAX)).unwrap_or(body));
             if echoes(&[&body, answer.excerpt.as_deref().unwrap_or_default()], secrets) {
                 answer.excerpt = None;
-                answer.withheld = true;
+                answer.withheld = Some(WITHHELD);
             }
         }
         self
@@ -144,7 +170,7 @@ impl Failure {
     /// it is what diagnostics record, and they keep no server's answer.
     pub fn text(&self) -> String {
         let said = match self.answer.as_deref() {
-            Some(Answer { withheld: true, .. }) => WITHHELD.to_string(),
+            Some(Answer { withheld: Some(why), .. }) => why.to_string(),
             Some(Answer { excerpt: Some(excerpt), .. }) => excerpt.replace('(', "[").replace(')', "]"),
             _ => return self.message.clone(),
         };
@@ -518,8 +544,13 @@ pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
     // whole length).
     let mut wholes = Vec::new();
     let mut runs: BTreeMap<usize, HashSet<Vec<char>>> = BTreeMap::new();
-    for form in secrets.iter().filter(|s| !s.is_empty()).flat_map(|s| decodings(s)).flat_map(|s| spellings(&s)) {
-        let letters = skeleton(&form);
+    for (form, letters) in secrets
+        .iter()
+        .filter(|s| !s.is_empty())
+        .flat_map(|s| decodings(s))
+        .flat_map(|s| spellings(&s))
+        .flat_map(|s| [(s.clone(), skeleton(&s)), (s.clone(), letters(&s))])
+    {
         if letters.is_empty() {
             wholes.push(form);
             continue;
@@ -535,8 +566,8 @@ pub(crate) fn echoes(texts: &[&str], secrets: &[String]) -> bool {
         if wholes.iter().any(|w| text.contains(w.as_str())) {
             return true;
         }
-        let letters = skeleton(&text);
-        runs.iter().any(|(&run, set)| letters.windows(run).any(|w| set.contains(w)))
+        // Named references set aside, and kept as written: `&Z9q7X6p5K4n3;` is no reference.
+        [skeleton(&text), letters(&text)].iter().any(|seen| runs.iter().any(|(&run, set)| seen.windows(run).any(|w| set.contains(w))))
     })
 }
 
@@ -559,6 +590,11 @@ fn skeleton(text: &str) -> Vec<char> {
     }
     out.extend(rest.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()));
     out
+}
+
+/// A text's ASCII letters and digits, lowercased, all of them.
+fn letters(text: &str) -> Vec<char> {
+    text.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
 /// A credential and the encodings of it a server may repeat that keep none of its letters in
@@ -781,6 +817,29 @@ mod tests {
         assert_eq!(Failure::answered("u", 429, &headers, b"").message, "http status: 429 (retry after 12 s)");
     }
 
+    /// A credential too short to look for leaves the answer out, saying so (#3892), and a header
+    /// that holds it goes; a long one is looked for, its clean answer kept.
+    #[test]
+    fn a_short_credential_leaves_the_answer_out() {
+        let refusal = |secret: &str| {
+            Failure::answered(
+                "https://x.org/a",
+                403,
+                &[("x-request-id".into(), "R-77 for PIN1".into()), ("retry-after".into(), "30".into())],
+                b"Access denied for 1 user",
+            )
+            .without_echo(b"Access denied for 1 user", &[secret.to_string()])
+        };
+        for short in ["1", "pin1", "+", "%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F"] {
+            let f = refusal(short);
+            assert_eq!(f.text(), format!("http status: 403: {TOO_SHORT}"), "{short}");
+        }
+        let f = refusal("pin1");
+        let headers = &f.answer.as_ref().unwrap().headers;
+        assert_eq!(headers, &[("retry-after".to_string(), "30".to_string())]);
+        assert_eq!(refusal("a-long-token-998877").text(), "http status: 403: Access denied for 1 user");
+    }
+
     fn secrets(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -867,6 +926,10 @@ mod tests {
         let cafe = secrets(&[&rustgis_data::address::percent_decode("caf%C3%A942")]);
         assert!(echoes(&[r#"{"message":"Invalid key: caf&eacute;42"}"#], &cafe));
         assert!(!echoes(&[r#"{"message":"Invalid key"}"#], &cafe));
+        // Reference-shaped text that is the credential itself is compared as written too.
+        let shaped = secrets(&["Z9q7X6p5K4n3"]);
+        assert!(echoes(&["Invalid key &Z9q7X6p5K4n3;"], &shaped));
+        assert!(!echoes(&["Invalid key &amp; try again"], &shaped));
         // Its base64 (either alphabet, padded or not) and its hex.
         let token = secrets(&["tok-3f9a1c77e2b4"]);
         assert!(echoes(&["key dG9rLTNmOWExYzc3ZTJiNA== rejected"], &token));

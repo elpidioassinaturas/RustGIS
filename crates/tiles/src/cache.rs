@@ -3551,6 +3551,7 @@ mod native {
                 }
             };
             let _scope = capture.enter();
+            ON_WORKER.set(true);
             let result = super::with_optional_still(still.clone(), || {
                 super::check_current()?;
                 // A file's first read (a data download, its tail, or a range from its start: a
@@ -3705,19 +3706,70 @@ mod native {
             .filter(|(k, _)| crate::failure::KEPT_HEADERS.contains(&k.as_str()))
             .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
-        // Read in the request's own time, keeping its worker and host slot, and given up once
-        // the request is no longer wanted (a download's Cancel), as its other reads are. A body
-        // that fails part way (the request's timeout, a Cancel) is left out whole: a cut answer
-        // isn't shown as the server's reply.
-        let mut body = Vec::new();
-        if Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body).is_err() {
-            body.clear();
-        }
+        // A body that fails part way (the request's timeout, a Cancel) or isn't in by the
+        // deadline is left out whole: a cut answer isn't shown as the server's reply.
+        let body = if ON_WORKER.get() {
+            // A shared worker reads in the request's own time, keeping its host slot, and gives
+            // up once the request is no longer wanted (a Cancel), as its other reads do. Only a
+            // file's first read gets here (`reads_answer`).
+            let mut body = Vec::new();
+            if Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body).is_err() {
+                body.clear();
+            }
+            body
+        } else {
+            answer_within(std::mem::replace(resp.body_mut(), ureq::Body::builder().data(Vec::<u8>::new())))
+        };
         let mut failure = Failure::answered("", resp.status().as_u16(), &headers, &body).sent_as(USER_AGENT).without_echo(&body, secrets);
         if let Some(answer) = failure.answer.as_mut().filter(|_| login) {
             answer.headers.clear();
         }
         failure
+    }
+
+    thread_local! {
+        /// Whether this thread is one of the shared fetch workers (`work`).
+        static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// How long a command's refused download waits for the server's answer (#3892): one that
+    /// sends its status and holds the body back costs the command this, not the download's
+    /// timeout.
+    const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// How many refusal answers may be read aside at once: a server that holds them back can't
+    /// grow the thread count with its refusals.
+    const ANSWER_READERS: usize = 4;
+
+    /// Answers being read aside now.
+    static READING_ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A refusal's `body`, the first [`crate::failure::MAX_BODY`] of it, if it all came within
+    /// [`ANSWER_WAIT`] (#3892); otherwise nothing, and the error keeps its status alone. It is
+    /// read on a thread of its own, which ends when the body does or the download's timeout
+    /// closes it; at most [`ANSWER_READERS`] at once, past which (or when the system refuses a
+    /// thread) the body isn't read.
+    fn answer_within(body: ureq::Body) -> Vec<u8> {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+        if READING_ANSWERS.fetch_add(1, Ordering::SeqCst) >= ANSWER_READERS {
+            READING_ANSWERS.fetch_sub(1, Ordering::SeqCst);
+            return Vec::new();
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let reading = std::thread::Builder::new().name("rustgis-refusal-answer".into()).spawn(move || {
+            let mut read = Vec::new();
+            let whole = body.into_reader().take(crate::failure::MAX_BODY).read_to_end(&mut read).is_ok();
+            READING_ANSWERS.fetch_sub(1, Ordering::SeqCst);
+            if whole {
+                let _ = tx.send(read);
+            }
+        });
+        if reading.is_err() {
+            READING_ANSWERS.fetch_sub(1, Ordering::SeqCst);
+            return Vec::new();
+        }
+        rx.recv_timeout(ANSWER_WAIT).unwrap_or_default()
     }
 
     /// The credentials an address carries itself (#3892): the password of its user, and the
@@ -5798,7 +5850,10 @@ Connection: close
         // A detailed download's refusal keeps no header from a hop that carried the token, and
         // leaves out an answer that repeats it (#3892).
         let failure = native::get_detailed(&agent, &format!("{data}/echo")).unwrap_err();
-        assert!(failure.answer.as_ref().is_some_and(|a| a.headers.is_empty() && a.excerpt.is_none() && a.withheld), "{failure:?}");
+        assert!(
+            failure.answer.as_ref().is_some_and(|a| a.headers.is_empty() && a.excerpt.is_none() && a.withheld.is_some()),
+            "{failure:?}"
+        );
         assert_eq!(failure.text(), format!("http status: 403: {}", crate::failure::WITHHELD));
         assert!(!format!("{failure:?}").contains("synthetic-cdse"), "{failure:?}");
 
@@ -8582,8 +8637,9 @@ Connection: close
         server.join().unwrap();
     }
 
-    /// A refusal's answer is read in the request's own time (#3892): one cut short by the
-    /// request's timeout is left out whole, not shown as the server's reply.
+    /// A command's refused download waits seconds for the server's answer, not its timeout
+    /// (#3892): one cut short, or held back past the wait, is left out whole, not shown as the
+    /// server's reply.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_cut_answer_is_left_out() {
@@ -8599,8 +8655,10 @@ Connection: close
             // test-wait: the rest of the body is held back until the read has answered (or the deadline).
             let _ = done_rx.recv_timeout(Duration::from_secs(30));
         });
-        let e = download_blocking_within(&format!("{base}/a.zip"), 1 << 20, Duration::from_secs(2)).unwrap_err();
-        assert_eq!(e, "http status: 400");
+        // The download's own timeout is a minute: the answer's wait is seconds.
+        let asked = Instant::now();
+        assert_eq!(download_blocking(&format!("{base}/a.zip")).unwrap_err(), "http status: 400");
+        assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
         done_tx.send(()).unwrap();
         server.join().unwrap();
     }
