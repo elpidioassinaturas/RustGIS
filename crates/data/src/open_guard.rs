@@ -125,6 +125,12 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Whether `e` is a file [`check`] refused: a read that turns other errors into a note or into
+/// "there is none" stops with this one instead, saying why.
+pub fn refusal(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Refused>())
+}
+
 /// Why `path` (with `with`, a file read or written with it) isn't opened: it is in, or links into,
 /// RustGIS's own folders. The admission says the same.
 pub fn protected(path: &Path, with: bool, yourself: &str) -> String {
@@ -462,7 +468,8 @@ mod tests {
 
     /// A raster's sidecars, made after the admission or read under the raster's spelling rather
     /// than the one bound, are refused once its folder is swapped for a link into a protected
-    /// folder: nothing of them is read.
+    /// folder: nothing of them is read, and the read stops with the refusal rather than going on
+    /// as if there were none.
     #[test]
     fn a_rasters_sidecars_are_checked_under_its_guard() {
         let (_dir, protected, ordinary) = folders("sidecars").unwrap();
@@ -474,24 +481,35 @@ mod tests {
             std::fs::write(dir.join("DEM.prj"), crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
         }
         let described = |pam: Option<crate::raster::pam::Pam>| pam.is_some_and(|p| p.bands.iter().any(|b| b.description.is_some()));
+        let unplaced = || {
+            let gt = crate::raster::GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+            let (gray, lonlat) = (crate::raster::ColorHint::Gray, crate::raster::Crs::LonLat);
+            crate::raster::Raster::new("DEM", 2, 2, vec![vec![1.0; 4]], gt, lonlat, None, gray, "UInt8").unwrap()
+        };
+        let (aux, tfw, prj) = (ordinary.join("DEM.tif.aux.xml"), ordinary.join("DEM.tfw"), ordinary.join("DEM.prj"));
         let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF);
         with_guard(Some(guard.clone()), || {
-            assert!(described(crate::raster::pam::read(&main)));
+            assert!(described(crate::raster::pam::read(&main).unwrap()));
             assert!(matches!(crate::raster::world::beside(&main), Some((_, Ok(_)))));
-            assert!(crate::raster::read_prj_file(&ordinary.join("DEM.prj")).is_some());
+            assert!(crate::raster::apply_world_file(&main, unplaced()).is_ok());
+            assert!(crate::raster::read_prj_file(&prj).unwrap().is_some());
         });
         swap(&ordinary, &protected).unwrap();
         with_guard(Some(guard), || {
-            assert!(!described(crate::raster::pam::read(&main)));
-            let Some((tfw, Err(why))) = crate::raster::world::beside(&main) else { panic!("the world file was read") };
-            assert!(why.contains(&protected_text(&tfw)), "{why}");
-            assert_eq!(crate::raster::read_prj_file(&ordinary.join("DEM.prj")), None);
+            assert_eq!(crate::raster::pam::read(&main).err(), Some(protected_text(&aux)));
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the world file was read") };
+            assert!(found == tfw && why.contains(&protected_text(&tfw)), "{why}");
+            let placed = crate::raster::apply_world_file(&main, unplaced()).err().map(|e| e.to_string());
+            assert_eq!(placed, Some(protected_text(&tfw)));
+            assert_eq!(crate::raster::read_prj_file(&prj).err().map(|e| e.to_string()), Some(protected_text(&prj)));
+            assert_eq!(crate::raster::read_prj(&main).err().map(|e| e.to_string()), Some(protected_text(&prj)));
         });
     }
 
     /// A Shapefile's other parts are checked as its `.shp` is: read in place, its `.dbf` (opened
     /// first) is refused once its folder is swapped, and so is its `.cpg`, which is read as it
-    /// is, not through the readers that check.
+    /// is, not through the readers that check: the read stops with the refusal rather than
+    /// falling back to another code page.
     #[test]
     fn a_shapefiles_parts_are_checked_under_its_guard() {
         let (_dir, protected, ordinary) = folders("parts").unwrap();
@@ -511,7 +529,9 @@ mod tests {
         });
         swap(&ordinary, &protected).unwrap();
         with_guard(Some(guard), || {
-            assert_eq!(crate::dbf::read_cpg_at(Some(&cpg), 0, &mut notes).unwrap(), None);
+            let read = crate::dbf::read_cpg_at(Some(&cpg), 0, &mut notes).err().map(|e| e.to_string());
+            assert_eq!(read, Some(protected_text(&cpg)));
+            assert!(notes.is_empty());
             let opened = crate::source::shp::ShpSource::open_path(&shp, "roads").err().map(|e| e.to_string()).unwrap_or_default();
             assert!(opened.contains(&protected_text(&ordinary.join("roads.dbf"))), "{opened}");
         });
