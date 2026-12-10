@@ -9882,6 +9882,25 @@ fn move_to_index(m: &mut rustgis_map::Map, id: u32, t: usize) -> Result<(), Stri
     Ok(())
 }
 
+/// The classing method of `layer.symbology` and `raster.symbology`, with the manual bounds as typed
+/// (`breaks`): bounds alone mean manual, and bounds with a method that works them out are refused.
+pub(crate) fn class_method(p: &Value) -> Result<(ClassMethod, Option<Vec<f64>>), String> {
+    let typed = match p.get("breaks") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_f64().ok_or("breaks are numbers")).collect::<Result<Vec<f64>, _>>()?),
+        Some(_) => return Err("breaks are a list of numbers".into()),
+    };
+    let method = match ps(p, "method").and_then(ClassMethod::from_name) {
+        Some(m) if m != ClassMethod::Manual && typed.is_some() => {
+            return Err(format!("breaks go with the manual method, not {}", m.label()));
+        }
+        Some(m) => m,
+        None if typed.is_some() => ClassMethod::Manual,
+        None => ClassMethod::default(),
+    };
+    Ok((method, typed))
+}
+
 /// `layer.symbology`. It runs on the UI thread: it reads the features already in memory once (the
 /// classes' values, or a graduated field's) and replaces the renderer, with no file read or
 /// download, so it has no background path yet (#1562). That one pass grows with the layer.
@@ -9899,20 +9918,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         Some(n) => Some(s.ramp(n).or_else(|e| current.filter(|r| r.name().eq_ignore_ascii_case(n.trim())).ok_or(e))?),
         None => current,
     };
-    // Manual bounds, as typed; "breaks" alone means manual.
-    let typed = match p.get("breaks") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_f64().ok_or("breaks are numbers")).collect::<Result<Vec<f64>, _>>()?),
-        Some(_) => return Err("breaks are a list of numbers".into()),
-    };
-    let method = match ps(p, "method").and_then(ClassMethod::from_name) {
-        Some(m) if m != ClassMethod::Manual && typed.is_some() => {
-            return Err(format!("breaks go with the manual method, not {}", m.label()));
-        }
-        Some(m) => m,
-        None if typed.is_some() => ClassMethod::Manual,
-        None => ClassMethod::default(),
-    };
+    let (method, typed) = class_method(p)?;
     let classes = f(p, "classes").map(|c| c.clamp(1.0, 12.0) as usize).unwrap_or(5);
     // The sizes and the values they stand for, which only Proportional Symbols read.
     let sizes = ProportionalSizes::read(p)?;
