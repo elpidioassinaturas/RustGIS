@@ -228,6 +228,8 @@ impl EditTable {
         held: Crs,
     ) -> Result<std::result::Result<SavedRows, Vec<Conflict>>> {
         let how = &self.held(held)?;
+        // Under the guard the table was opened under, as it and its journal are opened to write (#4005).
+        self.src.guard.check_sqlite(&self.path)?;
         let mut conn =
             Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(err)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(err)?;

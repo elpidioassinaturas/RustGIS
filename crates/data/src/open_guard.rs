@@ -85,6 +85,23 @@ pub fn check(path: &Path) -> std::io::Result<()> {
     })
 }
 
+/// [`check`] for an SQLite database (a GeoPackage), and for the files SQLite opens beside it by
+/// itself, by path, following links, and reads or writes: its rollback journal, write-ahead log
+/// and shared-memory index (`-journal`, `-wal`, `-shm`), whether they are there yet or SQLite
+/// would make them. Each is named after the database ([`Guard::binds`]).
+pub fn check_sqlite(path: &Path) -> std::io::Result<()> {
+    check(path)?;
+    for suffix in SQLITE_COMPANIONS {
+        let mut companion = path.as_os_str().to_owned();
+        companion.push(suffix);
+        check(Path::new(&companion))?;
+    }
+    Ok(())
+}
+
+/// What SQLite appends to a database's name for the files it keeps beside it ([`check_sqlite`]).
+pub const SQLITE_COMPANIONS: [&str; 3] = ["-journal", "-wal", "-shm"];
+
 /// The guard a source read in place was opened under, kept for the reads that open its file
 /// again later: on threads of their own and after the run, where no guard is in place.
 #[derive(Clone, Debug, Default)]
@@ -99,6 +116,11 @@ impl Kept {
     /// [`check`] under the kept guard, just before the file is opened again.
     pub fn check(&self, path: &Path) -> std::io::Result<()> {
         with_guard(self.0.clone(), || check(path))
+    }
+
+    /// [`check_sqlite`] under the kept guard, just before the database is opened again.
+    pub fn check_sqlite(&self, path: &Path) -> std::io::Result<()> {
+        with_guard(self.0.clone(), || check_sqlite(path))
     }
 
     /// Runs `f` under the kept guard, in place of this thread's, when one was kept: a later read
@@ -594,6 +616,104 @@ mod tests {
                 assert!(read.as_deref().is_some_and(|read| read.contains(&refused)), "{name}: {read:?}");
             });
         }
+    }
+
+    /// Links `at` into `protected`, as another process may: to a file there on Unix, through a
+    /// junction to the folder (which any user can make) on Windows.
+    fn link_into(protected: &Path, at: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::fs::write(protected.join("settings.json"), "{}")?;
+            std::os::unix::fs::symlink(protected.join("settings.json"), at)?;
+        }
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(protected).output()?;
+            if !made.status.success() {
+                return Err(std::io::Error::other(String::from_utf8_lossy(&made.stderr).into_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    /// For each file SQLite keeps beside a GeoPackage (`-journal`, `-wal`, `-shm`): a GeoPackage
+    /// in a folder of its own, a guard bound to it, and `ready` run under that guard before the
+    /// companion is linked into the protected folder (when it isn't there, it isn't refused), then
+    /// `linked` after, whose error must be that companion's refusal.
+    fn each_companion<T>(name: &str, ready: impl Fn(&Path) -> T, linked: impl Fn(&Path, T, &dyn Fn() -> Option<Guard>) -> Option<String>) {
+        let (_dir, protected, ordinary) = folders(name).unwrap();
+        let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
+        roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        for suffix in SQLITE_COMPANIONS {
+            let folder = ordinary.join(suffix.trim_start_matches('-'));
+            std::fs::create_dir(&folder).unwrap();
+            let path = folder.join("roads.gpkg");
+            crate::source::gpkg::write(&roads, &path).unwrap();
+            let guard = || Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&path), YOURSELF));
+            let made = with_guard(guard(), || ready(&path));
+            let mut companion = path.clone().into_os_string();
+            companion.push(suffix);
+            let companion = PathBuf::from(companion);
+            link_into(&protected, &companion).unwrap();
+            let error = linked(&path, made, &guard);
+            assert!(error.as_deref().is_some_and(|e| e.contains(&protected_text(&companion))), "{suffix}: {error:?}");
+        }
+    }
+
+    /// A GeoPackage whose journal, write-ahead log or shared-memory index links into a protected
+    /// folder is refused before SQLite opens it; one whose companions aren't there opens.
+    #[test]
+    fn a_geopackages_companions_are_checked_as_it_is_opened() {
+        let open = |path: &Path| crate::source::gpkg::GpkgSource::open(path, Some("roads"));
+        each_companion(
+            "sqlite-open",
+            |path| assert!(open(path).is_ok()),
+            |path, (), guard| with_guard(guard(), || open(path).err().map(|e| e.to_string())),
+        );
+    }
+
+    /// A GeoPackage read in place checks its companions again, under the guard it was opened
+    /// under, as it opens the file again to read it.
+    #[test]
+    fn a_geopackage_read_again_checks_its_companions() {
+        each_companion(
+            "sqlite-again",
+            |path| crate::source::gpkg::GpkgSource::open(path, Some("roads")).unwrap(),
+            |_, source, _| {
+                use crate::source::FeatureSource;
+                source.visit_chunks(None, 1 << 20, &mut |_| Ok(())).err().map(|e| e.to_string())
+            },
+        );
+    }
+
+    /// A table written into an existing GeoPackage checks its companions before SQLite opens it to
+    /// write.
+    #[test]
+    fn a_table_written_into_a_geopackage_checks_its_companions() {
+        let mut more = crate::Dataset::new("more", crate::GeometryType::Point, Vec::new());
+        more.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(3.0, 4.0))), Vec::new());
+        let into = |name: &str| crate::io::GpkgTable { mode: crate::io::GpkgMode::AddTable, name: Some(name.into()) };
+        let write = |path: &Path, name: &str| crate::source::gpkg::write_table_in(&more, path, crate::raster::Crs::LonLat, &into(name));
+        each_companion(
+            "sqlite-write",
+            |path| assert!(write(path, "first").is_ok()),
+            |path, (), guard| with_guard(guard(), || write(path, "second").err().map(|e| e.to_string())),
+        );
+    }
+
+    /// A GeoPackage table's edits check its companions, under the guard the table was opened
+    /// under, before SQLite opens it to save them.
+    #[test]
+    fn a_geopackage_tables_edits_check_its_companions_as_they_are_saved() {
+        each_companion(
+            "sqlite-save",
+            |path| crate::source::gpkg::edit::EditTable::open(path, "roads").unwrap(),
+            |_, table, _| {
+                let edits = crate::source::edits::Edits::default();
+                let crs = crate::raster::Crs::LonLat;
+                table.save(&edits, &table.info().fields, std::iter::empty(), "", crs).err().map(|e| e.to_string())
+            },
+        );
     }
 
     /// A Shapefile read in place checks its `.dbf` under the guard it was opened under at each
