@@ -107,7 +107,12 @@ pub fn beside(path: &Path) -> Option<(PathBuf, Result<WorldFile, String>)> {
         let read = if len > MAX_BYTES {
             Err("it is too large to be a world file".to_string())
         } else {
-            crate::provenance::read_to_string(&found).map_err(|e| e.to_string()).and_then(|t| WorldFile::parse(&t))
+            match crate::provenance::read_to_string(&found) {
+                // One the run's guard refuses is the one found, even if another beside it can be
+                // read: the read it is for stops, saying why (#4005).
+                Err(e) if crate::open_guard::refusal(&e) => return Some((found, Err(e.to_string()))),
+                read => read.map_err(|e| e.to_string()).and_then(|t| WorldFile::parse(&t)),
+            }
         };
         match read {
             Ok(wf) => return Some((found, Ok(wf))),
@@ -153,8 +158,18 @@ pub fn places(path: &Path) -> bool {
     if crate::open_guard::check(path).is_err() {
         return false;
     }
-    let Some((_, Ok(wf))) = beside(path) else { return false };
-    let Ok((Some(crs), _)) = super::sidecar_crs(path) else { return false };
+    // A world file or `.prj` the run's guard refuses counts as placing it: the raster read that
+    // follows stops, saying why, rather than the picture opening as a photo (#4005).
+    let wf = match beside(path) {
+        Some((_, Ok(wf))) => wf,
+        Some((found, Err(_))) => return crate::open_guard::check(&found).is_err(),
+        None => return false,
+    };
+    let crs = match super::sidecar_crs(path) {
+        Ok((Some(crs), _)) => crs,
+        Err(crate::DataError::Io(e)) if crate::open_guard::refusal(&e) => return true,
+        _ => return false,
+    };
     image::image_dimensions(path).is_ok_and(|(w, h)| super::lands_on_earth(&wf, crs, w, h))
 }
 

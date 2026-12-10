@@ -484,14 +484,16 @@ mod tests {
         let unplaced = || {
             let gt = crate::raster::GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
             let (gray, lonlat) = (crate::raster::ColorHint::Gray, crate::raster::Crs::LonLat);
-            crate::raster::Raster::new("DEM", 2, 2, vec![vec![1.0; 4]], gt, lonlat, None, gray, "UInt8").unwrap()
+            let mut r = crate::raster::Raster::new("DEM", 2, 2, vec![vec![1.0; 4]], gt, lonlat, None, gray, "UInt8").unwrap();
+            r.georeferenced = false;
+            r
         };
         let (aux, tfw, prj) = (ordinary.join("DEM.tif.aux.xml"), ordinary.join("DEM.tfw"), ordinary.join("DEM.prj"));
         let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF);
         with_guard(Some(guard.clone()), || {
             assert!(described(crate::raster::pam::read(&main).unwrap()));
             assert!(matches!(crate::raster::world::beside(&main), Some((_, Ok(_)))));
-            assert!(crate::raster::apply_world_file(&main, unplaced()).is_ok());
+            assert!(crate::raster::apply_world_file(&main, unplaced()).unwrap().georeferenced, "placed by the world file and .prj");
             assert!(crate::raster::read_prj_file(&prj).unwrap().is_some());
         });
         swap(&ordinary, &protected).unwrap();
@@ -555,6 +557,43 @@ mod tests {
             assert!(crate::raster::world::places(&plain));
             assert!(!crate::raster::world::places(&linked));
         });
+    }
+
+    /// A picture whose world file or `.prj` links into a protected folder is read as a raster, and
+    /// that read stops with the refusal, rather than opening as a photo; a refused world file is
+    /// the one found even when another beside it can be read.
+    #[cfg(unix)]
+    #[test]
+    fn a_pictures_refused_world_file_or_prj_stops_its_read() {
+        let (_dir, protected, ordinary) = folders("picture-sidecars").unwrap();
+        let wf = "0.1
+0
+0
+-0.1
+10
+10
+";
+        let wkt = crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap();
+        std::fs::write(protected.join("any.pgw"), wf).unwrap();
+        std::fs::write(protected.join("any.prj"), &wkt).unwrap();
+        for (name, linked) in [("world", "pgw"), ("prj", "prj")] {
+            let picture = ordinary.join(format!("{name}.png"));
+            image::RgbImage::new(2, 2).save(&picture).unwrap();
+            for ext in ["pgw", "wld", "prj"] {
+                let at = ordinary.join(format!("{name}.{ext}"));
+                if ext == linked {
+                    std::os::unix::fs::symlink(protected.join(format!("any.{ext}")), &at).unwrap();
+                } else {
+                    std::fs::write(&at, if ext == "prj" { wkt.as_str() } else { wf }).unwrap();
+                }
+            }
+            let refused = protected_text(&ordinary.join(format!("{name}.{linked}")));
+            with_guard(Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&picture), YOURSELF)), || {
+                assert!(crate::raster::world::places(&picture), "{name}");
+                let read = crate::raster::read_path(&picture).err().map(|e| e.to_string());
+                assert!(read.as_deref().is_some_and(|read| read.contains(&refused)), "{name}: {read:?}");
+            });
+        }
     }
 
     /// A Shapefile read in place checks its `.dbf` under the guard it was opened under at each
