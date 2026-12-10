@@ -640,24 +640,30 @@ mod tests {
     /// in a folder of its own, a guard bound to it, and `ready` run under that guard before the
     /// companion is linked into the protected folder (when it isn't there, it isn't refused), then
     /// `linked` after, whose error must be that companion's refusal.
-    fn each_companion<T>(name: &str, ready: impl Fn(&Path) -> T, linked: impl Fn(&Path, T, &dyn Fn() -> Option<Guard>) -> Option<String>) {
-        let (_dir, protected, ordinary) = folders(name).unwrap();
+    fn each_companion<T>(
+        name: &str,
+        ready: impl Fn(&Path) -> T,
+        linked: impl Fn(&Path, T, &dyn Fn() -> Option<Guard>) -> Option<String>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, protected, ordinary) = folders(name)?;
         let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
         roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
-        for suffix in SQLITE_COMPANIONS {
+        // Spelled out, not taken from SQLITE_COMPANIONS: a name dropped or misspelled there fails.
+        for suffix in ["-journal", "-wal", "-shm"] {
             let folder = ordinary.join(suffix.trim_start_matches('-'));
-            std::fs::create_dir(&folder).unwrap();
+            std::fs::create_dir(&folder)?;
             let path = folder.join("roads.gpkg");
-            crate::source::gpkg::write(&roads, &path).unwrap();
+            crate::source::gpkg::write(&roads, &path)?;
             let guard = || Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&path), YOURSELF));
             let made = with_guard(guard(), || ready(&path));
             let mut companion = path.clone().into_os_string();
             companion.push(suffix);
             let companion = PathBuf::from(companion);
-            link_into(&protected, &companion).unwrap();
+            link_into(&protected, &companion)?;
             let error = linked(&path, made, &guard);
             assert!(error.as_deref().is_some_and(|e| e.contains(&protected_text(&companion))), "{suffix}: {error:?}");
         }
+        Ok(())
     }
 
     /// A GeoPackage whose journal, write-ahead log or shared-memory index links into a protected
@@ -669,7 +675,8 @@ mod tests {
             "sqlite-open",
             |path| assert!(open(path).is_ok()),
             |path, (), guard| with_guard(guard(), || open(path).err().map(|e| e.to_string())),
-        );
+        )
+        .unwrap();
     }
 
     /// A GeoPackage read in place checks its companions again, under the guard it was opened
@@ -683,7 +690,8 @@ mod tests {
                 use crate::source::FeatureSource;
                 source.visit_chunks(None, 1 << 20, &mut |_| Ok(())).err().map(|e| e.to_string())
             },
-        );
+        )
+        .unwrap();
     }
 
     /// A table written into an existing GeoPackage checks its companions before SQLite opens it to
@@ -698,7 +706,8 @@ mod tests {
             "sqlite-write",
             |path| assert!(write(path, "first").is_ok()),
             |path, (), guard| with_guard(guard(), || write(path, "second").err().map(|e| e.to_string())),
-        );
+        )
+        .unwrap();
     }
 
     /// A GeoPackage table's edits check its companions, under the guard the table was opened
@@ -713,7 +722,24 @@ mod tests {
                 let crs = crate::raster::Crs::LonLat;
                 table.save(&edits, &table.info().fields, std::iter::empty(), "", crs).err().map(|e| e.to_string())
             },
-        );
+        )
+        .unwrap();
+    }
+
+    /// A table opened with no guard (the user's own) whose edits a guarded run saves checks its
+    /// companions under that run's guard.
+    #[test]
+    fn a_geopackage_tables_edits_saved_by_a_guarded_run_check_its_companions() {
+        each_companion(
+            "sqlite-save-run",
+            |path| with_guard(None, || crate::source::gpkg::edit::EditTable::open(path, "roads").unwrap()),
+            |_, table, guard| {
+                let edits = crate::source::edits::Edits::default();
+                let crs = crate::raster::Crs::LonLat;
+                with_guard(guard(), || table.save(&edits, &table.info().fields, std::iter::empty(), "", crs).err().map(|e| e.to_string()))
+            },
+        )
+        .unwrap();
     }
 
     /// A Shapefile read in place checks its `.dbf` under the guard it was opened under at each
