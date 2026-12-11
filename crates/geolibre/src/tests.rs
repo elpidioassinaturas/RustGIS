@@ -390,6 +390,90 @@ fn misread_parameters_get_their_types() {
 }
 
 #[test]
+fn output_named_parameters_get_their_types() {
+    let f = Fixture::new();
+    // The parameters #4244 reports. Their names (`out…`, `output…`, `destination`) or descriptions
+    // make the runner (1.8.3) guess an output file, with a data kind from the description.
+    // Each: tool, parameter, the guessed data kind, its real field, a value and the argument it gives.
+    let nodes: &[&str] = &["nodes", "edges", "polygons"];
+    let points: &[&str] = &["lowest", "highest", "both"];
+    let units: &[&str] = &["celsius", "kelvin"];
+    let cases = [
+        ("network_service_area", "output_mode", "vector", ParamKind::Choice(nodes), json!("edges"), "--output_mode=edges"),
+        ("cost_pathway", "destination", "raster", ParamKind::RasterLayer, json!("embedded"), "--destination=/work/in0-embedded.tif"),
+        ("rescale_value_range", "out_min", "file", ParamKind::Number, json!(0), "--out_min=0"),
+        ("rescale_value_range", "out_max", "file", ParamKind::Number, json!(" 1.5 "), "--out_max=1.5"),
+        ("find_lowest_or_highest_points", "out_type", "vector", ParamKind::Choice(points), json!("highest"), "--out_type=highest"),
+        (
+            "land_surface_temperature_single_channel",
+            "output_units",
+            "file",
+            ParamKind::Choice(units),
+            json!("kelvin"),
+            "--output_units=kelvin",
+        ),
+        (
+            "land_surface_temperature_split_window",
+            "output_units",
+            "file",
+            ParamKind::Choice(units),
+            json!("kelvin"),
+            "--output_units=kelvin",
+        ),
+        ("orthorectification", "output_epsg", "raster", ParamKind::Number, json!("32617"), "--output_epsg=32617"),
+        ("orthorectification", "output_resolution", "raster", ParamKind::Number, json!(2.5), "--output_resolution=2.5"),
+        ("new_raster_from_base_raster", "out_val", "raster", ParamKind::Number, json!(-9999), "--out_val=-9999"),
+        ("new_raster_from_base_vector", "out_val", "raster", ParamKind::Number, json!("-32768"), "--out_val=-32768"),
+        ("lidar_elevation_slice", "out_class_value", "lidar", ParamKind::Number, json!(2), "--out_class_value=2"),
+        ("split_lidar", "min_pts", "lidar", ParamKind::Number, json!("5"), "--min_pts=5"),
+        ("lidar_kappa", "output_class_accuracy", "file", ParamKind::Bool, json!(true), "--output_class_accuracy=true"),
+    ];
+    let manifest = |id: &str, param: Value| {
+        json!({"id": id, "display_name": label_of(id), "category": "Raster", "params": [
+            param,
+            {"name": "output", "io_role": "output", "data_kind": "raster", "required": false, "schema": {"kind": "output"}}
+        ]})
+    };
+    let field = |m: &Value, name: &str| spec_of(m).unwrap().0.params.iter().find(|p| p.name == name).map(|p| p.kind);
+    let outputs = |m: &Value| spec_of(m).unwrap().1.params.iter().filter(|p| p.role == Role::Output).count();
+    for (id, name, data, kind, value, arg) in cases {
+        // The issue reports these three as required: the field keeps the manifest's flag.
+        let required = matches!(name, "out_min" | "out_max" | "destination");
+        let param = json!({"name": name, "io_role": "output", "data_kind": data, "required": required, "schema": {"kind": "output"}});
+        let guessed = manifest(id, param.clone());
+        // A field of its real kind, and one output (the tool's own) instead of two.
+        assert_eq!(field(&guessed, name), Some(kind), "{id}.{name}");
+        assert_eq!(outputs(&guessed), 1, "{id}.{name}");
+        let (spec, meta) = spec_of(&guessed).unwrap();
+        assert_eq!(spec.params.iter().find(|p| p.name == name).map(|p| p.required), Some(required), "{id}.{name}");
+        // The value reaches the runner, in place of a scratch file's path.
+        let j = prepare_with(&spec, &meta, &f, &json!({ name: value })).unwrap();
+        let given = j.argv("/work").into_iter().filter(|a| a.starts_with(&format!("--{name}="))).collect::<Vec<_>>();
+        assert_eq!(given, [arg], "{id}.{name}");
+        // The one layer takes the tool's name, with no " output" suffix for a second output.
+        let names = j.outputs.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, [label_of(id)], "{id}.{name}");
+
+        // A runner that declares the parameter as text is read as it says.
+        let declared = manifest(id, json!({"name": name, "data_kind": "string", "schema": {"kind": "string"}}));
+        assert_eq!(field(&declared, name), Some(ParamKind::Text), "{id}.{name}");
+        // Another tool's parameter of this name keeps the runner's reading: an output, no field.
+        let other = manifest("other_tool", param);
+        assert_eq!((field(&other, name), outputs(&other)), (None, 2), "{id}.{name}");
+    }
+
+    // A choice left at the manifest's default isn't passed, as for any option.
+    let mut service = manifest(
+        "network_service_area",
+        json!({"name": "output_mode", "io_role": "output", "data_kind": "vector", "required": false, "schema": {"kind": "output"}}),
+    );
+    service["defaults"] = json!({"output_mode": "nodes"});
+    let (spec, meta) = spec_of(&service).unwrap();
+    assert_eq!(spec.params.iter().find(|p| p.name == "output_mode").map(|p| p.default), Some("\"nodes\""));
+    assert_eq!(prepare_with(&spec, &meta, &f, &json!({"output_mode": "nodes"})).unwrap().argv("/work"), ["--output=/work/output.tif"]);
+}
+
+#[test]
 fn composite_bands_runner_preserves_selected_band_order() {
     let Some(mut f) = setup() else { return };
     f.dem.bands[0].data.fill(14.3);
@@ -1151,6 +1235,78 @@ fn a_vector_output_with_no_features_is_said_and_not_added_as_a_table() {
     assert!(r.messages.iter().all(|m| !m.contains("has no features")), "{:?}", r.messages);
 }
 
+/// The table outputs #4247 reports: the runner (1.8.3) writes each with its vector writer, which
+/// refuses a `.csv` path ("Unknown or unsupported vector format").
+const NOT_CSV: [(&str, &str); 10] = [
+    ("observer_points", "output_table"),
+    ("summary_statistics", "output"),
+    ("pivot_table", "output"),
+    ("summarize_categorical_raster", "output"),
+    ("simplify_by_circular_arcs", "output_arcs"),
+    ("dendrogram", "output"),
+    ("dissolve_route_events", "output"),
+    ("forest_based_forecast", "output"),
+    ("spatially_constrained_multivariate_clustering", "output_table"),
+    ("compute_accuracy_for_object_detection", "output"),
+];
+
+#[test]
+fn table_outputs_their_tool_cant_write_as_csv_are_staged_as_geojson() {
+    let f = Fixture::new();
+    let table =
+        |name: &str| json!({"name": name, "io_role": "output", "data_kind": "table", "required": false, "schema": {"kind": "output"}});
+    let manifest = |id: &str, outputs: Vec<Value>| {
+        let mut params =
+            vec![json!({"name": "input", "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}})];
+        params.extend(outputs);
+        json!({"id": id, "display_name": label_of(id), "category": "GIS", "params": params})
+    };
+    let job = |m: &Value| {
+        let (spec, meta) = spec_of(m).unwrap();
+        prepare_with(&spec, &meta, &f, &json!({})).unwrap()
+    };
+    let argv = |m: &Value| job(m).argv("/work");
+    // A hand-written GeoJSON like the runner writes for most of them: rows with no geometry.
+    let rows = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":null}]}"#;
+    for (id, name) in NOT_CSV {
+        let mut outputs = vec![table(name)];
+        if name != "output" {
+            outputs.insert(0, json!({"name": "output", "io_role": "output", "data_kind": "vector", "schema": {"kind": "output"}}));
+        }
+        let run = job(&manifest(id, outputs));
+        let given = run.argv("/work");
+        assert!(given.contains(&format!("--{name}=/work/{name}.geojson")), "{id}.{name}: {given:?}");
+        // The file staged comes back as a table, with nothing said.
+        let r = finish(&run, &[(format!("{name}.geojson"), rows.to_vec())], &[], None);
+        let tables = match &r.output {
+            Output::Layers(l) => {
+                l.iter().filter_map(|l| if let OutputLayer::Table(t) = l { Some(t.features.len()) } else { None }).collect()
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(tables, [1], "{id}.{name}: {:?}", r.output);
+        assert!(r.messages.is_empty() && r.losses.is_empty(), "{id}.{name}: {:?} {:?}", r.messages, r.losses);
+        // Another table output of the same tool, and the same parameter of another tool, stay CSV.
+        let given = argv(&manifest(id, vec![table(name), table("other_table")]));
+        assert!(given.contains(&"--other_table=/work/other_table.csv".to_string()), "{id}: {given:?}");
+        let given = argv(&manifest("polygon_neighbors", vec![table(name)]));
+        assert_eq!(given, [format!("--{name}=/work/{name}.csv")], "{id}.{name}");
+    }
+    // Observer Points' rasters keep their extension beside the table.
+    let observers = manifest(
+        "observer_points",
+        vec![
+            json!({"name": "output", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}}),
+            json!({"name": "output_agl", "io_role": "output", "data_kind": "raster", "schema": {"kind": "output"}}),
+            table("output_table"),
+        ],
+    );
+    assert_eq!(
+        argv(&observers),
+        ["--output=/work/output.tif", "--output_agl=/work/output_agl.tif", "--output_table=/work/output_table.geojson"]
+    );
+}
+
 /// A Reproject Vector run asking for `epsg`, in the working system of the issue's data (#4164).
 fn reproject_job(epsg: Value) -> Job {
     Job {
@@ -1311,4 +1467,51 @@ fn what_reading_a_split_colour_output_left_out_keeps_its_code() {
     assert_eq!(losses, [LossMessage { code: LossCode::ChangedRounded, text: "Sharpened: values were rounded".into() }]);
     assert!(messages.iter().any(|m| m == "Sharpened: a table was left out"), "{messages:?}");
     assert!(!messages.iter().any(|m| m.contains("rounded")), "{messages:?}");
+}
+
+/// Assign Projection Vector is refused (#4193): RustGIS stages a vector layer in a working system
+/// (here the UTM zone around the points), so the tool would label those numbers, not the layer's
+/// own, and move it. The error points to Define Projection. A file named by its path is passed
+/// as it is, so the tool labels its own numbers, and isn't refused. Its raster twin isn't either:
+/// a raster is staged as itself, in its own system, so the tool labels the raster's own numbers.
+#[test]
+fn assign_projection_vector_is_refused_for_define_projection() {
+    let f = Fixture::new();
+    let manifest = |id: &str, display: &str, data: &str| {
+        json!({
+            "id": id, "display_name": display, "category": "Projection", "summary": "",
+            "params": [
+                {"name": "input", "io_role": "input", "data_kind": data, "required": true, "schema": {"kind": "input"}},
+                {"name": "epsg", "data_kind": "number", "required": true, "schema": {"kind": "scalar"}},
+                {"name": "output", "io_role": "output", "data_kind": data, "required": true, "schema": {"kind": "output"}}
+            ]
+        })
+    };
+    let (spec, meta) = spec_of(&manifest("assign_projection_vector", "Assign Projection Vector", "vector")).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": "pts", "epsg": 27700})).unwrap();
+    let error = prepare_with(&spec, &meta, &f, &params).unwrap_err();
+    assert_eq!(
+        error,
+        "Assign Projection Vector: RustGIS stages the layer in a working system, not in its own coordinates, so this tool would label the wrong numbers and move the layer; use Define Projection (`layer.defineProjection` with \"layer\" and \"crs\"), which keeps the layer's own numbers and gives them the system"
+    );
+    // A file by its path: passed as it is.
+    let dir = std::env::temp_dir().join(format!("rustgis-4193-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("points.geojson");
+    std::fs::write(&path, br#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+    let path = path.display().to_string();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": path, "epsg": 27700})).unwrap();
+    let job = prepare_with(&spec, &meta, &f, &params);
+    let _ = std::fs::remove_dir_all(&dir);
+    let job = job.unwrap();
+    assert!(job.files.is_empty(), "nothing staged");
+    assert_eq!(job.args("/work").first(), Some(&("input".to_string(), json!(path))));
+
+    let (spec, meta) = spec_of(&manifest("assign_projection_raster", "Assign Projection Raster", "raster")).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"input": "dem", "epsg": 32618})).unwrap();
+    let job = prepare_with(&spec, &meta, &f, &params).unwrap();
+    assert_eq!(job.crs, f.dem.crs);
+    let [(name, bytes)] = job.files.as_slice() else { panic!("{:?}", job.files.iter().map(|(n, _)| n).collect::<Vec<_>>()) };
+    let staged = rustgis_data::raster::read_bytes(name, bytes).unwrap();
+    assert_eq!((staged.crs, staged.transform), (f.dem.crs, f.dem.transform), "the DEM as it is, in its own system");
 }

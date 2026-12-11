@@ -28,7 +28,7 @@ pub fn commands() -> Vec<C> {
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .when(need_layers)
             .params(
-                r#"{"target": layer, "join": layer, "match"?: "Intersects" (default) | "Contains" | "Within" | "Have their center in" | "Largest overlap" | "Closest" | "Within a distance", "distance"?: number (Closest: how far to look; Within a distance: required), "units"?: "Kilometers" (default) | "Meters" | "Miles" | "Feet", "distanceField"?: text (a field for the distance, Closest and Within a distance), "operation"?: "Join one to one" (default) | "Join one to many", "keepAll"?: "Keep all" (default) | "Keep only matching", "merge"?: [{"field", "rule": "first" | "last" | "sum" | "mean" | "min" | "max" | "count" | "join", "delimiter"?}] (one to one), "prefix"?: "join_", "output"?: text}"#,
+                r#"{"target": layer, "join": layer, "match"?: "Intersects" (default) | "Contains" | "Within" | "Have their center in" | "Largest overlap" | "Closest" | "Within a distance", "distance"?: number (Closest: how far to look; Within a distance: required), "units"?: "Kilometers" (default) | "Meters" | "Miles" | "Feet", "distanceField"?: text (a field for the distance, Closest and Within a distance), "operation"?: "Join one to one" (default) | "Join one to many", "keepAll"?: "Keep all" (default) | "Keep only matching", "fields"?: [join field names] (default: all), "merge"?: [{"field", "rule": "first" | "last" | "sum" | "mean" | "min" | "max" | "count" | "join", "delimiter"?}] (one to one), "prefix"?: "join_", "output"?: text}"#,
             ),
         C::new("gp.zonalStats", "Zonal Statistics", "Analyze › Raster", zonal_stats).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
@@ -2989,6 +2989,15 @@ impl Inputs for MapInputs<'_> {
     }
     fn view_extent(&self) -> Option<rustgis_geom::Extent> {
         *self.view.get_or_init(|| view_extent(&self.snap))
+    }
+    fn own_dataset(&self, layer: &str) -> Option<Result<&Dataset, String>> {
+        // As it is held, whatever the run's system: an `extent` naming it takes its whole box (#4071).
+        let l = self.snap.map.layer_by_name(layer).filter(|l| l.raster.is_none())?;
+        // One read from its source as the map needs it holds only the rows read so far.
+        Some(match l.source {
+            Some(_) => Err(format!("'{}' is read from its source as the map needs it, so its whole extent isn't held", l.name)),
+            None => Ok(&l.dataset),
+        })
     }
     fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
         let l = self.snap.map.layer_by_name(layer)?;
