@@ -145,7 +145,9 @@ fn in_any_case(path: &Path) -> Vec<(PathBuf, u64)> {
         .filter_map(Result::ok)
         .filter_map(|e| {
             let at = wanted.iter().position(|w| e.file_name().to_str().is_some_and(|n| n.to_ascii_lowercase() == *w))?;
-            let meta = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
+            // Through a link, as a name found as written is: one linked into a protected folder is
+            // then checked, not passed over (#4005).
+            let meta = std::fs::metadata(e.path()).ok().filter(std::fs::Metadata::is_file)?;
             Some((at, e.path(), meta.len()))
         })
         .collect();
@@ -157,7 +159,9 @@ fn in_any_case(path: &Path) -> Vec<(PathBuf, u64)> {
 /// beside it says a coordinate system RustGIS uses, and together they lay the picture (its size
 /// read from its header, not its pixels) somewhere on Earth. A JPEG so placed opens as a raster,
 /// not as a photo; a stray world file, one without a usable `.prj`, or one whose numbers belong
-/// to another system leaves it a photo.
+/// to another system leaves it a photo. A world file the run's open guard refuses, or a `.prj` it
+/// refuses beside a world file that can be read, counts as placing it, so the raster read that
+/// follows stops with the refusal (#4005).
 pub fn places(path: &Path) -> bool {
     // Only a regular file's header is read: a FIFO or a device named like a picture isn't opened.
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {

@@ -2369,7 +2369,8 @@ pub(crate) fn scaled(p: &Value) -> bool {
 /// file (#882 piece 15); `"qgisStyle": false` leaves it unapplied. Undo removes the layers and
 /// their style together. In the desktop app the style is read on a read thread, after the file's
 /// own read where it has one ([`with_style_beside_ahead`]); in the browser a picked file has no
-/// folder to look in, so nothing is applied there.
+/// folder to look in, so nothing is applied there. A style the run's open guard refuses stops the
+/// add, saying why, and nothing is added (`qgis::style_refused`, #4005).
 fn add_data(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     {

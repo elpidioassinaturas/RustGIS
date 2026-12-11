@@ -667,6 +667,23 @@ mod tests {
         });
     }
 
+    /// A world file named in a case its reader doesn't try (`DEM.Tfw`), found by looking through
+    /// the folder, that links into a protected folder is refused, not passed over as a link. Linux
+    /// only: where names ignore case (macOS, Windows), that spelling is found as written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_world_file_in_another_case_linked_into_a_protected_folder_is_refused() {
+        let (_dir, protected, ordinary) = folders("any-case").unwrap();
+        let main = ordinary.join("DEM.tif");
+        std::fs::write(protected.join("real.tfw"), "1\n0\n0\n-1\n0\n2\n").unwrap();
+        let linked = ordinary.join("DEM.Tfw");
+        std::os::unix::fs::symlink(protected.join("real.tfw"), &linked).unwrap();
+        with_guard(Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF)), || {
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the linked world file was passed over") };
+            assert!(found == linked && why.contains(&protected_text(&linked)), "{why}");
+        });
+    }
+
     /// A picture whose world file or `.prj` links into a protected folder is read as a raster, and
     /// that read stops with the refusal, rather than opening as a photo; a refused world file is
     /// the one found even when another beside it can be read.
