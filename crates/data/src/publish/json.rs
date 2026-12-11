@@ -153,16 +153,14 @@ fn as_read_before_order(as_read: &Dataset, original: &Json) -> Option<Dataset> {
 fn with_fields_in(ds: &Dataset, order: &[usize]) -> Dataset {
     let mut out = ds.clone();
     out.fields = order.iter().filter_map(|&i| ds.fields.get(i).cloned()).collect();
-    let rows: Vec<crate::Feature> = ds
+    out.features = ds
         .features
-        .iter()
-        .map(|f| {
-            let mut f = f.clone();
-            f.attrs = order.iter().map(|&i| f.attrs.get(i).cloned().unwrap_or(crate::Value::Null)).collect();
-            f
+        .rows()
+        .map(|row| {
+            let values = order.iter().map(|&i| row.get(i).cloned().unwrap_or(crate::Value::Null)).collect();
+            crate::Feature::new(row.id(), row.geometry().cloned(), values)
         })
         .collect();
-    out.features = rows.into();
     out
 }
 
