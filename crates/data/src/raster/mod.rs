@@ -2873,13 +2873,15 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
 }
 
 /// An ASCII grid at `path`, with an explicit CRS in preference to the `.prj` next to it.
-fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: Option<&str>) -> Result<Raster> {
+pub(crate) fn read_ascii(path: &Path, text: &str, name: &str, nodata: Option<f64>, given: Option<&str>) -> Result<Raster> {
     let mut set_aside = None;
     let (crs, note) = match given.map(str::trim).filter(|c| !c.is_empty()) {
         Some(system) => {
             let (crs, note) = ascii_crs(system)?;
             // A readable `.prj` naming another system is set aside for the one given: said.
             set_aside = match sidecar_crs(path) {
+                // One the run's guard refuses stops the read, a system given or not (#4005).
+                Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
                 Ok((Some(prj), _)) if prj != crs => {
                     Some(format!("the .prj file's coordinate system ({}) is set aside for the one given ({})", prj.label(), crs.label()))
                 }

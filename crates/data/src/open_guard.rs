@@ -508,6 +508,25 @@ mod tests {
         });
     }
 
+    /// An ASCII grid read with a coordinate system given, whose `.prj` the guard refuses, stops
+    /// with the refusal, as one read without does: not a note that the `.prj` isn't read.
+    #[test]
+    fn an_ascii_grids_refused_prj_stops_its_read_with_a_system_given() {
+        let (_dir, protected, ordinary) = folders("ascii-given").unwrap();
+        let grid = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n";
+        for dir in [&ordinary, &protected] {
+            std::fs::write(dir.join("grid.asc"), grid).unwrap();
+            std::fs::write(dir.join("grid.prj"), crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
+        }
+        let (asc, prj) = (ordinary.join("grid.asc"), ordinary.join("grid.prj"));
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&asc), YOURSELF);
+        let read =
+            || crate::raster::read_ascii(&asc, grid, "grid", None, Some("EPSG:4326")).map(|r| r.lost.len()).map_err(|e| e.to_string());
+        assert_eq!(with_guard(Some(guard.clone()), read), Ok(0));
+        swap(&ordinary, &protected).unwrap();
+        assert_eq!(with_guard(Some(guard), read).err().map(|e| e.contains(&protected_text(&prj))), Some(true));
+    }
+
     /// A world file or `.prj` too large to be one, which reads as none, is refused all the same
     /// once the guard refuses it: the read stops, whatever its size.
     #[test]
