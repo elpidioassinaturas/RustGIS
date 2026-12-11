@@ -527,6 +527,46 @@ mod tests {
         assert_eq!(with_guard(Some(guard), read).err().map(|e| e.contains(&protected_text(&prj))), Some(true));
     }
 
+    /// A world file the guard refuses stops the read even when one tried before it can be read:
+    /// a readable `.tfw` doesn't hide a refused `.wld` beside it.
+    #[test]
+    fn a_refused_world_file_isnt_hidden_by_a_readable_one_tried_first() {
+        let (_dir, _protected, ordinary) = folders("hidden").unwrap();
+        let (main, tfw, wld) = (ordinary.join("DEM.tif"), ordinary.join("DEM.tfw"), ordinary.join("DEM.wld"));
+        for wf in [&tfw, &wld] {
+            std::fs::write(wf, "1\n0\n0\n-1\n0\n2\n").unwrap();
+        }
+        let gt = crate::raster::GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let (gray, lonlat) = (crate::raster::ColorHint::Gray, crate::raster::Crs::LonLat);
+        let mut unplaced = crate::raster::Raster::new("DEM", 2, 2, vec![vec![1.0; 4]], gt, lonlat, None, gray, "UInt8").unwrap();
+        unplaced.georeferenced = false;
+        // Only the `.wld` is protected: the `.tfw` beside it reads.
+        let guard = Guard::new(vec![wld.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard), || {
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the readable .tfw hid the refused .wld") };
+            assert!(found == wld && why.contains(&protected_text(&wld)), "{why}");
+            let placed = crate::raster::apply_world_file(&main, unplaced).err().map(|e| e.to_string());
+            assert_eq!(placed, Some(protected_text(&wld)));
+        });
+    }
+
+    /// An `.aux.xml` the guard refuses stops the read even when the one tried before it parses: a
+    /// readable `DEM.tif.aux.xml` doesn't hide a refused `DEM.aux.xml`.
+    #[test]
+    fn a_refused_aux_xml_isnt_hidden_by_a_readable_one_tried_first() {
+        let (_dir, _protected, ordinary) = folders("hidden-aux").unwrap();
+        let (main, appended, replaced) = (ordinary.join("DEM.tif"), ordinary.join("DEM.tif.aux.xml"), ordinary.join("DEM.aux.xml"));
+        let pam = r#"<PAMDataset><PAMRasterBand band="1"><Description>kept</Description></PAMRasterBand></PAMDataset>"#;
+        for aux in [&appended, &replaced] {
+            std::fs::write(aux, pam).unwrap();
+        }
+        // Only `DEM.aux.xml` is protected: `DEM.tif.aux.xml`, tried first, parses.
+        let guard = Guard::new(vec![replaced.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard), || {
+            assert_eq!(crate::raster::pam::read(&main).err(), Some(protected_text(&replaced)));
+        });
+    }
+
     /// A world file or `.prj` too large to be one, which reads as none, is refused all the same
     /// once the guard refuses it: the read stops, whatever its size.
     #[test]

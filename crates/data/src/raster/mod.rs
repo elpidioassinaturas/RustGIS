@@ -2317,7 +2317,9 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
 /// the coordinate system of the `.prj` beside it. Whatever goes wrong (no `.prj`, one that can't
 /// be used, a world file that can't be read, or one that places it nowhere it can be drawn), the
 /// picture still opens as the scan it was, and a notice says why. A GeoTIFF keeps its own tags,
-/// and says so when the world file places it differently.
+/// and says so when the world file places it differently. A world file the run's guard refuses,
+/// or a `.prj` it refuses that placing the picture consults, is the error instead: the read
+/// stops, saying why ([`crate::open_guard::check`]).
 pub fn apply_world_file(path: &Path, mut r: Raster) -> Result<Raster> {
     let Some((found, read)) = world::beside(path) else { return Ok(r) };
     let name = found.file_name().map_or_else(|| found.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -2983,6 +2985,7 @@ fn prj_path(path: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// The text of the `.prj` next to a file (`None` when there's none, or it's too large to be one).
+/// One the run's guard refuses is the error ([`crate::open_guard::check`]), whatever its size.
 pub fn read_prj(path: &Path) -> Result<Option<String>> {
     prj_path(path).map_or(Ok(None), |prj| Ok(read_prj_file(&prj)?))
 }

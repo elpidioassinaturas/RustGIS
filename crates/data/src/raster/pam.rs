@@ -536,8 +536,15 @@ pub fn read(path: &Path) -> Result<Option<Pam>, String> {
 }
 
 /// Also records which sidecar successfully parsed, if any. A sidecar the run's guard refuses is
-/// the error, not one that can't be read.
+/// the error, not one that can't be read, even after one that parses.
 fn read_with_path(path: &Path) -> Result<(Option<Pam>, Option<PathBuf>), String> {
+    // Each one there is checked first: a sidecar that parses, tried before it, doesn't hide one the
+    // guard refuses (#4005).
+    for p in Candidate::ORDER.map(|candidate| candidate.path(path)) {
+        if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+            crate::open_guard::check(&p).map_err(|e| e.to_string())?;
+        }
+    }
     let mut refused = None;
     let read = first_parsed(Candidate::ORDER.into_iter().filter_map(|candidate| {
         let p = candidate.path(path);

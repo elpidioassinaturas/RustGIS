@@ -91,6 +91,9 @@ const MAX_LISTED: usize = 100_000;
 /// there is tried in turn ([`names`]), so a stray empty `.tfw` doesn't hide a good `.wld`; when
 /// none can be read, the first one's reason is given. When no name is there as written, the
 /// folder is looked through for one in any case (`Scan.Tfw`, from a system that ignores case).
+/// The first one the run's guard refuses is the one found, with the refusal as what reading it
+/// gave, even when one tried before it can be read: the read it is for stops
+/// ([`crate::open_guard::check`], #4005).
 pub fn beside(path: &Path) -> Option<(PathBuf, Result<WorldFile, String>)> {
     let mut there: Vec<(PathBuf, u64)> = names(path)
         .into_iter()
@@ -102,18 +105,20 @@ pub fn beside(path: &Path) -> Option<(PathBuf, Result<WorldFile, String>)> {
     if there.is_empty() {
         there = in_any_case(path);
     }
+    // One the run's guard refuses is the one found, whatever its size, even if another beside it,
+    // tried before it, can be read: the read it is for stops, saying why (#4005).
+    for (found, _) in &there {
+        if let Err(e) = crate::open_guard::check(found) {
+            return Some((found.clone(), Err(e.to_string())));
+        }
+    }
     let mut first_failed = None;
     for (found, len) in there {
-        // One the run's guard refuses is the one found, whatever its size, even if another beside
-        // it can be read: the read it is for stops, saying why (#4005).
-        if let Err(e) = crate::open_guard::check(&found) {
-            return Some((found, Err(e.to_string())));
-        }
         let read = if len > MAX_BYTES {
             Err("it is too large to be a world file".to_string())
         } else {
             match crate::provenance::read_to_string(&found) {
-                // Refused as it is opened, after the check above: the same.
+                // Refused as it is opened, after the checks above: the same.
                 Err(e) if crate::open_guard::refusal(&e) => return Some((found, Err(e.to_string()))),
                 read => read.map_err(|e| e.to_string()).and_then(|t| WorldFile::parse(&t)),
             }
