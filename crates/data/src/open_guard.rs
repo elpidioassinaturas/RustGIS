@@ -583,6 +583,30 @@ mod tests {
         });
     }
 
+    /// A Shapefile read with a coordinate system given doesn't read its `.prj`, read whole or in
+    /// place, so one the guard refuses doesn't stop it; read without one, the refusal does.
+    #[test]
+    fn a_shapefile_read_with_a_system_given_leaves_its_refused_prj_unread() {
+        let (_dir, _protected, ordinary) = folders("given").unwrap();
+        let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
+        roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        let (shp, prj) = (ordinary.join("roads.shp"), ordinary.join("roads.prj"));
+        crate::io::write_path(&roads, &shp).unwrap();
+        std::fs::write(&prj, crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
+        // Only the `.prj` is protected: the rest of the Shapefile reads.
+        let guard = Guard::new(vec![prj.clone()], std::slice::from_ref(&shp), YOURSELF);
+        let given = Some(crate::raster::Crs::LonLat);
+        with_guard(Some(guard), || {
+            let whole = |crs| crate::io::read_shapefile_with_encoding(&shp, "roads", crs, None).map(|_| ()).map_err(|e| e.to_string());
+            let in_place = |crs| crate::source::shp::ShpSource::open_path_in(&shp, "roads", crs).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(whole(given), Ok(()));
+            assert_eq!(in_place(given), Ok(()));
+            for refused in [whole(None), in_place(None)] {
+                assert!(refused.as_ref().is_err_and(|e| e.contains(&protected_text(&prj))), "{refused:?}");
+            }
+        });
+    }
+
     /// A picture's own file, linked into a protected folder, isn't opened to tell whether its
     /// world file places it.
     #[cfg(unix)]
