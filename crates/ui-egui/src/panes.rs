@@ -13102,7 +13102,7 @@ pub(crate) mod tests {
 
     /// A raster Classify's bounds typed by hand (#4074) are edited in its style pane as Graduated
     /// Colors' are: each bound has its field, Split the widest class adds one, and Manual is among
-    /// the methods, keeping the breaks of the method before it.
+    /// the methods, keeping the breaks of the method before it. Another band takes the bounds over.
     #[test]
     fn the_classify_pane_edits_manual_breaks() {
         use egui::accesskit::Role;
@@ -13110,7 +13110,8 @@ pub(crate) mod tests {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let mut app = RustGisApp::with_sample();
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
-        let r = Raster::new("pm25", 2, 2, vec![vec![1.0, 8.0, 14.0, 20.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let bands = vec![vec![1.0, 8.0, 14.0, 20.0], vec![100.0, 110.0, 120.0, 130.0]];
+        let r = Raster::new("pm25", 2, 2, bands, gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
         let id = app.session.map_mut().add_raster("pm25", rustgis_engine::map::RasterLayer::from_path(r, "pm25.tif"));
         app.session.active_layer = Some(id);
         app.run("raster.symbology", json!({"layer": id, "type": "classify", "breaks": [5]})).unwrap();
@@ -13158,6 +13159,17 @@ pub(crate) mod tests {
             } else {
                 assert_eq!(breaks, worked_out);
             }
+        }
+        // Another band takes the bounds over, without the one that closed them at this band's
+        // largest value: its own closes them, both ways.
+        h.state_mut().run("raster.symbology", json!({"layer": id, "type": "classify", "breaks": [5]})).unwrap();
+        h.run_steps(3);
+        for (band, want) in [("Band 2", [5.0, 130.0]), ("Band 1", [5.0, 20.0])] {
+            h.get_by_role_and_label(Role::ComboBox, "Band").click();
+            h.run_steps(3);
+            h.get_by_label(band).click();
+            h.run_steps(3);
+            assert_eq!(classes(&h), (ClassMethod::Manual, want.to_vec()), "{band}");
         }
     }
 

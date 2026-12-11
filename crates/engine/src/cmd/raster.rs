@@ -2068,7 +2068,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     let bnd = band(p, "band", &r)?;
     // Classify's method, and the bounds typed by hand for a manual one (#4074), read as
     // `layer.symbology` reads them.
-    let (method, typed) = super::layer::class_method(p)?;
+    let (method, typed) = super::layer::class_method(p, kind == "classify")?;
     if typed.is_some() && kind != "classify" {
         return Err("breaks go with Classify (type classify)".into());
     }
@@ -2290,11 +2290,16 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
         }
         Ok(())
     })?;
-    s.notify_counted(
-        Some(rustgis_data::loss::LossCode::DroppedClassStyle),
-        "{n} class label(s) or colour(s) set by hand dropped, as the classes changed",
-        u32::try_from(dropped).unwrap_or(u32::MAX),
-    );
+    if dropped > 0 {
+        let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedClassStyle,
+            crate::notice_text::NoticeText::format(
+                "{layer}: {n} class label(s) or colour(s) set by hand dropped, as the classes changed",
+                [("layer", layer.into()), ("n", dropped.to_string().into())],
+            ),
+        );
+    }
     // Manual bounds set the classes: a number of classes asked for that they don't make is said.
     if method == ClassMethod::Manual
         && kind == "classify"

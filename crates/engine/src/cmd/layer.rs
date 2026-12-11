@@ -9883,9 +9883,10 @@ fn move_to_index(m: &mut rustgis_map::Map, id: u32, t: usize) -> Result<(), Stri
 }
 
 /// The classing method of `layer.symbology` and `raster.symbology`, with the manual bounds as typed
-/// (`breaks`): bounds alone mean manual, and bounds with a method that works them out, a method
-/// RustGIS doesn't know or one that isn't text are refused.
-pub(crate) fn class_method(p: &Value) -> Result<(ClassMethod, Option<Vec<f64>>), String> {
+/// (`breaks`): bounds alone mean manual, and bounds with a method that works them out are refused.
+/// So is a method RustGIS doesn't know, or one that isn't text, when the renderer is `classed`
+/// (Graduated Colors, Classify); another renderer doesn't read the method, which it leaves alone.
+pub(crate) fn class_method(p: &Value, classed: bool) -> Result<(ClassMethod, Option<Vec<f64>>), String> {
     let typed = match p.get("breaks") {
         None | Some(Value::Null) => None,
         Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_f64().ok_or("breaks are numbers")).collect::<Result<Vec<f64>, _>>()?),
@@ -9894,6 +9895,7 @@ pub(crate) fn class_method(p: &Value) -> Result<(ClassMethod, Option<Vec<f64>>),
     // A method named is one RustGIS knows, or refused: a misspelt one isn't taken as another.
     let named = match p.get("method") {
         None | Some(Value::Null) => None,
+        Some(_) if !classed => None,
         Some(Value::String(name)) if name.trim().is_empty() => None,
         Some(Value::String(name)) => Some(ClassMethod::from_name(name).ok_or_else(|| {
             format!(
@@ -9930,7 +9932,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         Some(n) => Some(s.ramp(n).or_else(|e| current.filter(|r| r.name().eq_ignore_ascii_case(n.trim())).ok_or(e))?),
         None => current,
     };
-    let (method, typed) = class_method(p)?;
+    let (method, typed) = class_method(p, matches!(kind.as_str(), "graduated" | "graduatedcolors"))?;
     let classes = f(p, "classes").map(|c| c.clamp(1.0, 12.0) as usize).unwrap_or(5);
     // The sizes and the values they stand for, which only Proportional Symbols read.
     let sizes = ProportionalSizes::read(p)?;

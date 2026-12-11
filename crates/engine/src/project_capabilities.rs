@@ -683,7 +683,7 @@ fn command_classes_raster_by_hand(id: &str, params: &Value) -> bool {
     match id {
         "raster.symbology" => {
             crate::cmd::raster::symbology_kind(params) == "classify"
-                && crate::cmd::layer::class_method(params).is_ok_and(|(m, _)| m == rustgis_map::ClassMethod::Manual)
+                && crate::cmd::layer::class_method(params, true).is_ok_and(|(m, _)| m == rustgis_map::ClassMethod::Manual)
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_classes_raster_by_hand)),
         _ => false,
