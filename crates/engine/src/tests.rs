@@ -61942,17 +61942,46 @@ fn raster_classify_takes_manual_breaks() {
     assert_eq!(shown.last(), Some(&21.0));
     s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "method": "manual"})).unwrap();
     assert_eq!(classes(&s), (0, ClassMethod::Manual, shown.clone(), shown.len()));
-    // Labels and colours set by hand stay while a bound moves and the classes stay as many; with
-    // more or fewer classes they are dropped, and said.
+    // Labels and colours set by hand stay while a bound moves and the classes stay as many, with
+    // nothing said; with more or fewer classes, or other breaks worked out, they are dropped and
+    // counted as a loss.
+    let said = |s: &Session, mark: u64| -> Vec<(String, Option<rustgis_data::loss::LossCode>)> {
+        s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect()
+    };
+    let dropped = |n: u32| {
+        let text = format!("{n} class label(s) or colour(s) set by hand dropped, as the classes changed");
+        vec![(text, Some(rustgis_data::loss::LossCode::DroppedClassStyle))]
+    };
     s.run("raster.symbology", &manual(json!([10]))).unwrap();
-    s.run("layer.classStyle", &json!({"layer": "pm25", "index": 0, "label": "Good"})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": "pm25", "index": 0, "label": "Good", "color": "#123456"})).unwrap();
+    let mark = s.notice_mark();
     s.run("raster.symbology", &manual(json!([12]))).unwrap();
     assert_eq!(labels(&s), ["Good", "12 – 25"]);
+    assert_eq!(said(&s, mark), []);
     let mark = s.notice_mark();
     s.run("raster.symbology", &manual(json!([12, 20]))).unwrap();
     assert_eq!(labels(&s), ["≤ 12", "12 – 20", "20 – 25"]);
-    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
-    assert_eq!(said, ["pm25: 1 class label(s) or colour(s) set by hand dropped, as the manual breaks make other classes"]);
+    assert_eq!(said(&s, mark), dropped(2));
+    s.run("layer.classStyle", &json!({"layer": "pm25", "index": 1, "label": "Fair"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "method": "quantile", "classes": 3})).unwrap();
+    assert_eq!(said(&s, mark), dropped(1));
+    // A method RustGIS doesn't know, or one that isn't text, is refused rather than taken as
+    // another, here as in Graduated Colors; a blank one is the default.
+    for (bad, err) in [
+        (
+            json!("manul"),
+            "unknown method 'manul': use naturalBreaks, equalInterval, quantile, geometricInterval, standardDeviation, arithmeticProgression, headTailBreaks or manual",
+        ),
+        (json!(5), "method is text, such as \"quantile\""),
+    ] {
+        let raster = json!({"layer": "pm25", "type": "classify", "method": bad, "breaks": [5]});
+        assert_eq!(s.run("raster.symbology", &raster).unwrap_err(), err, "{bad}");
+        let vector = json!({"layer": "Countries", "type": "graduated", "field": "pop_est", "method": bad});
+        assert_eq!(s.run("layer.symbology", &vector).unwrap_err(), err, "{bad}");
+    }
+    s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "method": " ", "classes": 2})).unwrap();
+    assert_eq!(classes(&s).1, ClassMethod::default());
     // The fixture, a task step with manual breaks, requires them by name.
     let fixture = crate::project::Project::from_json(include_str!("../../../schema/fixtures/raster_classify_manual.rgis")).unwrap();
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["raster-classify-manual"]));

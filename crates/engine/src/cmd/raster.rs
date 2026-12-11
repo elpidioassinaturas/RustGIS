@@ -2074,7 +2074,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     }
     let was = relief_band(s, id);
     let was_texture = relief_texture(s, id);
-    // Hand-set class labels and colours that manual bounds making other classes drop.
+    // Hand-set class labels and colours dropped as the classes change.
     let mut dropped = 0usize;
     with(s, p, |rl, r| {
         let cur_band = rl.style.renderer.bands().first().copied().unwrap_or(0);
@@ -2134,16 +2134,16 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                     },
                     RasterRenderer::Classify { band: nb, breaks: nbr, ramp: nr, class_labels, class_colors, .. },
                 ) = (&rl.style.renderer, &mut next)
-                    && ob == nb
                 {
-                    // Manual bounds moved by hand keep the classes' labels and colours while there
-                    // are as many classes; when there are more or fewer, they are dropped, and said.
-                    if obr == nbr || (method == ClassMethod::Manual && obr.len() == nbr.len()) {
+                    // The classes' labels and colours set by hand stay on the same breaks, and on
+                    // manual bounds moved by hand while there are as many classes. Otherwise they
+                    // are dropped, and counted as a loss; colours a new ramp replaces aren't.
+                    if ob == nb && (obr == nbr || (method == ClassMethod::Manual && obr.len() == nbr.len())) {
                         *class_labels = old_labels.iter().filter(|&(k, _)| *k < nbr.len()).map(|(&k, v)| (k, v.clone())).collect();
                         if or == nr {
                             *class_colors = old_colors.iter().filter(|&(k, _)| *k < nbr.len()).map(|(&k, &v)| (k, v)).collect();
                         }
-                    } else if method == ClassMethod::Manual {
+                    } else {
                         dropped = old_labels.len() + if or == nr { old_colors.len() } else { 0 };
                     }
                 }
@@ -2290,13 +2290,11 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
         }
         Ok(())
     })?;
-    if dropped > 0 {
-        let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
-        s.notify(
-            format!("{layer}: {dropped} class label(s) or colour(s) set by hand dropped, as the manual breaks make other classes"),
-            false,
-        );
-    }
+    s.notify_counted(
+        Some(rustgis_data::loss::LossCode::DroppedClassStyle),
+        "{n} class label(s) or colour(s) set by hand dropped, as the classes changed",
+        u32::try_from(dropped).unwrap_or(u32::MAX),
+    );
     // Manual bounds set the classes: a number of classes asked for that they don't make is said.
     if method == ClassMethod::Manual
         && kind == "classify"

@@ -9883,14 +9883,26 @@ fn move_to_index(m: &mut rustgis_map::Map, id: u32, t: usize) -> Result<(), Stri
 }
 
 /// The classing method of `layer.symbology` and `raster.symbology`, with the manual bounds as typed
-/// (`breaks`): bounds alone mean manual, and bounds with a method that works them out are refused.
+/// (`breaks`): bounds alone mean manual, and bounds with a method that works them out, a method
+/// RustGIS doesn't know or one that isn't text are refused.
 pub(crate) fn class_method(p: &Value) -> Result<(ClassMethod, Option<Vec<f64>>), String> {
     let typed = match p.get("breaks") {
         None | Some(Value::Null) => None,
         Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_f64().ok_or("breaks are numbers")).collect::<Result<Vec<f64>, _>>()?),
         Some(_) => return Err("breaks are a list of numbers".into()),
     };
-    let method = match ps(p, "method").and_then(ClassMethod::from_name) {
+    // A method named is one RustGIS knows, or refused: a misspelt one isn't taken as another.
+    let named = match p.get("method") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if name.trim().is_empty() => None,
+        Some(Value::String(name)) => Some(ClassMethod::from_name(name).ok_or_else(|| {
+            format!(
+                "unknown method '{name}': use naturalBreaks, equalInterval, quantile, geometricInterval, standardDeviation, arithmeticProgression, headTailBreaks or manual"
+            )
+        })?),
+        Some(_) => return Err("method is text, such as \"quantile\"".into()),
+    };
+    let method = match named {
         Some(m) if m != ClassMethod::Manual && typed.is_some() => {
             return Err(format!("breaks go with the manual method, not {}", m.label()));
         }
