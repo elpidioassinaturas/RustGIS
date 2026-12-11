@@ -1714,6 +1714,22 @@ impl Dataset {
         at
     }
 
+    /// A copy with its fields, and each row's values, in `order` (indices of its fields); a
+    /// GeoJSON file read in its own order put in the order of another read of it (#4196).
+    pub fn with_fields_in(&self, order: &[usize]) -> Dataset {
+        let mut out = self.clone();
+        out.fields = order.iter().filter_map(|&i| self.fields.get(i).cloned()).collect();
+        out.features = self
+            .features
+            .rows()
+            .map(|row| {
+                let values = order.iter().map(|&i| row.get(i).cloned().unwrap_or(Value::Null)).collect();
+                Feature::new(row.id(), row.geometry().cloned(), values)
+            })
+            .collect();
+        out
+    }
+
     /// The features `rows` keeps, by position; a row past its end counts, so `&[]` keeps them all.
     pub fn kept_features<'a>(&'a self, rows: &'a [bool]) -> impl Iterator<Item = RowRef<'a>> {
         self.features.rows().enumerate().filter(|(r, _)| rows.get(*r).copied().unwrap_or(true)).map(|(_, f)| f)

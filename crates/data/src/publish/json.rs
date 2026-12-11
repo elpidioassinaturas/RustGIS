@@ -146,22 +146,7 @@ fn as_read_before_order(as_read: &Dataset, original: &Json) -> Option<Dataset> {
         }
     }
     let moved = order.len() == as_read.fields.len() && order.iter().enumerate().any(|(i, &at)| i != at);
-    moved.then(|| with_fields_in(as_read, &order))
-}
-
-/// `ds` with its fields, and each row's values, in `order` (indices of its fields).
-fn with_fields_in(ds: &Dataset, order: &[usize]) -> Dataset {
-    let mut out = ds.clone();
-    out.fields = order.iter().filter_map(|&i| ds.fields.get(i).cloned()).collect();
-    out.features = ds
-        .features
-        .rows()
-        .map(|row| {
-            let values = order.iter().map(|&i| row.get(i).cloned().unwrap_or(crate::Value::Null)).collect();
-            crate::Feature::new(row.id(), row.geometry().cloned(), values)
-        })
-        .collect();
-    out
+    moved.then(|| as_read.with_fields_in(&order))
 }
 
 /// A document [`document`] made, written with each feature's properties in the layer's fields'
@@ -597,7 +582,7 @@ mod tests {
         assert_eq!(published.rows, crate::sync::rows_digest(&ds).unwrap());
         // As a project saved before #4196 holds it: each feature's keys sorted, and its record so.
         let (_dir, path, ds, _) = loaded(text);
-        let before = with_fields_in(&ds, &[2, 3, 0, 1]);
+        let before = ds.with_fields_in(&[2, 3, 0, 1]);
         assert_eq!(names(&before), ["Beta", "alpha", "name", "zeta"]);
         let sync = Synced::record(FileSync::read(&path).unwrap(), &before).unwrap();
         let published = geojson(&edited(&before, "zeta"), &path, &sync).unwrap();

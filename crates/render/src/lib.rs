@@ -326,7 +326,8 @@ pub mod sample_data {
         Ok(())
     }
 
-    /// Checks that `text` can stand in for the built-in countries and returns it read. It reads the
+    /// Checks that `text` can stand in for the built-in countries and returns it read, its fields
+    /// (the built-in countries', named in any order) in the built-in countries' order. It reads the
     /// whole file, once per view and run: a few milliseconds for a simplified one, about 85 ms for
     /// an original one, which the desktop app checks on the download's thread. A file the reader
     /// skips features of is refused: a worldview missing countries isn't usable.
@@ -343,9 +344,15 @@ pub mod sample_data {
         if ds.features.len() < 100 {
             return Err(format!("{} countries, fewer than 100", ds.features.len()));
         }
-        if built_in.is_empty() || names(&ds) != *built_in {
+        let sorted = |mut n: Vec<String>| {
+            n.sort();
+            n
+        };
+        if built_in.is_empty() || sorted(names(&ds)) != sorted(built_in.clone()) {
             return Err("its fields aren't the built-in countries'".into());
         }
+        let order: Vec<usize> = built_in.iter().filter_map(|n| ds.field_index(n)).collect();
+        let ds = if order.iter().enumerate().all(|(i, &at)| i == at) { ds } else { ds.with_fields_in(&order) };
         if !ds.features.rows().all(|f| matches!(f.geometry(), Some(Geometry::Polygon(_)))) {
             return Err("not every country is a polygon".into());
         }
@@ -14149,6 +14156,9 @@ mod tests {
         }
         let v = View::new(Worldview::from_code("vnm").unwrap(), Detail::Original);
         install(v, dense.to_string()).unwrap();
+        // Its properties written sorted, its fields come in the built-in countries' order.
+        let names = |v: View| sample_data::dataset(v).unwrap().fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(v), names(View::DEFAULT));
         let full: usize = world_of(v).iter().map(rustgis_map::lod::vertices).sum();
         assert!(full > OUTLINE_LEVELS_ABOVE, "{full}");
         let built_in: usize = world_of(View::DEFAULT).iter().map(rustgis_map::lod::vertices).sum();
