@@ -582,10 +582,12 @@ fn stage(inputs: &dyn Inputs, value: &str, data: Data, tf: &Transformer, job: &m
         let bytes = rustgis_data::raster::geotiff::write(r.raster, 0).map_err(|e| format!("{value}: {e}"))?;
         return Ok(job.stage(value, "tif", bytes));
     }
-    // A raster given no pixels (its file wasn't read): staged as its layer, it would reach the
-    // tool as an empty table.
+    // A raster given no pixels (still being read, or its read failed: `Inputs` can't tell which):
+    // staged as its layer, it would reach the tool as an empty table.
     if inputs.is_raster(value) {
-        return Err(format!("{value}: its pixels aren't read: Reload Data or Repair Data Source first"));
+        return Err(format!(
+            "{value}: its pixels aren't loaded (still being read, or the read failed): wait, or Reload Data or Repair Data Source first"
+        ));
     }
     if let Some(ds) = inputs.dataset(value) {
         if data == Data::Table || (ds.features.rows().all(|f| f.geometry().is_none()) && data != Data::Vector) {

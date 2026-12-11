@@ -491,7 +491,8 @@ fn staging_refuses_a_missing_preview_source_instead_of_writing_its_placeholder()
 
 /// A raster layer given for vector data or a table is refused, its pixels read or not, rather
 /// than staged as an image or an empty table; one given for raster data with no pixels to give
-/// (its file wasn't read) is refused too, and one with pixels is staged as before (#4242).
+/// (still being read, or its read failed) is refused too, and one with pixels is staged as before
+/// (#4242).
 #[test]
 fn staging_refuses_a_raster_where_features_are_taken_or_its_pixels_are_missing() {
     struct Rasters {
@@ -517,7 +518,8 @@ fn staging_refuses_a_raster_where_features_are_taken_or_its_pixels_are_missing()
     let grid = Raster::new("grid", 1, 1, vec![vec![1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
     let inputs = Rasters { grid, empty: Dataset::new("dem", rustgis_data::GeometryType::None, vec![]) };
     let tf = Crs::LonLat.transformer().unwrap();
-    let unread = "unread: its pixels aren't read: Reload Data or Repair Data Source first";
+    let unread =
+        "unread: its pixels aren't loaded (still being read, or the read failed): wait, or Reload Data or Repair Data Source first";
     let cases = [
         ("dem", Data::Vector, Err("'dem' is a raster layer, and this input takes vector data")),
         ("dem", Data::Table, Err("'dem' is a raster layer, and this input takes a table")),
