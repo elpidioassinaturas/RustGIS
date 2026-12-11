@@ -194,7 +194,7 @@ loss_codes! {
     DroppedGeometry => (
         "dropped.geometry",
         Dropped,
-        "A feature's geometry could not be read or written. The feature was kept without its place, or the place was left out.",
+        "A feature's geometry could not be read or written, or its place can't be given in longitude and latitude. The feature was kept without its place, the place was left out, or the place was kept as the file holds it and doesn't draw.",
         "Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in."
     ),
     DroppedMask => (
@@ -344,8 +344,8 @@ loss_codes! {
     ChangedOverlayGrid => (
         "changed.overlay-grid",
         Changed,
-        "Polygons were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border shared with a feature the tool left whole may no longer match.",
-        "Where shared borders must match, snap the output to the input layer's vertices, or check its borders with a topology tool."
+        "Polygons or lines were written as the boolean overlay gave them: coordinates rounded to its fine grid and vertices in the middle of straight edges left out, so a border or an end shared with a feature the tool left whole may no longer match.",
+        "Where shared borders or ends must match, snap the output to the input layer's vertices, or check it with a topology tool."
     ),
     ChangedPosition => (
         "changed.position",
