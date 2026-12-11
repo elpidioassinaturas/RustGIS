@@ -71,10 +71,16 @@ pub fn with_guard<T>(guard: Option<Guard>, f: impl FnOnce() -> T) -> T {
 /// or can't be resolved to tell (a dangling link, a folder that can't be read). Without a guard,
 /// and for any other file, every path passes.
 pub fn check(path: &Path) -> std::io::Result<()> {
+    check_for(path, path)
+}
+
+/// [`check`] of `path`, bound as `named` is: refused as `path` would be when the guard binds
+/// `named`.
+fn check_for(path: &Path, named: &Path) -> std::io::Result<()> {
     GUARD.with(|g| {
         let g = g.borrow();
         let Some(guard) = g.as_ref() else { return Ok(()) };
-        if std::path::absolute(path).is_ok_and(|absolute| !guard.binds(&absolute)) {
+        if std::path::absolute(named).is_ok_and(|absolute| !guard.binds(&absolute)) {
             return Ok(());
         }
         match in_root(path, &guard.roots) {
@@ -86,15 +92,27 @@ pub fn check(path: &Path) -> std::io::Result<()> {
 }
 
 /// [`check`] for an SQLite database (a GeoPackage), and for the files SQLite opens beside it by
-/// itself, by path, following links, and reads or writes: its rollback journal, write-ahead log
-/// and shared-memory index (`-journal`, `-wal`, `-shm`), whether they are there yet or SQLite
-/// would make them. Each is named after the database ([`Guard::binds`]).
+/// itself, by path, and reads or writes: its rollback journal, write-ahead log and shared-memory
+/// index (`-journal`, `-wal`, `-shm`), whether they are there yet or SQLite would make them. Each
+/// is named after the database ([`Guard::binds`]). On Windows SQLite opens one that is a link
+/// through it; on Unix it refuses to (`O_NOFOLLOW`), so there this is a second line. SQLite on
+/// Unix names them after the database as it resolves it, following links: a database that is a
+/// link to a file elsewhere has them beside that file, under its name, and those are checked as
+/// the database's own.
 pub fn check_sqlite(path: &Path) -> std::io::Result<()> {
     check(path)?;
-    for suffix in SQLITE_COMPANIONS {
-        let mut companion = path.as_os_str().to_owned();
+    let guarded = GUARD.with(|g| g.borrow().is_some());
+    let real = if cfg!(unix) && guarded { std::fs::canonicalize(path).ok() } else { None };
+    let companion = |of: &Path, suffix: &str| {
+        let mut companion = of.as_os_str().to_owned();
         companion.push(suffix);
-        check(Path::new(&companion))?;
+        PathBuf::from(companion)
+    };
+    for suffix in SQLITE_COMPANIONS {
+        check(&companion(path, suffix))?;
+        if let Some(real) = &real {
+            check_for(&companion(real, suffix), path)?;
+        }
     }
     Ok(())
 }
@@ -802,6 +820,34 @@ mod tests {
             |path, (), guard| with_guard(guard(), || open(path).err().map(|e| e.to_string())),
         )
         .unwrap();
+    }
+
+    /// A GeoPackage that is a link to a file elsewhere has its companions beside that file, under
+    /// its name, as SQLite names them on Unix: one of those linked into a protected folder is
+    /// refused as the GeoPackage is opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_geopackages_companions_are_checked_beside_the_file_it_links_to() {
+        let (_dir, protected, ordinary) = folders("sqlite-linked").unwrap();
+        let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
+        roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        let open = |path: &Path| crate::source::gpkg::GpkgSource::open(path, Some("roads"));
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let folder = ordinary.join(suffix.trim_start_matches('-'));
+            std::fs::create_dir_all(folder.join("elsewhere")).unwrap();
+            let real = folder.join("elsewhere").join("real.gpkg");
+            crate::source::gpkg::write(&roads, &real).unwrap();
+            let path = folder.join("roads.gpkg");
+            std::os::unix::fs::symlink(&real, &path).unwrap();
+            let guard = || Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&path), YOURSELF));
+            assert!(with_guard(guard(), || open(&path)).is_ok(), "{suffix}");
+            let mut companion = real.into_os_string();
+            companion.push(suffix);
+            let companion = PathBuf::from(companion);
+            link_into(&protected, &companion).unwrap();
+            let error = with_guard(guard(), || open(&path).err().map(|e| e.to_string()));
+            assert!(error.as_deref().is_some_and(|e| e.contains(&protected_text(&companion))), "{suffix}: {error:?}");
+        }
     }
 
     /// A GeoPackage read in place checks its companions again, under the guard it was opened
