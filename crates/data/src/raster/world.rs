@@ -104,12 +104,16 @@ pub fn beside(path: &Path) -> Option<(PathBuf, Result<WorldFile, String>)> {
     }
     let mut first_failed = None;
     for (found, len) in there {
+        // One the run's guard refuses is the one found, whatever its size, even if another beside
+        // it can be read: the read it is for stops, saying why (#4005).
+        if let Err(e) = crate::open_guard::check(&found) {
+            return Some((found, Err(e.to_string())));
+        }
         let read = if len > MAX_BYTES {
             Err("it is too large to be a world file".to_string())
         } else {
             match crate::provenance::read_to_string(&found) {
-                // One the run's guard refuses is the one found, even if another beside it can be
-                // read: the read it is for stops, saying why (#4005).
+                // Refused as it is opened, after the check above: the same.
                 Err(e) if crate::open_guard::refusal(&e) => return Some((found, Err(e.to_string()))),
                 read => read.map_err(|e| e.to_string()).and_then(|t| WorldFile::parse(&t)),
             }

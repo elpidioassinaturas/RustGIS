@@ -508,6 +508,31 @@ mod tests {
         });
     }
 
+    /// A world file or `.prj` too large to be one, which reads as none, is refused all the same
+    /// once the guard refuses it: the read stops, whatever its size.
+    #[test]
+    fn a_refused_sidecar_too_large_to_be_one_is_refused_all_the_same() {
+        let (_dir, protected, ordinary) = folders("oversized").unwrap();
+        let main = ordinary.join("DEM.tif");
+        for dir in [&ordinary, &protected] {
+            std::fs::write(dir.join("DEM.tfw"), "1\n".repeat(4096)).unwrap();
+            std::fs::write(dir.join("DEM.prj"), " ".repeat((1 << 20) + 1)).unwrap();
+        }
+        let (tfw, prj) = (ordinary.join("DEM.tfw"), ordinary.join("DEM.prj"));
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard.clone()), || {
+            let Some((_, Err(why))) = crate::raster::world::beside(&main) else { panic!("an oversized world file was read") };
+            assert!(why.contains("too large"), "{why}");
+            assert!(crate::raster::read_prj_file(&prj).unwrap().is_none());
+        });
+        swap(&ordinary, &protected).unwrap();
+        with_guard(Some(guard), || {
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the world file was read") };
+            assert!(found == tfw && why.contains(&protected_text(&tfw)), "{why}");
+            assert_eq!(crate::raster::read_prj_file(&prj).err().map(|e| e.to_string()), Some(protected_text(&prj)));
+        });
+    }
+
     /// A Shapefile's other parts are checked as its `.shp` is: read in place, its `.dbf` (opened
     /// first) is refused once its folder is swapped, and so is its `.cpg`, which is read as it
     /// is, not through the readers that check: the read stops with the refusal rather than

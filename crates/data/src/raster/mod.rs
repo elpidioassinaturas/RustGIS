@@ -2986,10 +2986,15 @@ pub fn read_prj(path: &Path) -> Result<Option<String>> {
 }
 
 /// The text of the `.prj` at `prj` (`None` when it isn't a file, or it's too large to be one).
-/// One the run's guard refuses is that error ([`crate::open_guard::check`]), not none.
+/// One the run's guard refuses is that error ([`crate::open_guard::check`]), not none, whatever its
+/// size.
 pub(crate) fn read_prj_file(prj: &Path) -> std::io::Result<Option<String>> {
     let Ok(meta) = std::fs::metadata(prj) else { return Ok(None) };
-    if !meta.is_file() || meta.len() > 1 << 20 {
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    crate::open_guard::check(prj)?;
+    if meta.len() > 1 << 20 {
         return Ok(None);
     }
     match crate::provenance::read_to_string(prj) {
