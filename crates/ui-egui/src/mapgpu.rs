@@ -2381,6 +2381,7 @@ mod tests {
             has_tiles: false,
             tilt: None,
             shown: std::sync::Mutex::new(Camera::world()),
+            camera_rev: std::sync::atomic::AtomicU64::new(0),
             live,
             tiles_live: true,
             reach: 0.0,
