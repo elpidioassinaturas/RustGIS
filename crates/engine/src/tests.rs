@@ -61950,8 +61950,8 @@ fn raster_classify_takes_manual_breaks() {
     };
     let dropped = |n: u32| {
         let text = match n {
-            1 => "pm25: 1 class label or colour set by hand dropped, as the classes or the ramp changed".to_string(),
-            _ => format!("pm25: {n} class labels or colours set by hand dropped, as the classes or the ramp changed"),
+            1 => "pm25: 1 class label or colour set by hand dropped, as the classes, the ramp or the renderer changed".to_string(),
+            _ => format!("pm25: {n} class labels or colours set by hand dropped, as the classes, the ramp or the renderer changed"),
         };
         vec![(text, Some(rustgis_data::loss::LossCode::DroppedClassStyle))]
     };
@@ -62003,13 +62003,22 @@ fn raster_classify_takes_manual_breaks() {
     s.run("layer.symbology", &json!({"layer": "Countries", "type": "single", "method": 5})).unwrap();
     s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "method": " ", "classes": 2})).unwrap();
     assert_eq!(classes(&s).1, ClassMethod::default());
-    // The Color Scheme replaces the colours set by hand, and a mask that works the breaks out again
-    // drops the labels: both are said as here.
+    // Another Color Scheme replaces the colours set by hand, and a mask that works the breaks out
+    // again drops the labels: both are said as here.
     s.run("layer.classStyle", &json!({"layer": "pm25", "index": 0, "label": "Low", "color": "#123456"})).unwrap();
     let mark = s.notice_mark();
     s.run("layer.ramp", &json!({"layer": "pm25", "ramp": "Ember"})).unwrap();
     assert_eq!(labels(&s)[0], "Low");
     assert_eq!(said(&s, mark), dropped(1));
+    // The scheme it already has keeps them, with nothing said.
+    s.run("layer.classStyle", &json!({"layer": "pm25", "index": 0, "color": "#123456"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.ramp", &json!({"layer": "pm25", "ramp": "Ember"})).unwrap();
+    let colors = match s.map().layer_by_name("pm25").and_then(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(RasterRenderer::Classify { class_colors, .. }) => class_colors.len(),
+        r => panic!("{r:?}"),
+    };
+    assert_eq!((colors, said(&s, mark)), (1, vec![]));
     s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "method": "equalInterval", "classes": 2})).unwrap();
     s.run("raster.mask", &json!({"layer": "pm25", "clear": true})).unwrap();
     s.run("layer.classStyle", &json!({"layer": "pm25", "index": 0, "label": "Low"})).unwrap();
@@ -62017,6 +62026,21 @@ fn raster_classify_takes_manual_breaks() {
     s.run("raster.mask", &json!({"layer": "pm25", "max": 22})).unwrap();
     assert_ne!(labels(&s)[0], "Low");
     assert_eq!(said(&s, mark), dropped(1));
+    // Another renderer replaces Classify with its labels and colours.
+    s.run("layer.classStyle", &json!({"layer": "pm25", "index": 1, "label": "High", "color": "#654321"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("raster.symbology", &json!({"layer": "pm25", "type": "stretch"})).unwrap();
+    assert_eq!(said(&s, mark), dropped(2));
+    // So does a band combination.
+    let three =
+        Raster::new("rgb3", 1, 1, vec![vec![1.0], vec![2.0], vec![3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    s.map_mut().add_raster("rgb3", rustgis_map::RasterLayer::from_path(three, "rgb3.tif"));
+    s.run("raster.symbology", &json!({"layer": "rgb3", "type": "classify", "breaks": [0.5]})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": "rgb3", "index": 0, "label": "Low"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("raster.bands", &json!({"layer": "rgb3", "preset": "natural"})).unwrap();
+    let text = "rgb3: 1 class label or colour set by hand dropped, as the classes, the ramp or the renderer changed";
+    assert_eq!(said(&s, mark), [(text.to_string(), Some(rustgis_data::loss::LossCode::DroppedClassStyle))]);
     // The fixture, a task step with manual breaks, requires them by name.
     let fixture = crate::project::Project::from_json(include_str!("../../../schema/fixtures/raster_classify_manual.rgis")).unwrap();
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["raster-classify-manual"]));

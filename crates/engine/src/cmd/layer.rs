@@ -165,17 +165,19 @@ pub fn commands() -> Vec<C> {
         C::new("layer.ramp", "Color Scheme", "Style › Drawing", |s, p| {
             let r = s.ramp(s_req(p, "ramp")?)?;
             let mut dropped = None;
-            // A Classify's colours set by hand, which a ramp replaces.
+            // A Classify's colours set by hand, which another ramp replaces; its own ramp keeps them.
             let mut class_colors = 0;
             let mut name = String::new();
             let out = with(s, p, |l| match &mut l.raster {
-                Some(rl) => {
-                    if let rustgis_map::RasterRenderer::Classify { class_colors: c, .. } = &rl.style.renderer {
+                Some(rl) => match &rl.style.renderer {
+                    rustgis_map::RasterRenderer::Classify { ramp: cur, .. } if *cur == r => {}
+                    rustgis_map::RasterRenderer::Classify { class_colors: c, .. } => {
                         class_colors = c.len();
                         name.clone_from(&l.name);
+                        rl.style.set_ramp(r);
                     }
-                    rl.style.set_ramp(r);
-                }
+                    _ => rl.style.set_ramp(r),
+                },
                 None => {
                     let g = l.geometry_type();
                     l.renderer.apply_ramp(r, g);

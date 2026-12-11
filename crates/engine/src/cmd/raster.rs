@@ -2074,11 +2074,17 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     }
     let was = relief_band(s, id);
     let was_texture = relief_texture(s, id);
-    // Hand-set class labels and colours dropped as the classes change.
+    // Hand-set class labels and colours dropped as the classes, the ramp or the renderer change.
     let mut dropped = 0usize;
     with(s, p, |rl, r| {
         let cur_band = rl.style.renderer.bands().first().copied().unwrap_or(0);
         let bi = bnd.unwrap_or(cur_band).min(r.band_count().saturating_sub(1));
+        // A Classify's labels and colours set by hand go with it when another renderer type replaces it.
+        if kind != "classify"
+            && let RasterRenderer::Classify { class_labels, class_colors, .. } = &rl.style.renderer
+        {
+            dropped = class_labels.len() + class_colors.len();
+        }
         let cur_ramp = rl.style.renderer.ramp();
         rl.style.renderer = match kind.as_str() {
             "stretch" => {
@@ -2502,12 +2508,12 @@ fn out_of_range_notice(odd: &[(String, NoticeText)]) -> Option<NoticeText> {
 }
 
 /// Says that `n` class labels or colours set by hand on a Classify layer were dropped, as its
-/// classes or its ramp changed: a loss, `dropped.class-style`. Nothing when there were none.
+/// classes, its ramp or its renderer changed: a loss, `dropped.class-style`. Nothing when there were none.
 pub(crate) fn say_dropped_class_style(s: &mut Session, layer: &str, n: usize) {
     let template = match n {
         0 => return,
-        1 => "{layer}: 1 class label or colour set by hand dropped, as the classes or the ramp changed",
-        _ => "{layer}: {n} class labels or colours set by hand dropped, as the classes or the ramp changed",
+        1 => "{layer}: 1 class label or colour set by hand dropped, as the classes, the ramp or the renderer changed",
+        _ => "{layer}: {n} class labels or colours set by hand dropped, as the classes, the ramp or the renderer changed",
     };
     s.notify_loss(
         rustgis_data::loss::LossCode::DroppedClassStyle,
@@ -2991,7 +2997,12 @@ fn bands(s: &mut Session, p: &Value) -> CmdResult {
             (band(p, "red", &r)?.unwrap_or(cur.0), band(p, "green", &r)?.unwrap_or(cur.1), band(p, "blue", &r)?.unwrap_or(cur.2))
         }
     };
-    with(s, p, |rl, r| {
+    // A Classify's labels and colours set by hand, which the band combination replaces.
+    let mut dropped = 0usize;
+    let out = with(s, p, |rl, r| {
+        if let RasterRenderer::Classify { class_labels, class_colors, .. } = &rl.style.renderer {
+            dropped = class_labels.len() + class_colors.len();
+        }
         let before = match rl.style.renderer {
             RasterRenderer::Rgb { red, green, blue } => Some([red, green, blue]),
             _ => None,
@@ -3021,7 +3032,10 @@ fn bands(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
         Ok(())
-    })
+    })?;
+    let layer = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).map(|l| l.name.clone()).unwrap_or_default();
+    say_dropped_class_style(s, &layer, dropped);
+    Ok(out)
 }
 
 fn info(s: &mut Session, p: &Value) -> CmdResult {
