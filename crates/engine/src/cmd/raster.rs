@@ -2136,15 +2136,18 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                 ) = (&rl.style.renderer, &mut next)
                 {
                     // The classes' labels and colours set by hand stay on the same breaks, and on
-                    // manual bounds moved by hand while there are as many classes. Otherwise they
-                    // are dropped, and counted as a loss; colours a new ramp replaces aren't.
+                    // manual bounds moved by hand while there are as many classes; colours stay
+                    // with the ramp too. What is dropped is counted as a loss, colours a new ramp
+                    // replaces included.
                     if ob == nb && (obr == nbr || (method == ClassMethod::Manual && obr.len() == nbr.len())) {
                         *class_labels = old_labels.iter().filter(|&(k, _)| *k < nbr.len()).map(|(&k, v)| (k, v.clone())).collect();
                         if or == nr {
                             *class_colors = old_colors.iter().filter(|&(k, _)| *k < nbr.len()).map(|(&k, &v)| (k, v)).collect();
+                        } else {
+                            dropped = old_colors.len();
                         }
                     } else {
-                        dropped = old_labels.len() + if or == nr { old_colors.len() } else { 0 };
+                        dropped = old_labels.len() + old_colors.len();
                     }
                 }
                 next
@@ -2290,16 +2293,8 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
         }
         Ok(())
     })?;
-    if dropped > 0 {
-        let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
-        s.notify_loss(
-            rustgis_data::loss::LossCode::DroppedClassStyle,
-            crate::notice_text::NoticeText::format(
-                "{layer}: {n} class label(s) or colour(s) set by hand dropped, as the classes changed",
-                [("layer", layer.into()), ("n", dropped.to_string().into())],
-            ),
-        );
-    }
+    let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+    say_dropped_class_style(s, &layer, dropped);
     // Manual bounds set the classes: a number of classes asked for that they don't make is said.
     if method == ClassMethod::Manual
         && kind == "classify"
@@ -2504,6 +2499,20 @@ fn out_of_range_notice(odd: &[(String, NoticeText)]) -> Option<NoticeText> {
         [(layer, values)] => Some(out_of_range_said(layer, values.clone())),
         _ => Some(out_of_range_said_of_many(odd)),
     }
+}
+
+/// Says that `n` class labels or colours set by hand on a Classify layer were dropped, as its
+/// classes or its ramp changed: a loss, `dropped.class-style`. Nothing when there were none.
+pub(crate) fn say_dropped_class_style(s: &mut Session, layer: &str, n: usize) {
+    let template = match n {
+        0 => return,
+        1 => "{layer}: 1 class label or colour set by hand dropped, as the classes or the ramp changed",
+        _ => "{layer}: {n} class labels or colours set by hand dropped, as the classes or the ramp changed",
+    };
+    s.notify_loss(
+        rustgis_data::loss::LossCode::DroppedClassStyle,
+        crate::notice_text::NoticeText::format(template, [("layer", layer.to_string().into()), ("n", n.to_string().into())]),
+    );
 }
 
 /// `raster.symbology`'s `"type"` as the command matches it: lower case, without spaces, `_` or `-`;
@@ -2909,7 +2918,9 @@ fn mask(s: &mut Session, p: &Value) -> CmdResult {
     };
     let (min, max) = (bound("min")?, bound("max")?);
     let (inside, clear) = (b(p, "inside"), b(p, "clear").unwrap_or(false));
-    with(s, p, |rl, r| {
+    // Hand-set class labels and colours dropped as the worked-out breaks change.
+    let mut dropped = 0usize;
+    let out = with(s, p, |rl, r| {
         let mut m = if clear { RasterMask::default() } else { rl.style.mask.clone() };
         if let Some(v) = values {
             m.values = v;
@@ -2937,18 +2948,22 @@ fn mask(s: &mut Session, p: &Value) -> CmdResult {
             let auto = classify_masked(r, *band, n, *method, ramp.clone(), &rl.style.mask);
             if matches!(&auto, RasterRenderer::Classify { breaks: b, .. } if b == breaks) {
                 let mut next = classify_masked(r, *band, n, *method, ramp.clone(), &m);
-                if let RasterRenderer::Classify { breaks: nb, class_labels: nl, class_colors: nc, .. } = &mut next
-                    && nb == breaks
-                {
-                    *nl = class_labels.clone();
-                    *nc = class_colors.clone();
+                match &mut next {
+                    RasterRenderer::Classify { breaks: nb, class_labels: nl, class_colors: nc, .. } if nb == breaks => {
+                        *nl = class_labels.clone();
+                        *nc = class_colors.clone();
+                    }
+                    _ => dropped = class_labels.len() + class_colors.len(),
                 }
                 rl.style.renderer = next;
             }
         }
         rl.style.mask = m;
         Ok(())
-    })
+    })?;
+    let layer = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).map(|l| l.name.clone()).unwrap_or_default();
+    say_dropped_class_style(s, &layer, dropped);
+    Ok(out)
 }
 
 fn bands(s: &mut Session, p: &Value) -> CmdResult {

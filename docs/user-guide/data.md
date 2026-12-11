@@ -1885,7 +1885,8 @@ points it was interpolated from. The first manual class's legend row reads "≤ 
 smallest value may lie on either side of its bound. Manual with no `breaks` keeps the layer's
 current Classify breaks on the same band, and changing the mask keeps manual breaks as they are.
 Moving a manual bound keeps the class labels and colours set by hand while there are as many
-classes; with more or fewer, they are dropped and RustGIS says how many.
+classes; with more or fewer, they are dropped and RustGIS says how many. Another colour scheme
+replaces the colours set by hand, and that is said too.
 
 Stretch and the elevation colours in Shaded Relief sample a colour ramp at each value's
 position on the stretch without rounding that position to a 256-step grid. Continuous ramps

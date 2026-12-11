@@ -266,7 +266,7 @@ loss_codes! {
     DroppedClassStyle => (
         "dropped.class-style",
         Dropped,
-        "Class labels or colours set by hand on a raster layer drawn by Classify were left out because its classes changed: other breaks, another number of classes or another band.",
+        "Class labels or colours set by hand on a raster layer drawn by Classify were left out because its classes changed (other breaks, another number of classes or another band) or another colour ramp replaced the colours.",
         "Set the labels or colours again on the new classes, or apply the earlier breaks again (Undo brings them back).",
     ),
     DroppedReference => (

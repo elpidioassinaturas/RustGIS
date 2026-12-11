@@ -165,8 +165,17 @@ pub fn commands() -> Vec<C> {
         C::new("layer.ramp", "Color Scheme", "Style › Drawing", |s, p| {
             let r = s.ramp(s_req(p, "ramp")?)?;
             let mut dropped = None;
+            // A Classify's colours set by hand, which a ramp replaces.
+            let mut class_colors = 0;
+            let mut name = String::new();
             let out = with(s, p, |l| match &mut l.raster {
-                Some(rl) => rl.style.set_ramp(r),
+                Some(rl) => {
+                    if let rustgis_map::RasterRenderer::Classify { class_colors: c, .. } = &rl.style.renderer {
+                        class_colors = c.len();
+                        name.clone_from(&l.name);
+                    }
+                    rl.style.set_ramp(r);
+                }
                 None => {
                     let g = l.geometry_type();
                     l.renderer.apply_ramp(r, g);
@@ -178,6 +187,7 @@ pub fn commands() -> Vec<C> {
                 }
             })?;
             notify_dropped(s, dropped);
+            super::raster::say_dropped_class_style(s, &name, class_colors);
             Ok(out)
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?, "ramp": colour ramp name}"#)
         .when(need_layer),
@@ -9885,7 +9895,8 @@ fn move_to_index(m: &mut rustgis_map::Map, id: u32, t: usize) -> Result<(), Stri
 /// The classing method of `layer.symbology` and `raster.symbology`, with the manual bounds as typed
 /// (`breaks`): bounds alone mean manual, and bounds with a method that works them out are refused.
 /// So is a method RustGIS doesn't know, or one that isn't text, when the renderer is `classed`
-/// (Graduated Colors, Classify); another renderer doesn't read the method, which it leaves alone.
+/// (Graduated Colors, Classify); another renderer, which doesn't class, takes the names it knows
+/// and leaves any other alone, as before.
 pub(crate) fn class_method(p: &Value, classed: bool) -> Result<(ClassMethod, Option<Vec<f64>>), String> {
     let typed = match p.get("breaks") {
         None | Some(Value::Null) => None,
@@ -9895,6 +9906,8 @@ pub(crate) fn class_method(p: &Value, classed: bool) -> Result<(ClassMethod, Opt
     // A method named is one RustGIS knows, or refused: a misspelt one isn't taken as another.
     let named = match p.get("method") {
         None | Some(Value::Null) => None,
+        // As before, a renderer that doesn't class reads only the names it knows.
+        Some(Value::String(name)) if !classed => ClassMethod::from_name(name),
         Some(_) if !classed => None,
         Some(Value::String(name)) if name.trim().is_empty() => None,
         Some(Value::String(name)) => Some(ClassMethod::from_name(name).ok_or_else(|| {

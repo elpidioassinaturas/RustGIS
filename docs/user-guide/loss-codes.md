@@ -299,12 +299,14 @@ loss and isn't counted, nor is an extension's curve that repeats the one its cha
 
 ### `dropped.class-style` { #dropped.class-style }
 
-Class labels or colours set by hand on a raster layer drawn by Classify were left out because its classes changed: other breaks, another number of classes or another band.
+Class labels or colours set by hand on a raster layer drawn by Classify were left out because its classes changed (other breaks, another number of classes or another band) or another colour ramp replaced the colours.
 
 **Where you see it:** applying `raster.symbology` of type `classify` again, from a script or the
-Symbology pane, when the new classes don't match the old ones. Breaks typed by hand (`manual`) keep
-the labels and colours while there are as many classes, and any method keeps them on the same breaks;
-colours aren't counted when another colour ramp is asked for, as the new ramp replaces them.
+Symbology pane, when the new classes don't match the old ones, or with another colour ramp, which
+replaces the colours set by hand; choosing another colour scheme (`layer.ramp`) does the same, and so
+does a mask (`raster.mask`) that changes the breaks a method works out. Breaks typed by hand
+(`manual`) keep the labels and colours while there are as many classes, and any method keeps them on
+the same breaks.
 
 **What to do:** Set the labels or colours again on the new classes, or apply the earlier breaks again (Undo brings them back).
 

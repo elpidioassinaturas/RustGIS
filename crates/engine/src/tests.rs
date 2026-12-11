@@ -61949,7 +61949,10 @@ fn raster_classify_takes_manual_breaks() {
         s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect()
     };
     let dropped = |n: u32| {
-        let text = format!("pm25: {n} class label(s) or colour(s) set by hand dropped, as the classes changed");
+        let text = match n {
+            1 => "pm25: 1 class label or colour set by hand dropped, as the classes or the ramp changed".to_string(),
+            _ => format!("pm25: {n} class labels or colours set by hand dropped, as the classes or the ramp changed"),
+        };
         vec![(text, Some(rustgis_data::loss::LossCode::DroppedClassStyle))]
     };
     s.run("raster.symbology", &manual(json!([10]))).unwrap();
@@ -61958,6 +61961,15 @@ fn raster_classify_takes_manual_breaks() {
     s.run("raster.symbology", &manual(json!([12]))).unwrap();
     assert_eq!(labels(&s), ["Good", "12 – 25"]);
     assert_eq!(said(&s, mark), []);
+    // Another ramp replaces the colour set by hand, and that is said too; the label stays.
+    s.run("layer.classStyle", &json!({"layer": "pm25", "index": 1, "color": "#654321"})).unwrap();
+    let mark = s.notice_mark();
+    let mut other_ramp = manual(json!([12]));
+    other_ramp["ramp"] = json!("Viridis");
+    s.run("raster.symbology", &other_ramp).unwrap();
+    assert_eq!(labels(&s), ["Good", "12 – 25"]);
+    assert_eq!(said(&s, mark), dropped(2));
+    s.run("layer.classStyle", &json!({"layer": "pm25", "index": 0, "color": "#123456"})).unwrap();
     let mark = s.notice_mark();
     s.run("raster.symbology", &manual(json!([12, 20]))).unwrap();
     assert_eq!(labels(&s), ["≤ 12", "12 – 20", "20 – 25"]);
@@ -61973,8 +61985,7 @@ fn raster_classify_takes_manual_breaks() {
     assert_eq!(said(&s, mark), dropped(1));
     s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "band": 1, "method": "quantile", "classes": 3})).unwrap();
     // A method RustGIS doesn't know, or one that isn't text, is refused rather than taken as
-    // another, here as in Graduated Colors; a blank one is the default. "natural" and "equal" are
-    // short names of Natural Breaks and Equal Interval.
+    // another, here as in Graduated Colors; a blank one is the default.
     for (bad, err) in [
         (
             json!("manul"),
@@ -61992,8 +62003,20 @@ fn raster_classify_takes_manual_breaks() {
     s.run("layer.symbology", &json!({"layer": "Countries", "type": "single", "method": 5})).unwrap();
     s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "method": " ", "classes": 2})).unwrap();
     assert_eq!(classes(&s).1, ClassMethod::default());
-    s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "method": "equal", "classes": 2})).unwrap();
-    assert_eq!(classes(&s).1, ClassMethod::EqualInterval);
+    // The Color Scheme replaces the colours set by hand, and a mask that works the breaks out again
+    // drops the labels: both are said as here.
+    s.run("layer.classStyle", &json!({"layer": "pm25", "index": 0, "label": "Low", "color": "#123456"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.ramp", &json!({"layer": "pm25", "ramp": "Ember"})).unwrap();
+    assert_eq!(labels(&s)[0], "Low");
+    assert_eq!(said(&s, mark), dropped(1));
+    s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "method": "equalInterval", "classes": 2})).unwrap();
+    s.run("raster.mask", &json!({"layer": "pm25", "clear": true})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": "pm25", "index": 0, "label": "Low"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("raster.mask", &json!({"layer": "pm25", "max": 22})).unwrap();
+    assert_ne!(labels(&s)[0], "Low");
+    assert_eq!(said(&s, mark), dropped(1));
     // The fixture, a task step with manual breaks, requires them by name.
     let fixture = crate::project::Project::from_json(include_str!("../../../schema/fixtures/raster_classify_manual.rgis")).unwrap();
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["raster-classify-manual"]));

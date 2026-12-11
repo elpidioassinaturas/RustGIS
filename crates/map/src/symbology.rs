@@ -892,8 +892,8 @@ impl ClassMethod {
     pub fn from_name(s: &str) -> Option<ClassMethod> {
         let s = s.trim().to_ascii_lowercase();
         Some(match s.as_str() {
-            "naturalbreaks" | "natural_breaks" | "jenks" | "natural breaks" | "natural" => ClassMethod::NaturalBreaks,
-            "equalinterval" | "equal_interval" | "equal interval" | "equal" => ClassMethod::EqualInterval,
+            "naturalbreaks" | "natural_breaks" | "jenks" | "natural breaks" => ClassMethod::NaturalBreaks,
+            "equalinterval" | "equal_interval" | "equal interval" => ClassMethod::EqualInterval,
             "quantile" => ClassMethod::Quantile,
             "geometricinterval" | "geometric_interval" | "geometric interval" | "geometric" => ClassMethod::GeometricInterval,
             "standarddeviation" | "standard_deviation" | "standard deviation" | "stddev" => ClassMethod::StandardDeviation,
@@ -5307,8 +5307,6 @@ mod tests {
             assert_eq!(ClassMethod::from_name(&m.label().replace(" (Jenks)", "")), Some(m), "{}", m.label());
         }
         assert_eq!(ClassMethod::from_name("stddev"), Some(ClassMethod::StandardDeviation));
-        assert_eq!(ClassMethod::from_name("natural"), Some(ClassMethod::NaturalBreaks));
-        assert_eq!(ClassMethod::from_name("equal"), Some(ClassMethod::EqualInterval));
         assert_eq!(ClassMethod::from_name("geometric"), Some(ClassMethod::GeometricInterval));
         assert_eq!(ClassMethod::from_name("arithmetic"), Some(ClassMethod::ArithmeticProgression));
         assert_eq!(ClassMethod::from_name("headTail"), Some(ClassMethod::HeadTailBreaks));
