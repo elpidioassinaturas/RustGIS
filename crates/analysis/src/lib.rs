@@ -221,6 +221,11 @@ pub trait Inputs {
     fn raster(&self, _layer: &str) -> Option<RasterInput<'_>> {
         None
     }
+    /// Whether `layer` names a raster layer, its pixels read or not: a tool that reads features
+    /// or rows refuses it rather than read it as a table with no rows (#4242).
+    fn is_raster(&self, _layer: &str) -> bool {
+        false
+    }
     /// The active map's flat projection, for tools that show what it does to the Earth (Tissot's
     /// indicatrix): its name. `None` when there's no map or it is a globe.
     fn projection_name(&self) -> Option<String> {
