@@ -530,6 +530,90 @@ mod tests {
         });
     }
 
+    /// An ASCII grid read with a coordinate system given, whose `.prj` the guard refuses, stops
+    /// with the refusal, as one read without does: not a note that the `.prj` isn't read.
+    #[test]
+    fn an_ascii_grids_refused_prj_stops_its_read_with_a_system_given() {
+        let (_dir, protected, ordinary) = folders("ascii-given").unwrap();
+        let grid = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n";
+        for dir in [&ordinary, &protected] {
+            std::fs::write(dir.join("grid.asc"), grid).unwrap();
+            std::fs::write(dir.join("grid.prj"), crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
+        }
+        let (asc, prj) = (ordinary.join("grid.asc"), ordinary.join("grid.prj"));
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&asc), YOURSELF);
+        let read =
+            || crate::raster::read_ascii(&asc, grid, "grid", None, Some("EPSG:4326")).map(|r| r.lost.len()).map_err(|e| e.to_string());
+        assert_eq!(with_guard(Some(guard.clone()), read), Ok(0));
+        swap(&ordinary, &protected).unwrap();
+        assert_eq!(with_guard(Some(guard), read).err().map(|e| e.contains(&protected_text(&prj))), Some(true));
+    }
+
+    /// A world file the guard refuses stops the read even when one tried before it can be read:
+    /// a readable `.tfw` doesn't hide a refused `.wld` beside it.
+    #[test]
+    fn a_refused_world_file_isnt_hidden_by_a_readable_one_tried_first() {
+        let (_dir, _protected, ordinary) = folders("hidden").unwrap();
+        let (main, tfw, wld) = (ordinary.join("DEM.tif"), ordinary.join("DEM.tfw"), ordinary.join("DEM.wld"));
+        for wf in [&tfw, &wld] {
+            std::fs::write(wf, "1\n0\n0\n-1\n0\n2\n").unwrap();
+        }
+        let gt = crate::raster::GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let (gray, lonlat) = (crate::raster::ColorHint::Gray, crate::raster::Crs::LonLat);
+        let mut unplaced = crate::raster::Raster::new("DEM", 2, 2, vec![vec![1.0; 4]], gt, lonlat, None, gray, "UInt8").unwrap();
+        unplaced.georeferenced = false;
+        // Only the `.wld` is protected: the `.tfw` beside it reads.
+        let guard = Guard::new(vec![wld.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard), || {
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the readable .tfw hid the refused .wld") };
+            assert!(found == wld && why.contains(&protected_text(&wld)), "{why}");
+            let placed = crate::raster::apply_world_file(&main, unplaced).err().map(|e| e.to_string());
+            assert_eq!(placed, Some(protected_text(&wld)));
+        });
+    }
+
+    /// An `.aux.xml` the guard refuses stops the read even when the one tried before it parses: a
+    /// readable `DEM.tif.aux.xml` doesn't hide a refused `DEM.aux.xml`.
+    #[test]
+    fn a_refused_aux_xml_isnt_hidden_by_a_readable_one_tried_first() {
+        let (_dir, _protected, ordinary) = folders("hidden-aux").unwrap();
+        let (main, appended, replaced) = (ordinary.join("DEM.tif"), ordinary.join("DEM.tif.aux.xml"), ordinary.join("DEM.aux.xml"));
+        let pam = r#"<PAMDataset><PAMRasterBand band="1"><Description>kept</Description></PAMRasterBand></PAMDataset>"#;
+        for aux in [&appended, &replaced] {
+            std::fs::write(aux, pam).unwrap();
+        }
+        // Only `DEM.aux.xml` is protected: `DEM.tif.aux.xml`, tried first, parses.
+        let guard = Guard::new(vec![replaced.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard), || {
+            assert_eq!(crate::raster::pam::read(&main).err(), Some(protected_text(&replaced)));
+        });
+    }
+
+    /// A world file or `.prj` too large to be one, which reads as none, is refused all the same
+    /// once the guard refuses it: the read stops, whatever its size.
+    #[test]
+    fn a_refused_sidecar_too_large_to_be_one_is_refused_all_the_same() {
+        let (_dir, protected, ordinary) = folders("oversized").unwrap();
+        let main = ordinary.join("DEM.tif");
+        for dir in [&ordinary, &protected] {
+            std::fs::write(dir.join("DEM.tfw"), "1\n".repeat(4096)).unwrap();
+            std::fs::write(dir.join("DEM.prj"), " ".repeat((1 << 20) + 1)).unwrap();
+        }
+        let (tfw, prj) = (ordinary.join("DEM.tfw"), ordinary.join("DEM.prj"));
+        let guard = Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF);
+        with_guard(Some(guard.clone()), || {
+            let Some((_, Err(why))) = crate::raster::world::beside(&main) else { panic!("an oversized world file was read") };
+            assert!(why.contains("too large"), "{why}");
+            assert!(crate::raster::read_prj_file(&prj).unwrap().is_none());
+        });
+        swap(&ordinary, &protected).unwrap();
+        with_guard(Some(guard), || {
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the world file was read") };
+            assert!(found == tfw && why.contains(&protected_text(&tfw)), "{why}");
+            assert_eq!(crate::raster::read_prj_file(&prj).err().map(|e| e.to_string()), Some(protected_text(&prj)));
+        });
+    }
+
     /// A Shapefile's other parts are checked as its `.shp` is: read in place, its `.dbf` (opened
     /// first) is refused once its folder is swapped, and so is its `.cpg`, which is read as it
     /// is, not through the readers that check: the read stops with the refusal rather than
@@ -561,6 +645,30 @@ mod tests {
         });
     }
 
+    /// A Shapefile read with a coordinate system given doesn't read its `.prj`, read whole or in
+    /// place, so one the guard refuses doesn't stop it; read without one, the refusal does.
+    #[test]
+    fn a_shapefile_read_with_a_system_given_leaves_its_refused_prj_unread() {
+        let (_dir, _protected, ordinary) = folders("given").unwrap();
+        let mut roads = crate::Dataset::new("roads", crate::GeometryType::Point, Vec::new());
+        roads.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), Vec::new());
+        let (shp, prj) = (ordinary.join("roads.shp"), ordinary.join("roads.prj"));
+        crate::io::write_path(&roads, &shp).unwrap();
+        std::fs::write(&prj, crate::raster::wkt::to_wkt(crate::raster::Crs::LonLat).unwrap()).unwrap();
+        // Only the `.prj` is protected: the rest of the Shapefile reads.
+        let guard = Guard::new(vec![prj.clone()], std::slice::from_ref(&shp), YOURSELF);
+        let given = Some(crate::raster::Crs::LonLat);
+        with_guard(Some(guard), || {
+            let whole = |crs| crate::io::read_shapefile_with_encoding(&shp, "roads", crs, None).map(|_| ()).map_err(|e| e.to_string());
+            let in_place = |crs| crate::source::shp::ShpSource::open_path_in(&shp, "roads", crs).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(whole(given), Ok(()));
+            assert_eq!(in_place(given), Ok(()));
+            for refused in [whole(None), in_place(None)] {
+                assert!(refused.as_ref().is_err_and(|e| e.contains(&protected_text(&prj))), "{refused:?}");
+            }
+        });
+    }
+
     /// A picture's own file, linked into a protected folder, isn't opened to tell whether its
     /// world file places it.
     #[cfg(unix)]
@@ -578,6 +686,23 @@ mod tests {
         with_guard(Some(Guard::new(vec![protected.clone()], &[linked.clone(), plain.clone()], YOURSELF)), || {
             assert!(crate::raster::world::places(&plain));
             assert!(!crate::raster::world::places(&linked));
+        });
+    }
+
+    /// A world file named in a case its reader doesn't try (`DEM.Tfw`), found by looking through
+    /// the folder, that links into a protected folder is refused, not passed over as a link. Linux
+    /// only: where names ignore case (macOS, Windows), that spelling is found as written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_world_file_in_another_case_linked_into_a_protected_folder_is_refused() {
+        let (_dir, protected, ordinary) = folders("any-case").unwrap();
+        let main = ordinary.join("DEM.tif");
+        std::fs::write(protected.join("real.tfw"), "1\n0\n0\n-1\n0\n2\n").unwrap();
+        let linked = ordinary.join("DEM.Tfw");
+        std::os::unix::fs::symlink(protected.join("real.tfw"), &linked).unwrap();
+        with_guard(Some(Guard::new(vec![protected.clone()], std::slice::from_ref(&main), YOURSELF)), || {
+            let Some((found, Err(why))) = crate::raster::world::beside(&main) else { panic!("the linked world file was passed over") };
+            assert!(found == linked && why.contains(&protected_text(&linked)), "{why}");
         });
     }
 
