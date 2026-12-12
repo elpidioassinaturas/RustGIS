@@ -14304,7 +14304,8 @@ mod tests {
             .iter()
             .map(|f| {
                 let props = f["properties"].as_object().unwrap();
-                let reversed: Vec<String> = props.iter().rev().map(|(k, v)| format!("{}:{v}", serde_json::Value::from(k.as_str()))).collect();
+                let reversed: Vec<String> =
+                    props.iter().rev().map(|(k, v)| format!("{}:{v}", serde_json::Value::from(k.as_str()))).collect();
                 format!(r#"{{"type":"Feature","properties":{{{}}},"geometry":{}}}"#, reversed.join(","), f["geometry"])
             })
             .collect();
