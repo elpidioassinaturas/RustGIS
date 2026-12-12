@@ -3103,6 +3103,15 @@ pub(crate) fn property_keys(raw: &str) -> Vec<Cow<'_, str>> {
     serde::Deserializer::deserialize_map(&mut de, FeatureKeys).unwrap_or_default()
 }
 
+/// [`property_keys`] of a feature's text read from `r`, for one too long to hold: `None` when it
+/// can't be read as a feature.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn property_keys_from(r: impl std::io::Read) -> Option<Vec<String>> {
+    let mut de = serde_json::Deserializer::from_reader(r);
+    let keys = serde::Deserializer::deserialize_map(&mut de, FeatureKeys).ok()?;
+    Some(keys.into_iter().map(Cow::into_owned).collect())
+}
+
 /// A member name, borrowed from the text unless it has an escape.
 struct Key<'de>(Cow<'de, str>);
 
@@ -3266,6 +3275,7 @@ impl Schema {
     }
 
     /// How many fields have been seen.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn len(&self) -> usize {
         self.order.len()
     }

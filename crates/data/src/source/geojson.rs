@@ -143,9 +143,9 @@ impl Scan {
             if self.schema.len() > known {
                 self.naming.push(match u32::try_from(len) {
                     Ok(len) => Naming::At(Place { offset, len }),
-                    // Too long to read again by its place (and skipped below): its keys as the
-                    // parsed feature holds them, so they keep their place among the others.
-                    Err(_) => Naming::Keys(props.keys().cloned().collect()),
+                    // Too long for a place (and skipped below), but its keys still keep their
+                    // place among the others.
+                    Err(_) => Naming::Long { offset, len },
                 });
             }
         }
@@ -614,8 +614,8 @@ impl GeoJsonSource {
 enum Naming {
     /// Where it is, to read its keys in its text's order.
     At(Place),
-    /// Its keys, as its parsed object holds them: one too long for a [`Place`].
-    Keys(Vec<String>),
+    /// Where one too long for a [`Place`] is, its keys read as its text streams by.
+    Long { offset: u64, len: u64 },
 }
 
 /// Puts `fields` in the order the features at `naming` first give their keys, as a file read
@@ -633,12 +633,16 @@ fn order_fields(file: &mut std::fs::File, naming: &[Naming], fields: &mut [crate
     let mut first = std::collections::HashMap::new();
     for naming in naming {
         crate::progress::check()?;
-        let place = match naming {
-            Naming::At(place) => place,
-            Naming::Keys(keys) => {
+        let place = match *naming {
+            Naming::At(ref place) => place,
+            Naming::Long { offset, len } => {
+                let keys = long_property_keys(&mut f, offset, len)
+                    .ok_or_else(|| bad("the file couldn't be read again as it was opened. Reopen the layer and try again"))?;
+                pos = f.stream_position()?;
                 for key in keys {
                     if !first.contains_key(key.as_str()) {
-                        first.insert(key.clone(), first.len());
+                        let at = first.len();
+                        first.insert(key, at);
                     }
                 }
                 continue;
@@ -657,6 +661,25 @@ fn order_fields(file: &mut std::fs::File, naming: &[Naming], fields: &mut [crate
     }
     fields.sort_by_key(|field| first.get(field.name.as_str()).copied().unwrap_or(usize::MAX));
     Ok(())
+}
+
+/// The keys of the `len` bytes of a feature's text at `offset` (with the comma and whitespace
+/// before it), read as they stream by rather than held: `None` when they can't be read.
+fn long_property_keys(f: &mut BufReader<impl Read + Seek>, offset: u64, len: u64) -> Option<Vec<String>> {
+    use std::io::BufRead;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut left = len;
+    while left > 0 {
+        match f.fill_buf().ok()?.first() {
+            Some(b) if b.is_ascii_whitespace() || *b == b',' => {
+                f.consume(1);
+                left -= 1;
+            }
+            Some(_) => break,
+            None => return None,
+        }
+    }
+    crate::io::property_keys_from(f.take(left)).filter(|keys| !keys.is_empty())
 }
 
 /// The feature at `place`, read through `f` (at `pos`, which is kept up to date): `None` when the
@@ -894,13 +917,20 @@ mod tests {
         let whole = [Naming::At(Place { offset: 0, len: bytes.len() as u32 })];
         let error = order_fields(&mut file, &whole, &mut fields).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("couldn't be read again"), "{error}");
-        // A feature too long for a place keeps its keys' place among the others, as parsed.
-        std::fs::write(&path, r#"{"properties":{"b":1}}"#).unwrap();
+        // A feature too long for a place keeps its keys' place among the others, in its text's
+        // order, read as it streams by.
+        let long = r#"{"properties":{"z":1,"a":2}}"#;
+        let short = r#"{"properties":{"b":1}}"#;
+        std::fs::write(&path, format!(" ,\n{long}{short}")).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
         let mut fields: Vec<_> = ["b", "a", "z"].map(|n| crate::Field::new(n, crate::FieldType::Integer)).to_vec();
-        let naming = [Naming::Keys(vec!["a".into(), "z".into()]), Naming::At(Place { offset: 0, len: 22 })];
+        let at = 3 + long.len() as u64;
+        let naming = [Naming::Long { offset: 0, len: at }, Naming::At(Place { offset: at, len: short.len() as u32 })];
         order_fields(&mut file, &naming, &mut fields).unwrap();
-        assert_eq!(fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a", "z", "b"]);
+        assert_eq!(fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["z", "a", "b"]);
+        // One that can't be read again fails the open too.
+        let past_the_end = [Naming::Long { offset: 1000, len: 10 }];
+        assert!(order_fields(&mut file, &past_the_end, &mut fields).is_err());
     }
 
     /// A GeoJSON file read in place has its fields in the order its features first give them,
