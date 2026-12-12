@@ -102,9 +102,9 @@ struct Scan {
     swapped: usize,
     /// The places of features whose heights reading drops.
     zm: Vec<u32>,
-    /// Where the features that name a property first are, read again for the order of their
-    /// keys once the scan is done ([`order_fields`]): a parsed feature holds them sorted (#4196).
-    naming: Vec<Place>,
+    /// The features that name a property first, read again for the order of their keys once the
+    /// scan is done ([`order_fields`]): a parsed feature holds them sorted (#4196).
+    naming: Vec<Naming>,
     /// Features [`paced`](Scan::pace) so far, and the byte the progress was counted to.
     paced: usize,
     paced_to: u64,
@@ -136,13 +136,17 @@ impl Scan {
         // read whole, so features have the same ids both ways.
         // Every feature's properties count in the schema, those with unreadable geometry too.
         if let Some(props) = f.get("properties").and_then(Json::as_object) {
-            if props.keys().any(|k| self.schema.index(k).is_none())
-                && let Ok(len) = u32::try_from(len)
-            {
-                self.naming.push(Place { offset, len });
-            }
+            let known = self.schema.len();
             for (k, v) in props {
                 self.schema.see(k, v);
+            }
+            if self.schema.len() > known {
+                self.naming.push(match u32::try_from(len) {
+                    Ok(len) => Naming::At(Place { offset, len }),
+                    // Too long to read again by its place (and skipped below): its keys as the
+                    // parsed feature holds them, so they keep their place among the others.
+                    Err(_) => Naming::Keys(props.keys().cloned().collect()),
+                });
             }
         }
         let Ok(geom) = geojson_geometry(f) else {
@@ -606,10 +610,20 @@ impl GeoJsonSource {
     }
 }
 
+/// A feature that names a property first ([`Scan::naming`]).
+enum Naming {
+    /// Where it is, to read its keys in its text's order.
+    At(Place),
+    /// Its keys, as its parsed object holds them: one too long for a [`Place`].
+    Keys(Vec<String>),
+}
+
 /// Puts `fields` in the order the features at `naming` first give their keys, as a file read
 /// whole has them (#4196): each of those features is read again, its keys in its text's order.
 /// One that can't be read again as it was (the file changed, or a read failed) fails the open.
-fn order_fields(file: &mut std::fs::File, naming: &[Place], fields: &mut [crate::Field]) -> Result<()> {
+/// It looks at Cancel at each feature but counts no progress: the scan's own count has spent
+/// the total, and it reads at most one feature per field the file names.
+fn order_fields(file: &mut std::fs::File, naming: &[Naming], fields: &mut [crate::Field]) -> Result<()> {
     if naming.is_empty() {
         return Ok(());
     }
@@ -617,8 +631,19 @@ fn order_fields(file: &mut std::fs::File, naming: &[Place], fields: &mut [crate:
     let mut f = BufReader::with_capacity(BUFFER, file);
     let (mut pos, mut buf) = (0u64, Vec::new());
     let mut first = std::collections::HashMap::new();
-    for place in naming {
+    for naming in naming {
         crate::progress::check()?;
+        let place = match naming {
+            Naming::At(place) => place,
+            Naming::Keys(keys) => {
+                for key in keys {
+                    if !first.contains_key(key.as_str()) {
+                        first.insert(key.clone(), first.len());
+                    }
+                }
+                continue;
+            }
+        };
         if !load_place(&mut f, &mut pos, &mut buf, place) {
             return Err(bad("the file couldn't be read again as it was opened. Reopen the layer and try again"));
         }
@@ -858,7 +883,7 @@ mod tests {
         std::fs::write(&path, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
         let mut fields = vec![crate::Field::new("b", crate::FieldType::Integer), crate::Field::new("a", crate::FieldType::Integer)];
-        let past_the_end = [Place { offset: 1000, len: 10 }];
+        let past_the_end = [Naming::At(Place { offset: 1000, len: 10 })];
         let error = order_fields(&mut file, &past_the_end, &mut fields).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("couldn't be read again"), "{error}");
         assert!(order_fields(&mut file, &[], &mut fields).is_ok());
@@ -866,9 +891,16 @@ mod tests {
         let bytes = b"{\"properties\":{\"a\":1,\"b\":\"\xff\"}}";
         std::fs::write(&path, bytes).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
-        let whole = [Place { offset: 0, len: bytes.len() as u32 }];
+        let whole = [Naming::At(Place { offset: 0, len: bytes.len() as u32 })];
         let error = order_fields(&mut file, &whole, &mut fields).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("couldn't be read again"), "{error}");
+        // A feature too long for a place keeps its keys' place among the others, as parsed.
+        std::fs::write(&path, r#"{"properties":{"b":1}}"#).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut fields: Vec<_> = ["b", "a", "z"].map(|n| crate::Field::new(n, crate::FieldType::Integer)).to_vec();
+        let naming = [Naming::Keys(vec!["a".into(), "z".into()]), Naming::At(Place { offset: 0, len: 22 })];
+        order_fields(&mut file, &naming, &mut fields).unwrap();
+        assert_eq!(fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a", "z", "b"]);
     }
 
     /// A GeoJSON file read in place has its fields in the order its features first give them,

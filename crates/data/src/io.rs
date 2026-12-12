@@ -3265,6 +3265,11 @@ impl Schema {
         Ok(())
     }
 
+    /// How many fields have been seen.
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
     /// A property's field, once seen.
     pub(crate) fn index(&self, k: &str) -> Option<usize> {
         self.index.get(k).copied()
