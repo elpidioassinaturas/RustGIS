@@ -14154,13 +14154,24 @@ mod tests {
             }
         }
         let v = View::new(Worldview::from_code("vnm").unwrap(), Detail::Original);
-        install(v, dense.to_string()).unwrap();
-        // Its properties written sorted: the built-in countries' fields, in its own order.
+        // Its properties written in reverse alphabetical order, whatever order the built-in
+        // countries (or an offline data folder's) give them: the same fields, in its own order.
+        let features: Vec<String> = dense["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let props = f["properties"].as_object().unwrap();
+                let reversed: Vec<String> = props.iter().rev().map(|(k, v)| format!("{}:{v}", serde_json::Value::from(k.as_str()))).collect();
+                format!(r#"{{"type":"Feature","properties":{{{}}},"geometry":{}}}"#, reversed.join(","), f["geometry"])
+            })
+            .collect();
+        install(v, format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","))).unwrap();
         let names = |v: View| sample_data::dataset(v).unwrap().fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
-        let mut sorted = names(View::DEFAULT);
-        sorted.sort();
-        assert_ne!(names(View::DEFAULT), sorted);
-        assert_eq!(names(v), sorted);
+        let mut reversed = names(View::DEFAULT);
+        reversed.sort();
+        reversed.reverse();
+        assert_eq!(names(v), reversed);
         let full: usize = world_of(v).iter().map(rustgis_map::lod::vertices).sum();
         assert!(full > OUTLINE_LEVELS_ABOVE, "{full}");
         let built_in: usize = world_of(View::DEFAULT).iter().map(rustgis_map::lod::vertices).sum();

@@ -622,7 +622,8 @@ fn order_fields(file: &mut std::fs::File, naming: &[Place], fields: &mut [crate:
         if !load_place(&mut f, &mut pos, &mut buf, place) {
             return Err(bad("the file couldn't be read again as it was opened. Reopen the layer and try again"));
         }
-        let text = std::str::from_utf8(place_text(&buf)).unwrap_or_default();
+        let text = std::str::from_utf8(place_text(&buf))
+            .map_err(|_| bad("the file couldn't be read again as it was opened. Reopen the layer and try again"))?;
         for key in crate::io::property_keys(text) {
             if !first.contains_key(&*key) {
                 first.insert(key.into_owned(), first.len());
@@ -861,6 +862,13 @@ mod tests {
         let error = order_fields(&mut file, &past_the_end, &mut fields).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("couldn't be read again"), "{error}");
         assert!(order_fields(&mut file, &[], &mut fields).is_ok());
+        // Nor when its text is no longer UTF-8 (the file changed since it was scanned).
+        let bytes = b"{\"properties\":{\"a\":1,\"b\":\"ÿ\"}}";
+        std::fs::write(&path, bytes).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let whole = [Place { offset: 0, len: bytes.len() as u32 }];
+        let error = order_fields(&mut file, &whole, &mut fields).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("couldn't be read again"), "{error}");
     }
 
     /// A GeoJSON file read in place has its fields in the order its features first give them,
