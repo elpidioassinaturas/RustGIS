@@ -863,7 +863,7 @@ mod tests {
         assert!(error.contains("couldn't be read again"), "{error}");
         assert!(order_fields(&mut file, &[], &mut fields).is_ok());
         // Nor when its text is no longer UTF-8 (the file changed since it was scanned).
-        let bytes = b"{\"properties\":{\"a\":1,\"b\":\"ÿ\"}}";
+        let bytes = b"{\"properties\":{\"a\":1,\"b\":\"\xff\"}}";
         std::fs::write(&path, bytes).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
         let whole = [Place { offset: 0, len: bytes.len() as u32 }];
