@@ -1023,11 +1023,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Serif, so a figure can match the typeface a journal or a series names (Times New Roman, Arial,
   Garamond, a condensed face for long names). Type part of a name to find one. Its bold and italic
   come from the family's own faces, as for the serif, and characters it lacks from the sans. A
-  named family keeps a **Fallback**, Sans-serif or Serif, for a computer that doesn't have it (a
-  project opened elsewhere, the web app): there the text is drawn in the fallback, and the pane
-  and the commands say so. A family that is installed but whose file can't be read (too large,
-  damaged) is drawn in the fallback too, and the command that names it says so. The fallback
-  starts as the family's own class (a serif's is Serif).
+  family with faces of more than one width draws its normal-width ones. On Windows, Arial Narrow
+  is part of the family Arial, so `Arial` draws Arial, and `Arial Narrow`, listed on its own,
+  draws the narrow faces. A named family keeps a **Fallback**, Sans-serif or Serif, for a
+  computer that doesn't have it (a project opened elsewhere, the web app): there the text is
+  drawn in the fallback, and the pane and the commands say so. A family that is installed but
+  whose file can't be read (too large, damaged) is drawn in the fallback too, and the command that
+  names it says so. The fallback starts as the family's own class (a serif's is Serif).
   **Wrap to the box** breaks a text into lines at spaces to fit the width of its box, for a note,
   a source line or a caption: the lines follow the box when it is resized and the text when it is
   edited or its size changes, so there are no line breaks to put in by hand. It is off by default,
@@ -1330,9 +1332,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 - **Pages still loading**: the Layout view does not wait for web tiles or cast shadows. It draws
   the page with what has arrived, with a busy mark in the view's corner while something is still
   on its way, then draws it again as the rest lands, less often the longer the page takes to
-  draw, and not during a drag. On the desktop it still waits for a streamed layer's reads.
-  Desktop exports wait for all of it. A page that can't be drawn keeps the picture drawn before
-  and says why in Messages, once; it is drawn again when it changes or something more lands.
+  draw, and not during a drag. In the desktop and mobile apps the page is drawn on a thread of
+  its own, on a copy of the maps: the window stays usable and shows the picture drawn before
+  until the new one is ready. A streamed layer's reads are waited for there, and its rows are held
+  besides the map's only while a page is drawn: each new drawing reads them again. Desktop
+  exports wait for all of it. A page that can't be drawn keeps the picture drawn before and says why in
+  Messages, once; it is drawn again when it changes or something more lands.
 - **Rulers and guides**: rulers start on along the top and left and show millimetres from the page's corner.
   Drag out of a ruler to add a guide, drag a guide to move it, and drag it back onto a ruler to
   remove it. Guides are saved with the layout but never printed or exported. **Clear Guides**
