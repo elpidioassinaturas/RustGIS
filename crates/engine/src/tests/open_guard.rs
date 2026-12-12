@@ -1917,24 +1917,36 @@ fn parks_pmtiles() -> Vec<u8> {
 }
 
 /// Identify reads a vector tile archive's features under the guard its layer kept: one approved
-/// for the assistant, its folder swapped since, gives the user none of them.
+/// for the assistant gives the user its park, and once its folder is swapped since, none of them.
 #[test]
 fn open_guard_refuses_a_vector_tile_archive_identified_after_its_folder_was_swapped() {
     if isolate_process_test("tests::open_guard::open_guard_refuses_a_vector_tile_archive_identified_after_its_folder_was_swapped") {
         return;
     }
+    use std::time::{Duration, Instant};
     let mut s = world();
     let swap = Swap::fresh("pmtiles-identify", "parks.pmtiles", &parks_pmtiles());
     approve_archive(&mut s, &swap);
-    swap.swap();
+    let url = s.map().tiles[0].url.clone();
     // Zoom 0, the park in the middle of the world.
     s.map_mut().camera.center = rustgis_geom::Coord::new(0.0, 0.0);
     s.map_mut().camera.res = 2.0 * 20_037_508.342_789_244 / 256.0;
-    // The archive and its tile would arrive in the background: given time, none does.
-    for _ in 0..300 {
-        let r = s.run("identify", &json!({"lon": 1.0, "lat": 1.0})).unwrap();
-        assert!(!r.to_string().contains("Central"), "read through the link: {r}");
-        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: nothing arrives, so no event to wait on
+    let identified = |s: &mut Session| s.run("identify", &json!({"lon": 1.0, "lat": 1.0})).unwrap().to_string().contains("Central");
+    // Before the swap the archive and its tile arrive in the background, and the park is
+    // identified: a cold archive's first read, on a busy machine, can take a while.
+    let started = Instant::now();
+    while !identified(&mut s) {
+        assert!(started.elapsed() < Duration::from_secs(30), "the park was never identified");
+        crate::render::rustgis_tiles::cache::wait(Duration::from_millis(100));
+    }
+    let took = started.elapsed();
+    // Read again from scratch once swapped: given longer than it took, nothing arrives.
+    crate::render::rustgis_tiles::cache::reload_archive(&url);
+    swap.swap();
+    let until = Instant::now() + (took * 3).max(Duration::from_secs(3));
+    while Instant::now() < until {
+        assert!(!identified(&mut s), "read through the link");
+        std::thread::sleep(Duration::from_millis(10)); // test-wait: nothing arrives, so no event to wait on
     }
 }
 
