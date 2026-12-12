@@ -462,14 +462,22 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         return Err(ONLY_COLOR_UPDATED.into());
     }
     let shape = matches!(kind_now, Some(ElementKind::NorthArrow { .. } | ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. }));
-    if gives(p, "fill") && !shape && !matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
+    // A text's fill and outline (#3459) are its letters', read below.
+    let text = matches!(kind_now, Some(ElementKind::Text { .. }));
+    if gives(p, "fill") && !shape && !text && !matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
         return Err(ONLY_FILL.into());
     }
-    if gives(p, "outline") && !shape {
+    if gives(p, "outline") && !shape && !text {
         return Err(ONLY_OUTLINE.into());
     }
     // A colour that isn't text is refused, as `color` does when adding.
     let col = given_color(p, "color")?;
+    // A text's outline and fill, checked before anything changes; a new outline takes the
+    // text's colour, the new one when it is given too.
+    let new_outline_fill = match kind_now {
+        Some(ElementKind::Text { outline, fill, color, .. }) => Some(text_outline_fill(p, (*outline, *fill), col.unwrap_or(*color))?),
+        _ => None,
+    };
     // A legend's font, checked before anything changes.
     let new_legend_font = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
         Some(ElementKind::Legend { font, font_name, .. }) if gives_font(p) => Some(text_font(p, (*font, font_name.clone()))?),
@@ -755,9 +763,16 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let l = active(s, p)?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
     // A text or scale bar with no ink isn't measured: given a colour that shows it, it is told
-    // (#2346, #2581).
-    let shown = col.is_some_and(|c| c.a() > 0)
-        && matches!(&e.kind, ElementKind::Text { color, .. } | ElementKind::ScaleBar { color, .. } if color.a() == 0);
+    // (#2346, #2581), as a text that showed nothing is when its outline or fill comes to show
+    // (#3459).
+    let shown = match &e.kind {
+        ElementKind::Text { color, outline, fill, .. } => {
+            let (o, f) = new_outline_fill.unwrap_or((*outline, *fill));
+            !rustgis_map::layout::text_shows(*color, *fill, *outline) && rustgis_map::layout::text_shows(col.unwrap_or(*color), f, o)
+        }
+        ElementKind::ScaleBar { color, .. } => col.is_some_and(|c| c.a() > 0) && color.a() == 0,
+        _ => false,
+    };
     let num = |k: &str, lo: f64, hi: f64| f(p, k).map(|v| v.clamp(lo, hi));
     if let Some(v) = num("x", -5000.0, 5000.0) {
         e.x = v;
@@ -837,10 +852,15 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             line_spacing,
             case,
             halo,
+            outline,
+            fill,
             ..
         } => {
             if let Some(h) = new_halo {
                 *halo = h;
+            }
+            if let Some((o, f)) = new_outline_fill {
+                (*outline, *fill) = (o, f);
             }
             if let Some(((i, a, l), (f, n))) = new_text_style {
                 (*italic, *align, *letter_spacing, *font, *font_name) = (i, a, l, f, n);

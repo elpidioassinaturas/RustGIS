@@ -592,13 +592,15 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     // none, absent or null, is the default dark grey. The other kinds read "color" as their own.
     let ink = given_color(p, "color")?;
     let shape = matches!(kind, "northArrow" | "rectangle" | "ellipse" | "circle");
-    if gives(p, "fill") && !shape && !matches!(kind, "scaleBar" | "extentIndicator") {
+    // A text's fill and outline (#3459) are its letters', read with it.
+    let text = matches!(kind, "text" | "dynamicText");
+    if gives(p, "fill") && !shape && !text && !matches!(kind, "scaleBar" | "extentIndicator") {
         return Err(ONLY_FILL.into());
     }
     if kind == "scaleBar" && gives(p, "outline") {
         return Err(SCALE_BAR_NO_OUTLINE.into());
     }
-    if gives(p, "outline") && !shape {
+    if gives(p, "outline") && !shape && !text {
         return Err(ONLY_OUTLINE.into());
     }
     // A key the kind doesn't read is refused before anything is read or added (#3074), as a grid's
@@ -751,10 +753,12 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let rotation = turn.unwrap_or(0.0);
             let wrap = text_wrap(p)?.unwrap_or(false);
             let (valign, line_spacing, case) = text_block_settings(p, (TextVAlign::Top, LINE_SPACING, TextCase::None))?;
+            let ink = color(p, "color", Rgba::rgb(0x1F, 0x29, 0x37))?;
+            let (outline, fill) = text_outline_fill(p, (None, TextFill::Solid), ink)?;
             let k = ElementKind::Text {
                 text,
                 size,
-                color: color(p, "color", Rgba::rgb(0x1F, 0x29, 0x37))?,
+                color: ink,
                 bold: b(p, "bold").unwrap_or(false),
                 italic,
                 align,
@@ -767,6 +771,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 line_spacing,
                 case,
                 halo: text_halo(p, TextHalo::default())?,
+                outline,
+                fill,
             };
             (if kind == "text" { "Text" } else { "Dynamic Text" }, place(p, l, (15.0, 12.0, 120.0, (size * 0.5).max(8.0)))?, k)
         }
@@ -1317,8 +1323,8 @@ pub(in crate::cmd::layout) const ONLY_COLOR_UPDATED: &str =
 pub(in crate::cmd::layout) const NORTH_ARROW_NO_COLOR: &str = "a north arrow takes fill and outline, not color";
 pub(in crate::cmd::layout) const SCALE_BAR_NO_OUTLINE: &str = "a scale bar takes color and fill, not outline";
 pub(in crate::cmd::layout) const ONLY_FILL: &str =
-    "only north arrows, rectangles, ellipses, circles, scale bars and extent indicators take a fill";
-pub(in crate::cmd::layout) const ONLY_OUTLINE: &str = "only north arrows, rectangles, ellipses and circles take an outline";
+    "only texts, north arrows, rectangles, ellipses, circles, scale bars and extent indicators take a fill";
+pub(in crate::cmd::layout) const ONLY_OUTLINE: &str = "only texts, north arrows, rectangles, ellipses and circles take an outline";
 
 /// Whether `p` gives `k`: `null` is not given.
 pub(in crate::cmd::layout) fn gives(p: &Value, k: &str) -> bool {
@@ -1554,6 +1560,8 @@ const ADD_TEXT_KEYS: &[&str] = &[
     "halo",
     "haloColor",
     "haloWidth",
+    "outline",
+    "fill",
 ];
 
 /// Keys read by `layout.addElement` for a picture (#3074).

@@ -40,4 +40,5 @@ mod layout_scale_halo;
 mod layout_sections;
 mod layout_table;
 mod layout_text_halo;
+mod layout_text_outline;
 mod layout_typed_values;

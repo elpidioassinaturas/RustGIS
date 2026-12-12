@@ -1050,6 +1050,19 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   with the text. From a command, `"halo":true`, `"haloColor"` and `"haloWidth"`; turned off, the
   colour and width are kept. PDF keeps the halo as a copy of the text, and SVG as a stroked copy
   under the text, which stays editable.
+  Tick **Outline** to draw a line along the edge of each letter, centred on it with round joins:
+  its **Outline color** starts as the text's own colour, and its **Outline width** is 0.1 to 5
+  points (0.5 to start with). With an outline, **Fill** can be **None**, which leaves the letters
+  empty, as atlases set big region names over the relief; **Solid**, the default, fills them in
+  the text's colour, and a thin outline in another colour holds the letters over a busy map. A
+  text without an outline is always filled, and taking the outline away fills it again. A halo
+  still spreads behind letters without a fill, so their inside shows the halo's colour, not the
+  map: turn the halo off to see through them. From a
+  command, `"outline": {"color": "#1B1815", "width": 0.6}` (either key kept when left out, `null`
+  for none) and `"fill": "solid"` or `"none"`. PDF keeps the outline as the text's own stroke, so it
+  stays text that can be searched and copied, and SVG as the `<text>`'s stroke; in a PDF set in
+  outlines, it is a path drawn over the letters, and letters without a fill are only that path. A
+  project with an outlined or unfilled text needs this release or a later one to open.
   **Vertical alignment** puts a text's block of lines at the **Top** of its box (the default, as
   texts always were), in its **Middle**, or at its **Bottom**, its last line on the box's lower
   edge: a caption under a picture, a note at a panel's foot. A block taller than its box is drawn

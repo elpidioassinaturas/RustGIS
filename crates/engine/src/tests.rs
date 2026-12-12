@@ -40924,6 +40924,8 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
         line_spacing: rustgis_map::layout::LINE_SPACING,
         case: Default::default(),
         halo: Default::default(),
+        outline: None,
+        fill: Default::default(),
     };
     let card = || ElementKind::Rectangle {
         fill: rustgis_map::Rgba::new(0, 0, 0, 0),
