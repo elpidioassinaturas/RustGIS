@@ -183,11 +183,11 @@ fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool, order: Option<&[usize
             }
         }
     }
-    /// A row's values, in `order` when one is given.
-    fn values<'a>(f: crate::RowRef<'a>, order: Option<&[usize]>) -> Vec<&'a crate::Value> {
+    /// [`non_finite`] over a row's values, in `order` when one is given, without collecting them.
+    fn non_finite_in(h: &mut Fnv, f: crate::RowRef<'_>, order: Option<&[usize]>) {
         match order {
-            Some(order) => order.iter().map(|&i| f.value(i)).collect(),
-            None => f.values().collect(),
+            Some(order) => non_finite(h, order.iter().map(|&i| f.value(i))),
+            None => non_finite(h, f.values()),
         }
     }
     let mut fields: Vec<crate::Field> = match order {
@@ -224,11 +224,11 @@ fn hashes(ds: &crate::Dataset, lonlat: bool, native: bool, order: Option<&[usize
                 Some(to) => put(&mut a, &(&f.geometry().map(|g| to.geometry(g)), Saved(f, order))),
                 None => put(&mut a, &(f.geometry(), Saved(f, order))),
             }
-            non_finite(&mut a, values(f, order).into_iter());
+            non_finite_in(&mut a, f, order);
         }
         if native {
             put(&mut b, &(f.geometry(), Saved(f, order)));
-            non_finite(&mut b, values(f, order).into_iter());
+            non_finite_in(&mut b, f, order);
         }
         crate::progress::step(1)?;
     }
@@ -833,6 +833,32 @@ mod tests {
         let mut other = held.clone();
         other.held_in = crate::raster::Crs::from_epsg(21781).unwrap();
         assert_ne!(native_digest(&other).unwrap(), native_digest(&held).unwrap());
+    }
+
+    /// A held layer recorded with its fields in another order (as releases before #4196 read a
+    /// GeoJSON file's, sorted) matches the layer read now through that order: by its own
+    /// coordinates when the record has them, else by longitude/latitude as before.
+    #[test]
+    fn a_held_layer_matches_a_record_in_another_field_order() {
+        use crate::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value};
+        let lv95 = crate::raster::Crs::from_epsg(2056).unwrap();
+        let layer = |names: [&str; 2], attrs: Vec<Value>| {
+            let fields = names.into_iter().map(|n| Field::new(n, FieldType::Integer)).collect();
+            let mut ds = Dataset::new("a".to_string(), GeometryType::Point, fields);
+            ds.crs = Some(lv95);
+            ds.held_in = lv95;
+            ds.features = vec![Feature { id: 1, geometry: Some(Geometry::Point(Coord { x: 2_600_000.0, y: 1_200_000.0 })), attrs }].into();
+            ds
+        };
+        let before = layer(["b", "a"], vec![Value::Int(2), Value::Int(1)]);
+        let now = layer(["a", "b"], vec![Value::Int(1), Value::Int(2)]);
+        let record = Synced::record(FileSync::default(), &before).unwrap();
+        assert!(record.native.is_some());
+        assert_ne!(record.digest_of(&now).unwrap(), record.digest());
+        assert_eq!(record.digest_of_in(&now, &[1, 0]).unwrap(), record.digest());
+        assert_ne!(record.digest_of_in(&now, &[0, 1]).unwrap(), record.digest());
+        let older = Synced { native: None, ..record };
+        assert_eq!(older.digest_of_in(&now, &[1, 0]).unwrap(), older.digest());
     }
 
     #[test]
