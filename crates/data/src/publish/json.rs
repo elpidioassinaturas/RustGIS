@@ -71,7 +71,8 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     }
     as_read.crs = ds.crs;
     if synced.digest_of(&as_read)? != synced.digest()
-        && as_read_before_order(&as_read, &original).map(|before| synced.digest_of(&before)).transpose()? != Some(synced.digest())
+        && as_read_before_order(&as_read, &original).map(|order| synced.digest_of_in(&as_read, &order)).transpose()?
+            != Some(synced.digest())
     {
         return Err(refused(path, "it reads otherwise now than when the layer was read; add the file again to compare it"));
     }
@@ -129,10 +130,11 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     Ok(Published { files, read, rows, native, features: ds.features.len(), notes: notes.into() })
 }
 
-/// The file as read, its fields in the order a reader before #4196 gave them: each feature's keys
-/// sorted, as a parsed [`Json`] object holds them, in the order features first gave them. A layer
-/// read then has its sync record in that order. `None` when it is the order the file is read in now.
-fn as_read_before_order(as_read: &Dataset, original: &Json) -> Option<Dataset> {
+/// The order a reader before #4196 gave the file's fields in, as indices of `as_read`'s: each
+/// feature's keys sorted, as a parsed [`Json`] object holds them, in the order features first gave
+/// them. A layer read then has its sync record in that order. Keys are matched by exact name (two
+/// fields may differ only in case). `None` when it is the order the file is read in now.
+fn as_read_before_order(as_read: &Dataset, original: &Json) -> Option<Vec<usize>> {
     let features: Vec<&Json> = match original.get("type").and_then(Json::as_str) {
         Some("FeatureCollection") => original.get("features")?.as_array()?.iter().collect(),
         Some("Feature") => vec![original],
@@ -142,11 +144,11 @@ fn as_read_before_order(as_read: &Dataset, original: &Json) -> Option<Dataset> {
     let mut order = Vec::with_capacity(as_read.fields.len());
     for key in features.iter().filter_map(|f| f.get("properties").and_then(Json::as_object)).flat_map(|p| p.keys()) {
         if seen.insert(key.as_str()) {
-            order.push(as_read.field_index(key)?);
+            order.push(as_read.fields.iter().position(|f| f.name == *key)?);
         }
     }
     let moved = order.len() == as_read.fields.len() && order.iter().enumerate().any(|(i, &at)| i != at);
-    moved.then(|| as_read.with_fields_in(&order))
+    moved.then_some(order)
 }
 
 /// A document [`document`] made, written with each feature's properties in the layer's fields'
@@ -560,7 +562,7 @@ mod tests {
     /// before, when the reader sorted each feature's keys, still publishes, in its own order.
     #[test]
     fn a_layer_publishes_in_its_field_order_and_an_older_record_still_matches() {
-        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"a","zeta":1,"Beta":2,"alpha":3},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"a","zeta":1,"Beta":2,"alpha":3,"Name":"b"},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
         let names = |ds: &Dataset| ds.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
         let edited = |ds: &Dataset, field: &str| {
             let mut ds = ds.clone();
@@ -573,21 +575,24 @@ mod tests {
             ds
         };
         let (_dir, path, ds, sync) = loaded(text);
-        assert_eq!(names(&ds), ["name", "zeta", "Beta", "alpha"]);
+        assert_eq!(names(&ds), ["name", "zeta", "Beta", "alpha", "Name"]);
         let ds = edited(&ds, "zeta");
         let published = geojson(&ds, &path, &sync).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
-        assert!(written.contains(r#""properties":{"name":"a","zeta":9,"Beta":2,"alpha":3}"#), "{written}");
+        assert!(written.contains(r#""properties":{"name":"a","zeta":9,"Beta":2,"alpha":3,"Name":"b"}"#), "{written}");
         assert_eq!(names(&published.read), names(&ds));
         assert_eq!(published.rows, crate::sync::rows_digest(&ds).unwrap());
-        // As a project saved before #4196 holds it: each feature's keys sorted, and its record so.
-        let (_dir, path, ds, _) = loaded(text);
-        let before = ds.with_fields_in(&[2, 3, 0, 1]);
-        assert_eq!(names(&before), ["Beta", "alpha", "name", "zeta"]);
+        // As a project saved before #4196 holds it: each feature's keys sorted (two of them told
+        // apart only by case), and its record so: the layer as the same file written sorted reads.
+        let (_dir, path, _, _) = loaded(text);
+        let sorted =
+            text.replace(r#""name":"a","zeta":1,"Beta":2,"alpha":3,"Name":"b""#, r#""Beta":2,"Name":"b","alpha":3,"name":"a","zeta":1"#);
+        let before = crate::io::read_geojson(&sorted, "parcels.geojson").unwrap().0;
+        assert_eq!(names(&before), ["Beta", "Name", "alpha", "name", "zeta"]);
         let sync = Synced::record(FileSync::read(&path).unwrap(), &before).unwrap();
         let published = geojson(&edited(&before, "zeta"), &path, &sync).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
-        assert!(written.contains(r#""properties":{"Beta":2,"alpha":3,"name":"a","zeta":9}"#), "{written}");
+        assert!(written.contains(r#""properties":{"Beta":2,"Name":"b","alpha":3,"name":"a","zeta":9}"#), "{written}");
         assert_eq!(names(&published.read), names(&before));
     }
 

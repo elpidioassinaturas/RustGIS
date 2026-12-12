@@ -9829,9 +9829,8 @@ mod tests {
         assert_eq!(names(&read_geojson(feature, "f").unwrap().0), ["zeta", "alpha"]);
     }
 
-    /// A layer is written to GeoJSON with its properties in its fields' order, so it reads back
-    /// in that order (#4196); of two fields with one name, the first one's place and the last
-    /// one's value, as a reader keeps.
+    /// A feature's `properties` keys come in its text's order, as [`property_keys`] reads them for
+    /// the GeoJSON readers (#4196).
     #[test]
     fn property_keys_are_in_the_texts_order() {
         let keys = |raw: &str| property_keys(raw).into_iter().map(|k| k.into_owned()).collect::<Vec<_>>();
@@ -9845,6 +9844,9 @@ mod tests {
         }
     }
 
+    /// A layer is written to GeoJSON with its properties in its fields' order, so it reads back
+    /// in that order (#4196); of two fields with one name, the first one's place and the last
+    /// one's value, as a reader keeps.
     #[test]
     fn geojson_properties_are_written_in_the_layers_order() {
         let fields = ["name", "zeta", "Beta", "alpha", "zeta"].map(|n| Field::new(n, FieldType::Integer)).to_vec();

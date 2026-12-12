@@ -608,8 +608,7 @@ impl GeoJsonSource {
 
 /// Puts `fields` in the order the features at `naming` first give their keys, as a file read
 /// whole has them (#4196): each of those features is read again, its keys in its text's order.
-/// One the file no longer holds as it did leaves the order as it is; a later check of the file's
-/// version says it changed.
+/// One that can't be read again as it was (the file changed, or a read failed) fails the open.
 fn order_fields(file: &mut std::fs::File, naming: &[Place], fields: &mut [crate::Field]) -> Result<()> {
     if naming.is_empty() {
         return Ok(());
@@ -621,7 +620,7 @@ fn order_fields(file: &mut std::fs::File, naming: &[Place], fields: &mut [crate:
     for place in naming {
         crate::progress::check()?;
         if !load_place(&mut f, &mut pos, &mut buf, place) {
-            return Ok(());
+            return Err(bad("the file couldn't be read again as it was opened. Reopen the layer and try again"));
         }
         let text = std::str::from_utf8(place_text(&buf)).unwrap_or_default();
         for key in crate::io::property_keys(text) {
@@ -848,6 +847,21 @@ impl FeatureSink for InText<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ordering the fields fails when a feature that names them can't be read again, rather than
+    /// leaving them sorted with nothing said (#4196).
+    #[test]
+    fn fields_are_not_left_unordered_when_a_naming_feature_cant_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.geojson");
+        std::fs::write(&path, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut fields = vec![crate::Field::new("b", crate::FieldType::Integer), crate::Field::new("a", crate::FieldType::Integer)];
+        let past_the_end = [Place { offset: 1000, len: 10 }];
+        let error = order_fields(&mut file, &past_the_end, &mut fields).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("couldn't be read again"), "{error}");
+        assert!(order_fields(&mut file, &[], &mut fields).is_ok());
+    }
 
     /// A GeoJSON file read in place has its fields in the order its features first give them,
     /// read into memory or through a buffer (#4196), and each row's values under the right ones.
