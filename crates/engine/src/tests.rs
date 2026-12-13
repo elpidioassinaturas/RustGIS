@@ -18566,7 +18566,7 @@ fn an_arcgis_layer_comes_in_with_its_services_symbology() {
     s.run("service.add", &json!({"url": url, "layer": "Schools", "text": service})).unwrap();
     let schools = s.map().layer_by_name("Schools").unwrap();
     let rustgis_map::Renderer::Single(sym) = schools.renderer else { panic!("{:?}", schools.renderer) };
-    assert_eq!((sym.marker, sym.fill, sym.size), (rustgis_map::symbology::Marker::Square, rustgis_map::Rgba::rgb(230, 0, 0), 10.0));
+    assert_eq!((sym.marker, sym.fill, sym.size), (rustgis_map::symbology::Marker::Square, rustgis_map::Rgba::rgb(230, 0, 0), 40.0 / 3.0));
     assert_eq!(schools.transparency, 25.0);
     let texts: Vec<_> = s.notices.iter().map(|n| n.text.as_str()).collect();
     assert!(

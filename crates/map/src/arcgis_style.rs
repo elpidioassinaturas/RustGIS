@@ -14,6 +14,11 @@ use rustgis_data::{FieldType, GeometryType};
 /// The most classes a service's renderer brings, as many as a QGIS style's.
 const MAX_CLASSES: usize = 4096;
 
+/// RustGIS's points (1/96 inch) to one of ArcGIS's (a typographic point, 1/72 inch), in which a
+/// service gives its symbols' sizes and widths (#4456), as the QGIS importer converts a QGIS
+/// size in points.
+const RUSTGIS_PT_PER_ARCGIS_PT: f64 = 96.0 / 72.0;
+
 /// The colour of a circle drawn for a picture marker whose image RustGIS can't draw.
 const PICTURE_FILL: Rgba = Rgba::rgb(0x80, 0x80, 0x80);
 
@@ -562,7 +567,8 @@ fn outline(s: &Value, dashed: &'static str, notes: &mut Notes) -> (Rgba, f32) {
     (stroke, width)
 }
 
-/// A simple line symbol's (`esriSLS`) colour, width in points and dash pattern: none at all
+/// A simple line symbol's (`esriSLS`) colour, width in RustGIS's points (ArcGIS's converted, then
+/// held within RustGIS's widest) and dash pattern: none at all
 /// (transparent, `0`) when absent or of style `esriSLSNull`, `width` when it names none. A style
 /// RustGIS doesn't know is drawn solid, noted.
 fn line(s: Option<&Value>, width: f32, notes: &mut Notes) -> (Rgba, f32, Option<Dash>) {
@@ -572,6 +578,7 @@ fn line(s: Option<&Value>, width: f32, notes: &mut Notes) -> (Rgba, f32, Option<
         return (Rgba::TRANSPARENT, 0.0, None);
     }
     let w = number(s.get("width"), "line widths RustGIS can't read, drawn at RustGIS's", notes).map_or(width, |w| {
+        let w = w * RUSTGIS_PT_PER_ARCGIS_PT;
         if w > f64::from(MAX_STROKE_WIDTH) {
             notes.add("line widths past RustGIS's widest (50 points), drawn at it");
         } else if w < 0.0 {
@@ -587,8 +594,8 @@ fn line(s: Option<&Value>, width: f32, notes: &mut Notes) -> (Rgba, f32, Option<
 }
 
 /// The dash pattern of a simple line style, in points: ArcGIS's, in line widths (as the ArcGIS
-/// Maps SDK for JavaScript draws them), at least a point wide; `Some(None)` for a solid line, and
-/// `None` for a style RustGIS doesn't know.
+/// Maps SDK for JavaScript draws them), at least one of ArcGIS's points wide (`width` is in
+/// RustGIS's); `Some(None)` for a solid line, and `None` for a style RustGIS doesn't know.
 fn dash(style: &str, width: f32) -> Option<Option<Dash>> {
     let steps: &[f32] = match style {
         "esriSLSSolid" | "esriSLSInsideFrame" => return Some(None),
@@ -604,7 +611,7 @@ fn dash(style: &str, width: f32) -> Option<Option<Dash>> {
         "esriSLSShortDashDotDot" => &[4.0, 1.0, 1.0, 1.0, 1.0, 1.0],
         _ => return None,
     };
-    let unit = width.max(1.0);
+    let unit = width.max(RUSTGIS_PT_PER_ARCGIS_PT as f32);
     Some(Dash::new(&steps.iter().map(|s| s * unit).collect::<Vec<_>>()))
 }
 
@@ -631,10 +638,11 @@ fn color(v: Option<&Value>, notes: &mut Notes) -> Rgba {
     Rgba(c)
 }
 
-/// A marker's size in points, `default` when it names none, within Style › Marker's range; one
-/// past it, or below 0, is said.
+/// A marker's size in RustGIS's points (ArcGIS's converted), `default` when it names none, within
+/// Style › Marker's range; one past it once converted, or below 0, is said.
 fn size(v: Option<&Value>, default: f32, notes: &mut Notes) -> f32 {
     number(v, "marker sizes RustGIS can't read, drawn at RustGIS's", notes).map_or(default, |s| {
+        let s = s * RUSTGIS_PT_PER_ARCGIS_PT;
         if s > f64::from(MAX_MARKER_SIZE) {
             notes.add("marker sizes past RustGIS's largest (80 points), drawn at it");
         } else if s < 0.0 {
@@ -707,7 +715,7 @@ mod tests {
             "outline": {"type": "esriSLS", "style": "esriSLSSolid", "color": [110, 110, 110, 255], "width": 0.4}}}, "transparency": 30});
         let (l, notes) = styled(GeometryType::Polygon, info);
         let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
-        assert_eq!((s.fill, s.stroke, s.stroke_width), (Rgba::new(255, 211, 127, 128), Rgba::rgb(110, 110, 110), 0.4));
+        assert_eq!((s.fill, s.stroke, s.stroke_width), (Rgba::new(255, 211, 127, 128), Rgba::rgb(110, 110, 110), pt(0.4)));
         assert_eq!(l.transparency, 30.0);
         assert!(notes.is_empty());
     }
@@ -741,9 +749,9 @@ mod tests {
         let info = json!({"renderer": {"type": "simple", "symbol": {"type": "esriSLS", "style": "esriSLSDashDot", "color": [230, 0, 0, 255], "width": 2}}});
         let (l, notes) = styled(GeometryType::Polyline, info);
         let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
-        assert_eq!((s.stroke, s.fill, s.stroke_width), (Rgba::rgb(230, 0, 0), Rgba::rgb(230, 0, 0), 2.0));
+        assert_eq!((s.stroke, s.fill, s.stroke_width), (Rgba::rgb(230, 0, 0), Rgba::rgb(230, 0, 0), pt(2.0)));
         assert_eq!(l.line_strokes.len(), 1);
-        assert_eq!(l.line_strokes[0].dash.map(|d| d.steps().to_vec()), Some(vec![8.0, 6.0, 2.0, 6.0]));
+        assert_eq!(l.line_strokes[0].dash.map(|d| d.steps().to_vec()), Some([4.0, 3.0, 1.0, 3.0].map(|s| s * pt(2.0)).to_vec()));
         assert_eq!((l.line_strokes[0].color, l.line_strokes[0].width), (None, None), "the stroke follows the symbol");
         assert!(notes.is_empty());
         // A solid line has no stacked strokes.
@@ -759,7 +767,7 @@ mod tests {
         let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
         assert_eq!(
             (s.marker, s.fill, s.stroke, s.stroke_width, s.size),
-            (Marker::Diamond, Rgba::rgb(56, 168, 0), Rgba::rgb(255, 255, 255), 1.5, 9.0)
+            (Marker::Diamond, Rgba::rgb(56, 168, 0), Rgba::rgb(255, 255, 255), 2.0, 12.0)
         );
         assert!(notes.is_empty());
         for (style, ch) in [("esriSMSCross", '+'), ("esriSMSX", '×')] {
@@ -769,7 +777,7 @@ mod tests {
             let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
             assert_eq!(s.marker, Marker::Char(crate::symbology::Glyph::new(ch, "")));
             // All outline: the character takes the outline's colour, with no outline of its own.
-            assert_eq!((s.fill, s.stroke, s.stroke_width, s.size), (Rgba::rgb(230, 0, 0), Rgba::TRANSPARENT, 0.0, 8.0));
+            assert_eq!((s.fill, s.stroke, s.stroke_width, s.size), (Rgba::rgb(230, 0, 0), Rgba::TRANSPARENT, 0.0, pt(8.0)));
             assert_eq!(
                 notes.text(),
                 "cross and x markers, drawn as + and × characters in the outline's colour; markers' angles and offsets, left out"
@@ -788,7 +796,7 @@ mod tests {
             "width": 15, "height": 18}}});
         let (l, notes) = styled(GeometryType::Point, info);
         let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
-        assert_eq!((s.marker, s.fill, s.size), (Marker::Picture(Picture::new(image)), PICTURE_FILL, 15.0));
+        assert_eq!((s.marker, s.fill, s.size), (Marker::Picture(Picture::new(image)), PICTURE_FILL, 20.0));
         assert!(notes.is_empty(), "{}", notes.text());
         // Without a width above 0, its height sizes it.
         for width in [json!(null), json!(0)] {
@@ -796,7 +804,7 @@ mod tests {
                 json!({"renderer": {"type": "simple", "symbol": {"type": "esriPMS", "imageData": image, "width": width, "height": 18}}});
             let (l, notes) = styled(GeometryType::Point, info);
             let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
-            assert_eq!(s.size, 18.0, "width {width}");
+            assert_eq!(s.size, 24.0, "width {width}");
             assert_eq!(notes.text(), "picture markers with no width, drawn with their height as their width");
         }
         // With neither, RustGIS's size.
@@ -843,25 +851,25 @@ mod tests {
         }
         // So is one a width makes no use of, and a width that isn't a number beside a height that is.
         let (s, text) = styled_pms(json!(15), json!("abc"));
-        assert_eq!(s.size, 15.0);
+        assert_eq!(s.size, 20.0);
         assert_eq!(text, "marker sizes RustGIS can't read, left out");
         let (s, text) = styled_pms(json!("abc"), json!(18));
-        assert_eq!(s.size, 18.0);
+        assert_eq!(s.size, 24.0);
         assert_eq!(
             text,
             "marker sizes RustGIS can't read, left out; picture markers with no width, drawn with their height as their width"
         );
         // With a width, it is drawn by it, and the height's 0 said.
         let (s, text) = styled_pms(json!(15), json!(0));
-        assert_eq!(s.size, 15.0);
+        assert_eq!(s.size, 20.0);
         assert_eq!(text, "picture markers of no height, drawn as tall as their image is");
         // A height below 0 is no height either: the width alone draws it, and the height is said.
         let (s, text) = styled_pms(json!(15), json!(-4));
-        assert_eq!(s.size, 15.0);
+        assert_eq!(s.size, 20.0);
         assert_eq!(text, "picture markers of no height, drawn as tall as their image is");
         // A height above 0 says nothing of the kind.
         let (s, text) = styled_pms(json!(15), json!(18));
-        assert_eq!(s.size, 15.0);
+        assert_eq!(s.size, 20.0);
         assert!(text.is_empty(), "{text}");
     }
 
@@ -870,7 +878,7 @@ mod tests {
         let circle = |symbol: Value| {
             let (l, notes) = styled(GeometryType::Point, json!({"renderer": {"type": "simple", "symbol": symbol}}));
             let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
-            assert_eq!((s.marker, s.fill, s.size), (Marker::Circle, PICTURE_FILL, 18.0));
+            assert_eq!((s.marker, s.fill, s.size), (Marker::Circle, PICTURE_FILL, 24.0));
             notes.text()
         };
         let gif = "R0lGODlhAQABAIAAAP///wAAACw=";
@@ -904,7 +912,7 @@ mod tests {
             (
                 json!("abc"),
                 json!(18),
-                18.0,
+                24.0,
                 "picture markers whose image isn't a PNG, JPEG or SVG RustGIS reads, drawn as circles; marker sizes RustGIS can't read, left out",
             ),
             (
@@ -1055,10 +1063,24 @@ mod tests {
             styled(GeometryType::Point, info).1.text(),
             "line widths past RustGIS's widest (50 points), drawn at it; colours RustGIS can't read, drawn transparent; marker sizes past RustGIS's largest (80 points), drawn at it"
         );
-        // A colour of none, or null, is transparent as ArcGIS draws it, and in range says nothing.
+        // A colour of none, or null, is transparent as ArcGIS draws it, and in range says nothing:
+        // 60 and 37.5 of ArcGIS's points are RustGIS's largest marker and widest line.
         let info =
-            json!({"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "color": null, "size": 80, "outline": {"width": 50}}}});
-        assert!(styled(GeometryType::Point, info).1.is_empty());
+            json!({"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "color": null, "size": 60, "outline": {"width": 37.5}}}});
+        let (l, notes) = styled(GeometryType::Point, info);
+        let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
+        assert_eq!((s.size, s.stroke_width), (MAX_MARKER_SIZE, MAX_STROKE_WIDTH));
+        assert!(notes.is_empty(), "{}", notes.text());
+        // Past them once converted, though within them as given, they are drawn at them and said.
+        let info =
+            json!({"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "color": null, "size": 70, "outline": {"width": 40}}}});
+        let (l, notes) = styled(GeometryType::Point, info);
+        let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
+        assert_eq!((s.size, s.stroke_width), (MAX_MARKER_SIZE, MAX_STROKE_WIDTH));
+        assert_eq!(
+            notes.text(),
+            "line widths past RustGIS's widest (50 points), drawn at it; marker sizes past RustGIS's largest (80 points), drawn at it"
+        );
         // A simple renderer without a symbol says so.
         let info = json!({"renderer": {"type": "simple"}});
         assert_eq!(styled(GeometryType::Point, info).1.text(), "its renderer names no symbol, drawn with RustGIS's single symbol");
@@ -1204,7 +1226,7 @@ mod tests {
         let markers: Vec<Marker> = classes.iter().map(|c| c.1.marker).collect();
         let (school, hospital) = (Marker::Picture(Picture::new(school)), Marker::Picture(Picture::new(hospital)));
         assert_eq!(markers, [school, hospital, school]);
-        assert!(classes.iter().all(|c| c.1.size == 11.0));
+        assert!(classes.iter().all(|c| c.1.size == pt(11.0)));
         assert!(notes.is_empty(), "{}", notes.text());
     }
 
@@ -1218,7 +1240,7 @@ mod tests {
         let fills: Vec<Rgba> = symbols.iter().map(|s| s.fill).collect();
         assert_eq!(fills, [Ramp::default().pick(0, 2), Ramp::default().pick(1, 2)]);
         assert_ne!(fills.first(), fills.get(1), "the classes tell apart");
-        assert!(symbols.iter().all(|s| s.marker == Marker::Circle && s.size == 12.0));
+        assert!(symbols.iter().all(|s| s.marker == Marker::Circle && s.size == 16.0));
         assert_eq!(notes.text(), "picture markers whose image is only at a URL, drawn as circles (2 symbols)");
     }
 
@@ -1233,9 +1255,12 @@ mod tests {
         assert!(l.line_strokes.is_empty());
         let Renderer::Unique { class_strokes, other, other_label, other_strokes, .. } = &l.renderer else { panic!("{:?}", l.renderer) };
         assert_eq!(class_strokes.keys().collect::<Vec<_>>(), ["a"]);
-        assert_eq!(class_strokes.get("a").and_then(|s| s.first()).and_then(|s| s.dash).map(|d| d.steps().to_vec()), Some(vec![8.0, 6.0]));
+        assert_eq!(
+            class_strokes.get("a").and_then(|s| s.first()).and_then(|s| s.dash).map(|d| d.steps().to_vec()),
+            Some([4.0, 3.0].map(|s| s * pt(2.0)).to_vec())
+        );
         assert_eq!((other.stroke, other_label.as_deref()), (Rgba::rgb(9, 9, 9), Some("Others")));
-        assert_eq!(other_strokes.first().and_then(|s| s.dash).map(|d| d.steps().to_vec()), Some(vec![2.0, 6.0]));
+        assert_eq!(other_strokes.first().and_then(|s| s.dash).map(|d| d.steps().to_vec()), Some([1.0, 3.0].map(|s| s * pt(2.0)).to_vec()));
     }
 
     #[test]
@@ -1437,5 +1462,34 @@ mod tests {
             styled(GeometryType::Polygon, json!({"renderer": {"type": "classBreaks", "field": "NAME", "classBreakInfos": infos}}));
         let Renderer::Graduated { breaks, .. } = &l.renderer else { panic!("{:?}", l.renderer) };
         assert_eq!((breaks.len(), notes.text().as_str()), (MAX_CLASSES, "classes past the first 4096, left out"));
+    }
+
+    /// `v` of ArcGIS's points (1/72 inch) in RustGIS's (1/96 inch), as the reader converts it.
+    fn pt(v: f64) -> f32 {
+        (v * 96.0 / 72.0) as f32
+    }
+
+    /// ArcGIS gives sizes and widths in typographic points (1/72 inch), RustGIS's are 1/96 inch:
+    /// each is drawn 4/3 as large, as ArcGIS draws it (#4456). A marker of 12, its outline of
+    /// 0.75, a line of 3 and its dashes, and a picture marker 15 wide.
+    #[test]
+    fn sizes_are_converted_from_arcgis_points() {
+        let info = json!({"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "color": [0, 0, 0, 255], "size": 12,
+            "outline": {"type": "esriSLS", "style": "esriSLSSolid", "color": [0, 0, 0, 255], "width": 0.75}}}});
+        let Renderer::Single(s) = styled(GeometryType::Point, info).0.renderer else { panic!("a single symbol") };
+        assert_eq!((s.size, s.stroke_width), (16.0, 1.0));
+        let info = json!({"renderer": {"type": "simple", "symbol": {"type": "esriSLS", "style": "esriSLSDash", "color": [0, 0, 0, 255], "width": 3}}});
+        let l = styled(GeometryType::Polyline, info).0;
+        let Renderer::Single(s) = &l.renderer else { panic!("a single symbol") };
+        assert_eq!(s.stroke_width, 4.0);
+        assert_eq!(l.line_strokes[0].dash.map(|d| d.steps().to_vec()), Some(vec![16.0, 12.0]));
+        // A line thinner than an ArcGIS point is dashed in steps of one.
+        let info = json!({"renderer": {"type": "simple", "symbol": {"type": "esriSLS", "style": "esriSLSDot", "color": [0, 0, 0, 255], "width": 0.3}}});
+        let l = styled(GeometryType::Polyline, info).0;
+        assert_eq!(l.line_strokes[0].dash.map(|d| d.steps().to_vec()), Some(vec![pt(1.0), pt(3.0)]));
+        let image = "iVBORw0KGgoSIMPLE=";
+        let info = json!({"renderer": {"type": "simple", "symbol": {"type": "esriPMS", "imageData": image, "width": 15, "height": 18}}});
+        let Renderer::Single(s) = styled(GeometryType::Point, info).0.renderer else { panic!("a single symbol") };
+        assert_eq!(s.size, 20.0);
     }
 }
