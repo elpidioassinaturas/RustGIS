@@ -389,6 +389,28 @@ fn open_guard_refuses_a_file_swapped_before_a_remembered_approval_covers_the_cal
     refused(&swap, (ran, s.map().layers.len() - before), YOURSELF);
 }
 
+/// A remembered approval that doesn't cover the call isn't adopted: the call keeps its own review,
+/// so the assistant asks for it, and approving that runs the call reviewed, not the one remembered.
+#[test]
+fn open_guard_keeps_the_review_of_a_call_a_remembered_approval_does_not_cover() {
+    if isolate_process_test("tests::open_guard::open_guard_keeps_the_review_of_a_call_a_remembered_approval_does_not_cover") {
+        return;
+    }
+    let mut s = world();
+    let first = Swap::fresh("remembered-first", "approved_first.geojson", GEOJSON.as_bytes());
+    let other = Swap::fresh("remembered-other", "asked_second.geojson", GEOJSON.as_bytes());
+    let scope = assistant(AssistantAccess::Ask);
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &first.add()) else { panic!("a file asks at Ask access") };
+    let remembered = approved.remember().expect("a file's approval can be remembered at Ask access");
+    let Outcome::NeedsApproval(mut again) = s.review(&scope, &other.add()) else { panic!("a file asks at Ask access") };
+    assert!(!again.adopt_remembered(&remembered), "an approval for another file doesn't cover this one");
+    let before = s.map().layers.len();
+    s.run_permitted(scope, again.allow(), &other.add()).unwrap();
+    assert_eq!(s.map().layers.len() - before, 1);
+    let names: Vec<&str> = s.map().layers.iter().map(|l| l.name.as_str()).collect();
+    assert!(names.contains(&"asked_second") && !names.contains(&"approved_first"), "{names:?}");
+}
+
 /// The same, run on the remembered approval itself ([`Session::run_remembered`]).
 #[test]
 fn open_guard_refuses_a_file_swapped_before_a_remembered_approval_runs() {
