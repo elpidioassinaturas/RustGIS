@@ -320,7 +320,8 @@ fn open_guard_leaves_an_approved_protected_file() {
     assert_eq!(s.map().layers.len() - before, 1);
 }
 
-/// Below Full access every file asks, and the user's approval runs it: a folder swapped between
+/// At Ask access, at Project folder access with no project folder to use, and for a relay that
+/// reviews each step, every file asks, and the user's approval runs it: a folder swapped between
 /// the approval and the run is refused as the file is opened, as at Full access (#4128). One test
 /// per caller and level that asks for a file.
 fn refuses_after_approval(test: &str, scope: Scope) {
