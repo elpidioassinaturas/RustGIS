@@ -715,7 +715,7 @@ mod tests {
             "outline": {"type": "esriSLS", "style": "esriSLSSolid", "color": [110, 110, 110, 255], "width": 0.4}}}, "transparency": 30});
         let (l, notes) = styled(GeometryType::Polygon, info);
         let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
-        assert_eq!((s.fill, s.stroke, s.stroke_width), (Rgba::new(255, 211, 127, 128), Rgba::rgb(110, 110, 110), pt(0.4)));
+        assert_eq!((s.fill, s.stroke, s.stroke_width), (Rgba::new(255, 211, 127, 128), Rgba::rgb(110, 110, 110), 0.533_333_36));
         assert_eq!(l.transparency, 30.0);
         assert!(notes.is_empty());
     }
@@ -749,9 +749,9 @@ mod tests {
         let info = json!({"renderer": {"type": "simple", "symbol": {"type": "esriSLS", "style": "esriSLSDashDot", "color": [230, 0, 0, 255], "width": 2}}});
         let (l, notes) = styled(GeometryType::Polyline, info);
         let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
-        assert_eq!((s.stroke, s.fill, s.stroke_width), (Rgba::rgb(230, 0, 0), Rgba::rgb(230, 0, 0), pt(2.0)));
+        assert_eq!((s.stroke, s.fill, s.stroke_width), (Rgba::rgb(230, 0, 0), Rgba::rgb(230, 0, 0), 2.666_666_7));
         assert_eq!(l.line_strokes.len(), 1);
-        assert_eq!(l.line_strokes[0].dash.map(|d| d.steps().to_vec()), Some([4.0, 3.0, 1.0, 3.0].map(|s| s * pt(2.0)).to_vec()));
+        assert_eq!(l.line_strokes[0].dash.map(|d| d.steps().to_vec()), Some(vec![10.666_667, 8.0, 2.666_666_7, 8.0]));
         assert_eq!((l.line_strokes[0].color, l.line_strokes[0].width), (None, None), "the stroke follows the symbol");
         assert!(notes.is_empty());
         // A solid line has no stacked strokes.
@@ -777,7 +777,7 @@ mod tests {
             let Renderer::Single(s) = l.renderer else { panic!("a single symbol") };
             assert_eq!(s.marker, Marker::Char(crate::symbology::Glyph::new(ch, "")));
             // All outline: the character takes the outline's colour, with no outline of its own.
-            assert_eq!((s.fill, s.stroke, s.stroke_width, s.size), (Rgba::rgb(230, 0, 0), Rgba::TRANSPARENT, 0.0, pt(8.0)));
+            assert_eq!((s.fill, s.stroke, s.stroke_width, s.size), (Rgba::rgb(230, 0, 0), Rgba::TRANSPARENT, 0.0, 10.666_667));
             assert_eq!(
                 notes.text(),
                 "cross and x markers, drawn as + and × characters in the outline's colour; markers' angles and offsets, left out"
@@ -1226,7 +1226,7 @@ mod tests {
         let markers: Vec<Marker> = classes.iter().map(|c| c.1.marker).collect();
         let (school, hospital) = (Marker::Picture(Picture::new(school)), Marker::Picture(Picture::new(hospital)));
         assert_eq!(markers, [school, hospital, school]);
-        assert!(classes.iter().all(|c| c.1.size == pt(11.0)));
+        assert!(classes.iter().all(|c| c.1.size == 14.666_667));
         assert!(notes.is_empty(), "{}", notes.text());
     }
 
@@ -1257,10 +1257,10 @@ mod tests {
         assert_eq!(class_strokes.keys().collect::<Vec<_>>(), ["a"]);
         assert_eq!(
             class_strokes.get("a").and_then(|s| s.first()).and_then(|s| s.dash).map(|d| d.steps().to_vec()),
-            Some([4.0, 3.0].map(|s| s * pt(2.0)).to_vec())
+            Some(vec![10.666_667, 8.0])
         );
         assert_eq!((other.stroke, other_label.as_deref()), (Rgba::rgb(9, 9, 9), Some("Others")));
-        assert_eq!(other_strokes.first().and_then(|s| s.dash).map(|d| d.steps().to_vec()), Some([1.0, 3.0].map(|s| s * pt(2.0)).to_vec()));
+        assert_eq!(other_strokes.first().and_then(|s| s.dash).map(|d| d.steps().to_vec()), Some(vec![2.666_666_7, 8.0]));
     }
 
     #[test]
@@ -1464,11 +1464,6 @@ mod tests {
         assert_eq!((breaks.len(), notes.text().as_str()), (MAX_CLASSES, "classes past the first 4096, left out"));
     }
 
-    /// `v` of ArcGIS's points (1/72 inch) in RustGIS's (1/96 inch), as the reader converts it.
-    fn pt(v: f64) -> f32 {
-        (v * 96.0 / 72.0) as f32
-    }
-
     /// ArcGIS gives sizes and widths in typographic points (1/72 inch), RustGIS's are 1/96 inch:
     /// each is drawn 4/3 as large, as ArcGIS draws it (#4456). A marker of 12, its outline of
     /// 0.75, a line of 3 and its dashes, and a picture marker 15 wide.
@@ -1486,7 +1481,7 @@ mod tests {
         // A line thinner than an ArcGIS point is dashed in steps of one.
         let info = json!({"renderer": {"type": "simple", "symbol": {"type": "esriSLS", "style": "esriSLSDot", "color": [0, 0, 0, 255], "width": 0.3}}});
         let l = styled(GeometryType::Polyline, info).0;
-        assert_eq!(l.line_strokes[0].dash.map(|d| d.steps().to_vec()), Some(vec![pt(1.0), pt(3.0)]));
+        assert_eq!(l.line_strokes[0].dash.map(|d| d.steps().to_vec()), Some(vec![1.333_333_4, 4.0]));
         let image = "iVBORw0KGgoSIMPLE=";
         let info = json!({"renderer": {"type": "simple", "symbol": {"type": "esriPMS", "imageData": image, "width": 15, "height": 18}}});
         let Renderer::Single(s) = styled(GeometryType::Point, info).0.renderer else { panic!("a single symbol") };
