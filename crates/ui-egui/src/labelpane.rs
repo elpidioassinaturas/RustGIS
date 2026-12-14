@@ -33,7 +33,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.label(RichText::new(tl!("Select a layer in the Layers pane.")).color(t.text_dim));
         return;
     };
-    ui.label(RichText::new(&l.name).font(semibold(14.0)));
+    ui.label(RichText::new(crate::i18n::shaped(&l.name)).font(semibold(14.0)));
     if l.is_raster() {
         ui.add_space(6.0);
         ui.label(RichText::new(tl!("Labels are drawn for feature layers, not rasters.")).color(t.text_dim));
@@ -134,10 +134,10 @@ fn extras(l: &Layer) -> impl Iterator<Item = &LabelClass> {
 }
 
 /// A class's name as the pane shows it: Default's own once renamed, else "Default" translated.
-fn shown(c: &Class) -> String {
+pub(crate) fn shown(c: &Class) -> String {
     match c.name {
         None if c.it.name == DEFAULT_LABEL_CLASS => tl!("Default").to_string(),
-        _ => c.it.name.clone(),
+        _ => crate::i18n::shaped(&c.it.name),
     }
 }
 
@@ -174,7 +174,7 @@ pub(crate) fn class_combo(app: &RustGisApp, ui: &mut Ui, l: &Layer, c: &Class, w
         .width(width)
         .show_ui(ui, |ui| {
             for k in extras(l) {
-                if ui.selectable_label(c.name == Some(k.name.as_str()), &k.name).clicked() {
+                if ui.selectable_label(c.name == Some(k.name.as_str()), crate::i18n::shaped(&k.name)).clicked() {
                     choose(ui, app, l, Some(&k.name));
                 }
             }
@@ -985,6 +985,7 @@ fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         if cur.along_line() {
             repeat(app, ui, l, c);
             line_offset(app, ui, l, c);
+            overrun_row(app, ui, l, c);
             // One label a line: other places along it, tried when its own won't do (#1187). Each
             // repeat is already a place of its own.
             if c.it.repeat.is_none() {
@@ -1045,11 +1046,11 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     grid(ui, "square_to", |ui| {
         let input_label = ui.label(tl!("Line layer"));
         egui::ComboBox::from_id_salt("label_pane_square_to")
-            .selected_text(cur.clone())
+            .selected_text(crate::i18n::shaped(&cur))
             .width(180.0)
             .show_ui(ui, |ui| {
                 for name in &lines {
-                    if ui.selectable_label(*name == cur, name).clicked() && *name != cur {
+                    if ui.selectable_label(*name == cur, crate::i18n::shaped(name)).clicked() && *name != cur {
                         let within = to.map(|t| t.within);
                         run(app, "labels.placement", c.params(json!({"to": {"layer": name, "within": within}})));
                     }
@@ -1061,6 +1062,34 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     });
 }
 
+/// A weight's box (0 to 10), the pane's and the Label Weights window's (#4562): the new weight once
+/// let go or typed. `key` names the number it edits, so another shown mid-drag drops the drag and
+/// nothing is written until it is let go (#2803). `names` are the widgets that label it.
+pub(crate) fn weight_box(ui: &mut Ui, key: egui::Id, names: &[egui::Id], saved: u8, help: &str) -> Option<u8> {
+    use rustgis_engine::map::symbology::{LABEL_WEIGHT, label_weight};
+    ui.push_id(key, |ui| {
+        let mut v = f64::from(saved);
+        let drag = crate::widgets::Dragged::lend(ui, key.with("drag"), &mut v);
+        let mut r = ui.add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0));
+        for name in names {
+            r = r.labelled_by(*name);
+        }
+        let r = r.on_hover_text(help);
+        (drag.settled(ui, &r, &mut v) && label_weight(v) != saved).then(|| label_weight(v))
+    })
+    .inner
+}
+
+pub(crate) fn weight_help() -> &'static str {
+    tl!("Where labels compete for a place, the heavier class's label wins, whatever its layer's place.")
+}
+
+pub(crate) fn obstacle_help() -> &'static str {
+    tl!(
+        "A label whose class's weight isn't above this isn't placed over one of this layer's points, lines or polygons, their outlines and drawn fills (an extruded roof counts until it is raised further than its edge reaches), except its own feature's. 0: they are no obstacle."
+    )
+}
+
 /// Where labels crowd: every one shown, over the others, rather than some left out; the class's
 /// weight, the heavier winning where labels compete; its clearance, the room its labels keep free
 /// of others; whether it removes duplicates, one label of a text where its features lie closer than
@@ -1069,8 +1098,7 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
 /// obstacles for labels: the layer's, whichever class is shown (#3526).
 fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     use rustgis_engine::map::symbology::{
-        CALLOUT_REACH, DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, LABEL_WEIGHT, callout_reach, label_clearance,
-        label_duplicates, label_weight,
+        CALLOUT_REACH, DEFAULT_LABEL_DUPLICATES, LABEL_CLEARANCE, LABEL_DUPLICATES, callout_reach, label_clearance, label_duplicates,
     };
     let id = l.id;
     grid(ui, "crowding", |ui| {
@@ -1086,40 +1114,26 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         }
         ui.end_row();
         let input_label = ui.label(tl!("Weight"));
-        // Scoped to its layer and class: another chosen mid-drag drops the drag, and nothing is
-        // written until it is let go (#2803).
-        ui.push_id(("label_weight", l.instance_id(), c.name), |ui| {
-            let mut v = f64::from(c.it.weight);
-            let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_weight_drag", l.instance_id(), c.name)), &mut v);
-            let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0))
-                .labelled_by(input_label.id)
-                .on_hover_text(tl!("Where labels compete for a place, the heavier class's label wins, whatever its layer's place."));
-            if drag.settled(ui, &r, &mut v) && label_weight(v) != c.it.weight {
-                run(app, "labels.placement", c.params(json!({"weight": label_weight(v)})));
-            }
-        });
+        let key = egui::Id::unique(("label_weight", l.instance_id(), c.name));
+        if let Some(w) = weight_box(ui, key, &[input_label.id], c.it.weight, weight_help()) {
+            run(app, "labels.placement", c.params(json!({"weight": w})));
+        }
         ui.end_row();
         // The layer's features as obstacles (#3526, #3613, #3675), for the layers the engine takes it for, whatever
         // the class shown; 0 is none.
         if l.takes_obstacle_weight() {
             let input_label = ui.label(tl!("Labels keep off this layer: weight"));
-            // As the weight: scoped to its layer, written when let go.
-            ui.push_id(("label_obstacle_weight", l.instance_id()), |ui| {
-                let mut v = f64::from(l.labels.obstacle_weight);
-                let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_obstacle_weight_drag", l.instance_id())), &mut v);
-                let r = ui
-                    .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0))
-                    .labelled_by(input_label.id)
-                    .on_hover_text(tl!(
-                        "A label whose class's weight isn't above this isn't placed over one of this layer's points, lines or polygons, their outlines and drawn fills (an extruded roof counts until it is raised further than its edge reaches), except its own feature's. 0: they are no obstacle."
-                    ));
-                if drag.settled(ui, &r, &mut v) && label_weight(v) != l.labels.obstacle_weight {
-                    run(app, "labels.placement", c.params(json!({"obstacleWeight": label_weight(v)})));
-                }
-            });
+            let key = egui::Id::unique(("label_obstacle_weight", l.instance_id()));
+            if let Some(w) = weight_box(ui, key, &[input_label.id], l.labels.obstacle_weight, obstacle_help()) {
+                run(app, "labels.placement", c.params(json!({"obstacleWeight": w})));
+            }
             ui.end_row();
         }
+        ui.label("");
+        if ui.button(tl!("All weights…")).on_hover_text(tl!("Every label and obstacle weight of the map, in one window.")).clicked() {
+            run(app, "ui.labelWeights", json!({}));
+        }
+        ui.end_row();
         let input_label = ui.label(tl!("Clearance"));
         // As the weight: scoped to its layer and class, written when let go (#2828).
         ui.push_id(("label_clearance", l.instance_id(), c.name), |ui| {
@@ -1320,6 +1334,46 @@ fn line_offset(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
             });
         });
         ui.end_row();
+    });
+}
+
+/// Along a line, how far the text may run past its ends (points); off, three quarters of its text size,
+/// which is what ticking the box starts from.
+fn overrun_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
+    use rustgis_engine::map::symbology::{LABEL_OVERRUN, label_overrun};
+    ui.vertical(|ui| {
+        let mut on = c.it.overrun.is_some();
+        let help = tl!("How far the text may run past each end of its line. Off: about three quarters of the text size.");
+        let boxed = ui.checkbox(&mut on, tl!("Set how far past the line's ends")).on_hover_text(help);
+        let toggled = boxed.changed();
+        if toggled {
+            let value = if on { json!(label_overrun(f64::from(c.it.size) / 1.33)) } else { Value::Null };
+            run(app, "labels.placement", c.params(json!({"overrun": value})));
+        }
+        // As the minimum size's row: not in the frame the box changes, written when let go.
+        let Some(cur) = c.it.overrun.filter(|_| !toggled) else { return };
+        ui.horizontal(|ui| {
+            ui.add_space(ui.spacing().icon_width + ui.spacing().item_spacing.x);
+            ui.push_id(("label_overrun", l.instance_id(), c.name), |ui| {
+                let mut v = f64::from(cur);
+                let drag = crate::widgets::Dragged::lend(ui, egui::Id::unique(("label_overrun_drag", l.instance_id(), c.name)), &mut v);
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut v)
+                            .update_while_editing(false)
+                            .range(LABEL_OVERRUN)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .suffix(" pt"),
+                    )
+                    .labelled_by(boxed.id);
+                if drag.settled(ui, &r, &mut v)
+                    && let Some(o) = label_overrun(v).filter(|&o| o != cur)
+                {
+                    run(app, "labels.placement", c.params(json!({"overrun": o})));
+                }
+            });
+        });
     });
 }
 
@@ -1857,7 +1911,7 @@ mod tests {
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
         h.run();
         assert!(on(&h));
-        assert!(h.state().session.notices.iter().any(|n| n.text.contains("stack kept, but it does nothing")));
+        assert!(h.state().session.notices.iter().any(|n| n.text.contains("stacking is set, but it does nothing")));
         // The class chosen, not the Default.
         pick_class(&mut h, "Default", "Named");
         h.get_by_role_and_label(Role::CheckBox, BOX).click();
@@ -2124,6 +2178,31 @@ mod tests {
         assert_eq!(offset(&h), -2.0, "the side waits for a distance");
     }
 
+    /// The overrun's box sets the class's text size, and takes it away again.
+    #[test]
+    fn a_line_label_overrun_is_set_in_position() {
+        use egui::accesskit::Role;
+        let mut h = harness(with_cities());
+        h.run();
+        let rivers = layer_id(h.state(), "Rivers");
+        h.state_mut().session.run("layer.select", &json!({"layer": rivers})).unwrap();
+        h.state_mut().session.run("labels.placement", &json!({"layer": rivers, "position": "parallel"})).unwrap();
+        h.run();
+        open_tab(&mut h, "Position");
+        let class = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let c = &h.state().session.map().layer_by_name("Rivers").unwrap().labels.default;
+            (c.overrun, c.size)
+        };
+        h.get_by_role_and_label(Role::CheckBox, "Set how far past the line's ends").click();
+        h.run();
+        let (overrun, size) = class(&h);
+        // Drawn as unset is: the text's size in pixels, without the points' 1.33.
+        assert_eq!(overrun, Some((f64::from(size) / 1.33) as f32));
+        h.get_by_role_and_label(Role::CheckBox, "Set how far past the line's ends").click();
+        h.run();
+        assert_eq!(class(&h).0, None);
+    }
+
     /// A label class's weight (#2803) is shown and set in Position, beside Show all labels.
     #[test]
     fn a_label_weight_is_set_in_the_pane() {
@@ -2195,6 +2274,17 @@ mod tests {
         h.run();
         assert_eq!(weights(&h), (3, 5), "nothing moved on either layer");
         assert_eq!(h.state().session.undo_depth(), steps, "nothing to undo");
+    }
+
+    #[test]
+    fn all_weights_opens_the_label_weights_window() {
+        let mut h = harness(with_cities());
+        h.run();
+        open_tab(&mut h, "Position");
+        assert!(!h.state().ui.label_weights);
+        h.get_by_label("All weights…").click();
+        h.run();
+        assert!(h.state().ui.label_weights);
     }
 
     /// A layer's obstacle weight (#3526, #3613, #3675) is shown and set in Position, under

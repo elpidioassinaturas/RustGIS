@@ -245,11 +245,41 @@ fn the_systems_a_page_drawn_on_the_thread_used_reach_the_session() {
 
 #[test]
 fn a_bug_that_happens_again_is_the_same_failure_whatever_its_incident() {
-    use rustgis_engine::data::incident::message;
-    let (first, again) = (message("Layout view", false, "7F3A2C"), message("Layout view", false, "91B0D4"));
+    use super::super::without_incident;
+    use rustgis_engine::data::incident::{caught, message};
+    // Two incidents kept, as two bugs drawing the page leave.
+    let first_bug: Box<dyn std::any::Any + Send> = Box::new("a first bug in drawing the page");
+    let second_bug: Box<dyn std::any::Any + Send> = Box::new("a second bug in drawing the page");
+    let (a, b) = (caught(first_bug.as_ref()).id, caught(second_bug.as_ref()).id);
+    let (first, again) = (message("Layout view", false, &a), message("Layout view", false, &b));
     assert_ne!(first, again);
-    assert_eq!(super::super::without_incident(&first), super::super::without_incident(&again));
-    assert_ne!(super::super::without_incident(&first), super::super::without_incident("another failure"));
+    assert_eq!(without_incident(&first), without_incident(&again));
+    assert_ne!(without_incident(&first), without_incident("another failure"));
+    // The words around the reference may be translated: it goes by the reference alone.
+    let said = |id: &str| format!("La vue de mise en page a échoué (incident n° {id}). Détails dans Messages");
+    assert_eq!(without_incident(&said(&a)), without_incident(&said(&b)));
+    // Other words that look like a reference, of no incident kept, are two failures.
+    let size = |n: &str| format!("A picture of 1000 by {n} pixels (ABCDEF) is too large");
+    assert_ne!(without_incident(&size("123456")), without_incident(&size("654321")));
+    assert_eq!(without_incident(&size("123456")), size("123456"));
+}
+
+#[test]
+fn a_bug_drawing_the_page_is_said_in_the_interface_language() {
+    let payload: Box<dyn std::any::Any + Send> = Box::new("a bug in drawing");
+    let said = crate::bug_raw(crate::tl_raw!("Layout view"), payload.as_ref());
+    assert!(said.starts_with("Layout view failed unexpectedly, a bug in RustGIS (incident "), "{said}");
+    // The page's thread says it in the language the interface had when the drawing started.
+    let fr = crate::i18n::Lang::from_code("fr").unwrap();
+    crate::i18n::set_current(fr);
+    let mut app = app();
+    app.layout.worker.panic = true;
+    let mut h = view(app);
+    settle(&mut h);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let notice = h.state().session.notices.iter().find(|n| n.text.contains("(incident ")).map(|n| n.text.clone());
+    let incident = notice.as_deref().and_then(rustgis_engine::data::incident::named);
+    assert!(incident.is_some_and(|i| i.message.ends_with("said in fr")), "{notice:?}");
 }
 
 #[test]
@@ -619,4 +649,209 @@ fn the_systems_a_stopped_drawing_asked_for_are_still_noted() {
     let used = vec![("+proj=merc".to_string(), "EPSG:3857".to_string())];
     let h = landed_failure(true, true, used.clone());
     assert!(h.state().session.crs_used_elsewhere.contains(&used[0]));
+}
+
+/// The page drawn, then a pan of its first frame begun on the thread: the view and the frame's id.
+fn view_panning() -> (View, u32) {
+    let mut h = view(app());
+    settle(&mut h);
+    let li = h.state().session.active_layout.unwrap();
+    let id = h.state().session.project.layouts[li].first_frame().unwrap();
+    h.state_mut().layout.drag = Some(super::super::Drag::PanFrame(id, (0.0, 0.0)));
+    (h, id)
+}
+
+/// Runs frames until the pan's map is no longer being drawn.
+fn settle_pan(h: &mut View) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    h.step();
+    while h.state().layout.worker.pan.is_some() {
+        assert!(std::time::Instant::now() < end, "the pan's map never landed");
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the page's thread publishes to a channel the frame polls
+        h.step();
+    }
+}
+
+#[test]
+fn a_pan_starts_at_once_and_its_map_comes_from_the_thread() {
+    let (mut h, id) = view_panning();
+    let (release, hold) = mpsc::channel();
+    h.state_mut().layout.worker.hold = Some((hold, Arc::new(AtomicBool::new(false))));
+    h.step();
+    let (pid, map) = h.state().layout.pan_preview.as_ref().expect("the pan began");
+    assert!(*pid == id && map.is_none(), "the page slides while the map is drawn");
+    assert!(h.state().layout.worker.pan.is_some());
+    release.send(()).unwrap();
+    settle_pan(&mut h);
+    assert!(h.state().layout.pan_preview.as_ref().is_some_and(|(_, m)| m.is_some()), "the map is shown when it is ready");
+}
+
+#[test]
+fn a_pan_that_ends_before_its_map_is_drawn_throws_it_away() {
+    let (mut h, _) = view_panning();
+    let (release, hold) = mpsc::channel();
+    h.state_mut().layout.worker.hold = Some((hold, Arc::new(AtomicBool::new(false))));
+    h.step();
+    assert!(h.state().layout.worker.pan.is_some());
+    h.state_mut().layout.drag = None;
+    h.step();
+    release.send(()).unwrap();
+    settle_pan(&mut h);
+    assert!(h.state().layout.pan_preview.is_none());
+    assert!(h.state().layout.worker.copy.is_none(), "the copy of a pan that ended isn't kept");
+}
+
+#[test]
+fn a_pan_without_a_thread_draws_its_map_on_the_spot() {
+    let mut app = app();
+    app.layout.worker.refuse = true;
+    let mut h = view(app);
+    settle(&mut h);
+    let li = h.state().session.active_layout.unwrap();
+    let id = h.state().session.project.layouts[li].first_frame().unwrap();
+    h.state_mut().layout.drag = Some(super::super::Drag::PanFrame(id, (0.0, 0.0)));
+    h.step();
+    assert!(h.state().layout.pan_preview.as_ref().is_some_and(|(_, m)| m.is_some()));
+    assert!(h.state().layout.worker.pan.is_none());
+}
+
+/// A pan held on the thread: the view, with its map still to be drawn, and what lets it go on.
+fn view_panning_held() -> (View, mpsc::Sender<()>) {
+    let (mut h, _) = view_panning();
+    let (release, hold) = mpsc::channel();
+    h.state_mut().layout.worker.hold = Some((hold, Arc::new(AtomicBool::new(false))));
+    h.step();
+    assert!(h.state().layout.worker.pan.is_some());
+    (h, release)
+}
+
+#[test]
+fn a_redraw_during_a_pan_drops_the_copy_the_pan_drew_on() {
+    let (mut h, release) = view_panning_held();
+    h.state_mut().layout.worker.draw_again();
+    h.state_mut().layout.drag = None;
+    release.send(()).unwrap();
+    settle_pan(&mut h);
+    assert!(h.state().layout.worker.copy.is_none(), "it may predate what the redraw is for");
+}
+
+#[test]
+fn a_pan_stopped_by_a_redraw_while_it_goes_on_is_drawn_again() {
+    let (mut h, release) = view_panning_held();
+    h.state_mut().layout.worker.draw_again();
+    release.send(()).unwrap();
+    settle_pan(&mut h);
+    h.step();
+    settle_pan(&mut h);
+    assert!(h.state().layout.pan_preview.as_ref().is_some_and(|(_, m)| m.is_some()), "the preview is asked for again");
+}
+
+#[test]
+fn a_pan_that_ends_before_its_map_lands_holds_the_page_until_it_has() {
+    let (mut h, release) = view_panning_held();
+    h.state_mut().layout.drag = None;
+    h.state_mut().session.revision += 1;
+    h.step();
+    assert!(!h.state().page_drawing(), "no second copy of the maps beside the pan's");
+    release.send(()).unwrap();
+    settle_pan(&mut h);
+    settle(&mut h);
+    assert!(current(&h));
+}
+
+#[test]
+fn low_memory_during_a_pan_drops_its_copy_too() {
+    let (mut h, release) = view_panning_held();
+    h.state_mut().layout.worker.release_memory();
+    h.state_mut().layout.drag = None;
+    release.send(()).unwrap();
+    settle_pan(&mut h);
+    assert!(h.state().layout.worker.copy.is_none());
+}
+
+#[test]
+fn leaving_the_layout_lets_go_a_pan_under_way() {
+    let (mut h, release) = view_panning_held();
+    h.state_mut().layout.worker.forget();
+    h.state_mut().layout.drag = None;
+    assert!(!h.state().page_drawing());
+    assert!(super::pan_drawing(h.state()), "its handle stays until it lands, so no page is drawn beside its copy");
+    release.send(()).unwrap();
+    settle_pan(&mut h);
+    assert!(h.state().layout.worker.copy.is_none());
+}
+
+#[test]
+fn a_pan_waits_for_a_page_drawing_rather_than_copy_the_maps_again() {
+    let (mut h, release, _) = view_held(app());
+    let li = h.state().session.active_layout.unwrap();
+    let id = h.state().session.project.layouts[li].first_frame().unwrap();
+    h.state_mut().layout.drag = Some(super::super::Drag::PanFrame(id, (0.0, 0.0)));
+    h.step();
+    assert!(h.state().layout.worker.pan.is_none() && h.state().layout.pan_preview.is_none());
+    release.send(()).unwrap();
+    settle(&mut h);
+    h.step();
+    assert!(h.state().layout.pan_preview.is_some(), "it starts once the page has landed");
+}
+
+#[test]
+fn a_thread_refused_to_a_pan_is_said_once() {
+    let mut h = view(app());
+    settle(&mut h);
+    // The page has its thread; the pan's is what is refused.
+    h.state_mut().layout.worker.refuse = true;
+    let li = h.state().session.active_layout.unwrap();
+    let id = h.state().session.project.layouts[li].first_frame().unwrap();
+    for _ in 0..2 {
+        h.state_mut().layout.drag = Some(super::super::Drag::PanFrame(id, (0.0, 0.0)));
+        h.step();
+        h.state_mut().layout.drag = None;
+        h.step();
+    }
+    assert_eq!(said(&h, "no thread could be started"), 1);
+}
+
+#[test]
+fn a_bug_in_drawing_a_pan_is_said_once_and_the_page_slides() {
+    let mut h = view(app());
+    settle(&mut h);
+    h.state_mut().layout.worker.pan_panic = true;
+    let li = h.state().session.active_layout.unwrap();
+    let id = h.state().session.project.layouts[li].first_frame().unwrap();
+    h.state_mut().layout.drag = Some(super::super::Drag::PanFrame(id, (0.0, 0.0)));
+    h.step();
+    settle_pan(&mut h);
+    assert_eq!(said(&h, "couldn't be drawn"), 1);
+    assert!(h.state().layout.pan_preview.as_ref().is_some_and(|(_, m)| m.is_none()));
+    assert!(h.state().layout.worker.copy.is_none(), "a copy left half drawn gives nothing back");
+}
+
+#[test]
+fn a_bug_drawing_a_pan_is_said_in_the_interface_language() {
+    crate::i18n::set_current(crate::i18n::Lang::from_code("fr").unwrap());
+    let mut h = view(app());
+    settle(&mut h);
+    h.state_mut().layout.worker.pan_panic = true;
+    let li = h.state().session.active_layout.unwrap();
+    let id = h.state().session.project.layouts[li].first_frame().unwrap();
+    h.state_mut().layout.drag = Some(super::super::Drag::PanFrame(id, (0.0, 0.0)));
+    h.step();
+    settle_pan(&mut h);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let notice = h.state().session.notices.iter().find(|n| n.text.contains("(incident ")).map(|n| n.text.clone());
+    let incident = notice.as_deref().and_then(rustgis_engine::data::incident::named);
+    assert!(incident.is_some_and(|i| i.message.ends_with("said in fr")), "{notice:?}");
+}
+
+#[test]
+fn a_frame_of_a_missing_map_makes_no_copy_of_the_maps() {
+    let mut h = view(app());
+    settle(&mut h);
+    let li = h.state().session.active_layout.unwrap();
+    let id = h.state().session.project.layouts[li].first_frame().unwrap();
+    h.state_mut().session.project.maps.clear();
+    h.state_mut().layout.drag = Some(super::super::Drag::PanFrame(id, (0.0, 0.0)));
+    h.step();
+    assert!(h.state().layout.worker.pan.is_none());
 }
