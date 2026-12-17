@@ -2020,6 +2020,29 @@ pub(crate) fn tiled_inputs(
 /// layer's overview was put in them
 /// ([`Raster::applied_scales`](rustgis_data::raster::Raster::applied_scales)). Read under the
 /// open guard the layer kept, `guard` (#4005).
+/// Like [`read_tiled_part`], before [`rustgis_map::raster::physical_units`] is applied to the part.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_tiled_part_raw(
+    name: &str,
+    path: &str,
+    part: rustgis_data::raster::Part,
+    share: usize,
+    held: &rustgis_data::raster::Raster,
+    guard: &rustgis_data::open_guard::Kept,
+) -> Result<Option<(rustgis_data::raster::PartRead, std::sync::Arc<rustgis_data::memory::Holding>)>, String> {
+    let _turn = tiled_turn().map_err(|e| format!("{name}: {e}"))?;
+    // Planned in its turn, with what the reads before it hold counted.
+    let max = rustgis_data::raster::max_samples() / share.max(1);
+    #[cfg(test)]
+    let max = PART_SAMPLES.with(std::cell::Cell::get).unwrap_or(max);
+    let read = guard
+        .with(|| rustgis_data::raster::read_path_part(std::path::Path::new(path), part, max, Some(held)))
+        .map_err(|e| format!("{name}: {e}"))?;
+    let Some(read) = read else { return Ok(None) };
+    let bytes: usize = read.raster.bands.iter().map(|b| b.data.len().saturating_mul(4)).sum();
+    Ok(Some((read, std::sync::Arc::new(rustgis_data::memory::Holding::of(bytes as u64)))))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_tiled_part(
     name: &str,
@@ -2029,18 +2052,11 @@ pub(crate) fn read_tiled_part(
     held: &rustgis_data::raster::Raster,
     guard: &rustgis_data::open_guard::Kept,
 ) -> Result<Option<TiledPart>, String> {
-    let _turn = tiled_turn().map_err(|e| format!("{name}: {e}"))?;
-    // Planned in its turn, with what the reads before it hold counted.
-    let max = rustgis_data::raster::max_samples() / share.max(1);
-    #[cfg(test)]
-    let max = PART_SAMPLES.with(std::cell::Cell::get).unwrap_or(max);
-    let read = guard
-        .with(|| rustgis_data::raster::read_path_part(std::path::Path::new(path), part, max, Some(held)))
-        .map_err(|e| format!("{name}: {e}"))?;
-    let Some(mut read) = read else { return Ok(None) };
+    let Some((mut read, count)) = read_tiled_part_raw(name, path, part, share, held, guard)? else {
+        return Ok(None);
+    };
     let lost = rustgis_map::raster::physical_units(&mut read.raster, !held.applied_scales.is_empty());
-    let bytes: usize = read.raster.bands.iter().map(|b| b.data.len().saturating_mul(4)).sum();
-    Ok(Some((read, std::sync::Arc::new(rustgis_data::memory::Holding::of(bytes as u64)), lost)))
+    Ok(Some((read, count, lost)))
 }
 
 /// A part of a raster file read in place ([`read_tiled_part`]), its count in
@@ -2124,12 +2140,12 @@ impl ReadNote {
     }
 
     /// With what reading `r`, another part of the same file some of whose values the part took, and
-    /// putting it in physical units (`losses`) took away: at most so many values rounded, as not
-    /// all of `r`'s are taken.
-    pub(crate) fn add_part(&mut self, r: &rustgis_data::raster::Raster, losses: rustgis_data::raster::ScaleCounts) {
+    /// putting the taken cells in physical units (`losses`) took away. `at_most` marks decode
+    /// rounding when `r` held cells beyond the ones taken.
+    pub(crate) fn add_part(&mut self, r: &rustgis_data::raster::Raster, losses: rustgis_data::raster::ScaleCounts, at_most: bool) {
         let rounded: u64 = r.rounded.iter().sum();
         self.rounded += rounded;
-        self.at_most |= rounded > 0;
+        self.at_most |= at_most && rounded > 0;
         self.some |= r.rounded_some.contains(&true);
         self.losses = self.losses + losses;
     }

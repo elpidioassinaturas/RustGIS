@@ -2436,6 +2436,56 @@ fn a_line_at_180_reads_the_repeated_column_that_has_data() {
     }
 }
 
+/// Filling empty cells of a repeated edge column from the opposite column counts physical-unit
+/// scaling losses only for the empty cells filled, not for rows that already had data.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn repeated_column_fill_counts_scaling_losses_only_for_filled_cells() {
+    const W: u32 = 361;
+    const H: u32 = 33;
+    let gt = GeoTransform { origin_x: -180.5, origin_y: 16.5, pixel_width: 1.0, pixel_height: -1.0 };
+    let pam = r#"<PAMDataset><PAMRasterBand band="1"><Scale>2</Scale></PAMRasterBand></PAMDataset>"#;
+    for (label, row15_col0, want_landed) in [("clean", 100.0_f32, 0usize), ("landed", -4999.5_f32, 1usize)] {
+        let d = dir(&format!("4853-scale-{label}"));
+        let mut z = vec![50.0_f32; (W * H) as usize];
+        // Column 360 (180°) has no-data only on rows 15 and 17; row 16 between them already has data.
+        z[(15 * W + (W - 1)) as usize] = -9999.0;
+        z[(17 * W + (W - 1)) as usize] = -9999.0;
+        // Column 0 (-180°) has a value on row 16 that scales onto nodata (-4999.5 * 2 = -9999.0),
+        // which must not be counted because row 16 is already populated in column 360.
+        z[(15 * W) as usize] = row15_col0;
+        z[(16 * W) as usize] = -4999.5;
+        z[(17 * W) as usize] = 100.0;
+        let r = Raster::new("scaled", W, H, vec![z], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let path = d.join("scaled.tif");
+        rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+        std::fs::write(path.with_extension("tif.aux.xml"), pam).unwrap();
+        let _held = HeldWhole::at(1000);
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        assert!(raster(&s, "scaled").tiled);
+        let mark = s.notice_mark();
+        let p = s.run("profile.create", &json!({"layer": "scaled", "points": [[175.0, -1.0], [180.0, -1.0]], "samples": 6})).unwrap();
+        let last = p["samples"].as_array().unwrap().last().unwrap()["elevation"].as_f64();
+        assert_eq!(last, Some(200.0), "{label}: row 17 at 180° should take scaled col 0 value (100 * 2)");
+        let dropped: Vec<String> = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedValue))
+            .map(|n| n.text.clone())
+            .collect();
+        if want_landed == 0 {
+            assert!(dropped.is_empty(), "{label}: unused row 16 must not be counted: {dropped:?}");
+        } else {
+            assert_eq!(dropped.len(), 1, "{label}: {dropped:?}");
+            assert!(
+                dropped[0].contains("1 value(s) scaled onto the no-data value"),
+                "{label}: expected only row 15 to be counted, got: {dropped:?}"
+            );
+        }
+    }
+}
+
 /// A part of a file read at a coarser level than the file's still holds both cells either side of
 /// every point a line reads between cell centres (#4597): on a ramp whose height is its column, a
 /// profile read from the 257 level of a 1025 file, coarser than the 513 overview the layer holds,

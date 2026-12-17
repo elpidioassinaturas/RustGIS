@@ -330,10 +330,10 @@ impl Input {
         let (Some((name, path)), Some(place)) = (self.file(), read.place.as_mut()) else { return Ok(read) };
         let ((left, top), (_, w, h)) = (place.at, place.grid);
         let (cols, rows) = (read.raster.width, read.raster.height);
-        if read.raster.overview.is_some() || !self.held.repeats_column() {
+        if cols == 0 || rows == 0 || w < 2 || read.raster.overview.is_some() || !self.held.repeats_column() {
             return Ok(read);
         }
-        let (col, other) = match (left == 0, left + cols == w) {
+        let (col, other) = match (left == 0, left.saturating_add(cols) == w) {
             (true, false) => (0, w - 1),
             (false, true) => (cols - 1, 0),
             // Away from both, or holding both.
@@ -343,28 +343,63 @@ impl Input {
             .flat_map(|band| (0..rows).map(move |row| (band, row)))
             .filter(|&(band, row)| read.raster.value(band, i64::from(col), i64::from(row)).is_none())
             .collect();
-        let part = rustgis_data::raster::Part::pixels((other, other + 1), (top, top + rows), (w, h)).filter(|_| !empty.is_empty());
-        let Some(part) = part else { return Ok(read) };
-        let Some((beside, _count, lost)) = super::gp::read_tiled_part(name, path, part, 1, &self.held, &self.open_guard)? else {
+        let Some((min_row, max_row)) =
+            empty.iter().fold(None, |acc: Option<(u32, u32)>, &(_, r)| Some(acc.map_or((r, r), |(lo, hi)| (lo.min(r), hi.max(r)))))
+        else {
             return Ok(read);
         };
-        let beside = beside.raster;
-        if beside.overview.is_some() || (beside.width, beside.height) != (1, rows) {
+        let span_rows = max_row - min_row + 1;
+        let Some(part) = rustgis_data::raster::Part::pixels(
+            (other, other + 1),
+            (top.saturating_add(min_row), top.saturating_add(max_row).saturating_add(1)),
+            (w, h),
+        ) else {
             return Ok(read);
+        };
+        let unexpected = || -> Result<Read, String> {
+            self.held.check_original_file(std::path::Path::new(path)).map_err(|e| format!("{name}: {e}"))?;
+            Err(format!("{name}: could not read its repeated edge column at full size; use Reload Data and retry"))
+        };
+        let Some((beside, _count)) = super::gp::read_tiled_part_raw(name, path, part, 1, &self.held, &self.open_guard)? else {
+            return unexpected();
+        };
+        let mut beside = beside.raster;
+        if beside.overview.is_some() || (beside.width, beside.height) != (1, span_rows) || beside.bands.len() != read.raster.bands.len() {
+            return unexpected();
         }
+        // Only cells that `read` lacks are candidates to take; mask the rest before scaling so
+        // physical-unit losses count only those cells.
+        let total = beside.bands.len().saturating_mul(span_rows as usize);
+        let all_empty = empty.len() == total;
+        if !all_empty {
+            let mut want = vec![false; total];
+            for &(band, row) in &empty {
+                if let Some(slot) = want.get_mut(band.saturating_mul(span_rows as usize) + row.saturating_sub(min_row) as usize) {
+                    *slot = true;
+                }
+            }
+            for (band, b) in beside.bands.iter_mut().enumerate() {
+                for (r, v) in b.data.iter_mut().enumerate() {
+                    if !want.get(band.saturating_mul(span_rows as usize) + r).copied().unwrap_or(false) {
+                        *v = f32::NAN;
+                    }
+                }
+            }
+        }
+        let lost = rustgis_map::raster::physical_units(&mut beside, !self.held.applied_scales.is_empty());
         let raster = std::sync::Arc::make_mut(&mut read.raster);
         let mut taken = false;
         for (band, row) in empty {
             let at = row as usize * cols as usize + col as usize;
-            if let Some(v) = beside.value(band, 0, i64::from(row))
+            if let Some(v) = beside.value(band, 0, i64::from(row.saturating_sub(min_row)))
                 && let Some(cell) = raster.bands.get_mut(band).and_then(|b| b.data.get_mut(at))
             {
                 *cell = v;
                 taken = true;
             }
         }
-        if taken {
-            place.note.add_part(&beside, lost);
+        if taken || lost.removed() > 0 || lost.underflowed > 0 || lost.rounded > 0 {
+            place.note.add_part(&beside, lost, !all_empty);
         }
         Ok(read)
     }

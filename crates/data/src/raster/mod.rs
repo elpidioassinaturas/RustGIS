@@ -1999,12 +1999,20 @@ impl Raster {
     }
 
     /// Whether the last column repeats the first, the same ground a whole turn round: a world grid
-    /// in degrees or in Web Mercator whose cells are centred on -180° and on 180°. Counted in the
-    /// file's columns, not those of an overview of it.
+    /// in degrees or in Web Mercator whose cells are centred on -180° and on 180° (edge centres one
+    /// turn apart within coordinate-rounding tolerance, matching [`Raster::edge_cols`]). Counted in
+    /// the file's columns, not those of an overview of it.
     pub fn repeats_column(&self) -> bool {
-        let w = f64::from(self.width);
-        let file_w = self.overview.map_or(w, |o| f64::from(o.0));
-        self.turn_cols().is_some_and(|turn| (0.5..1.5).contains(&((w - turn) * file_w / w)))
+        let file_w = f64::from(self.overview.map_or(self.width, |o| o.0));
+        if file_w < 2.0 {
+            return false;
+        }
+        let sx = self.file_pixels().0;
+        self.turn_cols().is_some_and(|turn| {
+            let file_turn = turn * sx;
+            let tol = (file_turn * 1e-9).min(0.01);
+            ((file_w - file_turn) - 1.0).abs() <= tol
+        })
     }
 
     /// The other of the two columns that hold the same ground ([`Raster::repeats_column`]), for
@@ -4161,6 +4169,41 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!((at(&short, 170.0), at(&short, -180.0)), (None, Some(100.0)));
+        // Edge centres not one turn apart (36.4 columns per turn on a 37-column grid): last column
+        // is different ground (~176°), so no-data there does not read the first column.
+        let cell = 360.0 / 36.4;
+        let mut skew_data: Vec<f32> = (0..37).map(|i| i as f32 + 100.0).collect();
+        skew_data[36] = -9999.0;
+        let skew = Raster::new(
+            "skew",
+            37,
+            1,
+            vec![skew_data],
+            GeoTransform { origin_x: -180.0 - 0.5 * cell, origin_y: 5.0, pixel_width: cell, pixel_height: -10.0 },
+            Crs::LonLat,
+            Some(-9999.0),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        assert!(!skew.repeats_column());
+        let last_lon = -180.0 + 36.0 * cell;
+        assert_eq!((at(&skew, last_lon), at(&skew, -180.0)), (None, Some(100.0)));
+        // Web Mercator edges rounded to the centimetre (20037508.34 m) still repeat their edge column.
+        let cm_cell = (2.0 * 20_037_508.34) / 36.0;
+        let cm = Raster::new(
+            "cm",
+            37,
+            1,
+            vec![vec![10.0; 37]],
+            GeoTransform { origin_x: -20_037_508.34 - 0.5 * cm_cell, origin_y: cm_cell, pixel_width: cm_cell, pixel_height: -cm_cell },
+            Crs::WebMercator,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        assert!(cm.repeats_column());
     }
 
     /// A world Web Mercator grid is read at a longitude past 180° as at the same place within
