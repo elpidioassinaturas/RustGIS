@@ -826,7 +826,8 @@ impl Layer {
         }
         if let Some(info) = source.info() {
             let removed = Self::removed_fields_note(&self.dataset.fields, &info.fields);
-            self.dataset.fields = Self::replacement_fields(&self.dataset.fields, &info.fields);
+            let was = Dataset::new("", self.dataset.geometry_type, self.dataset.fields.clone());
+            self.dataset.fields = Self::replacement_fields(&was.fields, &info.fields);
             self.dataset.geometry_type = info.geometry_type;
             self.dataset.crs = info.coordinate_system();
             self.dataset.zm_dropped = info.zm_dropped;
@@ -836,7 +837,8 @@ impl Layer {
             // The saved lines' or priorities' fields may be among those gone (#4558, #4826).
             // (Labels that are off draw nothing, so there is nothing to lose.)
             if self.labels.enabled {
-                self.labels.unread_notes(&self.dataset).for_each(|note| source.saw_read_notes(&[note]));
+                let turned = self.labels.priorities_now_text_note(&was, &self.dataset);
+                self.labels.unread_notes(&self.dataset).chain(turned).for_each(|note| source.saw_read_notes(&[note]));
             }
         }
         self.touch_replacement();
@@ -1068,7 +1070,14 @@ impl Layer {
                 Ok(fields) => {
                     let note = self.added_source_fields_note(&fields);
                     let had_none = self.dataset.fields.is_empty();
+                    // A text field that takes the source's dates ranks no label any more (#4826).
+                    let retyped = self.dataset.fields.iter().zip(&fields).any(|(was, now)| was.ty != now.ty);
+                    let unread_before = (retyped && self.labels.enabled).then(|| self.labels.priorities_unread(&self.dataset));
                     self.dataset.fields = fields;
+                    let dated = unread_before.and_then(|n| {
+                        let now = self.labels.priorities_unread(&self.dataset);
+                        Labeling::priorities_note(now.saturating_sub(n))
+                    });
                     // A layer that had no fields takes them now, so a line setting or a priority they
                     // can't give is said here, once (#4558, #4826); with saved fields a mismatch is
                     // refused above.
@@ -1081,7 +1090,7 @@ impl Layer {
                         if let Some(note) = note {
                             source.saw_read_notes(&[note]);
                         }
-                        unread.into_iter().flatten().for_each(|note| source.saw_read_notes(&[note]));
+                        unread.into_iter().flatten().chain(dated).for_each(|note| source.saw_read_notes(&[note]));
                     }
                 }
                 Err(error) => {
@@ -6237,6 +6246,70 @@ mod tests {
             layer.sync_source(&Extent::new(-180.0, -80.0, 180.0, 80.0), true);
             let notes = layer.source.as_mut().unwrap().take_read_notes();
             assert_eq!(notes.iter().filter(|n| n.contains("a priority that doesn't read")).count(), said, "{by}: {notes:?}");
+        }
+    }
+
+    /// A replaced source whose column is text now: a priority that reads it may rank nothing, as the
+    /// text isn't read for numbers. Said, whether it holds names or not; a number that stays isn't
+    /// (#4826).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_priority_whose_column_becomes_text_in_a_replaced_source_is_said() {
+        let cases = [
+            (FieldType::Text, true, "rank", 1),
+            (FieldType::Text, true, "\"rank\" / 2", 1),
+            (FieldType::Text, false, "rank", 0),
+            (FieldType::Double, true, "rank", 0),
+        ];
+        for (case, (ty, on, by, said)) in cases.into_iter().enumerate() {
+            let mut ds = Dataset::new("Sites", GeometryType::Point, vec![Field::new("rank", ty)]);
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::parse("7", ty)]);
+            let path = std::env::temp_dir().join(format!("rustgis-priority-text-{}-{case}.fgb", std::process::id()));
+            std::fs::write(&path, rustgis_data::source::fgb::write(&ds).unwrap()).unwrap();
+            let name = path.to_str().unwrap();
+            let handle = rustgis_data::source::open_path(&path, None).unwrap();
+            let mut layer = Layer::new_streamed(1, source::SourceLayer::from_path(name, None, handle));
+            layer.dataset.fields = vec![Field::new("rank", FieldType::Integer)];
+            (layer.labels.enabled, layer.labels.default.priority) = (on, Some(by.into()));
+            let refreshed = layer.refresh_replaced_source();
+            std::fs::remove_file(&path).unwrap();
+            refreshed.unwrap();
+            let notes = layer.source.as_mut().unwrap().take_read_notes();
+            assert_eq!(notes.iter().filter(|n| n.contains("priority")).count(), said, "{ty:?}, labels {on}, by {by}: {notes:?}");
+        }
+    }
+
+    /// A text field whose source gives dates now takes their type: a priority by it ranks nothing
+    /// any more, though it reads (text as `20260305` gave numbers). Said once, for it alone: a class
+    /// whose priority read nothing before was said when the project opened (#4826).
+    #[test]
+    fn a_priority_by_a_text_field_that_becomes_dates_is_said() {
+        for (ty, by, said) in [
+            (FieldType::Date, "code", 1),
+            (FieldType::Date, "coalesce(\"code\", \"code\")", 1),
+            (FieldType::Date, "if(\"code\" is null, 1, 2)", 0),
+            (FieldType::Text, "code", 0),
+        ] {
+            let mut ds = Dataset::new("Sites", GeometryType::Point, vec![Field::new("code", ty)]);
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::parse("2026-03-05", ty)]);
+            let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+            let handle = rustgis_data::source::open_shared("sites.fgb", bytes, None).unwrap();
+            let mut layer = Layer::new_streamed(1, source::SourceLayer::from_path("sites.fgb", None, handle));
+            layer.dataset.fields = vec![Field::new("code", FieldType::Text)];
+            (layer.labels.enabled, layer.labels.default.priority) = (true, Some(by.into()));
+            let gone = LabelClass { priority: Some("gone".into()), ..layer.labels.default.clone() };
+            layer.labels.classes.push(gone);
+            let world = Extent::new(-180.0, -80.0, 180.0, 80.0);
+            let notes: Vec<_> = (0..2)
+                .flat_map(|_| {
+                    layer.sync_source(&world, true);
+                    layer.source.as_mut().unwrap().take_read_notes().iter().map(|n| n.text.to_string()).collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(layer.dataset.fields[0].ty.is_temporal(), ty.is_temporal());
+            let priorities: Vec<_> = notes.iter().filter(|n| n.contains("priority")).collect();
+            assert_eq!(priorities.len(), said, "{ty:?}, by {by}: {notes:?}");
+            assert!(priorities.iter().all(|n| n.starts_with("1 label class")), "{priorities:?}");
         }
     }
 

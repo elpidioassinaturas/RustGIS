@@ -383,6 +383,8 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     // Label classes moved off a field the service dropped, by layer (#4382).
     let mut relabelled: Vec<(String, String, String)> = Vec::new();
     let mut line_classes = 0usize;
+    // And those whose priority ranks nothing on what the service gives now (#4826).
+    let mut priorities = 0usize;
     let mut moved = 0;
     for ((mut child, mut dataset, anonymous, partial), existing) in reads.into_iter().zip(matches) {
         let existing = existing.and_then(|id| s.map_mut().layer_mut(id));
@@ -465,7 +467,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                 .labels
                 .in_order()
                 .map(|c| {
-                    [&c.by.text, &c.by.size, &c.by.color, &c.by.angle, &c.priority]
+                    [&c.by.text, &c.by.size, &c.by.color, &c.by.angle]
                         .into_iter()
                         .filter(|t| t.is_some() && !reads(t, &layer.dataset))
                         .count()
@@ -477,8 +479,16 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             let moved_classes = layer.labels.repoint_missing_fields(&layer.dataset);
             // Kept, as the expressions above are: a field may come back, and with it the lines.
             let name = crate::clip(&layer.name, 60);
-            // (Labels that are off draw nothing, so there is no line to lose.)
+            // (Labels that are off draw nothing, so there is no line or priority to lose.)
             if layer.labels.enabled {
+                // (As the heat map's weight above, but a field left with no values isn't judged: it is
+                // taken as not filled in yet, as when a priority is set.)
+                use crate::cmd::effects::Weighing;
+                let ranks_nothing = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
+                    Ok(e) => !partial && matches!(crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset), Weighing::Nothing(_)),
+                    Err(_) => true,
+                };
+                priorities += layer.labels.in_order().filter(|c| c.priority.as_deref().is_some_and(ranks_nothing)).count();
                 line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();
             }
             if !moved_classes.is_empty() {
@@ -526,6 +536,13 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             [("n", line_classes.to_string().into())],
         );
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, text);
+    }
+    if priorities > 0 {
+        let text = crate::notice_text::NoticeText::format(
+            "the priority of {n} label class(es) in the refreshed service layers doesn't read on the fields the service gives now, or gives no number, so their labels are placed as without one until it does",
+            [("n", priorities.to_string().into())],
+        );
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, text);
     }
     if !notes.is_empty() {
         let lost: usize = notes.iter().map(|(_, n)| n).sum();

@@ -344,3 +344,41 @@ fn annotations_keep_no_priority() {
     let l = s.map().layers.iter().find(|l| l.id == id).unwrap();
     assert!(l.labels.in_order().all(|c| c.priority.is_none() && !c.priority_reversed));
 }
+
+/// A service refresh that loses the priority's field, or gives text in it, keeps the priority and
+/// says it with its own code, apart from the other label expressions; with the labels off nothing
+/// is lost, and an empty value isn't judged.
+#[test]
+fn a_service_refresh_codes_a_priority_that_ranks_nothing_now() {
+    use super::ogc_server::{ITEMS, Server, fixture_features};
+    let gone = json!({"name": "Place"});
+    for (now, on, size, others, lost) in [
+        (gone.clone(), true, None, 0, 1),
+        (gone.clone(), true, Some("value / 2"), 1, 1),
+        (gone, false, None, 0, 0),
+        (json!({"name": "Place", "value": "n/a"}), true, None, 0, 1),
+        (json!({"name": "Place", "value": 7}), true, None, 0, 0),
+        (json!({"name": "Place", "value": null}), true, None, 0, 0),
+    ] {
+        let server = Server::group_fixture();
+        let features = |properties: Value| {
+            let mut doc: Value = serde_json::from_str(fixture_features()).unwrap();
+            doc["features"][0]["properties"] = properties;
+            doc.to_string()
+        };
+        server.set(ITEMS, &features(json!({"name": "Place", "value": 12})));
+        let mut s = Session::new(Project::default());
+        let group = s.run("service.import", &json!({"url": server.root()})).unwrap()["group"].clone();
+        let id = s.map().layer_by_name("Places").unwrap().id;
+        let labels = &mut s.map_mut().layer_mut(id).unwrap().labels;
+        (labels.enabled, labels.default.field) = (on, "name".into());
+        (labels.default.priority, labels.default.by.size) = (Some("value".into()), size.map(String::from));
+        server.set(ITEMS, &features(now));
+        let mark = s.notice_mark();
+        s.run("service.refresh", &json!({"group": group})).unwrap();
+        assert_eq!(priority(&s, "Places").0.as_deref(), Some("value"), "kept: the field may come back");
+        assert_eq!(coded(&s, mark, LossCode::DroppedLabelPriority).len(), lost, "{:?}", said(&s, mark));
+        let left_out = said(&s, mark).iter().filter(|n| n.contains("label expressions that don't read") && n.contains("(1, in")).count();
+        assert_eq!(left_out, others, "{:?}", said(&s, mark));
+    }
+}
