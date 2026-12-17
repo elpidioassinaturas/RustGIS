@@ -6250,9 +6250,9 @@ mod tests {
         }
     }
 
-    /// A replaced source whose column is text now: a priority that reads it may rank nothing, as the
-    /// text isn't read for numbers. Said, whether it holds names or not; a number that stays isn't
-    /// (#4826).
+    /// A replaced source whose column is text now: a priority that reads it ranks only the text that
+    /// holds numbers. Said, without a loss code, as the values aren't read to tell; a number that
+    /// stays a number isn't said (#4826).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_priority_whose_column_becomes_text_in_a_replaced_source_is_said() {
@@ -6276,8 +6276,9 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             refreshed.unwrap();
             let notes = layer.source.as_mut().unwrap().take_read_notes();
-            let coded = notes.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedLabelPriority));
-            assert_eq!(coded.count(), said, "{ty:?}, labels {on}, by {by}: {notes:?}");
+            let priorities: Vec<_> = notes.iter().filter(|n| n.contains("priority")).collect();
+            assert_eq!(priorities.len(), said, "{ty:?}, labels {on}, by {by}: {notes:?}");
+            assert!(priorities.iter().all(|n| n.loss.is_none()), "the text may hold numbers: {priorities:?}");
         }
     }
 

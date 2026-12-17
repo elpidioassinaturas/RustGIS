@@ -4870,7 +4870,8 @@ impl Labeling {
     }
 
     /// The note for classes whose priority reads a field that was a number in `was` and is text in
-    /// `now`: kept, though the text isn't read to see that it holds numbers (#4826).
+    /// `now`: kept, and without a loss code, as text that holds numbers still ranks and the values
+    /// aren't read here to tell (#4826).
     pub fn priorities_now_text_note(&self, was: &[rustgis_data::Field], now: &Dataset) -> Option<rustgis_data::loss::Note> {
         use rustgis_data::query::{parse_fields, reads_field};
         let text = |i: &usize| {
@@ -4884,12 +4885,7 @@ impl Labeling {
             reads.is_some_and(|e| texts.iter().any(|&i| reads_field(&e, i)))
         };
         let n = self.in_order().filter(turned).count();
-        (n > 0).then(|| {
-            rustgis_data::loss::Note::loss(
-                rustgis_data::loss::LossCode::DroppedLabelPriority,
-                format!("{n} label class(es) have a priority by a field that holds text now, so it may rank none of their labels; give a numeric field or an expression of one"),
-            )
-        })
+        (n > 0).then(|| format!("{n} label class(es) have a priority by a field that holds text now, so labels whose text is no number may lose their rank; give a numeric field or an expression of one").into())
     }
 
     /// The note for a layer whose callout line settings `ds` can't give, kept and drawn without a

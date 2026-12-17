@@ -484,11 +484,15 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                 // (As the heat map's weight above, but a field left with no values isn't judged: it is
                 // taken as not filled in yet, as when a priority is set.)
                 use crate::cmd::effects::Weighing;
+                // Values an answer cut short leaves out aren't judged; a field it leaves out is gone.
                 let ranks_nothing = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
                     Ok(e) => !partial && matches!(crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset), Weighing::Nothing(_)),
-                    Err(_) => !partial,
+                    Err(_) => true,
                 };
-                priorities += layer.labels.in_order().filter(|c| c.priority.as_deref().is_some_and(ranks_nothing)).count();
+                // (Once for each expression: a look at the values can read the whole layer.)
+                let mut judged = std::collections::HashMap::new();
+                let by = layer.labels.in_order().filter_map(|c| c.priority.as_deref());
+                priorities += by.filter(|by| *judged.entry(*by).or_insert_with(|| ranks_nothing(by))).count();
                 line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();
             }
             if !moved_classes.is_empty() {

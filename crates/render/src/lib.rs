@@ -9049,7 +9049,9 @@ fn render_frame_attempt(
                         });
                         let (bw, bh) = (text::spaced_block_width(&text, csize, face, class.spacing), text::block_height(&text, csize));
                         // The area of its box, for the order: of its text as placed, so measured again
-                        // where that is abbreviated or unwrapped to follow a line.
+                        // where that is abbreviated or unwrapped to follow a line. (Letters spread
+                        // along a line take its length, not the name's: by it, the names of the
+                        // longest lines would come last.)
                         let box_of =
                             |text: &str| text::spaced_block_width(text, csize, face, class.spacing) * text::block_height(text, csize);
                         let mut box_area = bw * bh;
