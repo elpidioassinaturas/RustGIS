@@ -12316,7 +12316,8 @@ fn place_labels_with_previews(
                         curves.place(i, &mut l)
                     }
                     None if i < count => match &bases {
-                        // (Taken in any order, and again as built after another form.)
+                        // (Taken in any order, and again as built after another form. With no glyphs: a
+                        // label reshapes only where it is `upright`, which a label with glyphs isn't.)
                         Some(bases) => bases.get(i).map(|&(x, y, angle, _, fits)| LabelPlace { angle, fits, ..LabelPlace::from((x, y)) }),
                         None => ready.next(),
                     },
