@@ -140,7 +140,7 @@ fn a_dot_without_its_fields_is_said() {
     let said = read(Some(json!(7)), json!(true));
     assert!(said.len() == 1 && said[0].contains("callout line setting(s) that didn't read dropped"), "{said:?}");
     for (from, dot) in [(Some(json!(["X", "Y"])), true), (None, false)] {
-        assert_eq!(read(from, json!(dot)), [""; 0]);
+        assert_eq!(read(from, json!(dot)), Vec::<String>::new());
     }
 }
 
@@ -186,10 +186,20 @@ fn an_annotation_of_points_and_polygons_has_no_dot_over_the_markers() {
         let mark = s.notice_mark();
         s.run("labels.convert", &json!({"layer": "ponds"})).unwrap();
         let dotted = lined.values().filter(|l| l.0.is_some() && l.2).count();
+        assert!(dotted > 0, "expected polygon lines with dots");
         let says =
             format!("ponds Annotation: {dotted} callout line(s) lost the dot they start at, as other lines of their class have none");
-        let notices = s.notices_since(mark);
-        assert!(dotted > 0 && notices.iter().any(|n| n.text == says && n.loss().is_some()) != by_class, "{says}: {notices:?}");
+        let lost: Vec<_> = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine))
+            .map(|n| n.text.as_str())
+            .collect();
+        if by_class {
+            assert!(lost.is_empty(), "{lost:?}");
+        } else {
+            assert_eq!(lost, [says.as_str()]);
+        }
         let labels = &s.map().layer_by_name("ponds Annotation").unwrap().labels;
         labels.classes.iter().chain([&labels.default]).map(|c| (c.callout_from.is_some(), c.callout_dot)).collect::<Vec<_>>()
     };

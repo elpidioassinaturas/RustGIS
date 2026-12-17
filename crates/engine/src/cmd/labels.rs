@@ -1645,12 +1645,23 @@ fn kept_line(drawn: Option<&Site>) -> (Option<Coord>, bool) {
     (from, drawn.is_some() && from.is_none())
 }
 
-/// The notice for the `n` lines annotation `name` left out.
-fn lost_lines_note(name: &str, n: usize) -> NoticeText {
-    NoticeText::format(
-        "{name}: {n} callout line(s) couldn't be kept (the feature's point couldn't be given in longitude and latitude), so those labels have no line",
-        [("name", name.to_string().into()), ("n", n.to_string().into())],
-    )
+/// The notice for the lines and/or polygon dots annotation `name` left out.
+fn lost_lines_note(name: &str, lines: usize, dots: usize) -> Option<NoticeText> {
+    match (lines, dots) {
+        (0, 0) => None,
+        (lines, 0) => Some(NoticeText::format(
+            "{name}: {n} callout line(s) couldn't be kept (the feature's point couldn't be given in longitude and latitude), so those labels have no line",
+            [("name", name.to_string().into()), ("n", lines.to_string().into())],
+        )),
+        (0, dots) => Some(NoticeText::format(
+            "{name}: {n} callout line(s) lost the dot they start at, as other lines of their class have none",
+            [("name", name.to_string().into()), ("n", dots.to_string().into())],
+        )),
+        (lines, dots) => Some(NoticeText::format(
+            "{name}: {lines} callout line(s) couldn't be kept (the feature's point couldn't be given in longitude and latitude), so those labels have no line; {dots} callout line(s) lost the dot they start at, as other lines of their class have none",
+            [("name", name.to_string().into()), ("lines", lines.to_string().into()), ("dots", dots.to_string().into())],
+        )),
+    }
 }
 
 /// A label as the map placed it: its middle in longitude/latitude, its angle in degrees
@@ -2286,13 +2297,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
             [("name", ds.name.clone().into()), ("n", kept_callouts.to_string().into())],
         )
     });
-    let lines_lost_note = (lost_callouts > 0).then(|| lost_lines_note(&ds.name, lost_callouts));
-    let dots_lost_note = (lost_dots > 0).then(|| {
-        NoticeText::format(
-            "{name}: {n} callout line(s) lost the dot they start at, as other lines of their class have none",
-            [("name", ds.name.clone().into()), ("n", lost_dots.to_string().into())],
-        )
-    });
+    let callouts_lost_note = lost_lines_note(&ds.name, lost_callouts, lost_dots);
     if let Some(held) = held {
         s.notify(held, false);
     }
@@ -2330,10 +2335,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
     if let Some(note) = not_placed_note {
         s.notify_loss(rustgis_data::loss::LossCode::ChangedPosition, note);
     }
-    if let Some(note) = lines_lost_note {
-        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
-    }
-    if let Some(note) = dots_lost_note {
+    if let Some(note) = callouts_lost_note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = callouts_kept_note {
@@ -2375,8 +2377,16 @@ mod callout_line_tests {
 
     #[test]
     fn the_lost_line_notice_names_the_layer_and_the_count() {
-        let said = lost_lines_note("Cities", 3).english();
+        assert!(lost_lines_note("Cities", 0, 0).is_none());
+        let said = lost_lines_note("Cities", 3, 0).unwrap().english();
         assert!(said.starts_with("Cities: 3 callout line(s) couldn't be kept"), "{said}");
+        let dots = lost_lines_note("Cities", 0, 2).unwrap().english();
+        assert!(dots.starts_with("Cities: 2 callout line(s) lost the dot they start at"), "{dots}");
+        let both = lost_lines_note("Cities", 3, 2).unwrap().english();
+        assert!(
+            both.contains("3 callout line(s) couldn't be kept") && both.contains("2 callout line(s) lost the dot they start at"),
+            "{both}"
+        );
     }
 
     /// Lines lost by a class with callouts and by one that repels without them (#4528) are said in
@@ -2408,5 +2418,38 @@ mod callout_line_tests {
         let lost: Vec<&str> =
             said.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine)).map(|n| n.text.as_str()).collect();
         assert!(matches!(lost[..], [one] if one.starts_with("Cities Annotation: 2 callout line(s) couldn't be kept")), "{lost:?}");
+    }
+
+    /// Dropping both a line and a dot in one conversion emits a single DroppedCalloutLine notice
+    /// carrying both counts (#4825).
+    #[test]
+    fn lost_lines_and_lost_dots_are_said_in_one_notice() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.run("labels.placement", &json!({"layer": "Cities", "repel": true})).unwrap();
+        let l = s.map().layer_by_name("Cities").unwrap().clone();
+        let ids: Vec<u64> = l.dataset.features.rows().take(3).map(|f| f.id()).collect();
+        assert_eq!(ids.len(), 3);
+        let start = Some(Coord::new(1.5, -2.5));
+        let sites = [
+            ((ids[0], 0), Site { dot: true, ..site(true, None) }),
+            ((ids[1], 0), Site { dot: true, ..site(true, start) }),
+            ((ids[2], 0), Site { dot: false, ..site(true, start) }),
+        ]
+        .into_iter()
+        .collect();
+        let built = build(&l, &Given::of(&s, &json!({})), Placed { too_many: false, sites }, None).unwrap();
+        let mark = s.notice_mark();
+        land(&mut s, l.id, built).unwrap();
+        let lost: Vec<&str> = s
+            .notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalloutLine))
+            .map(|n| n.text.as_str())
+            .collect();
+        assert_eq!(lost.len(), 1, "one DroppedCalloutLine notice: {lost:?}");
+        assert!(
+            lost[0].contains("1 callout line(s) couldn't be kept") && lost[0].contains("1 callout line(s) lost the dot they start at"),
+            "{lost:?}"
+        );
     }
 }

@@ -495,6 +495,29 @@ fn an_underline_is_drawn_only_clear_of_the_other_names_and_within_its_longest() 
     }
     assert!(drawn(None, [30.0, 5.0], Some(1.1)) && !drawn(None, [30.0, 5.0], Some(0.9)), "longer than the longest");
     assert!(drawn(None, [0.0, 2.5], None) && !drawn(None, [0.0, 1.0], None), "under its dot");
+    // A field-fed class (`callout_kept`): at the shortest callout reach (5 pt, set for repelled
+    // annotations), an underlined line longer than that reach is still drawn; above that reach,
+    // an underlined line longer than the reach is refused.
+    let kept_underlined = |reach: f32| {
+        let mut l = PlacedLabel { y: 100.0, ..crate::tests::label("Lagoa Grande", 300.0, None, 0.0) };
+        (l.collide.callout_underline, l.collide.callout_kept, l.collide.callout_reach) = (true, true, reach);
+        let [_, end, y] = text::underline(&l).unwrap();
+        let (end, y) = (l.center_x() + end, l.y + y);
+        let edges = boxes_extent(&name_edges(&l)).unwrap();
+        let from = [edges[2] + reach - 0.2, l.y];
+        let line = callout_line(&name_edges(&l), from).unwrap();
+        let near = (line[2] - line[0]).hypot(line[3] - line[1]);
+        let long = (from[0] - end).hypot(from[1] - y);
+        assert!(near <= reach && long > reach, "reach={reach}, near={near}, long={long}");
+        l.collide.callout = Some([line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y]);
+        let mut out =
+            Placement { labels: vec![l], unplaced: Vec::new(), unplaced_layers: Vec::new(), keys: Vec::new(), line_anchors: Vec::new() };
+        draw_to_letters(&mut out, 10_000, 600.0, 400.0);
+        out.labels[0].collide.underline.is_some()
+    };
+    let min_reach = *rustgis_map::symbology::CALLOUT_REACH.start() as f32;
+    assert!(kept_underlined(min_reach), "at shortest reach: kept underline drawn past 5 pt");
+    assert!(!kept_underlined(20.0), "above shortest reach: field-fed underline refuses lines past reach");
 }
 
 /// The names moved off their places take the room of their underlines: none touches another name,

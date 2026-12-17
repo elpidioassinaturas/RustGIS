@@ -11868,9 +11868,11 @@ thread_local! {
 /// longest, to the nearest of them. One neither will do for, or can't be told to within the `looks`
 /// left, stays as it was placed. A label moved farther than that longest, by repel or by hand, has
 /// no limit: told by how far it is, as a lock doesn't say what moved it. Nor, where names are
-/// underlined, has an annotation made of a repelled one, which has callouts at their shortest for its
-/// line alone (or one of callouts that short, which can't be told from it). (Each line takes about a
-/// tenth of a millisecond, its letters' outlines most of it; whether the frame was asked to stop
+/// underlined, has a class whose lines start at fields (`callout_from`, setting `callout_kept`)
+/// with callouts at their shortest (`CALLOUT_REACH.start()`, 5 points): Convert To Annotation sets
+/// that for a repelled class whose lines have no limit, and another field-fed class (such as a
+/// copied annotation style) at that reach can't be told from it. Above that reach, field-fed
+/// underlined lines still keep to `callout_reach`. (Each line takes about a tenth of a millisecond, its letters' outlines most of it; whether the frame was asked to stop
 /// isn't looked at.)
 fn draw_to_letters(out: &mut Placement, mut looks: u64, w: f32, h: f32) {
     if out.labels.iter().all(|l| l.collide.callout.is_none()) {
