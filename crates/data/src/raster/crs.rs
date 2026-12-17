@@ -2762,9 +2762,10 @@ impl Transformer {
         out
     }
 
-    /// [`Transformer::to_lonlat`], not noted ([`take_converted`]): for a check that keeps none of
-    /// the places (a reader's count of those it can't give in longitude/latitude).
-    pub(crate) fn to_lonlat_unnoted(&self, c: Coord) -> Option<Coord> {
+    /// [`Transformer::to_lonlat`], not noted ([`take_converted`]): for a check or a measure that keeps
+    /// none of the places (a reader's count of those it can't give in longitude/latitude, a raster's
+    /// extent, a map's scale and centre).
+    pub fn to_lonlat_unnoted(&self, c: Coord) -> Option<Coord> {
         let out = match &self.kind {
             Kind::LonLat => c,
             Kind::Merc => merc_to_lonlat(c),
@@ -2795,7 +2796,7 @@ impl Transformer {
     /// Extent samples keep a geographic grid's winding without losing its prime meridian or
     /// datum shift. Only whole turns change; other consumers keep `to_lonlat`'s usual branch.
     pub(super) fn to_lonlat_for_extent(&self, c: Coord) -> Option<Coord> {
-        let mut out = self.to_lonlat(c)?;
+        let mut out = self.to_lonlat_unnoted(c)?;
         if let Kind::Terrio(live) = &self.kind
             && live.first.geographic
         {
