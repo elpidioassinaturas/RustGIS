@@ -207,6 +207,42 @@ fn names_sized_by_an_expression_keep_the_rows_order() {
     }
 }
 
+/// The box is the one of the name as it is placed: one abbreviated to fit its line goes before a
+/// name shorter than its whole one.
+#[test]
+fn the_box_compared_is_the_abbreviations() {
+    let v = view();
+    let at = |x: f64, y: f64| {
+        rustgis_geom::merc_to_lonlat(Coord::new(v.camera.center.x + x * v.camera.res, v.camera.center.y + y * v.camera.res))
+    };
+    for rows in [["Ribeirao Fundo", "Rio do Fundo"], ["Rio do Fundo", "Ribeirao Fundo"]] {
+        let map = |half: f64, apart: f64| {
+            let mut m = Map::new("Map");
+            let mut d = Dataset::new("lines", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+            for (y, name) in [0.0, apart].into_iter().zip(rows) {
+                d.push(Some(Geometry::Line(vec![vec![at(-half, y), at(half, y)]])), vec![Value::Text(name.into())]);
+            }
+            let id = m.add_dataset(d);
+            m.layer_mut(id).unwrap().labels.enabled = true;
+            let c = class(&mut m, id);
+            (c.field, c.placement, c.overrun) = ("name".into(), LabelPlacement::Curved, Some(0.0));
+            c.abbreviations = [("Ribeirao".to_owned(), "R.".to_owned())].into();
+            (m, id)
+        };
+        // Lines only the shorter whole name and the abbreviation fit.
+        let widths = render(&mut map(150.0, 60.0).0, &v).unwrap().labels.iter().map(|l| f64::from(text::label_width(l))).sum::<f64>();
+        let half = widths / 4.0;
+        let (mut apart, id) = map(half, 60.0);
+        class(&mut apart, id).fit = rustgis_map::symbology::LabelFit::Auto;
+        let mut both = shown(&mut apart);
+        both.sort();
+        assert_eq!(both, ["R. Fundo", "Rio do Fundo"], "with room");
+        let (mut m, id) = map(half, 4.0);
+        class(&mut m, id).fit = rustgis_map::symbology::LabelFit::Auto;
+        assert_eq!(shown(&mut m), ["R. Fundo"], "{rows:?}");
+    }
+}
+
 /// The box is the one with its line breaks: a name shorter than another on one line can take more
 /// room on two.
 #[test]

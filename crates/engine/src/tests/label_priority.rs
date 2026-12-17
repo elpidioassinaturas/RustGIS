@@ -347,13 +347,14 @@ fn annotations_keep_no_priority() {
 
 /// A service refresh that loses the priority's field, or gives text in it, keeps the priority and
 /// says it with its own code, apart from the other label expressions; with the labels off nothing
-/// is lost, and an empty value isn't judged.
+/// is lost, and neither an empty value nor an answer cut short is judged.
 #[test]
 fn a_service_refresh_codes_a_priority_that_ranks_nothing_now() {
     use super::ogc_server::{ITEMS, Server, fixture_features};
     let gone = json!({"name": "Place"});
     for (now, on, size, others, lost) in [
         (gone.clone(), true, None, 0, 1),
+        (json!({"name": "Place", "cut": true}), true, None, 0, 0),
         (gone.clone(), true, Some("value / 2"), 1, 1),
         (gone, false, None, 0, 0),
         (json!({"name": "Place", "value": "n/a"}), true, None, 0, 1),
@@ -363,6 +364,9 @@ fn a_service_refresh_codes_a_priority_that_ranks_nothing_now() {
         let server = Server::group_fixture();
         let features = |properties: Value| {
             let mut doc: Value = serde_json::from_str(fixture_features()).unwrap();
+            if properties["cut"] == true {
+                doc["numberMatched"] = 25.into();
+            }
             doc["features"][0]["properties"] = properties;
             doc.to_string()
         };

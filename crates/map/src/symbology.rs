@@ -4850,28 +4850,33 @@ impl Labeling {
         self.in_order().filter(|c| c.callout_line_unread(ds)).map(|c| c.name.clone()).collect()
     }
 
-    /// How many classes have a priority that doesn't read on `ds`, as by a field it lacks, or that
-    /// passes on only dates, which are no number (#4826): kept, and their labels placed as without
-    /// one until it gives numbers.
+    /// How many classes have a priority `ds` can't give ([`Labeling::priority_unread`]).
     pub fn priorities_unread(&self, ds: &Dataset) -> usize {
+        self.priority_unread(ds).filter(|unread| *unread).count()
+    }
+
+    /// Whether each class, in order, has a priority that doesn't read on `ds`, as by a field it
+    /// lacks, or that passes on only dates, which are no number (#4826): kept, and the labels it
+    /// gives no number come after any it gives one.
+    pub fn priority_unread<'a>(&'a self, ds: &'a Dataset) -> impl Iterator<Item = bool> + 'a {
         use rustgis_data::query::{given_field, parse_fields};
-        let dates = |i: usize| ds.fields.get(i).is_some_and(|f| f.ty.is_temporal());
-        let unread = |c: &&LabelClass| match c.priority.as_deref().map(|by| parse_fields(by, ds)) {
+        let dates = move |i: usize| ds.fields.get(i).is_some_and(|f| f.ty.is_temporal());
+        let unread = move |c: &LabelClass| match c.priority.as_deref().map(|by| parse_fields(by, ds)) {
             Some(Ok(e)) => given_field(&e, &dates).is_some() && given_field(&e, &|i| !dates(i)).is_none(),
             Some(Err(_)) => true,
             None => false,
         };
-        self.in_order().filter(unread).count()
+        self.in_order().map(unread)
     }
 
-    /// The note for classes whose priority reads a numeric field of `was` that is text in `now`:
-    /// kept, though the text isn't read to see that it holds numbers (#4826).
-    pub fn priorities_now_text_note(&self, was: &Dataset, now: &Dataset) -> Option<rustgis_data::loss::Note> {
+    /// The note for classes whose priority reads a field that was a number in `was` and is text in
+    /// `now`: kept, though the text isn't read to see that it holds numbers (#4826).
+    pub fn priorities_now_text_note(&self, was: &[rustgis_data::Field], now: &Dataset) -> Option<rustgis_data::loss::Note> {
         use rustgis_data::query::{parse_fields, reads_field};
         let text = |i: &usize| {
             let f = &now.fields[*i];
-            let before = was.field_index(&f.name).and_then(|i| was.fields.get(i));
-            f.ty == rustgis_data::FieldType::Text && before.is_some_and(|b| b.ty.is_numeric())
+            f.ty == rustgis_data::FieldType::Text
+                && was.iter().find(|b| b.name.eq_ignore_ascii_case(&f.name)).is_some_and(|b| b.ty.is_numeric())
         };
         let texts: Vec<usize> = (0..now.fields.len()).filter(text).collect();
         let turned = |c: &&LabelClass| {
@@ -4879,7 +4884,12 @@ impl Labeling {
             reads.is_some_and(|e| texts.iter().any(|&i| reads_field(&e, i)))
         };
         let n = self.in_order().filter(turned).count();
-        (n > 0).then(|| format!("{n} label class(es) have a priority by a field that holds text now, so it may rank none of their labels; give a numeric field or an expression of one").into())
+        (n > 0).then(|| {
+            rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedLabelPriority,
+                format!("{n} label class(es) have a priority by a field that holds text now, so it may rank none of their labels; give a numeric field or an expression of one"),
+            )
+        })
     }
 
     /// The note for a layer whose callout line settings `ds` can't give, kept and drawn without a
@@ -4905,7 +4915,7 @@ impl Labeling {
         (n > 0).then(|| {
             rustgis_data::loss::Note::loss(
                 rustgis_data::loss::LossCode::DroppedLabelPriority,
-                format!("{n} label class(es) have a priority that doesn't read on the fields the layer gives now, or gives dates, so their labels are placed as without one until it gives numbers"),
+                format!("{n} label class(es) have a priority that doesn't read on the fields the layer gives now, or gives dates, so labels it gives no number come after any it gives one"),
             )
         })
     }

@@ -486,7 +486,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                 use crate::cmd::effects::Weighing;
                 let ranks_nothing = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
                     Ok(e) => !partial && matches!(crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset), Weighing::Nothing(_)),
-                    Err(_) => true,
+                    Err(_) => !partial,
                 };
                 priorities += layer.labels.in_order().filter(|c| c.priority.as_deref().is_some_and(ranks_nothing)).count();
                 line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();

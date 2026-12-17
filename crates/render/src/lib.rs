@@ -3110,7 +3110,8 @@ struct Candidate {
     /// [`Rank::NONE`] without one.
     rank: Rank,
     priority: f64,
-    /// The area of its text's box, as its class breaks it into lines: among equal priorities, the
+    /// The area of its text's box, as its class breaks it into lines, or abbreviated or on one line
+    /// where it is placed so along a line: among equal priorities, the
     /// smaller is placed first (#4826). 0, so as the rows go, for a label moved by hand and for a
     /// class sized by an expression, whose biggest names would all come last.
     box_area: f32,
@@ -9047,6 +9048,11 @@ fn render_frame_attempt(
                             }
                         });
                         let (bw, bh) = (text::spaced_block_width(&text, csize, face, class.spacing), text::block_height(&text, csize));
+                        // The area of its box, for the order: of its text as placed, so measured again
+                        // where that is abbreviated or unwrapped to follow a line.
+                        let box_of =
+                            |text: &str| text::spaced_block_width(text, csize, face, class.spacing) * text::block_height(text, csize);
+                        let mut box_area = bw * bh;
                         let from_shown = |(x, y): (f32, f32)| match shown {
                             Some(to) => to
                                 .camera
@@ -9203,6 +9209,7 @@ fn render_frame_attempt(
                                         at = close(&a);
                                         if !at.is_empty() {
                                             (text, chars, advances) = (short, c, a);
+                                            box_area = box_of(&text);
                                         }
                                     }
                                     // Spread over `stretch` of the line, the middle first; where it
@@ -9429,6 +9436,7 @@ fn render_frame_attempt(
                             squared = true;
                             places.push((0, cx, cy, None, glyphs));
                             text = unwrapped.take().unwrap_or_default();
+                            box_area = box_of(&text);
                         } else if let (Some(line_text), Geometry::Polygon(polys)) = (unwrapped.as_deref(), g)
                             && class.placement == LabelPlacement::Curved
                             && let Some(((cx, cy), glyphs)) = area_labels::glyphs(
@@ -9443,6 +9451,7 @@ fn render_frame_attempt(
                         {
                             places.push((0, cx, cy, None, glyphs));
                             text = unwrapped.take().unwrap_or_default();
+                            box_area = box_of(&text);
                         } else {
                             let (lx, ly) = place(class.placement);
                             // Turned by its angle expression (degrees clockwise), about its centre,
@@ -9864,7 +9873,7 @@ fn render_frame_attempt(
                                 tier,
                                 rank,
                                 priority: pri - i as f64,
-                                box_area: if moved.is_some() || class.by.size.is_some() { 0.0 } else { bw * bh },
+                                box_area: if moved.is_some() || class.by.size.is_some() { 0.0 } else { box_area },
                                 key,
                                 alternatives,
                                 way,

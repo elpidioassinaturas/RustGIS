@@ -936,7 +936,7 @@ pub(crate) fn effect_notices<'a>(
     }
     if !unread_priorities.is_empty() {
         let text = NoticeText::format(
-            "{n} layer(s) ({names}): the priority of label classes doesn't read on the layer's fields, or gives dates, so their labels are placed as without one until it gives numbers",
+            "{n} layer(s) ({names}): the priority of label classes doesn't read on the layer's fields, or gives dates, so labels it gives no number come after any it gives one",
             [("n", unread_priorities.len().to_string().into()), ("names", names_text(&unread_priorities))],
         );
         notices.push((rustgis_data::loss::LossCode::DroppedLabelPriority, text));
