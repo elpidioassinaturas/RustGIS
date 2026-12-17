@@ -4856,13 +4856,34 @@ impl Labeling {
     }
 
     /// Whether each class, in order, has a priority that doesn't read on `ds`, as by a field it
-    /// lacks, or that passes on only dates, which are no number (#4826): kept, and the labels it
+    /// lacks, or that gives a date, which is no number, for a row with all its fields filled in, or
+    /// passes on only dates where another field's value picks them (#4826): kept, and the labels it
     /// gives no number come after any it gives one.
     pub fn priority_unread<'a>(&'a self, ds: &'a Dataset) -> impl Iterator<Item = bool> + 'a {
-        use rustgis_data::query::{given_field, parse_fields};
-        let dates = move |i: usize| ds.fields.get(i).is_some_and(|f| f.ty.is_temporal());
+        use rustgis_data::{
+            FieldType, Value,
+            query::{Env, given_field, parse_fields, reads_field, value},
+        };
+        // Worked out on such a row, as only then is it known which branch of an `if` or a
+        // `coalesce` is reached.
+        let mut filled = Dataset::new("", ds.geometry_type, ds.fields.clone());
+        let example = |f: &rustgis_data::Field| match f.ty {
+            FieldType::Date => Value::parse("2026-01-02", f.ty),
+            ty if ty.is_temporal() => Value::parse("2026-01-02T03:04:05", ty),
+            ty => Value::parse("1", ty),
+        };
+        let row = ds.fields.iter().map(example).collect();
+        filled.push(None, row);
+        let env = Env::default();
+        let date = |i: usize| ds.fields.get(i).is_some_and(|f| f.ty.is_temporal());
         let unread = move |c: &LabelClass| match c.priority.as_deref().map(|by| parse_fields(by, ds)) {
-            Some(Ok(e)) => given_field(&e, &dates).is_some() && given_field(&e, &|i| !dates(i)).is_none(),
+            Some(Ok(e)) => {
+                matches!(value(&e, &filled, 0, &env), Value::Date(_) | Value::DateTime(_))
+                    // The branch reached can hang on another field's value, which that row makes up.
+                    || (given_field(&e, &date).is_some()
+                        && given_field(&e, &|i| !date(i)).is_none()
+                        && (0..ds.fields.len()).any(|i| !date(i) && reads_field(&e, i)))
+            }
             Some(Err(_)) => true,
             None => false,
         };

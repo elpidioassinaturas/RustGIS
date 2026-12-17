@@ -385,6 +385,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     let mut line_classes = 0usize;
     // And those whose priority ranks nothing on what the service gives now (#4826).
     let mut priorities = 0usize;
+    let mut priorities_unchecked = 0usize;
     let mut moved = 0;
     for ((mut child, mut dataset, anonymous, partial), existing) in reads.into_iter().zip(matches) {
         let existing = existing.and_then(|id| s.map_mut().layer_mut(id));
@@ -485,14 +486,20 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                 // taken as not filled in yet, as when a priority is set.)
                 use crate::cmd::effects::Weighing;
                 // Values an answer cut short leaves out aren't judged; a field it leaves out is gone.
-                let ranks_nothing = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
-                    Ok(e) => !partial && matches!(crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset), Weighing::Nothing(_)),
-                    Err(_) => true,
+                let ranks = |by: &str| match rustgis_data::query::parse_fields(by, &layer.dataset) {
+                    Ok(_) if partial => Weighing::Weighs,
+                    Ok(e) => crate::cmd::effects::weighs_nothing(by, &e, &layer.dataset),
+                    Err(_) => Weighing::Nothing(String::new()),
                 };
                 // (Once for each expression: a look at the values can read the whole layer.)
                 let mut judged = std::collections::HashMap::new();
-                let by = layer.labels.in_order().filter_map(|c| c.priority.as_deref());
-                priorities += by.filter(|by| *judged.entry(*by).or_insert_with(|| ranks_nothing(by))).count();
+                for by in layer.labels.in_order().filter_map(|c| c.priority.as_deref()) {
+                    match judged.entry(by).or_insert_with(|| ranks(by)) {
+                        Weighing::Weighs => {}
+                        Weighing::Nothing(_) => priorities += 1,
+                        Weighing::Unchecked(..) => priorities_unchecked += 1,
+                    }
+                }
                 line_classes += layer.labels.callout_lines_unread(&layer.dataset).len();
             }
             if !moved_classes.is_empty() {
@@ -547,6 +554,13 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             [("n", priorities.to_string().into())],
         );
         s.notify_loss(rustgis_data::loss::LossCode::DroppedLabelPriority, text);
+    }
+    if priorities_unchecked > 0 {
+        let text = crate::notice_text::NoticeText::format(
+            "the priority of {n} label class(es) in the refreshed service layers gives no number for the features read to check it, so it may rank none; a layer this large isn't read whole for this",
+            [("n", priorities_unchecked.to_string().into())],
+        );
+        s.notify_text(text, false);
     }
     if !notes.is_empty() {
         let lost: usize = notes.iter().map(|(_, n)| n).sum();

@@ -6291,15 +6291,21 @@ mod tests {
         for (ty, by, said) in [
             (FieldType::Date, "code", 1),
             (FieldType::Date, "coalesce(\"code\", \"code\")", 1),
+            (FieldType::Date, "coalesce(\"code\", 1)", 1),
+            (FieldType::Date, "coalesce(1, \"code\")", 0),
+            (FieldType::Date, "if(\"code\" is null, \"code\", 1)", 0),
             (FieldType::Date, "if(\"code\" is null, 1, 2)", 0),
+            (FieldType::Date, "if(\"floors\" > 5, \"code\", 1)", 1),
+            (FieldType::Date, "if(\"floors\" > 5, 1, \"code\")", 1),
             (FieldType::Text, "code", 0),
         ] {
-            let mut ds = Dataset::new("Sites", GeometryType::Point, vec![Field::new("code", ty), Field::new("added", FieldType::Integer)]);
-            ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::parse("2026-03-05", ty), Value::Int(1)]);
+            let (floors, added) = (Field::new("floors", FieldType::Integer), Field::new("added", FieldType::Integer));
+            let mut ds = Dataset::new("Sites", GeometryType::Point, vec![Field::new("code", ty), floors.clone(), added]);
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::parse("2026-03-05", ty), Value::Int(9), Value::Int(1)]);
             let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
             let handle = rustgis_data::source::open_shared("sites.fgb", bytes, None).unwrap();
             let mut layer = Layer::new_streamed(1, source::SourceLayer::from_path("sites.fgb", None, handle));
-            layer.dataset.fields = vec![Field::new("code", FieldType::Text)];
+            layer.dataset.fields = vec![Field::new("code", FieldType::Text), floors];
             (layer.labels.enabled, layer.labels.default.priority) = (true, Some(by.into()));
             for other in ["gone", "added"] {
                 let class = LabelClass { priority: Some(other.into()), ..layer.labels.default.clone() };
