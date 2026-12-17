@@ -3634,14 +3634,6 @@ pub struct LabelClass {
     /// empty starts it at its own point.
     #[serde(default, deserialize_with = "de_callout_from", skip_serializing_if = "Option::is_none")]
     pub callout_from: Option<[String; 2]>,
-    /// That line starts at a dot: the annotation was made of a polygon's label, whose line has one
-    /// where no marker is (#4825).
-    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
-    pub callout_dot: bool,
-    /// How the line of a label moved off its feature, by a callout or a repel, meets its name
-    /// (#4825).
-    #[serde(default, deserialize_with = "de_callout_style", skip_serializing_if = "CalloutStyle::is_simple")]
-    pub line_style: CalloutStyle,
     /// The line layer a point's label is turned square to when placed
     /// [`Perpendicular`](LabelPlacement::Perpendicular) (#2263); none labels it as `Auto`.
     #[serde(default, deserialize_with = "de_square_to", skip_serializing_if = "Option::is_none")]
@@ -3676,6 +3668,15 @@ pub struct LabelClass {
     /// size and colour above alone).
     #[serde(default, skip_serializing_if = "crate::label_by::LabelBy::is_empty", deserialize_with = "crate::label_by::de_label_by")]
     pub by: crate::label_by::LabelBy,
+    // (New fields go last: a class written as a list is read in this order.)
+    /// The line from [`callout_from`](Self::callout_from) starts at a dot: the annotation was made
+    /// of a polygon's label, whose line has one where no marker is (#4825).
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub callout_dot: bool,
+    /// How the line of a label moved off its feature, by a callout or a repel, meets its name
+    /// (#4825).
+    #[serde(default, deserialize_with = "de_callout_style", skip_serializing_if = "CalloutStyle::is_simple")]
+    pub line_style: CalloutStyle,
 }
 
 /// A label moved by hand: its feature's id, and where its text is centred, in the layer's
