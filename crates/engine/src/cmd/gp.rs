@@ -2211,7 +2211,9 @@ pub(crate) fn tiled_read_notes(read: &[ReadNote], whose: &str) -> Vec<rustgis_da
     for ReadNote { name, rounded: n, overview, part, at_most, some, .. } in read {
         if *some {
             // Rounded as they were read and again as they were scaled: how many isn't known.
-            rounded.push(if *n > 0 {
+            // When `at_most` is set, `n` is an upper bound rather than a lower bound, so report
+            // an unknown count instead of "more than n".
+            rounded.push(if *n > 0 && !*at_most {
                 format!("{name} more than {n}, how many isn't known")
             } else {
                 format!("{name} some, how many isn't known")
@@ -5438,6 +5440,15 @@ mod file_tests {
         assert_eq!(losses.len(), 1, "{losses:?}");
         assert_eq!(losses[0].code, LossCode::ChangedRounded);
         assert!(losses[0].text.contains("a 5") && losses[0].text.contains("b 3 nonzero"), "{}", losses[0].text);
+        // When an upper-bounded count (`at_most`) coexists with `some`, do not claim "more than n".
+        let bounded = [ReadNote::rounded("c", 1).at_most(true).some(true)];
+        let (_, bounded_losses) = tiled_read_said(&bounded, "its");
+        assert_eq!(bounded_losses.len(), 1, "{bounded_losses:?}");
+        assert!(
+            bounded_losses[0].text.contains("c some, how many isn't known") && !bounded_losses[0].text.contains("more than"),
+            "{}",
+            bounded_losses[0].text
+        );
     }
 
     #[test]

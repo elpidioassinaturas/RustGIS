@@ -10342,6 +10342,11 @@ fn a_surface_length_and_a_volume_say_what_has_no_elevation() {
     add("gap", 100, 20..80);
     add("half", 50, 0..0);
     add("void", 100, 0..100);
+    // A world grid with both repeated edge columns (-180° and 180°) empty.
+    let world_gt = GeoTransform { origin_x: -185.0, origin_y: 15.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let world_z: Vec<f32> = (0..37 * 3).map(|i| if matches!(i % 37, 0 | 36) { -9999.0 } else { 10.0 }).collect();
+    let world = Raster::new("world_empty", 37, 3, vec![world_z], world_gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    s.map_mut().add_raster("world_empty", rustgis_map::RasterLayer::from_path(world, "world_empty.tif"));
     let mut measure = |layer: &str, kind: &str, points: Value| {
         let mark = s.notice_mark();
         let m = s.run("raster.measure", &json!({"layer": layer, "kind": kind, "points": points, "base": 0})).map_err(|e| e.to_string());
@@ -10390,6 +10395,13 @@ fn a_surface_length_and_a_volume_say_what_has_no_elevation() {
     // Refused, with the error alone said.
     assert_eq!(m, Err("none of the 60 cells in the polygon has an elevation".to_string()));
     assert!(said.iter().all(|(code, _)| code.is_none()), "{said:?}");
+    // A polygon spanning both empty repeated edge columns counts the shared ground once per row.
+    let (m, said) = measure("world_empty", "volume", json!([[-181.0, -11.0], [181.0, -11.0], [181.0, 11.0], [-181.0, 11.0]]));
+    // 3 rows × 35 valid interior columns = 105 cells; the repeated ±180° edge counts once per row (3 of 108).
+    assert!(m.as_ref().is_ok_and(|m| m["cells"] == 105), "{m:?}");
+    let text =
+        "raster.measure: 3 of 108 cells of the elevation raster world_empty in the polygon have no data, so the volume leaves them out";
+    assert_eq!(said, [(code, text.to_string())]);
 }
 
 /// A DEM in feet measures its volume in cubic metres, as the same ground in metres does: a box

@@ -3790,15 +3790,18 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
                         }
                         let mut v = d.value(0, col, row);
                         // A cell with no data in one of two columns that hold the same ground takes
-                        // the other's (#4853), unless the polygon has that one too, which counts it.
+                        // the other's (#4853). Where the polygon has that one too, the pair is counted
+                        // once: with its own value, or as no data at the column met first.
                         if v.is_none()
                             && let Some(other) = d.repeated_col(col)
-                            && let Some(there) = d.value(0, other, row)
                         {
-                            if inside(other, row) {
+                            let partner_in = u32::try_from(other).is_ok_and(|c| cols.contains(&c)) && inside(other, row);
+                            if partner_in && (d.value(0, other, row).is_some() || col > other) {
                                 continue;
                             }
-                            v = Some(there);
+                            if !partner_in {
+                                v = d.value(0, other, row);
+                            }
                         }
                         visit(v.map(f64::from));
                     }
