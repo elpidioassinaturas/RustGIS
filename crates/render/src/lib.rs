@@ -11784,11 +11784,11 @@ fn name_edges(l: &PlacedLabel) -> Vec<[f32; 4]> {
 }
 
 /// How much farther down than `b`, a box of a label's name, its underline reaches (points, its halo
-/// with it): 0 for one within it, none for a name that takes no underline.
+/// with it): below 0 for one within it, none for a name that takes no underline.
 fn underline_room(l: &PlacedLabel, b: &[f32; 4]) -> Option<f32> {
     let [.., down] = l.collide.callout_underline.then(|| text::underline(l))??;
     let halo = if l.halo.is_some() { 1.0 } else { 0.0 };
-    Some((l.y + down + text::CALLOUT_WIDTH / 2.0 + halo - b[3]).max(0.0))
+    Some(l.y + down + text::CALLOUT_WIDTH / 2.0 + halo - b[3])
 }
 
 /// The extent of boxes (`[x0, y0, x1, y1]` each); none for none.
@@ -11807,22 +11807,23 @@ fn boxes_extent(boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
 pub fn callout_to(l: &PlacedLabel) -> [Option<[f32; 4]>; 2] {
     let feature = l.collide.callout_anchor.filter(|_| l.collide.callout_reach > 0.0).map(|[ax, ay]| [l.x + ax, l.y + ay]);
     let edge = feature.and_then(|f| callout_line(&name_edges(l), f));
-    edge.map_or([None; 2], |edge| lines_to_letters(l, edge, None, |_| true))
+    edge.map_or([None; 2], |edge| lines_to_letters(l, edge, None, |_, _| true))
 }
 
 /// A label's line from its feature to its letters and its name's underline, where it has each, as
 /// offsets from its `x`, `y`: to the underline where its class has one and it can be drawn, else as
-/// [`label_line::Letters::line`] has it.
+/// [`label_line::Letters::line`] has it. Each is asked whether it is `clear` of the other names, and
+/// told whether it starts at the feature (an underline doesn't).
 fn lines_to_letters(
     l: &PlacedLabel,
     placed: [f32; 4],
     most: Option<f32>,
-    mut clear: impl FnMut(&[f32; 4]) -> bool,
+    mut clear: impl FnMut(&[f32; 4], bool) -> bool,
 ) -> [Option<[f32; 4]>; 2] {
     let letters = label_line::Letters::of(l);
     let lines = match letters.underlined(l, [placed[0], placed[1]], most, &mut clear) {
         Some(both) => both.map(Some),
-        None => [letters.line(placed, most, clear), None],
+        None => [letters.line(placed, most, |line| clear(line, true)), None],
     };
     lines.map(|line| line.map(|[x0, y0, x1, y1]| [x0 - l.x, y0 - l.y, x1 - l.x, y1 - l.y]))
 }
@@ -11868,11 +11869,9 @@ fn draw_to_letters(out: &mut Placement, mut looks: u64, w: f32, h: f32) {
             && f64::from(l.collide.callout_reach) <= *rustgis_map::symbology::CALLOUT_REACH.start();
         let most = Some(l.collide.callout_reach)
             .filter(|&most| !(l.collide.pinned || line_only) && near.is_some_and(|n| (n[2] - n[0]).hypot(n[3] - n[1]) <= most + 0.01));
-        let from = [l.x + x0, l.y + y0];
-        let clear = |line: &[f32; 4]| {
+        let clear = |line: &[f32; 4], from_feature: bool| {
             let mut through = false;
-            // (An underline starts at no feature.)
-            let runs = if [line[0], line[1]] == from { repel::runs_through } else { repel::runs_over };
+            let runs = if from_feature { repel::runs_through } else { repel::runs_over };
             let looked = texts.each_hit(&repel::extent(line), &mut found, looks, |k, b| {
                 through |= owners.get(k) != Some(&i) && runs(line, b);
             });
@@ -11915,9 +11914,9 @@ const ABOVE_COST: f32 = 0.5;
 /// Where a crowded label with a callout goes: the nearest free spot for its text's boxes, inside
 /// the view, whose line from its feature at `anchor` to the nearest one of its text's boxes
 /// (`edges`, [`text_edges`]) is at most `reach` long (points), and which doesn't cover the feature.
-/// With the `room` an underline takes under it (none: it takes no underline), its boxes reach so
-/// much farther down where its feature isn't above it, and such a spot comes before one as near
-/// where it is.
+/// With the `room` an underline takes under its boxes ([`underline_room`]; none: it takes no
+/// underline), they reach so much farther down where its feature isn't above it, its underline is
+/// inside the view too, and such a spot comes before one as near where it is.
 /// The offset that moves it there and that line (from, to), or none.
 #[expect(clippy::too_many_arguments, reason = "the boxes that collide and the edges its line ends at, besides where and how far it may go")]
 fn callout_spot(
@@ -11931,7 +11930,7 @@ fn callout_spot(
     h: f32,
     spots: &mut usize,
 ) -> Option<(f32, f32, [f32; 4])> {
-    let ext = boxes_extent(edges)?;
+    let (ext, whole) = (boxes_extent(edges)?, boxes_extent(text)?);
     if !(anchor[0].is_finite() && anchor[1].is_finite() && reach.is_finite()) {
         return None;
     }
@@ -11950,12 +11949,12 @@ fn callout_spot(
             let (dx, dy) = (d * a.cos(), d * a.sin());
             let moved = |b: &[f32; 4]| [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy];
             let e = moved(&ext);
-            let (down, above) = match room {
-                Some(room) if label_line::meets_underline(&e, anchor).is_some() => (room, 0.0),
-                Some(_) => (0.0, ABOVE_COST),
-                None => (0.0, 0.0),
+            let (down, above, bottom) = match room {
+                Some(room) if label_line::meets_underline(&e, anchor).is_some() => (room.max(0.0), 0.0, e[3].max(whole[3] + dy + room)),
+                Some(_) => (0.0, ABOVE_COST, e[3]),
+                None => (0.0, 0.0, e[3]),
             };
-            if e[0] < 0.0 || e[1] < 0.0 || e[2] > w || e[3] + down > h {
+            if e[0] < 0.0 || e[1] < 0.0 || e[2] > w || bottom > h {
                 continue;
             }
             // The line ends at the nearest box's edge; text over the feature hides it.
@@ -12930,8 +12929,9 @@ fn label_boxes(l: &PlacedLabel) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
             None => {
                 let mut b = [cx - tw / 2.0 - across, l.y - th / 2.0 - up_down, cx + tw / 2.0 + across, l.y + th / 2.0 + up_down];
                 // (Its underline too, where it has one by its feature's place.)
-                if l.collide.callout.is_some_and(|[x, y, ..]| label_line::meets_underline(&b, [l.x + x, l.y + y]).is_some()) {
-                    b[3] += underline_room(l, &b).unwrap_or(0.0);
+                let edges = repel::grown(&b, rustgis_map::symbology::DEFAULT_LABEL_CLEARANCE - l.collide.text_padding.clamp(0.0, 100.0));
+                if l.collide.callout.is_some_and(|[x, y, ..]| label_line::meets_underline(&edges, [l.x + x, l.y + y]).is_some()) {
+                    b[3] += underline_room(l, &b).unwrap_or(0.0).max(0.0);
                 }
                 text.push(b);
             }

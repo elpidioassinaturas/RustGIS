@@ -292,7 +292,7 @@ again without the setting, or run the step without it.
 
 A label class that underlines the names with a line back to their feature (`labels.placement` with
 `"lineStyle": "underline"`), or whose lines start at a dot (`callout_dot`, set by Convert To
-Annotation for a polygon layer's labels), requires `label-callout-line`, in a layer, a saved style or
+Annotation for polygons' labels), requires `label-callout-line`, in a layer, a saved style or
 a saved `labels.placement` step: an older reader would draw the lines to the letters, or without
 their dot, and save the layer again without the setting, or run the step without it.
 

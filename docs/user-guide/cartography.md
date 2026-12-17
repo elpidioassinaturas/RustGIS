@@ -1301,7 +1301,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   and its classes draw the line from there to the text, with the length and style of the class's
   callouts at the conversion. The fields exist only when the map draws such a line, and are empty
   for the other labels. When you move an annotation point by hand, the line stays on the feature and
-  its text end follows the text. A polygon's line keeps its dot, and an underlined name its
+  its text end follows the text. A polygon's line keeps its dot (not in a class whose
+  lines start at points too, as theirs have none), and an underlined name its
   underline (the project then requires `label-callout-line` too). Turning **Callouts**
   off on the annotation hides the lines. The
   conversion says how many labels keep their feature's place, and how many lines it couldn't keep

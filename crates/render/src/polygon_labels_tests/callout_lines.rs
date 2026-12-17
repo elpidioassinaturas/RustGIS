@@ -445,7 +445,7 @@ fn an_underline_is_left_out_where_it_would_cross_text() {
     };
     let drawn = |l: &PlacedLabel, from: [f32; 2], clear: bool| {
         let placed = callout_line(&name_edges(l), from).expect("away from its text");
-        let [line, under] = lines_to_letters(l, placed, None, |b| clear || b[1] != b[3]);
+        let [line, under] = lines_to_letters(l, placed, None, |_, from_feature| clear || from_feature);
         (line.expect("a line"), under)
     };
     let l = label("Lagoa Grande\ndo Fogo");
@@ -543,6 +543,54 @@ fn an_underline_takes_room_among_the_names() {
             render(&mut m, &view()).unwrap().labels.len()
         });
         assert!(shown[1] + 3 >= shown[0], "repel {repel}: {shown:?}");
+    }
+}
+
+/// Wherever a name's feature is, an underline drawn has its room, whatever the room round its name.
+#[test]
+fn an_underline_drawn_always_has_its_room() {
+    for (text, clearance) in [("Bicas", 0.0f32), ("Bicas", 2.0), ("Bicas", 10.0), ("Conceição da Barra\nde Minas", 2.0)] {
+        let mut l = PlacedLabel { y: 100.0, ..crate::tests::label(text, 300.0, None, 0.0) };
+        (l.collide.callout_underline, l.collide.text_padding) = (true, clearance);
+        let [x0, y0, x1, y1] = boxes_extent(&name_edges(&l)).unwrap();
+        let bottom = l.y + text::underline(&l).unwrap()[2] + text::CALLOUT_WIDTH / 2.0;
+        let (mut drawn, mut above) = (0, 0);
+        for i in 0..140 {
+            for j in 0..60 {
+                let from = [x0 - 20.0 + i as f32 * (x1 - x0 + 40.0) / 140.0, y0 - 15.0 + j as f32 * (y1 - y0 + 30.0) / 60.0];
+                let Some(placed) = callout_line(&name_edges(&l), from) else { continue };
+                let [line, under] = lines_to_letters(&l, placed, None, |_, _| true);
+                if under.is_none() {
+                    above += usize::from(from[1] < y0 && from[0] > x0 && from[0] < x1);
+                    continue;
+                }
+                drawn += 1;
+                let lined = PlacedLabel { collide: rustgis_tiles::Collide { callout: line, ..l.collide }, ..l.clone() };
+                let room = boxes_extent(&label_boxes(&lined).0).unwrap()[3];
+                assert!(room >= bottom, "{text:?}, {clearance}, its feature at {from:?}: {room}, underlined to {bottom}");
+            }
+        }
+        assert!(drawn > 500 && above > 500, "{drawn} drawn, {above} above");
+    }
+}
+
+/// An underline is inside the view, whatever room the name's class keeps round it.
+#[test]
+fn a_callout_puts_an_underlined_name_in_the_view_with_its_underline() {
+    for clearance in [0.0f32, 2.0, 10.0] {
+        let mut l = PlacedLabel { y: 100.0, ..crate::tests::label("Lagoa", 100.0, None, 0.0) };
+        (l.collide.callout_underline, l.collide.text_padding) = (true, clearance);
+        let (text, edges) = (label_boxes(&l).0, text_edges(&l));
+        let [.., down] = text::underline(&l).unwrap();
+        // Its feature to the left, low: free only beside it, along the bottom of the view.
+        let (bottom, feature) = (boxes_extent(&edges).unwrap()[3], [100.0, 100.0]);
+        for k in 0..60 {
+            let h = bottom + k as f32 * 0.25;
+            let free = |b: &[f32; 4]| b[0] > 104.0;
+            let spot = callout_spot(&text, &edges, underline_room(&l, &text[0]), feature, 60.0, free, 400.0, h, &mut 100_000);
+            let Some((_, dy, _)) = spot else { continue };
+            assert!(l.y + dy + down + text::CALLOUT_WIDTH / 2.0 <= h, "clearance {clearance}, {h}: {dy}");
+        }
     }
 }
 

@@ -98,6 +98,52 @@ fn line_style_is_saved_only_when_set_and_says_what_does_not_read() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["label-callout-from", "label-callout-line"]));
 }
 
+/// Add Style says what of these doesn't read in a style file, once, and nothing of those that do.
+#[test]
+fn a_style_file_says_the_line_settings_that_do_not_read() {
+    let mut s = world();
+    s.run("style.new", &json!({"layer": "Cities", "name": "Towns"})).unwrap();
+    let style = serde_json::to_value(&s.project.styles[0]).unwrap();
+    let dropped = "2 setting(s) of how a label's callout line is drawn that didn't read, or had no line to go with, set to the usual ones while opening the style file";
+    for (line, dot, want) in [(json!("dotted"), json!(7), 1), (json!("underline"), json!(false), 0)] {
+        let mut file = style.clone();
+        (file["labels"]["line_style"], file["labels"]["callout_dot"]) = (line.clone(), dot);
+        let mut s = world();
+        let mark = s.notice_mark();
+        s.run("style.add", &json!({"text": json!([file]).to_string()})).unwrap();
+        let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss().is_some()).map(|n| n.text.clone()).collect();
+        assert_eq!(said.iter().filter(|t| t.contains(dropped)).count(), want, "{line}: {said:?}");
+        assert_eq!(said.len(), want, "{line}: {said:?}");
+    }
+}
+
+/// A dot with no fields for its line to start at is read as none, and said; one whose fields
+/// don't read is said with them.
+#[test]
+fn a_dot_without_its_fields_is_said() {
+    let read = |from: Option<serde_json::Value>, dot: serde_json::Value| {
+        let mut s = world();
+        s.run("style.new", &json!({"layer": "Cities", "name": "Towns"})).unwrap();
+        let mut file = serde_json::to_value(&s.project.styles[0]).unwrap();
+        file["labels"]["callout_dot"] = dot;
+        if let Some(from) = from {
+            file["labels"]["callout_from"] = from;
+        }
+        let mark = s.notice_mark();
+        s.run("style.add", &json!({"text": json!([file]).to_string()})).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.loss().is_some()).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    for from in [None, Some(json!(null))] {
+        let said = read(from, json!(true));
+        assert!(said.len() == 1 && said[0].contains("1 setting(s) of how a label's callout line is drawn"), "{said:?}");
+    }
+    let said = read(Some(json!(7)), json!(true));
+    assert!(said.len() == 1 && said[0].contains("callout line setting(s) that didn't read dropped"), "{said:?}");
+    for (from, dot) in [(Some(json!(["X", "Y"])), true), (None, false)] {
+        assert_eq!(read(from, json!(dot)), [""; 0]);
+    }
+}
+
 /// The dot of a line whose fields are gone, or didn't read, goes with it: the project no longer
 /// requires an app that draws it.
 #[test]
@@ -114,6 +160,41 @@ fn a_dot_goes_with_its_lines_fields() {
     assert!(!requires(&read).contains("label-callout-line"), "{}", requires(&read));
     s.run("edit.deleteField", &json!({"layer": "ponds Annotation", "field": "FROM_X"})).unwrap();
     assert!(!requires(&s.project).contains("label-callout-line"), "{}", requires(&s.project));
+}
+
+/// A point's line starts at its marker also in a layer with polygons: an annotation of both has no
+/// dot over the markers. One of a class labelling the polygons alone has theirs.
+#[test]
+fn an_annotation_of_points_and_polygons_has_no_dot_over_the_markers() {
+    let dots = |by_class: bool| {
+        let mut s = crowded();
+        let id = s.map().layer_by_name("ponds").unwrap().id;
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let spots = [(0.006, 0.006), (0.019, 0.006), (0.032, 0.006)];
+        for (x, y) in spots {
+            l.dataset.push(Some(Geometry::Point(Coord::new(x, y))), vec![Cell::Text("Nascente".into())]);
+        }
+        assert_eq!(l.geometry_type(), GeometryType::Polygon);
+        if by_class {
+            let mut points = l.labels.default.clone();
+            (points.name, points.where_) = ("Points".into(), Some("\"name\" = 'Nascente'".into()));
+            l.labels.classes.push(points);
+            l.labels.default.where_ = Some("\"name\" <> 'Nascente'".into());
+        }
+        let lined = drawn(&s, "ponds");
+        assert!(lined.get("Nascente").is_some_and(|l| l.0.is_some() && !l.2), "{lined:?}");
+        let mark = s.notice_mark();
+        s.run("labels.convert", &json!({"layer": "ponds"})).unwrap();
+        let dotted = lined.values().filter(|l| l.0.is_some() && l.2).count();
+        let says =
+            format!("ponds Annotation: {dotted} callout line(s) lost the dot they start at, as other lines of their class have none");
+        let notices = s.notices_since(mark);
+        assert!(dotted > 0 && notices.iter().any(|n| n.text == says && n.loss().is_some()) != by_class, "{says}: {notices:?}");
+        let labels = &s.map().layer_by_name("ponds Annotation").unwrap().labels;
+        labels.classes.iter().chain([&labels.default]).map(|c| (c.callout_from.is_some(), c.callout_dot)).collect::<Vec<_>>()
+    };
+    assert_eq!(dots(false), [(true, false)]);
+    assert_eq!(dots(true), [(true, false), (true, true)]);
 }
 
 /// A lock, and the annotation made of the labels, draw each line, underline and dot as the map did.

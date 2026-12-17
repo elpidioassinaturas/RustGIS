@@ -368,6 +368,7 @@ struct Built {
     not_placed: usize,
     kept_callouts: usize,
     lost_callouts: usize,
+    lost_dots: usize,
     astray: usize,
     unplaced: usize,
     unplaced_features: usize,
@@ -1664,6 +1665,8 @@ struct Site {
     size: Option<f32>,
     /// A callout or repel moved it: the map draws its line back to the feature (#4558, #4528).
     callout: bool,
+    /// That line starts at a dot, as a polygon's does (#4825).
+    dot: bool,
     /// Where that line starts, in longitude/latitude: the feature's place as the map drew it (its
     /// projected label point, not the one worked out here), kept so a line drawn again starts there.
     from: Option<Coord>,
@@ -1777,6 +1780,7 @@ fn placed_sites(
                     text,
                     size,
                     callout: label.collide.callout.is_some() && !along_line,
+                    dot: label.collide.callout_dot,
                     from,
                 },
             ))
@@ -2125,8 +2129,11 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         // The line of a label a callout or repel moved starts at its feature's point (#4558).
         // Only a class that draws lines: one with callouts off has none to start.
         c.callout_from = (callout_fields && c.callout.is_some()).then(|| ["FROM_X".to_owned(), "FROM_Y".to_owned()]);
-        // At a dot where the label was a polygon's (#4825). (An annotation's own has it already.)
-        c.callout_dot = c.callout_from.is_some() && (c.callout_dot || l.geometry_type() == GeometryType::Polygon);
+        // At a dot where the map drew one for all the class's lines (#4825): of points' and polygons'
+        // labels together none has, as a point's line starts at its marker.
+        c.callout_dot = c.callout_from.is_some()
+            && lined.contains(&i)
+            && sites.iter().all(|((_, class), site)| *class != i || !site.callout || site.dot);
         // The annotations' ids aren't the features': each moved label is already at its place.
         c.moved.clear();
         // Each class picks the points it labelled, Default too once there are others (#732):
@@ -2143,6 +2150,8 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         };
     }
     // (Numbered as the labeling order is: the classes, then Default.)
+    let dotless = |i: usize| !labels.classes.get(i).unwrap_or(&labels.default).callout_dot;
+    let lost_dots = sites.iter().filter(|((_, i), site)| site.dot && site.from.is_some() && lined.contains(i) && dotless(*i)).count();
     for (class, id, at) in moved {
         labels.classes.get_mut(class).unwrap_or(&mut labels.default).move_label(id, Some(at));
     }
@@ -2170,6 +2179,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         not_placed,
         kept_callouts,
         lost_callouts,
+        lost_dots,
         astray: astray.get(),
         unplaced: unplaced.get(),
         unplaced_features,
@@ -2197,6 +2207,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
         not_placed,
         kept_callouts,
         lost_callouts,
+        lost_dots,
         astray,
         unplaced,
         unplaced_features,
@@ -2276,6 +2287,12 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
         )
     });
     let lines_lost_note = (lost_callouts > 0).then(|| lost_lines_note(&ds.name, lost_callouts));
+    let dots_lost_note = (lost_dots > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} callout line(s) lost the dot they start at, as other lines of their class have none",
+            [("name", ds.name.clone().into()), ("n", lost_dots.to_string().into())],
+        )
+    });
     if let Some(held) = held {
         s.notify(held, false);
     }
@@ -2316,6 +2333,9 @@ fn land(s: &mut Session, id: u32, built: Built) -> CmdResult {
     if let Some(note) = lines_lost_note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
+    if let Some(note) = dots_lost_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
+    }
     if let Some(note) = callouts_kept_note {
         s.notify_text(note, false);
     }
@@ -2339,7 +2359,7 @@ mod callout_line_tests {
     use super::*;
 
     fn site(callout: bool, from: Option<Coord>) -> Site {
-        Site { at: None, angle: None, text: None, size: None, callout, from }
+        Site { at: None, angle: None, text: None, size: None, callout, dot: false, from }
     }
 
     /// A line whose start the map couldn't give in longitude and latitude (the inverse projection
