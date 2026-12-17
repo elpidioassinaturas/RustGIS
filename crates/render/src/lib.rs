@@ -3110,6 +3110,10 @@ struct Candidate {
     /// [`Rank::NONE`] without one.
     rank: Rank,
     priority: f64,
+    /// The area of its text's box, as its class breaks it into lines: among equal priorities, the
+    /// smaller is placed first (#4826). 0, so as the rows go, for a label moved by hand and for a
+    /// class sized by an expression, whose biggest names would all come last.
+    box_area: f32,
     key: rustgis_map::LabelKey,
     // Ready slots and deferred curve positions are mutually exclusive. Slot 0 is the
     // own place; alternatives keep slots 1.. even when invalid (locks name these slots).
@@ -3376,6 +3380,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             tier: 0.0,
             rank: Rank::NONE,
             priority,
+            box_area: 0.0,
             key,
             alternatives: Vec::new(),
             way: None,
@@ -3414,7 +3419,8 @@ fn tile_candidate(label: PlacedLabel, priority: f64, i: usize) -> Candidate {
 
 /// The order labels are placed in: the heavier first, then the layer above and the class listed
 /// first, then the higher rank among a class's own labels (#4826), then the higher priority; a
-/// priority of no number last, not first (`total_cmp` puts NaN above everything).
+/// priority of no number last, not first (`total_cmp` puts NaN above everything). Among those still
+/// equal, as points' labels are, the smaller box, which leaves more room for others (#4826).
 fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     let rank = |p: f64| if p.is_nan() { f64::NEG_INFINITY } else { p };
     b.weight
@@ -3422,6 +3428,7 @@ fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
         .then_with(|| b.tier.total_cmp(&a.tier))
         .then_with(|| b.rank.total_cmp(&a.rank))
         .then_with(|| rank(b.priority).total_cmp(&rank(a.priority)))
+        .then_with(|| a.box_area.total_cmp(&b.box_area))
 }
 
 #[cfg(test)]
@@ -9697,10 +9704,11 @@ fn render_frame_attempt(
                         // Heavier classes first (#2803; labels moved by hand before all of them,
                         // so the others keep off them), then, among equals, layers above, the
                         // classes listed first (#732), then the class's own priority (#4826), then
-                        // bigger polygons: a class (ci ≤ MAX_LABEL_CLASSES, 1e9 each) never
-                        // outweighs a layer (1e12), nor an area (≤ 1e8) a class. A line's repeats
-                        // come after its label at the middle, nearest first (lines have no area),
-                        // and share its rank: a line that ranks higher has them all first.
+                        // bigger polygons, then the smaller box (`box_area`): a class (ci ≤
+                        // MAX_LABEL_CLASSES, 1e9 each) never outweighs a layer (1e12), nor an area
+                        // (≤ 1e8) a class. A line's repeats come after its label at the middle,
+                        // nearest first (lines have no area), and share its rank: a line that ranks
+                        // higher has them all first.
                         let weight = if moved.is_some() { PLACED_FIRST } else { class.weight };
                         let tier = (n_layers - li) as f64 * 1e12 - ci as f64 * 1e9;
                         let rank = label_ranks.get(ci).and_then(Option::as_ref).map_or(Rank::NONE, |r| r.of(ds_ptr, row));
@@ -9856,6 +9864,7 @@ fn render_frame_attempt(
                                 tier,
                                 rank,
                                 priority: pri - i as f64,
+                                box_area: if moved.is_some() || class.by.size.is_some() { 0.0 } else { bw * bh },
                                 key,
                                 alternatives,
                                 way,
@@ -15131,6 +15140,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             way: None,
@@ -15187,6 +15197,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
             forms: Forms::default(),
@@ -15238,6 +15249,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             way: None,
             forms: Forms::default(),
@@ -15275,6 +15287,7 @@ mod tests {
             tier: 0.0,
             rank: Rank::NONE,
             priority: 1.0,
+            box_area: 0.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
             way: None,
@@ -15342,6 +15355,7 @@ mod tests {
                         tier: 0.0,
                         rank: Rank::NONE,
                         priority: -f64::from(i),
+                        box_area: 0.0,
                         key: (u32::MAX, i as u64, 0, 0),
                         alternatives,
                         way: None,
@@ -17222,7 +17236,7 @@ mod tests {
     fn locked_labels_keep_full_width_feature_ids() {
         let mut m = Map::new("Map");
         let mut d = Dataset::new("pts", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-        for (name, lon) in [("Alpha", -0.1), ("Beta", 0.1)] {
+        for (name, lon) in [("Beta", -0.1), ("Alpha", 0.1)] {
             d.push(Some(Geometry::Point(Coord::new(lon, 0.0))), vec![Value::Text(name.into())]);
         }
         d.features.set_id(0, 1);
@@ -17238,13 +17252,13 @@ mod tests {
             sky: false,
         };
         let texts = |m: &mut Map, view: &View| render(m, view).unwrap().labels.into_iter().map(|l| l.text).collect::<Vec<_>>();
-        assert_eq!(texts(&mut m, &view), ["Alpha"]);
+        assert_eq!(texts(&mut m, &view), ["Beta"]);
         view.camera.res /= 16.0;
-        assert_eq!(texts(&mut m, &view), ["Alpha"], "Beta was not placed when the lock was taken");
+        assert_eq!(texts(&mut m, &view), ["Beta"], "Alpha was not placed when the lock was taken");
         m.label_display.locked = false;
-        assert_eq!(texts(&mut m, &view), ["Alpha", "Beta"]);
+        assert_eq!(texts(&mut m, &view), ["Beta", "Alpha"]);
         m.label_display.locked = true;
-        assert_eq!(texts(&mut m, &view), ["Alpha", "Beta"]);
+        assert_eq!(texts(&mut m, &view), ["Beta", "Alpha"]);
         let mut ids: Vec<u64> = m.label_lock.as_ref().unwrap().iter().map(|((_, f, ..), _)| *f).collect();
         ids.sort_unstable();
         assert_eq!(ids, [1, (1_u64 << 32) + 1]);
