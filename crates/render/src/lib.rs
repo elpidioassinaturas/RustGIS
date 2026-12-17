@@ -4104,8 +4104,7 @@ fn gpu_turned(
     let (sky, fog) = tilt_sky(map);
     let tilt = Some(SceneTilt { camera: view.camera, sky: mesh::premul(sky), fog: mesh::premul(fog) });
     if view.camera.pitch == 0.0 {
-        let (bw, bh) = view.camera.rotated_size(view.width, view.height);
-        let north = View { width: bw.ceil() + 2.0, height: bh.ceil() + 2.0, camera: Camera { bearing: 0.0, ..view.camera }, ..*view };
+        let north = turned_north(view);
         let Some(RenderOutput::Gpu(scene)) =
             render_frame(map, &north, full_res_rasters, Backend::Gpu, Labels::Turned(view), false, failed_source, env)
         else {
@@ -5439,12 +5438,30 @@ pub fn sync_tilted_view(map: &mut Map, view: &View) -> bool {
     sync_tilted(map, view, &bands, false, &Env::default())
 }
 
-/// Reads what a flat `view` shows of the map's streamed layers, without waiting, as drawing it
-/// does: takes in the reads that finished and starts those the view lacks. A copy of the map drawn
-/// off the UI thread then has nothing of its own to read. True while reads are still on their way.
+/// Reads what `view` shows of the map's streamed layers, without waiting, as drawing it does (flat,
+/// turned, tilted or on the globe): takes in the reads that finished and starts those the view
+/// lacks. A copy of the map drawn off the UI thread then has nothing of its own to read
+/// ([`Map::leave_reads`]). True while reads are still on their way.
 pub fn sync_view(map: &mut Map, view: &View) -> bool {
+    let mut view = *view;
+    view.camera.bearing = rustgis_map::camera::normalize_bearing(view.camera.bearing);
+    view.camera.pitch = rustgis_map::camera::normalize_pitch(view.camera.pitch);
+    if !map.projection.is_globe() {
+        if view.camera.pitch != 0.0 {
+            return sync_tilted_view(map, &view);
+        }
+        if view.camera.bearing != 0.0 {
+            view = turned_north(&view);
+        }
+    }
     let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    map.sync_sources_in(&view_lonlat(map, view), view_own(map, view).as_ref(), scale, false, &Env::default())
+    map.sync_sources_in(&view_lonlat(map, &view), view_own(map, &view).as_ref(), scale, false, &Env::default())
+}
+
+/// The north-up view a turned flat `view` is drawn from: large enough to hold it.
+fn turned_north(view: &View) -> View {
+    let (bw, bh) = view.camera.rotated_size(view.width, view.height);
+    View { width: bw.ceil() + 2.0, height: bh.ceil() + 2.0, camera: Camera { bearing: 0.0, ..view.camera }, ..*view }
 }
 
 /// Reads the streamed layers once for a tilted `view`: every layer drawn in one of its `bands`
@@ -5626,8 +5643,7 @@ fn render_turned(
     failed_source: &mut Option<u64>,
     env: &Env,
 ) -> Option<Rendered> {
-    let (bw, bh) = view.camera.rotated_size(view.width, view.height);
-    let north = View { width: bw.ceil() + 2.0, height: bh.ceil() + 2.0, camera: Camera { bearing: 0.0, ..view.camera }, ..*view };
+    let north = turned_north(view);
     let Some(RenderOutput::Cpu(mut r)) =
         render_frame(map, &north, full_res_rasters, Backend::Cpu, Labels::Turned(view), record, failed_source, env)
     else {
@@ -6911,6 +6927,7 @@ fn render_frame_attempt(
                     texture: texture.as_deref().map(Vec::as_slice),
                     water: lake_light.as_deref(),
                     turns: turns.as_deref().map(Vec::as_slice),
+                    z_pixel_m: None,
                 };
                 let mut draw_it = |pm: &mut Pixmap, opacity: f32| match address.as_deref() {
                     // Drawn from less than the view needs (a coarser level, tiles that couldn't be
@@ -11064,24 +11081,28 @@ thread_local! {
 }
 
 /// While held, the bands of a tilted view drawn on this thread make up one view
-/// ([`TILTED_VIEW`]); dropped, as it was.
-struct TiltedView(Option<Extent>);
+/// ([`TILTED_VIEW`]) and share its scale for adjusted relief Z scaling ([`raster::ScaleView`]);
+/// dropped, as it was.
+struct TiltedView {
+    prev: Option<Extent>,
+    _scale: raster::ScaleView,
+}
 
 impl TiltedView {
     fn set(view: &View, bands: &[rustgis_map::camera::Band]) -> Self {
-        Self::of(bands.iter().map(|b| cull_extent(&band_view(view, b), 0.0)))
+        Self::of(view, bands.iter().map(|b| cull_extent(&band_view(view, b), 0.0)))
     }
 
     /// The bands drawn, each its own `views`' extent (a drape's grown by its margin).
-    fn of(views: impl Iterator<Item = Extent>) -> Self {
+    fn of(view: &View, views: impl Iterator<Item = Extent>) -> Self {
         let whole = views.reduce(|a, b| a.union(&b));
-        Self(TILTED_VIEW.with(|t| t.replace(whole)))
+        Self { prev: TILTED_VIEW.with(|t| t.replace(whole)), _scale: raster::ScaleView::set(view) }
     }
 }
 
 impl Drop for TiltedView {
     fn drop(&mut self) {
-        TILTED_VIEW.with(|t| t.set(self.0));
+        TILTED_VIEW.with(|t| t.set(self.prev));
     }
 }
 
@@ -11107,6 +11128,7 @@ fn render_globe_drape_drawn(map: &mut Map, view: &View, boxes: &[Extent], max_si
         }
     }
     let _draping = Draping(DRAPING_GLOBE.with(|d| d.replace(true)));
+    let _scale = raster::ScaleView::set(view);
     // Edits' and labels' places shown as these patches draw them, through longitude/latitude.
     map.note_shown_system();
     let (display, lock) = (map.label_display, map.label_lock.take());
@@ -11185,10 +11207,13 @@ fn render_tilt_drape_drawn(map: &mut Map, view: &View, margin: f64, max_side: u3
     let _water = BandWater::set(ground.as_ref().and_then(|g| g.water().cloned()));
     let _glint = TiltGlint::set(ground.as_ref().and_then(|g| terrain::Glint::of(map, view, g)));
     // The whole of what the bands draw, each grown by the margin a pan shows.
-    let _whole = TiltedView::of(bands.iter().map(|b| {
-        let (camera, w, h) = drape_band(b, margin, ppp, max_side);
-        camera.extent(w, h)
-    }));
+    let _whole = TiltedView::of(
+        view,
+        bands.iter().map(|b| {
+            let (camera, w, h) = drape_band(b, margin, ppp, max_side);
+            camera.extent(w, h)
+        }),
+    );
     for b in bands {
         let (camera, w, h) = drape_band(&b, margin, ppp, max_side);
         let v = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
@@ -19047,6 +19072,7 @@ mod tests {
                 sun_color: None,
                 shadow_color: None,
                 adapt: 0.0,
+                z_adjust: None,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -19093,6 +19119,7 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -19150,6 +19177,7 @@ mod tests {
                 sun_color: None,
                 shadow_color: None,
                 adapt: 0.0,
+                z_adjust: None,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -21338,6 +21366,7 @@ mod tests {
             sun_color: None,
             shadow_color: None,
             adapt: 0.0,
+            z_adjust: None,
         };
         let dem = map.layer_by_name("dem").unwrap().id;
         map.layer_mut(dem).unwrap().visible = false;
