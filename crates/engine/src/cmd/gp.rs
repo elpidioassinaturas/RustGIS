@@ -2122,6 +2122,17 @@ impl ReadNote {
         self.losses = losses;
         self
     }
+
+    /// With what reading `r`, another part of the same file some of whose values the part took, and
+    /// putting it in physical units (`losses`) took away: at most so many values rounded, as not
+    /// all of `r`'s are taken.
+    pub(crate) fn add_part(&mut self, r: &rustgis_data::raster::Raster, losses: rustgis_data::raster::ScaleCounts) {
+        let rounded: u64 = r.rounded.iter().sum();
+        self.rounded += rounded;
+        self.at_most |= rounded > 0;
+        self.some |= r.rounded_some.contains(&true);
+        self.losses = self.losses + losses;
+    }
 }
 
 /// What putting the raster files read in place a run read again in physical units took away
