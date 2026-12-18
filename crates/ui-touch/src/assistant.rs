@@ -44,6 +44,15 @@ enum Field {
     Key,
 }
 
+/// An opening replaced by a newer one: kept so a late text's notice names why it wasn't kept and
+/// says it at most once per opening (#4569).
+#[derive(Clone, Debug)]
+struct Older {
+    id: String,
+    again: bool,
+    said: bool,
+}
+
 /// What the sheet holds between frames, kept in egui's memory.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Chat {
@@ -55,10 +64,11 @@ pub(crate) struct Chat {
     /// provider it was opened for (a provider's settings never take what was typed for another's).
     entering: Option<(String, Field, String)>,
     /// The openings [`Chat::entering`] replaced, the last [`crate::MAX_OLDER`] of them: each id with
-    /// whether the opening that replaced it was for the same field, so a late text's notice says
-    /// why it isn't kept (#4569).
-    older: Vec<(String, bool)>,
-    /// The replaced field whose late text was said not to be kept ([`take_typed`]): each is said once.
+    /// whether the opening that replaced it was for the same field and whether its late text was
+    /// already reported, so a late text's notice says why it isn't kept once per opening (#4569).
+    older: Vec<Older>,
+    /// The last opening not in [`Chat::older`] whose late text was reported ([`take_typed`]):
+    /// suppresses consecutive repeats.
     late_said: String,
     /// What the system's text field open for the message last held, and how many messages had gone
     /// then ([`assistant::AssistantState::sent`]).
@@ -186,60 +196,65 @@ pub(crate) fn take_typed(app: &mut RustGisApp, ctx: &egui::Context, typed: Vec<T
         // Open as the extension was turned off: nothing it sends is taken, which is said once,
         // whether it comes while the extension is off or after it is on again.
         if state.retired.as_deref() == Some(id.as_str()) {
-            if matches!(typed, Typed::Text { .. }) {
-                app.session.notify(tl!("What was typed wasn't kept: the AI Assistant was turned off while it was typed."), true);
+            match typed {
+                Typed::Text { id, text } if !text.is_empty() => {
+                    state.retired = None;
+                    state.late_said = id;
+                    app.session.notify(tl!("What was typed wasn't kept: the AI Assistant was turned off while it was typed."), true);
+                }
+                Typed::Text { .. } => {}
+                Typed::Closed { .. } => state.retired = None,
             }
-            state.retired = None;
             continue;
         }
-        // An opening kept as replaced sends its text while no field is open: said as when one is.
-        if state.entering.is_none()
-            && let Typed::Text { id, .. } = &typed
-            && state.older.iter().any(|(o, _)| o == id)
-        {
-            say_late(app, &mut state, id.clone());
-            continue;
-        }
-        let Some((open, field, provider)) = state.entering.clone() else { continue };
-        match typed {
-            Typed::Text { id, text } if id == open => {
-                if field == Field::Message {
-                    // What it held was sent. The same again isn't new; a blank field held none of it.
-                    if state.entered_sent != app.assistant.sent() && !state.entered.trim().is_empty() {
-                        if text != state.entered {
-                            state.entering = None;
-                            app.session.notify(tl!("What was typed wasn't kept: the message was sent while it was typed."), true);
+        if let Some((_, field, provider)) = state.entering.clone().filter(|(open, ..)| open == id) {
+            match typed {
+                Typed::Text { id, text } => {
+                    if field == Field::Message {
+                        // What it held was sent. The same again isn't new; a blank field held none of it.
+                        if state.entered_sent != app.assistant.sent() && !state.entered.trim().is_empty() {
+                            if text != state.entered {
+                                state.entering = None;
+                                state.late_said = id;
+                                app.session.notify(tl!("What was typed wasn't kept: the message was sent while it was typed."), true);
+                            }
+                            continue;
                         }
+                        app.assistant.input = with_entered(&app.assistant.input, &state.entered, &text);
+                        (state.entered, state.entered_sent) = (text, app.assistant.sent());
                         continue;
                     }
-                    app.assistant.input = with_entered(&app.assistant.input, &state.entered, &text);
-                    (state.entered, state.entered_sent) = (text, app.assistant.sent());
-                    continue;
+                    let Some(mut cfg) = app.assistant.config().cloned().filter(|c| c.provider == provider) else {
+                        state.entering = None;
+                        state.late_said = id;
+                        app.session.notify(tl!("What was typed wasn't kept: the Assistant's provider changed while it was typed."), true);
+                        continue;
+                    };
+                    let before = (cfg.clone(), app.assistant.remember_key());
+                    match field {
+                        Field::Model => cfg.model = text.trim().to_string(),
+                        Field::Address => cfg.base_url = text.trim().to_string(),
+                        Field::Key => cfg.key = text.trim().to_string(),
+                        Field::Message => {}
+                    }
+                    assistant::apply_settings(app, cfg, before, ctx);
                 }
-                let Some(mut cfg) = app.assistant.config().cloned().filter(|c| c.provider == provider) else {
+                Typed::Closed { .. } => {
                     state.entering = None;
-                    app.session.notify(tl!("What was typed wasn't kept: the Assistant's provider changed while it was typed."), true);
-                    continue;
-                };
-                let before = (cfg.clone(), app.assistant.remember_key());
-                match field {
-                    Field::Model => cfg.model = text.trim().to_string(),
-                    Field::Address => cfg.base_url = text.trim().to_string(),
-                    Field::Key => cfg.key = text.trim().to_string(),
-                    Field::Message => {}
-                }
-                assistant::apply_settings(app, cfg, before, ctx);
-            }
-            // A field closes after the next one is opened in its place, with what it hadn't sent yet.
-            Typed::Text { id, .. } => say_late(app, &mut state, id),
-            Typed::Closed { id, .. } if id == open => {
-                state.entering = None;
-                if field == Field::Message {
-                    // The composer can grow a row for the layer picker once the editor closes.
-                    ctx.request_repaint();
+                    if field == Field::Message {
+                        // The composer can grow a row for the layer picker once the editor closes.
+                        ctx.request_repaint();
+                    }
                 }
             }
-            Typed::Closed { .. } => {}
+            continue;
+        }
+        // A field closes or sends non-empty late text after the next one was opened in its place
+        // (whether another field is still open or not).
+        if let Typed::Text { id, text } = typed
+            && !text.is_empty()
+        {
+            say_late(app, &mut state, id);
         }
     }
     set_chat(ctx, state);
@@ -888,16 +903,25 @@ fn settings_form(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat
 /// Says once that the text of `id`, an opening no longer open, wasn't kept, and why when it is one
 /// of the openings kept ([`Chat::older`]).
 fn say_late(app: &mut RustGisApp, state: &mut Chat, id: String) {
+    if let Some(old) = state.older.iter_mut().find(|o| o.id == id) {
+        if old.said {
+            return;
+        }
+        old.said = true;
+        state.late_said = id;
+        let said = if old.again {
+            tl!("What was typed wasn't kept: the field was opened again while it was typed.")
+        } else {
+            tl!("What was typed wasn't kept: another field was opened while it was typed.")
+        };
+        app.session.notify(said, true);
+        return;
+    }
     if state.late_said == id {
         return;
     }
-    let said = match state.older.iter().find(|(o, _)| *o == id) {
-        Some((_, true)) => tl!("What was typed wasn't kept: the field was opened again while it was typed."),
-        Some((_, false)) => tl!("What was typed wasn't kept: another field was opened while it was typed."),
-        // Further back than the openings kept: no cause is named.
-        None => tl!("What was typed wasn't kept: the field was opened again, or another field was, while it was typed."),
-    };
-    app.session.notify(said, true);
+    // Further back than the openings kept: no cause is named.
+    app.session.notify(tl!("What was typed wasn't kept: the field was opened again, or another field was, while it was typed."), true);
     state.late_said = id;
 }
 
@@ -908,7 +932,7 @@ fn opened(state: &mut Chat, id: String, field: Field, provider: String) {
         if state.older.len() == crate::MAX_OLDER {
             state.older.remove(0);
         }
-        state.older.push((old, was == field));
+        state.older.push(Older { id: old, again: was == field, said: false });
     }
 }
 
@@ -1303,11 +1327,45 @@ mod tests {
         held.app.typed.push(Typed::Closed { id: ids[3].clone(), failed: None });
         held.frame(Vec::new());
         let mark = held.app.session.notice_mark();
+        // Blank late text for a replaced opening says nothing.
+        held.app.typed.push(Typed::Text { id: ids[2].clone(), text: String::new() });
+        held.frame(Vec::new());
+        assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
+        // Interleaved late text for two retained older openings reports each at most once.
         held.app.typed.push(Typed::Text { id: ids[2].clone(), text: "late".into() });
+        held.app.typed.push(Typed::Text { id: ids[1].clone(), text: "earlier".into() });
+        held.app.typed.push(Typed::Text { id: ids[2].clone(), text: "late again".into() });
         held.frame(Vec::new());
         let notices = said(&held, mark);
         let lost: Vec<&String> = notices.iter().filter(|n| n.contains("wasn't kept")).collect();
-        assert_eq!(lost, ["What was typed wasn't kept: the field was opened again while it was typed."], "{notices:?}");
+        assert_eq!(
+            lost,
+            [
+                "What was typed wasn't kept: the field was opened again while it was typed.",
+                "What was typed wasn't kept: the field was opened again while it was typed.",
+            ],
+            "{notices:?}"
+        );
+        // Opening further back than MAX_OLDER still gets the neutral notice with no field open.
+        for _ in 0..=crate::MAX_OLDER + 1 {
+            let bar = held.find("Ask, or say what to do…").unwrap().center();
+            held.touch(&[bar]);
+        }
+        let all_ids: Vec<String> = asked.borrow().iter().map(|e| e.id.clone()).collect();
+        let last = all_ids.last().unwrap().clone();
+        held.app.typed.push(Typed::Closed { id: last, failed: None });
+        held.frame(Vec::new());
+        let mark = held.app.session.notice_mark();
+        held.app.typed.push(Typed::Text { id: all_ids[0].clone(), text: "very late".into() });
+        held.app.typed.push(Typed::Text { id: all_ids[0].clone(), text: "very late again".into() });
+        held.frame(Vec::new());
+        let notices = said(&held, mark);
+        let lost: Vec<&String> = notices.iter().filter(|n| n.contains("wasn't kept")).collect();
+        assert_eq!(
+            lost,
+            ["What was typed wasn't kept: the field was opened again, or another field was, while it was typed."],
+            "{notices:?}"
+        );
     }
 
     /// In a right-to-left language the words of a tool call stay logical, to be put in display

@@ -128,7 +128,15 @@ pub fn show(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         // The same graphic's saved text changed elsewhere (Undo, a command): the refused text was
         // typed over text it no longer holds, and the box shows the new text.
-        r => r.filter(|r| r.original == current),
+        Some(r) if r.original != current => {
+            app.session.notify(
+                tl!("The refused text for the graphic wasn't kept: the graphic's text changed elsewhere before it was corrected.")
+                    .to_string(),
+                false,
+            );
+            None
+        }
+        r => r,
     };
     // A draft for another text is left for `save_draft`.
     let (mut text, drafted) = match app.graphic_format.draft.take() {
@@ -451,7 +459,10 @@ mod tests {
             let expected = if changed { "Changed elsewhere" } else { long.as_str() };
             assert_eq!(h.get_by_role(Role::MultilineTextInput).value().as_deref(), Some(expected));
             assert_eq!(h.state().graphic_format.refused.is_some(), !changed);
-            assert!(h.state().session.notices_since(mark).iter().all(|n| !n.error));
+            let notices = h.state().session.notices_since(mark);
+            assert!(notices.iter().all(|n| !n.error));
+            let dropped = notices.iter().filter(|n| n.text.contains("refused text for the graphic wasn't kept")).count();
+            assert_eq!(dropped, usize::from(changed), "{notices:?}");
         }
     }
 
