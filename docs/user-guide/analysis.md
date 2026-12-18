@@ -1902,8 +1902,9 @@ needs different list syntax, and check the tool's own help for what a weight fie
   data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. Tools
   that read longitude/latitude (Calculate UTM Zone, Calculate Grid Convergence Angle, Geodetic
   Densify, and Add Geometry Attributes measuring geodesically) get the layers in WGS 84
-  longitude/latitude instead, as a file named by its path is, and the rest of this item doesn't
-  apply to them. With
+  longitude/latitude instead, the system they read a file in, and the rest of this item doesn't
+  apply to them. A file named by its path is passed as it is, not converted, so give them one in
+  longitude/latitude. With
   no raster input, the run's messages name that system. A tool that measures on the plane
   measures in it, so a feature far from the zone's central meridian comes out too large. At 22°
   of latitude, lengths gain about 0.4% at 6° from the meridian, 1.9% at 12° and 5.4% at 20°, and

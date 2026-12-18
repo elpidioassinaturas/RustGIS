@@ -1270,14 +1270,15 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
             }
         }
     }
-    // A tool that reads longitude/latitude gets its layers so, whatever their extent (#4505); with a
-    // raster in a projected system they would be staged in that system, so it is refused.
+    // A tool that reads longitude/latitude gets its layers so, whatever their extent (#4505). An
+    // input in another system, a raster layer or a file named by its path (passed as it is), would
+    // meet them in two systems, so it is refused.
     let lonlat = takes_lonlat(id, params) && !vector_extents.is_empty();
-    if lonlat && let Some(r) = raster_crs.iter().find(|c| **c != Crs::LonLat) {
+    if lonlat && let Some(other) = systems.iter().flatten().find(|c| **c != Crs::LonLat) {
         return Err(format!(
-            "{}: this tool reads its vector input as longitude/latitude, so its layers are staged in WGS 84, and the raster input is in {}, another system; run it without the raster, or on a raster in WGS 84 longitude/latitude",
+            "{}: this tool reads its vector input as longitude/latitude, so its layers are staged in WGS 84, and another input is in {}; run it without that input, or with it in WGS 84 longitude/latitude",
             spec.name,
-            r.label()
+            other.label()
         ));
     }
     let crs = if lonlat { Crs::LonLat } else { working_crs(&raster_crs, &vector_extents) };

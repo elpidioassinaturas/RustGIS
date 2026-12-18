@@ -3444,10 +3444,17 @@ fn tools_that_read_lonlat_get_layers_in_lonlat() {
     assert_eq!(
         refused,
         format!(
-            "geodetic_densify: this tool reads its vector input as longitude/latitude, so its layers are staged in WGS 84, and the raster input is in {}, another system; run it without the raster, or on a raster in WGS 84 longitude/latitude",
+            "geodetic_densify: this tool reads its vector input as longitude/latitude, so its layers are staged in WGS 84, and another input is in {}; run it without that input, or with it in WGS 84 longitude/latitude",
             Crs::from_epsg(32617).unwrap().label()
         )
     );
+    // The same raster as a file named by its path, which is passed as it is: refused too.
+    let file = std::env::temp_dir().join(format!("rustgis-4505-{}.tif", std::process::id()));
+    std::fs::write(&file, &f.tiff).unwrap();
+    let path = file.to_string_lossy().into_owned();
+    let by_path = run("geodetic_densify", raster.clone(), json!({"input": "pts", "raster": path}));
+    std::fs::remove_file(&file).unwrap();
+    assert!(by_path.unwrap_err().contains(&format!("and another input is in {}", Crs::from_epsg(32617).unwrap().label())));
     // Another tool with the same inputs is staged in the raster's system, as before.
     assert_eq!(run("polygon_area", raster, json!({"input": "pts", "raster": "dem"})).unwrap().crs, Crs::from_epsg(32617).unwrap());
 }
