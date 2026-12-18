@@ -721,8 +721,10 @@ fn count<'a>(
         }
     }
     let dropped = moves.saturating_sub(retained_moves);
-    // What reading changed or cleared, said as `changed.repaired` (#4599); what it cut or left out
-    // past a limit goes in `coded` with its own code.
+    // What reading changed or cleared, said as `changed.repaired` (#4599): settings adjusted or
+    // that didn't read, and entries and classes it couldn't use (invalid or repeated, counted with
+    // moved labels past the cap, as `dropped` doesn't tell them apart). What it cuts, or leaves out
+    // past a limit on its own, goes in `coded` with its own code.
     let mut messages = Vec::new();
     if dropped > 0 {
         messages.push(format!("{name}: {dropped} invalid, duplicate or excess moved-label entry/setting(s) ignored while opening {what}"));
