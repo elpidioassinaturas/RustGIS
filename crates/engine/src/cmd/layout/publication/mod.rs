@@ -1315,8 +1315,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             // so the project keeps a sketch of the layers for it, not a second full copy of them.
             let tolerance_m = globe * 1e-4;
             // What Simplify left alone or changed beyond simplifying in what the sketch keeps (a
-            // latitude past a pole taken as the pole, a polygon left as it was): said in the
-            // warnings, one per kind (#1811).
+            // latitude past a pole taken as the pole, a polygon left as it was, a valid polygon made
+            // invalid, #4520): said in the warnings, one per kind (#1811).
             let notes = std::cell::Cell::new(rustgis_analysis::SimplifyNotes::default());
             // On the locator, sub-tolerance rings keep their outline rather than becoming triangles.
             let sketch = |g: &rustgis_data::Geometry| {
@@ -1345,7 +1345,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 // What it keeps is counted again for validity (#4520): a ring put back may undo a
                 // problem, or meet a simplified one.
                 if restored {
-                    said.count_invalid(g, &simple);
+                    said.recount_invalid(g, &simple);
                 }
                 match &simple {
                     rustgis_data::Geometry::Polygon(polys) if polys.iter().flatten().all(|ring| ring.len() >= 4) => {

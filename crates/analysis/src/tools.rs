@@ -6419,7 +6419,7 @@ pub fn simplify_geometry(g: &Geometry, tol_m: f64) -> (Geometry, SimplifyNotes) 
     // Douglas–Peucker doesn't keep topology: a valid polygon it made invalid (a notch's vertex
     // taken out, so one part now covers another) is counted, by problem (#4520). One invalid
     // already, or too complex to check, isn't.
-    notes.count_invalid(g, &s.geometry);
+    notes.recount_invalid(g, &s.geometry);
     (s.geometry, notes)
 }
 
@@ -6488,10 +6488,11 @@ impl SimplifyNotes {
         }
     }
 
-    /// Counts `after` in [`SimplifyNotes::invalid`] if it's a polygon `before` was, valid then and not
-    /// now ([`made_invalid`]); else not. A caller that changes what [`simplify_geometry`] gave (the
-    /// locator puts small rings back) counts what it keeps again.
-    pub fn count_invalid(&mut self, before: &Geometry, after: &Geometry) {
+    /// Sets [`SimplifyNotes::invalid`] (replacing what it held) to `after` counted if it's a polygon
+    /// `before` was, valid then and not now ([`made_invalid`]); else to none. For one feature's
+    /// notes: a caller that changes what [`simplify_geometry`] gave (the locator puts small rings
+    /// back) recounts what it keeps.
+    pub fn recount_invalid(&mut self, before: &Geometry, after: &Geometry) {
         self.invalid_kinds =
             if matches!(before, Geometry::Polygon(_)) && after != before { made_invalid(before, after) } else { [0; INVALID_KINDS] };
         self.invalid = usize::from(self.invalid_kinds.iter().any(|&n| n > 0));
@@ -6540,7 +6541,7 @@ impl SimplifyNotes {
                 .map(|(code, n)| format!("{}: {n}", code.as_str()))
                 .collect();
             said.push(format!(
-                "{lead}: {invalid} polygon feature(s) that were valid are now invalid ({}): simplifying doesn't keep topology. Repair Geometry fixes them, or use a smaller tolerance",
+                "{lead}: {invalid} polygon feature(s) that were valid are now invalid ({}): simplifying doesn't keep topology",
                 kinds.join(", ")
             ));
         }
@@ -6669,7 +6670,15 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
     }
     let mut messages = vec![format!("Simplify: {before} → {after} vertices")];
     let mut losses: Vec<rustgis_data::loss::LossMessage> = Vec::new();
-    messages.extend(notes.messages("Simplify"));
+    // What the user can do about it is the tool's to say: the package and the locator simplify to
+    // their own tolerance, a copy the user doesn't repair.
+    messages.extend(notes.messages("Simplify").into_iter().map(|m| {
+        if notes.invalid > 0 && m.contains(" that were valid are now invalid (") {
+            format!("{m}. Repair Geometry can make them valid, or use a smaller tolerance")
+        } else {
+            m
+        }
+    }));
     if without > 0 {
         losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedFeature,
@@ -13193,10 +13202,23 @@ mod tests {
         two.add(&made);
         assert_eq!(
             two.messages("Simplify"),
+            ["Simplify: 2 polygon feature(s) that were valid are now invalid (parts_overlap: 2): simplifying doesn't keep topology"]
+        );
+        // The tool says what to do about it; nothing when none was made invalid.
+        let tool = |g: Geometry, tolerance: f64| {
+            let mut ds = Dataset::new("n", GeometryType::Polygon, vec![]);
+            ds.push(Some(g), vec![]);
+            let m = Map(HashMap::from([("n".to_string(), ds)]));
+            crate::run("simplify", &m, &serde_json::json!({"input": "n", "tolerance": tolerance})).unwrap().messages
+        };
+        assert_eq!(
+            tool(notch.clone(), 0.005),
             [
-                "Simplify: 2 polygon feature(s) that were valid are now invalid (parts_overlap: 2): simplifying doesn't keep topology. Repair Geometry fixes them, or use a smaller tolerance"
+                "Simplify: 10 → 9 vertices",
+                "Simplify: 1 polygon feature(s) that were valid are now invalid (parts_overlap: 1): simplifying doesn't keep topology. Repair Geometry can make them valid, or use a smaller tolerance"
             ]
         );
+        assert_eq!(tool(notch.clone(), 0.0005), ["Simplify: 10 → 10 vertices"]);
         // The square alone stays valid; a feature invalid already (the triangle crossing the
         // square's edge) isn't counted; a smaller tolerance keeps the notch.
         assert_eq!(simplify_geometry(&Geometry::Polygon(vec![vec![square.clone()]]), 5.0).1.invalid, 0);
