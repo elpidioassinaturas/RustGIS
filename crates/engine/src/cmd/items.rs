@@ -1248,8 +1248,8 @@ fn package_map(
     parts.push(format!("{}.rgismap", safe(&name)), bytes)?;
     parts.push("README.txt".into(), readme.into_bytes())?;
     let archive = parts.zip()?;
-    for said in notes.without_polar().messages("Mobile map package, simplifying") {
-        s.notify(said, false);
+    for said in notes.without_polar().notes("Mobile map package, simplifying") {
+        s.say(said);
     }
     if let Some(said) = rustgis_data::unplaced_note("Mobile map package", &unplaced.1.join(", "), unplaced.0) {
         s.say(said);

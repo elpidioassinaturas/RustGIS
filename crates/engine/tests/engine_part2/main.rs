@@ -12505,6 +12505,32 @@ fn a_mobile_package_says_what_simplifying_did() {
         let clean = package(line, name);
         assert!(said(&clean).is_empty(), "{name}: {:?}", said(&clean));
     }
+    // A valid polygon made invalid by mobile simplification reports a coded loss (#4520); a clean
+    // polygon reports none.
+    let m = |pts: &[(f64, f64)]| pts.iter().map(|&(x, y)| Coord::new(-45.0 + x / 111_320.0, y / 111_320.0)).collect::<Vec<_>>();
+    let square = m(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 6.0), (0.0, 10.0), (0.0, 0.0)]);
+    let triangle = m(&[(4.0, 7.5), (6.0, 7.5), (5.0, 9.5), (4.0, 7.5)]);
+    let package_poly = |g: Geometry, tol: f64, name: &str| {
+        let mut s = new_session(Project::default());
+        let mut ds = Dataset::new("areas", GeometryType::Polygon, vec![]);
+        ds.push(Some(g), vec![]);
+        s.map_mut().add_dataset(ds);
+        let path = dir.0.join(name);
+        s.run("map.package", &json!({"path": path.display().to_string(), "mobile": true, "tolerance": tol})).unwrap();
+        s
+    };
+    let notch = Geometry::Polygon(vec![vec![square], vec![triangle]]);
+    let invalid = package_poly(notch.clone(), 5.0 / 111_320.0, "invalid.rgismpk");
+    assert_eq!(
+        said(&invalid),
+        [
+            "Mobile map package, simplifying: 1 polygon feature(s) that were valid are now invalid (parts_overlap: 1): simplifying doesn't keep topology"
+        ]
+    );
+    assert_eq!(invalid.losses_given(), &[(rustgis_data::loss::LossCode::ChangedInvalidGeometry, 1)]);
+    let valid = package_poly(notch, 0.5 / 111_320.0, "valid.rgismpk");
+    assert!(said(&valid).is_empty(), "{:?}", said(&valid));
+    assert!(valid.losses_given().is_empty(), "{:?}", valid.losses_given());
 }
 
 /// A globe locator says what simplifying its polygons changed or left alone (#1811), in the

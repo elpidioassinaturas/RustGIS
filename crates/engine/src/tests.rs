@@ -9284,8 +9284,8 @@ const PINNED_LEGEND_NOTICES: [u64; 6] = [
 /// The answer and the layout of each of its publications, in turn.
 #[cfg(not(target_arch = "wasm32"))]
 const PINNED_PUBLICATIONS: [u64; 3] = [
-    0x975c_564c_cd22_6e09, // the default: two columns
-    0xd042_13d6_dfca_489f, // a panel: one column
+    0xc3af_257f_f160_2aa0, // the default: two columns
+    0x573e_01af_572b_fd82, // a panel: one column
     0xb6ba_991c_c801_6290, // a thesis's half page: three columns
 ];
 
@@ -9703,15 +9703,17 @@ fn publication_layouts_fit_their_pages() {
             assert!(reference.contains("Web Mercator") && reference.contains("WGS 84") && reference.contains("2°"), "{reference}");
             assert!(text("Author").unwrap().contains("{date}"), "the date stays a token the layout fills");
             // Nothing said but, over the sample world's land, the surrounds sharing its one corner
-            // of sea, the map moved in its frame for the legend (placement has its own tests), or
-            // the lakes in one colour beside the countries by classes left out of the legend as
-            // context (#1379).
+            // of sea, the map moved in its frame for the legend (placement has its own tests), the
+            // lakes in one colour beside the countries by classes left out of the legend as
+            // context (#1379), or the globe locator noting valid polygons its sketch made invalid
+            // (#4520).
             let said: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
             assert!(
-                said.len() <= 3
+                said.len() <= 4
                     && said.iter().all(|w| w.contains("on what the map shows")
                         || w.contains("in its frame")
-                        || w.contains("context layer around the data (Lakes)")),
+                        || w.contains("context layer around the data (Lakes)")
+                        || w.contains("the globe locator, simplifying its polygons:")),
                 "{profile}: {r}"
             );
         } else {
