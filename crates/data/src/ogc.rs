@@ -3783,6 +3783,33 @@ fn one_page_of(returned: u64, matched: u64) -> String {
     format!("the server sent {returned} of its {matched} features (one page); the rest aren't read")
 }
 
+/// The loss a service read's note says, so `--strict`, Python and MCP see it (#4599): the features
+/// past a limit, the server's (its record limit, one page) or RustGIS's (its row limit, its count of
+/// linked pages, its memory budget), are `dropped.over-limit`; the rest after a page or a
+/// description that failed, or an answer RustGIS can't page through, are `dropped.feature`. A note
+/// that only says the read may be incomplete has none, nor one of a layer read as its query answers
+/// after its pages failed from the start: what that answer leaves out is said by its own cut.
+pub fn note_loss(note: &str) -> Option<crate::loss::LossCode> {
+    const OVER: [&str; 7] = [
+        RECORD_LIMIT,
+        ONE_PAGE,
+        "(one page); the rest aren't read",
+        "the WFS paging row limit was reached",
+        "next links ran past",
+        "would take the layer past",
+        "features are read; the rest aren't",
+    ];
+    if note.contains("couldn't be read in pages from its start") {
+        None
+    } else if OVER.iter().any(|o| note.contains(o)) {
+        Some(crate::loss::LossCode::DroppedOverLimit)
+    } else if note.contains("the rest aren't read") || note.contains("the page after feature") {
+        Some(crate::loss::LossCode::DroppedFeature)
+    } else {
+        None
+    }
+}
+
 /// The fewest features [`max_paged_features`] allows, and its limit in the browser.
 pub const PAGED_FEATURES_FLOOR: usize = 100_000;
 /// The most [`max_paged_features`] allows, however much memory the computer has.
@@ -6123,6 +6150,34 @@ mod document_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read's note is coded by what it says was left out: what the server held back past its
+    /// limit or one page, or the rest after a failure; a read that may be incomplete is not (#4599).
+    #[test]
+    fn a_read_note_is_coded_by_what_it_left_out() {
+        use crate::loss::LossCode::{DroppedFeature, DroppedOverLimit};
+        let failed = "the page after feature 10 couldn't be read (HTTP 500); the rest aren't read";
+        for (note, code) in [
+            (RECORD_LIMIT.to_string(), Some(DroppedOverLimit)),
+            (ONE_PAGE.to_string(), Some(DroppedOverLimit)),
+            (one_page_of(10, 25), Some(DroppedOverLimit)),
+            (failed.to_string(), Some(DroppedFeature)),
+            (format!("paging stopped; {RECORD_LIMIT}"), Some(DroppedOverLimit)),
+            ("the WFS paging row limit was reached; the rest aren't read".into(), Some(DroppedOverLimit)),
+            ("the server's next links ran past 10000 pages; the rest aren't read".into(), Some(DroppedOverLimit)),
+            ("the page after feature 50 would take the layer past 512 MB of memory; the rest aren't read".into(), Some(DroppedOverLimit)),
+            ("the first 100000 of 250000 WFS features are read; the rest aren't".into(), Some(DroppedOverLimit)),
+            ("the first 100000 features are read; the rest aren't".into(), Some(DroppedOverLimit)),
+            ("the server sent 3 empty pages in a row while still giving a next link; the rest aren't read".into(), Some(DroppedFeature)),
+            (format!("the layer couldn't be read in pages from its start, so it is read as its query answers: {failed}"), None),
+            (format!("the layer couldn't be read in pages from its start, so only its first page is read: {failed}"), None),
+            ("3 of 4 WFS features read: the page after feature 3 couldn't be read (HTTP 400); the first sorted page returned only 1 distinct feature(s); the original rows are kept".into(), Some(DroppedFeature)),
+            ("10 of 25 WFS features read: the server reported more features than it returned; the read may be incomplete".into(), None),
+            ("the WFS total changed; the features read may be incomplete".into(), None),
+        ] {
+            assert_eq!(note_loss(&note), code, "{note}");
+        }
+    }
 
     /// A tile cache's code is the first of latestWkid and wkid that RustGIS reads: one it can't
     /// read falls back to Web Mercator's wkid, and one it reads that isn't Web Mercator stays not.
