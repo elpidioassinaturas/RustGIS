@@ -203,7 +203,7 @@ pub fn commands() -> Vec<C> {
             r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
         ),
         C::new("profile.alongLine", "Profile Along a Line", "View › Profile Viewing", |s, p| {
-            let (lines, _) = selected_lines(s, p, false)?;
+            let (lines, _) = selected_lines(s, p, false, Some(1))?;
             let first = lines.into_iter().next().ok_or("no line")?;
             profile(s, p, &first, "Profile Along a Line")
         }).read_ahead("Profile Along a Line", true, |s, p, _| Ok(profile_ahead(s, "profile.alongLine", p).into()))
@@ -212,7 +212,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
         C::new("profile.alongSelected", "Profile Along Selected Lines", "View › Profile Viewing", |s, p| {
             let (samples, clamped_samples) = profile_samples(p)?;
-            let (lines, unplaced) = selected_lines(s, p, true)?;
+            let (lines, unplaced) = selected_lines(s, p, true, None)?;
             // The lines past the first 50 get no profile, and that is said (#1896).
             if lines.len() > MAX_PROFILED_LINES {
                 s.notify(format!("Profile Along Selected Lines: the first {MAX_PROFILED_LINES} of the {} lines are profiled", lines.len()), false);
@@ -613,23 +613,22 @@ fn cross_section_path(p: &Value) -> Result<[Coord; 2], String> {
 fn profile_ahead(s: &Session, command: &str, p: &Value) -> Option<super::reads::ReadWork> {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let layer = super::given_layer(s.map(), p, "layer")?.ok()?;
+        let input = super::workflows::Input::of_layer(layer).ok()?;
+        input.file()?;
         // Each line as the command itself reads it, named as it says what it read.
         let (name, paths): (&'static str, Vec<Vec<Coord>>) = match command {
             "profile.create" => ("Create Profile", vec![points(p).ok()?]),
             "profile.autoComplete" => ("Auto-complete Profile", vec![auto_complete_path(s, p).ok()?.to_vec()]),
             "profile.crossSection" => ("Cross Section", vec![cross_section_path(p).ok()?.to_vec()]),
-            "profile.alongLine" => ("Profile Along a Line", selected_lines(s, p, false).ok()?.0.into_iter().take(1).collect()),
-            "profile.alongSelected" => {
-                ("Profile Along Selected Lines", selected_lines(s, p, true).ok()?.0.into_iter().take(MAX_PROFILED_LINES).collect())
-            }
+            "profile.alongLine" => ("Profile Along a Line", selected_lines(s, p, false, Some(1)).ok()?.0),
+            "profile.alongSelected" => ("Profile Along Selected Lines", selected_lines(s, p, true, Some(MAX_PROFILED_LINES)).ok()?.0),
             _ => return None,
         };
         let paths: Vec<&[Coord]> = paths.iter().map(Vec::as_slice).collect();
         if paths.is_empty() || paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
             return None;
         }
-        let layer = super::given_layer(s.map(), p, "layer")?.ok()?;
-        let input = super::workflows::Input::of_layer(layer).ok()?;
         super::workflows::ground_ahead(input, super::workflows::Along::of(&paths), name)
     }
     #[cfg(target_arch = "wasm32")]
@@ -741,8 +740,9 @@ fn profile_on(r: &rustgis_data::raster::Raster, samples: usize, path: &[Coord]) 
 }
 
 /// The chosen lines of the line layer `lines` names, in longitude/latitude, and how many of them
-/// were left out as a place of theirs can't be given there. Refused when none is left.
-fn selected_lines(s: &Session, p: &Value, all: bool) -> Result<(Vec<Vec<Coord>>, usize), String> {
+/// were left out as a place of theirs can't be given there. Refused when none is left. When `limit`
+/// is given, stops once that many usable lines have been collected.
+fn selected_lines(s: &Session, p: &Value, all: bool, limit: Option<usize>) -> Result<(Vec<Vec<Coord>>, usize), String> {
     let n = profile_lines(p)?;
     let l =
         s.map().layer_by_name(n).filter(|l| l.geometry_type() == GeometryType::Polyline).ok_or_else(|| format!("no line layer '{n}'"))?;
@@ -757,6 +757,9 @@ fn selected_lines(s: &Session, p: &Value, all: bool) -> Result<(Vec<Vec<Coord>>,
     let mut unplaced = 0usize;
     let to = l.dataset.lonlat_conversion().map_err(|e| format!("{n}: {e}"))?;
     for f in rows.iter().filter_map(|r| l.dataset.features.row(*r)) {
+        if limit.is_some_and(|max| out.len() >= max) {
+            break;
+        }
         let Some(g) = f.geometry().filter(|g| matches!(g, Geometry::Line(_))) else { continue };
         let Some(g) = rustgis_data::Dataset::converted_to_lonlat(&to, g) else {
             unplaced += 1;
