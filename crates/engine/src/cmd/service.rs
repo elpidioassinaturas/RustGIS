@@ -937,14 +937,10 @@ fn download_layer_with(
     if let Some(read) = timed_out {
         return Err(crate::sources::message_with_address(url, &cut_by_wait(read)));
     }
-    // A definite cut is coded, so `--strict`, Python and MCP see it; "may be incomplete" stays a
-    // notice (#4599).
+    // A definite cut carries its loss code from `ogc`, so `--strict`, Python and MCP see it;
+    // "may be incomplete" and plain diagnostics stay plain notices (#4599).
     if let Some(note) = note {
-        let text = format!("{name}: {note}");
-        match rustgis_data::ogc::note_loss(&note) {
-            Some(code) => s.notify_loss(code, text.into()),
-            None => s.notify(text, false),
-        }
+        s.say(note.prefixed(name));
     }
     Ok((downloaded, drawing))
 }

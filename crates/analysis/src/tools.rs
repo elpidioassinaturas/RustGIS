@@ -10537,15 +10537,15 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         .filter(|(n, _)| *n > 0)
         .map(|(n, layer)| features(n, layer))
         .collect();
-    // Shares taken from the map plane where the ground differs: approximations, said as losses.
-    let approximated =
-        |text: String| rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::ApproximatedOverlayShare, text };
+    // Shares taken from the map plane where the ground differs: approximations, combined into one
+    // notice for the kind without touching the dropped-feature losses above.
+    let mut approximated: Vec<String> = Vec::new();
     if !unsplit.is_empty() {
         let verb = if zones_unsplit + classes_unsplit == 1 { "crosses" } else { "cross" };
-        losses.push(approximated(format!(
+        approximated.push(format!(
             "{} {verb} the antimeridian without being split there: the map draws them the long way round, and their percentages and shares follow the map, while {area_field} follows the ground",
             unsplit.join(" and ")
-        )));
+        ));
     }
     let polar: Vec<String> = [(zones_polar, "zone"), (classes_polar, "class")]
         .into_iter()
@@ -10554,33 +10554,32 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         .collect();
     if !polar.is_empty() {
         let verb = if zones_polar + classes_polar == 1 { "has" } else { "have" };
-        losses.push(approximated(format!(
+        approximated.push(format!(
             "{} {verb} an edge beyond 85.05° running east or west: the analysis plane takes it straight in longitude and latitude beyond 85.05°, and their percentages and shares follow the plane, while {area_field} takes the shortest way on the ground, which near a pole can differ widely",
             polar.join(" and ")
-        )));
+        ));
     }
     match unresolved {
         0 => {}
-        1 => losses.push(approximated(
+        1 => approximated.push(
             "1 class feature is so narrow next to its zones that the overlay's rounding can move its area by more than 1%: its parts are measured only roughly"
                 .into(),
-        )),
-        n => losses.push(approximated(format!(
+        ),
+        n => approximated.push(format!(
             "{n} class features are so narrow next to their zones that the overlay's rounding can move their areas by more than 1%: their parts are measured only roughly"
-        ))),
+        )),
     }
     match outside {
         0 => {}
         1 => messages.push("1 class feature lies partly or wholly outside the zones: its value outside isn't shared out".into()),
         n => messages.push(format!("{n} class features lie partly or wholly outside the zones: their values outside aren't shared out")),
     }
-    // One notice for the kind, naming each case.
-    let losses = if losses.len() > 1 {
-        let text = losses.into_iter().map(|l| l.text).collect::<Vec<_>>().join("; ");
-        vec![rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::ApproximatedOverlayShare, text }]
-    } else {
-        losses
-    };
+    if !approximated.is_empty() {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::ApproximatedOverlayShare,
+            text: approximated.join("; "),
+        });
+    }
     Ok(ToolResult { losses, output: Output::Table(out), messages })
 }
 
