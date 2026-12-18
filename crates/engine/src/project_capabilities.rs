@@ -69,7 +69,7 @@ impl Project {
         if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
             required.push(super::DBF_ENCODING);
         }
-        if self.coordinate_system.is_some() || self.crs_from_first_layer {
+        if self.coordinate_system.is_some() {
             required.push(super::PROJECT_CRS);
         }
         if self.saved_open_layout().is_some() {
@@ -347,7 +347,11 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
 /// neither. A damaged group file, which the commands refuse, requires nothing.
 fn layer_text_requires(text: &str) -> Option<Vec<&'static str>> {
     if crate::cmd::group_file::holds_group(text) {
-        return Some(crate::cmd::group_file::layers_in(text).map(|layers| group_file_requires(&layers)).unwrap_or_default());
+        return Some(
+            crate::cmd::group_file::groups_and_layers_in(text)
+                .map(|(groups, layers)| group_file_requires(&groups, &layers))
+                .unwrap_or_default(),
+        );
     }
     serde_json::from_str::<Layer>(text).ok().map(|layer| layer_file_requires(&layer))
 }
@@ -3438,10 +3442,14 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut texture = false;
     let mut raster_class_style = false;
     let mut keyframe_turn = false;
+    let mut empty_group_order = false;
     for map in maps {
         // A keyframe keeping a bearing or pitch (#4497), 0 included: an older reader would play
         // and export it at the camera's own and save it without, so it would follow the camera.
         keyframe_turn |= map.animation.iter().any(rustgis_map::view::Keyframe::keeps_turn);
+        // An empty group anchored above a sibling in the outline (#4065): an older reader would
+        // list it at the end of its level and save the map without `before`.
+        empty_group_order |= map.groups.iter().any(|g| g.before.is_some());
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
         // A blank basemap's paper colour (#2532), which an older reader would draw and save white.
@@ -3604,6 +3612,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (ascii_crs, "ascii-grid-crs"),
         (tiff_crs, "geotiff-crs"),
         (keyframe_turn, super::KEYFRAME_TURN),
+        (empty_group_order, super::EMPTY_GROUP_ORDER),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -3888,8 +3897,9 @@ fn layer_file_requires(layer: &Layer) -> Vec<&'static str> {
     requires
 }
 
-/// A layer file holding a group (#2870): `groups` and their `layers`, requiring `layer-group`
-/// and what each layer requires in a layer file of its own, each once.
+/// A layer file holding a group (#2870): `groups` and their `layers`, requiring `layer-group`,
+/// `empty-group-order` when any saved group carries a `before` anchor (#4065), and what each
+/// layer requires in a layer file of its own, each once.
 pub(crate) fn group_file_within(groups: &[rustgis_map::LayerGroup], layers: &[Layer], out: Output<'_>) -> Result<Vec<u8>, String> {
     #[derive(Serialize)]
     struct GroupFile<'a> {
@@ -3898,13 +3908,17 @@ pub(crate) fn group_file_within(groups: &[rustgis_map::LayerGroup], layers: &[La
         groups: &'a [rustgis_map::LayerGroup],
         layers: &'a [Layer],
     }
-    out.json(&GroupFile { format: FORMAT, requires: group_file_requires(layers), groups, layers })
+    out.json(&GroupFile { format: FORMAT, requires: group_file_requires(groups, layers), groups, layers })
 }
 
-/// What a group file's header requires for its `layers`: [`crate::cmd::group_file::LAYER_GROUP`]
-/// and what each layer requires in a layer file of its own, each once.
-fn group_file_requires(layers: &[Layer]) -> Vec<&'static str> {
+/// What a group file's header requires for its `groups` and `layers`:
+/// [`crate::cmd::group_file::LAYER_GROUP`], [`super::EMPTY_GROUP_ORDER`] when any group has a
+/// `before` anchor, and what each layer requires in a layer file of its own, each once.
+fn group_file_requires(groups: &[rustgis_map::LayerGroup], layers: &[Layer]) -> Vec<&'static str> {
     let mut requires = vec![crate::cmd::group_file::LAYER_GROUP];
+    if groups.iter().any(|g| g.before.is_some()) {
+        requires.push(super::EMPTY_GROUP_ORDER);
+    }
     for l in layers {
         for name in layer_file_requires(l) {
             if !requires.contains(&name) {
@@ -8007,9 +8021,10 @@ mod tests {
         assert!(Project::from_json(&unknown.to_string()).unwrap_err().contains("future-zarr"));
     }
 
-    /// A project's coordinate system and its first-layer option (#2032 C3a) are required by name:
-    /// an older reader would save the project again without them. A project with neither needs
-    /// nothing, and one listing a capability this release lacks is still refused by name.
+    /// A project's coordinate system (#2032 C3a) is required by name: an older reader would save
+    /// the project again without it. A project without one needs nothing, even while it waits to
+    /// take one from its first layer (as every new project does), and one listing a capability this
+    /// release lacks is still refused by name.
     #[test]
     fn a_project_coordinate_system_is_required_where_it_is_saved() {
         let text = include_str!("../../../schema/fixtures/project_crs.rgis");
@@ -8020,6 +8035,8 @@ mod tests {
         assert_eq!(saved["requires"], json!(["project-crs"]));
         assert_eq!(saved["coordinate_system"], json!({"Epsg": 2056}));
         p.coordinate_system = None;
+        let waiting = serde_json::to_value(&p).unwrap();
+        assert!(waiting.get("requires").is_none() && waiting["crs_from_first_layer"] == json!(true));
         p.crs_from_first_layer = false;
         let clean = serde_json::to_value(&p).unwrap();
         assert!(clean.get("requires").is_none() && clean.get("coordinate_system").is_none() && clean.get("crs_from_first_layer").is_none());
