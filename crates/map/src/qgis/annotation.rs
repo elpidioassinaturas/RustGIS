@@ -43,7 +43,12 @@ pub(super) fn read(node: Node, dir: &str, layer: &str, report: &mut Report) -> V
     let Some(items) = child(node, "items") else { return Vec::new() };
     let all: Vec<Node> = items.children().filter(|c| c.has_tag_name("item")).collect();
     if all.len() > MAX_ITEMS {
-        report.skipped(layer, format!("{} annotations past the first {MAX_ITEMS}", all.len() - MAX_ITEMS));
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            LossCode::DroppedOverLimit,
+            format!("{} annotations past the first {MAX_ITEMS}", all.len() - MAX_ITEMS),
+        );
     }
     let mut read = Reading::default();
     let mut drawn: Vec<(f64, Vec<Annotation>)> = Vec::new();

@@ -103,7 +103,12 @@ pub(super) fn read(l: Node, geometry: Option<&str>, layer: &str, report: &mut Re
         return None;
     }
     if classes.len() > MAX_LABEL_CLASSES {
-        report.skipped(layer, format!("label rules past the first {MAX_LABEL_CLASSES}"));
+        report.lost(
+            layer,
+            super::NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedOverLimit,
+            format!("label rules past the first {MAX_LABEL_CLASSES}"),
+        );
         classes.truncate(MAX_LABEL_CLASSES);
     }
     // A simple labeling is the Default class; rules are classes of their own, Default off.
