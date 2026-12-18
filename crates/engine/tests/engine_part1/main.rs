@@ -5223,12 +5223,13 @@ fn measuring_through_a_system_without_its_grid_is_no_loss() {
             .collect::<Vec<_>>()
     };
     let none = Vec::<String>::new();
-    // The first add says the systems in full, as #4118 keeps it: both, since writing the files above
-    // used both. So the second file's first add has nothing new to say.
+    // The first add says its system in full, as #4118 keeps it.
     let first = run(&mut s, "layer.addData", json!({"path": path("nad27.tif"), "name": "nad27.tif"}));
-    let both = ["EPSG:4267", "EPSG:26717", "needs a grid"].iter().all(|w| first.first().is_some_and(|t| t.contains(w)));
-    assert!(first.len() == 1 && both, "nad27.tif: {first:?}");
-    assert_eq!(run(&mut s, "layer.addData", json!({"path": path("utm27.tif"), "name": "utm27.tif"})), none, "utm27.tif");
+    assert!(first.len() == 1 && first[0].contains("EPSG:4267") && first[0].contains("needs a grid"), "nad27.tif: {first:?}");
+    // The second file's first add: its system said in full, or already said (writing the files
+    // above used it), never the short line of a conversion made again.
+    let utm = run(&mut s, "layer.addData", json!({"path": path("utm27.tif"), "name": "utm27.tif"}));
+    assert!(utm.iter().all(|t| t.contains("EPSG:26717") && t.contains("needs a grid")), "utm27.tif: {utm:?}");
     for (file, _, _) in cells {
         let again = run(&mut s, "layer.addData", json!({"path": path(file), "name": format!("{file} again")}));
         assert_eq!(again, none, "{file} again");

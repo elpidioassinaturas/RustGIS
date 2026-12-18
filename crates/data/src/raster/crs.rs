@@ -2907,11 +2907,11 @@ impl Transformer {
 
     /// The WGS 84 longitude of its central meridian, when its projection is a world projection
     /// whose outline's east and west edges are the meridian opposite (Natural Earth, Winkel
-    /// Tripel, Eckert IV, #1701).
+    /// Tripel, Eckert IV, #1701): a measure, not noted (#4565).
     pub(super) fn world_central_meridian(&self) -> Option<f64> {
         let p = self.params().filter(|p| WORLD_METHODS.contains(&p.method.as_str()))?;
         let unit = if p.to_meter > 0.0 { p.to_meter } else { 1.0 };
-        self.to_lonlat(Coord::new(p.x_0 / unit, p.y_0 / unit)).map(|c| c.x).filter(|lon| lon.is_finite())
+        self.to_lonlat_unnoted(Coord::new(p.x_0 / unit, p.y_0 / unit)).map(|c| c.x).filter(|lon| lon.is_finite())
     }
 
     /// Web Mercator to native coordinates (the renderer's direction).
