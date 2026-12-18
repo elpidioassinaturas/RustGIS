@@ -182,41 +182,22 @@ pub fn commands() -> Vec<C> {
         C::new("profile.create", "Create Profile", "View › Profile Viewing", |s, p| {
             let pts = points(p)?;
             profile(s, p, &pts, "Create Profile")
-        }).roles(&[]).effects(crate::policy::Effects::NONE)
+        }).read_ahead("Create Profile", true, |s, p, _| Ok(profile_ahead(s, "profile.create", p).into()))
+        .roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"layer": elevation raster name|id, "points": [[lon, lat], …], "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice)}"#),
         C::new("profile.autoComplete", "Auto-complete Profile", "View › Profile Viewing", |s, p| {
-            // Continue the line from its first point through its second to the raster's edge.
-            let pts = points(p)?;
-            let (a, b2) = (pts.first().copied().ok_or("give two points")?, pts.get(1).copied().ok_or("give two points")?);
-            let r = dem(s, p)?;
-            let e = r.extent();
-            let (dx, dy) = (b2.x - a.x, b2.y - a.y);
-            if dx == 0.0 && dy == 0.0 {
-                return Err("the two points are the same".into());
-            }
-            let mut t = 1.0;
-            while t < 1e4 && e.contains(Coord::new(a.x + dx * t * 1.1, a.y + dy * t * 1.1)) {
-                t *= 1.1;
-            }
-            profile(s, p, &[a, Coord::new(a.x + dx * t, a.y + dy * t)], "Auto-complete Profile")
-        }).roles(&[]).effects(crate::policy::Effects::NONE)
+            let path = auto_complete_path(s, p)?;
+            profile(s, p, &path, "Auto-complete Profile")
+        }).read_ahead("Auto-complete Profile", true, |s, p, _| Ok(profile_ahead(s, "profile.autoComplete", p).into()))
+        .roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "points": [[lon, lat], [lon, lat]] (a start and a direction)}"#),
         C::new("profile.crossSection", "Cross Section", "View › Profile Viewing", |s, p| {
-            // Across a line at a point: perpendicular, `width` metres long.
-            let pts = points(p)?;
-            let (a, b2) =
-                (pts.first().copied().ok_or("give the line's two points")?, pts.get(1).copied().ok_or("give the line's two points")?);
-            let t = f(p, "at").unwrap_or(0.5).clamp(0.0, 1.0);
-            let mid = Coord::new(a.x + (b2.x - a.x) * t, a.y + (b2.y - a.y) * t);
-            let k = mid.y.to_radians().cos().max(0.01);
-            let (dx, dy) = ((b2.x - a.x) * k, b2.y - a.y);
-            let len = (dx * dx + dy * dy).sqrt().max(1e-12);
-            let half_deg = f(p, "width").unwrap_or(2000.0).clamp(1.0, 1e6) / 2.0 / 111_320.0;
-            let (nx, ny) = (-dy / len * half_deg / k, dx / len * half_deg);
-            profile(s, p, &[Coord::new(mid.x - nx, mid.y - ny), Coord::new(mid.x + nx, mid.y + ny)], "Cross Section")
-        }).roles(&[]).effects(crate::policy::Effects::NONE)
+            let path = cross_section_path(p)?;
+            profile(s, p, &path, "Cross Section")
+        }).read_ahead("Cross Section", true, |s, p, _| Ok(profile_ahead(s, "profile.crossSection", p).into()))
+        .roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(
             r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "points": [[lon, lat], [lon, lat]] (the line crossed), "at"?: 0..1 along it, "width"?: metres}"#,
@@ -225,7 +206,8 @@ pub fn commands() -> Vec<C> {
             let (lines, _) = selected_lines(s, p, false)?;
             let first = lines.into_iter().next().ok_or("no line")?;
             profile(s, p, &first, "Profile Along a Line")
-        }).inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        }).read_ahead("Profile Along a Line", true, |s, p, _| Ok(profile_ahead(s, "profile.alongLine", p).into()))
+        .inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "lines": line layer, "row"?: number (the first selected when omitted)}"#),
         C::new("profile.alongSelected", "Profile Along Selected Lines", "View › Profile Viewing", |s, p| {
@@ -249,7 +231,8 @@ pub fn commands() -> Vec<C> {
             let said: Vec<String> = no_elevation(s, p, along, of_all, SUMMARY_LEAVES_OUT).into_iter().chain(unplaced).collect();
             say_missing(s, "Profile Along Selected Lines", &said);
             Ok(Value::Array(out))
-        }).inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        }).read_ahead("Profile Along Selected Lines", true, |s, p, _| Ok(profile_ahead(s, "profile.alongSelected", p).into()))
+        .inputs(profile_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"layer": elevation raster name|id, "samples"?: whole number 2 to 10000 (default 200; above 10000 is capped at 10000, with a notice), "lines": line layer}"#),
         // Infographics and diagnostics.
@@ -589,6 +572,77 @@ fn points(p: &Value) -> Result<Vec<Coord>, String> {
 fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Raster>, String> {
     let l = super::given_layer(s.map(), p, "layer").ok_or("layer (an elevation raster) is required")??;
     super::raster::pixels_of(l.raster.as_ref(), &l.name, || format!("no raster layer '{}'", l.name))
+}
+
+/// `profile.autoComplete`'s line: from its first point through its second on to the raster's edge.
+fn auto_complete_path(s: &Session, p: &Value) -> Result<[Coord; 2], String> {
+    let pts = points(p)?;
+    let (a, b2) = (pts.first().copied().ok_or("give two points")?, pts.get(1).copied().ok_or("give two points")?);
+    let e = dem(s, p)?.extent();
+    let (dx, dy) = (b2.x - a.x, b2.y - a.y);
+    if dx == 0.0 && dy == 0.0 {
+        return Err("the two points are the same".into());
+    }
+    let mut t = 1.0;
+    while t < 1e4 && e.contains(Coord::new(a.x + dx * t * 1.1, a.y + dy * t * 1.1)) {
+        t *= 1.1;
+    }
+    Ok([a, Coord::new(a.x + dx * t, a.y + dy * t)])
+}
+
+/// `profile.crossSection`'s line: across its two points' line at `at`, perpendicular, `width`
+/// metres long.
+fn cross_section_path(p: &Value) -> Result<[Coord; 2], String> {
+    let pts = points(p)?;
+    let (a, b2) = (pts.first().copied().ok_or("give the line's two points")?, pts.get(1).copied().ok_or("give the line's two points")?);
+    let t = f(p, "at").unwrap_or(0.5).clamp(0.0, 1.0);
+    let mid = Coord::new(a.x + (b2.x - a.x) * t, a.y + (b2.y - a.y) * t);
+    let k = mid.y.to_radians().cos().max(0.01);
+    let (dx, dy) = ((b2.x - a.x) * k, b2.y - a.y);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-12);
+    let half_deg = f(p, "width").unwrap_or(2000.0).clamp(1.0, 1e6) / 2.0 / 111_320.0;
+    let (nx, ny) = (-dy / len * half_deg / k, dx / len * half_deg);
+    Ok([Coord::new(mid.x - nx, mid.y - ny), Coord::new(mid.x + nx, mid.y + ny)])
+}
+
+/// The read a profile `command` makes with `p` before it runs on the app's window thread, which
+/// doesn't wait for a file (#4740): for a layer read in place from a file, the part of its file
+/// under the line or lines the command profiles ([`super::workflows::ground_ahead`]), so that
+/// [`ground`] takes it. `None` for any other layer, for lines it can't make (the command says why
+/// as it runs), and in the browser.
+fn profile_ahead(s: &Session, command: &str, p: &Value) -> Option<super::reads::ReadWork> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Each line as the command itself reads it, named as it says what it read.
+        let (name, paths): (&'static str, Vec<Vec<Coord>>) = match command {
+            "profile.create" => ("Create Profile", vec![points(p).ok()?]),
+            "profile.autoComplete" => ("Auto-complete Profile", vec![auto_complete_path(s, p).ok()?.to_vec()]),
+            "profile.crossSection" => ("Cross Section", vec![cross_section_path(p).ok()?.to_vec()]),
+            "profile.alongLine" => ("Profile Along a Line", selected_lines(s, p, false).ok()?.0.into_iter().take(1).collect()),
+            "profile.alongSelected" => {
+                ("Profile Along Selected Lines", selected_lines(s, p, true).ok()?.0.into_iter().take(MAX_PROFILED_LINES).collect())
+            }
+            _ => return None,
+        };
+        let paths: Vec<&[Coord]> = paths.iter().map(Vec::as_slice).collect();
+        if paths.is_empty() || paths.iter().any(|path| path.iter().any(|c| !c.is_finite())) {
+            return None;
+        }
+        let layer = super::given_layer(s.map(), p, "layer")?.ok()?;
+        let input = super::workflows::Input::of_layer(layer).ok()?;
+        super::workflows::ground_ahead(input, super::workflows::Along::of(&paths), name)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (s, command, p);
+        None
+    }
+}
+
+/// Whether the desktop app reads a file before profile `command` runs with `p` ([`profile_ahead`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn profile_reads_ahead(s: &Session, command: &str, p: &Value) -> bool {
+    profile_ahead(s, command, p).is_some()
 }
 
 /// The elevation raster `layer` names under `paths`, as [`super::workflows::ground_along`] reads it
