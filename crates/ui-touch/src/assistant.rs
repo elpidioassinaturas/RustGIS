@@ -54,6 +54,10 @@ pub(crate) struct Chat {
     /// The system's text field open for one of the sheet's fields: its id, the field, and the
     /// provider it was opened for (a provider's settings never take what was typed for another's).
     entering: Option<(String, Field, String)>,
+    /// The openings [`Chat::entering`] replaced, the last [`crate::MAX_OLDER`] of them: each id with
+    /// whether the opening that replaced it was for the same field, so a late text's notice says
+    /// why it isn't kept (#4569).
+    older: Vec<(String, bool)>,
     /// The replaced field whose late text was said not to be kept ([`take_typed`]): each is said once.
     late_said: String,
     /// What the system's text field open for the message last held, and how many messages had gone
@@ -188,6 +192,14 @@ pub(crate) fn take_typed(app: &mut RustGisApp, ctx: &egui::Context, typed: Vec<T
             state.retired = None;
             continue;
         }
+        // An opening kept as replaced sends its text while no field is open: said as when one is.
+        if state.entering.is_none()
+            && let Typed::Text { id, .. } = &typed
+            && state.older.iter().any(|(o, _)| o == id)
+        {
+            say_late(app, &mut state, id.clone());
+            continue;
+        }
         let Some((open, field, provider)) = state.entering.clone() else { continue };
         match typed {
             Typed::Text { id, text } if id == open => {
@@ -219,12 +231,7 @@ pub(crate) fn take_typed(app: &mut RustGisApp, ctx: &egui::Context, typed: Vec<T
                 assistant::apply_settings(app, cfg, before, ctx);
             }
             // A field closes after the next one is opened in its place, with what it hadn't sent yet.
-            Typed::Text { id, .. } => {
-                if state.late_said != id {
-                    app.session.notify(tl!("What was typed wasn't kept: another field was opened while it was typed."), true);
-                    state.late_said = id;
-                }
-            }
+            Typed::Text { id, .. } => say_late(app, &mut state, id),
             Typed::Closed { id, .. } if id == open => {
                 state.entering = None;
                 if field == Field::Message {
@@ -709,7 +716,7 @@ fn typing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat) {
                 };
                 match enter(&entry) {
                     Ok(()) => {
-                        state.entering = Some((entry_id, Field::Message, String::new()));
+                        opened(state, entry_id, Field::Message, String::new());
                         (state.entered, state.entered_sent) = (app.assistant.input.clone(), app.assistant.sent());
                         // Typing wants room: the conversation above, the keyboard below.
                         state.height = Height::Full;
@@ -878,6 +885,33 @@ fn settings_form(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat
     assistant::apply_settings(app, cfg, before, &ctx);
 }
 
+/// Says once that the text of `id`, an opening no longer open, wasn't kept, and why when it is one
+/// of the openings kept ([`Chat::older`]).
+fn say_late(app: &mut RustGisApp, state: &mut Chat, id: String) {
+    if state.late_said == id {
+        return;
+    }
+    let said = match state.older.iter().find(|(o, _)| *o == id) {
+        Some((_, true)) => tl!("What was typed wasn't kept: the field was opened again while it was typed."),
+        Some((_, false)) => tl!("What was typed wasn't kept: another field was opened while it was typed."),
+        // Further back than the openings kept: no cause is named.
+        None => tl!("What was typed wasn't kept: the field was opened again, or another field was, while it was typed."),
+    };
+    app.session.notify(said, true);
+    state.late_said = id;
+}
+
+/// The system's text field was opened for `field`: an opening it replaces is kept, with whether
+/// it was for the same field, among the last [`crate::MAX_OLDER`].
+fn opened(state: &mut Chat, id: String, field: Field, provider: String) {
+    if let Some((old, was, _)) = state.entering.replace((id, field, provider)) {
+        if state.older.len() == crate::MAX_OLDER {
+            state.older.remove(0);
+        }
+        state.older.push((old, was == field));
+    }
+}
+
 /// A label over a field of the settings.
 fn label(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.add_space(4.0);
@@ -918,7 +952,7 @@ fn field(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat, field:
         let provider = app.assistant.config().map(|c| c.provider.clone()).unwrap_or_default();
         let entry = TextEntry { id: id.clone(), value: value.clone(), label: label.to_string(), kind, done: tl!("Done").to_string() };
         match enter(&entry) {
-            Ok(()) => state.entering = Some((id, field, provider)),
+            Ok(()) => opened(state, id, field, provider),
             Err(e) => app.session.notify(e, true),
         }
     }
@@ -1224,7 +1258,7 @@ mod tests {
         }
     }
 
-    /// What a field sends once another was opened in its place is for neither, and is said.
+    /// What a field sends once it was opened again in its place is for neither, and is said.
     #[test]
     fn text_of_a_field_another_was_opened_in_place_of_is_said_not_to_be_kept() {
         let mut held = Held::new();
@@ -1246,13 +1280,34 @@ mod tests {
         held.frame(Vec::new());
         assert_eq!(held.app.assistant.input, "");
         let notices = said(&held, mark);
-        assert_eq!(notices.iter().filter(|n| n.contains("wasn't kept")).count(), 1, "{notices:?}");
+        // The message field was opened again, not another field (#4569).
+        let lost: Vec<&String> = notices.iter().filter(|n| n.contains("wasn't kept")).collect();
+        assert_eq!(lost, ["What was typed wasn't kept: the field was opened again while it was typed."], "{notices:?}");
         // The one open now still fills the box, and says nothing.
         let mark = held.app.session.notice_mark();
         held.app.typed.push(Typed::Text { id: ids[1].clone(), text: "Zoom in".into() });
         held.frame(Vec::new());
         assert_eq!(held.app.assistant.input, "Zoom in");
         assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
+        // Opened twice more and the last closed: with no field open, the one it replaced is still
+        // said (#4569). The box is cleared first, so it shows its hint to be found by.
+        held.app.typed.push(Typed::Text { id: ids[1].clone(), text: String::new() });
+        held.frame(Vec::new());
+        assert_eq!(held.app.assistant.input, "");
+        for _ in 0..2 {
+            let bar = held.find("Ask, or say what to do…").unwrap().center();
+            held.touch(&[bar]);
+        }
+        let ids: Vec<String> = asked.borrow().iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids.len(), 4);
+        held.app.typed.push(Typed::Closed { id: ids[3].clone(), failed: None });
+        held.frame(Vec::new());
+        let mark = held.app.session.notice_mark();
+        held.app.typed.push(Typed::Text { id: ids[2].clone(), text: "late".into() });
+        held.frame(Vec::new());
+        let notices = said(&held, mark);
+        let lost: Vec<&String> = notices.iter().filter(|n| n.contains("wasn't kept")).collect();
+        assert_eq!(lost, ["What was typed wasn't kept: the field was opened again while it was typed."], "{notices:?}");
     }
 
     /// In a right-to-left language the words of a tool call stay logical, to be put in display
