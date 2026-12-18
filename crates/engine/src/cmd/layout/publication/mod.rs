@@ -1321,6 +1321,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             // On the locator, sub-tolerance rings keep their outline rather than becoming triangles.
             let sketch = |g: &rustgis_data::Geometry| {
                 let (mut simple, mut said) = rustgis_analysis::simplify_geometry(g, tolerance_m);
+                let mut restored = false;
                 if let (rustgis_data::Geometry::Polygon(original), rustgis_data::Geometry::Polygon(reduced)) = (g, &mut simple) {
                     for (original, reduced) in original.iter().flatten().zip(reduced.iter_mut().flatten()) {
                         let mut extent = Extent::EMPTY;
@@ -1337,8 +1338,14 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                             // The ring as it was: its vertices past a pole stay where they were.
                             said.past_pole = said.past_pole.saturating_sub(rustgis_analysis::past_pole(original.iter()));
                             *reduced = original.clone();
+                            restored = true;
                         }
                     }
+                }
+                // What it keeps is counted again for validity (#4520): a ring put back may undo a
+                // problem, or meet a simplified one.
+                if restored {
+                    said.count_invalid(g, &simple);
                 }
                 match &simple {
                     rustgis_data::Geometry::Polygon(polys) if polys.iter().flatten().all(|ring| ring.len() >= 4) => {

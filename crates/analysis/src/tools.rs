@@ -6416,7 +6416,32 @@ pub fn simplify_geometry(g: &Geometry, tol_m: f64) -> (Geometry, SimplifyNotes) 
             (notes.past_pole, notes.short) = (0, 0);
         }
     }
+    // Douglas–Peucker doesn't keep topology: a valid polygon it made invalid (a notch's vertex
+    // taken out, so one part now covers another) is counted, by problem (#4520). One invalid
+    // already, or too complex to check, isn't.
+    notes.count_invalid(g, &s.geometry);
     (s.geometry, notes)
+}
+
+/// The kinds of problem ([`crate::validity::Code`], counted 1 each) `after` has that a valid
+/// `before` didn't: none when `before` has a problem, or either is too complex to check fully
+/// within [`crate::validity::MAX_WORK`].
+fn made_invalid(before: &Geometry, after: &Geometry) -> [usize; INVALID_KINDS] {
+    use crate::validity::{Code, MAX_WORK, check};
+    let mut kinds = [0; INVALID_KINDS];
+    if !check(Some(before), MAX_WORK).problems.is_empty() {
+        return kinds;
+    }
+    let now = check(Some(after), MAX_WORK).codes();
+    if now.contains(&Code::TooComplex) {
+        return kinds;
+    }
+    for code in now {
+        if let Some(i) = Code::ALL.iter().position(|c| *c == code) {
+            kinds[i] = 1;
+        }
+    }
+    kinds
 }
 
 /// The vertices with a latitude past a pole (bad data), infinite ones included: Simplify takes
@@ -6424,6 +6449,9 @@ pub fn simplify_geometry(g: &Geometry, tol_m: f64) -> (Geometry, SimplifyNotes) 
 pub fn past_pole<'a>(coords: impl IntoIterator<Item = &'a Coord>) -> usize {
     coords.into_iter().filter(|c| !c.y.is_nan() && c.y.abs() > 90.0).count()
 }
+
+/// How many kinds of geometry problem [`SimplifyNotes::invalid_kinds`] counts: Check Geometry's.
+pub const INVALID_KINDS: usize = crate::validity::Code::ALL.len();
 
 /// What Simplify left alone or changed beyond simplifying, counted over the geometries it was
 /// given ([`simplify_geometry`]); [`SimplifyNotes::messages`] says it, one notice per kind.
@@ -6440,6 +6468,10 @@ pub struct SimplifyNotes {
     pub short: usize,
     /// Vertices with a latitude past a pole, taken as that pole before simplifying.
     pub past_pole: usize,
+    /// Polygon features that were valid and aren't now (#4520).
+    pub invalid: usize,
+    /// Of those, how many have each kind of problem, in Check Geometry's order.
+    pub invalid_kinds: [usize; INVALID_KINDS],
 }
 
 impl SimplifyNotes {
@@ -6450,6 +6482,19 @@ impl SimplifyNotes {
         self.capped += other.capped;
         self.short += other.short;
         self.past_pole += other.past_pole;
+        self.invalid += other.invalid;
+        for (a, b) in self.invalid_kinds.iter_mut().zip(other.invalid_kinds) {
+            *a += b;
+        }
+    }
+
+    /// Counts `after` in [`SimplifyNotes::invalid`] if it's a polygon `before` was, valid then and not
+    /// now ([`made_invalid`]); else not. A caller that changes what [`simplify_geometry`] gave (the
+    /// locator puts small rings back) counts what it keeps again.
+    pub fn count_invalid(&mut self, before: &Geometry, after: &Geometry) {
+        self.invalid_kinds =
+            if matches!(before, Geometry::Polygon(_)) && after != before { made_invalid(before, after) } else { [0; INVALID_KINDS] };
+        self.invalid = usize::from(self.invalid_kinds.iter().any(|&n| n > 0));
     }
 
     /// All but [`SimplifyNotes::polar`], for a caller that simplifies to its own tolerance (a
@@ -6462,7 +6507,7 @@ impl SimplifyNotes {
     /// One notice per kind counted, each starting with `lead` (who simplified: "Simplify"); none
     /// when nothing was.
     pub fn messages(&self, lead: &str) -> Vec<String> {
-        let SimplifyNotes { polar, broken, capped, short, past_pole } = *self;
+        let SimplifyNotes { polar, broken, capped, short, past_pole, invalid, invalid_kinds } = *self;
         let mut said = Vec::new();
         if polar > 0 {
             said.push(format!(
@@ -6485,6 +6530,18 @@ impl SimplifyNotes {
         if past_pole > 0 {
             said.push(format!(
                 "{lead}: {past_pole} vertex(es) with a latitude past a pole found (taken as that pole before simplifying, so some may then go)"
+            ));
+        }
+        if invalid > 0 {
+            let kinds: Vec<String> = crate::validity::Code::ALL
+                .iter()
+                .zip(invalid_kinds)
+                .filter(|(_, n)| *n > 0)
+                .map(|(code, n)| format!("{}: {n}", code.as_str()))
+                .collect();
+            said.push(format!(
+                "{lead}: {invalid} polygon feature(s) that were valid are now invalid ({}): simplifying doesn't keep topology. Repair Geometry fixes them, or use a smaller tolerance",
+                kinds.join(", ")
             ));
         }
         said
@@ -13119,6 +13176,33 @@ mod tests {
             assert_eq!(back, canceled_line);
             assert_eq!(notes, SimplifyNotes::default());
         }
+        // The issue's notch: a 10 m square with a 4 m notch in its top edge and a triangle in the
+        // notch. At 5 m the notch's vertex goes, and the square covers the triangle (#4520).
+        let m = |pts: &[(f64, f64)]| pts.iter().map(|&(x, y)| Coord::new(-45.0 + x / 111_320.0, y / 111_320.0)).collect::<Vec<_>>();
+        let square = m(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 6.0), (0.0, 10.0), (0.0, 0.0)]);
+        let triangle = m(&[(4.0, 7.5), (6.0, 7.5), (5.0, 9.5), (4.0, 7.5)]);
+        let notch = Geometry::Polygon(vec![vec![square.clone()], vec![triangle.clone()]]);
+        let (simplified, made) = simplify_geometry(&notch, 5.0);
+        assert_ne!(simplified, notch);
+        let overlap = crate::validity::Code::ALL.iter().position(|c| *c == crate::validity::Code::PartsOverlap).unwrap();
+        let mut kinds = [0; INVALID_KINDS];
+        kinds[overlap] = 1;
+        assert_eq!((made.invalid, made.invalid_kinds), (1, kinds));
+        let mut two = SimplifyNotes::default();
+        two.add(&made);
+        two.add(&made);
+        assert_eq!(
+            two.messages("Simplify"),
+            [
+                "Simplify: 2 polygon feature(s) that were valid are now invalid (parts_overlap: 2): simplifying doesn't keep topology. Repair Geometry fixes them, or use a smaller tolerance"
+            ]
+        );
+        // The square alone stays valid; a feature invalid already (the triangle crossing the
+        // square's edge) isn't counted; a smaller tolerance keeps the notch.
+        assert_eq!(simplify_geometry(&Geometry::Polygon(vec![vec![square.clone()]]), 5.0).1.invalid, 0);
+        let crossing = m(&[(8.0, 5.0), (12.0, 5.0), (10.0, 8.0), (8.0, 5.0)]);
+        assert_eq!(simplify_geometry(&Geometry::Polygon(vec![vec![square.clone()], vec![crossing]]), 5.0).1.invalid, 0);
+        assert_eq!(simplify_geometry(&notch, 0.5).1, SimplifyNotes::default());
         let mut all = SimplifyNotes::default();
         all.add(&notes);
         all.add(&notes);
