@@ -1397,11 +1397,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 })
                 .collect::<Result<_, String>>()?;
             // All but reaching beyond 85.05°, which any world map does (`without_polar`).
-            // Keep any coded loss so `--strict`, Python and MCP see it too (#4520).
+            // Route coded losses through `Session::say` alone (not `warnings` too) so `--strict`,
+            // Python, MCP and desktop see each loss once with its code (#4520).
             for note in notes.get().without_polar().notes("the globe locator, simplifying its polygons") {
-                warnings.push(note.text.clone());
                 if note.loss.is_some() {
                     locator_losses.push(note);
+                } else {
+                    warnings.push(note.text);
                 }
             }
             let name = m.name.clone();

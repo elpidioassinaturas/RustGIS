@@ -12599,8 +12599,9 @@ fn a_globe_locator_says_what_simplifying_did() {
         assert!(clean.is_empty(), "{clean:?}");
         assert!(s.losses_given().is_empty(), "{:?}", s.losses_given());
     }
-    // A valid multipolygon whose notch is simplified away on the globe locator reports both the
-    // layout warning and LossCode::ChangedInvalidGeometry (#4520).
+    // A valid multipolygon whose notch is simplified away on the globe locator reports
+    // LossCode::ChangedInvalidGeometry once via session notices, without duplicating it in
+    // `warnings` (#4520).
     let mut s = new_session(Project::default());
     let mut ds = Dataset::new("areas", GeometryType::Polygon, vec![]);
     // Large square with a ~17 km notch (below the globe locator's ~25 km tolerance) and a triangle
@@ -12617,8 +12618,11 @@ fn a_globe_locator_says_what_simplifying_did() {
         .filter_map(|w| w.as_str())
         .filter(|w| w.starts_with("the globe locator, simplifying"))
         .collect();
+    assert!(invalid_warn.is_empty(), "coded loss should not duplicate in warnings: {invalid_warn:?}");
+    let invalid_notices: Vec<&str> =
+        s.notices.iter().filter(|n| n.text.starts_with("the globe locator, simplifying")).map(|n| n.text.as_str()).collect();
     assert_eq!(
-        invalid_warn,
+        invalid_notices,
         [
             "the globe locator, simplifying its polygons: 1 polygon feature(s) that were valid are now invalid (parts_overlap: 1): simplifying doesn't keep topology"
         ]

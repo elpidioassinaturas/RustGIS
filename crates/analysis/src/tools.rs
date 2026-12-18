@@ -6637,6 +6637,33 @@ fn simplify(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     simplify_on(inp, p, None)
 }
 
+/// Worst-case per-worker scratch for simplifying a polygon feature and checking its validity:
+/// 10x coordinate bytes (160 B/coord for simplifier buffers or `s.geometry` plus one validity sweep
+/// and relate headroom) plus pairwise contact-set storage (bounded by [`crate::validity::MAX_CONTACTS`]).
+fn polygon_simplify_scratch(g: &Geometry) -> usize {
+    let base = coord_bytes(g).saturating_mul(10);
+    let pairs = match g {
+        Geometry::Polygon(parts) => parts.len().saturating_mul(parts.len().saturating_sub(1)) / 2,
+        _ => 0,
+    };
+    let contacts = pairs.min(crate::validity::MAX_CONTACTS).saturating_mul(32);
+    base.saturating_add(contacts)
+}
+
+/// Largest per-worker scratch estimate across selected polygon rows, cancellable between features.
+fn largest_polygon_simplify_bytes(ds: &Dataset, rows: &[usize]) -> Result<usize, String> {
+    crate::control::begin(rows.len());
+    let mut largest = 0;
+    for &row in rows {
+        crate::control::check()?;
+        if let Some(g) = ds.features.geometry(row) {
+            largest = largest.max(polygon_simplify_scratch(g));
+        }
+        crate::control::advance(1);
+    }
+    Ok(largest)
+}
+
 /// [`simplify`] on `threads` threads (by the number of features when `None`): each feature is
 /// simplified on its own (#1252), and the rows and vertex counts are made in input order, as on
 /// one thread. Cancel is looked at, and progress counted, between features, and within a feature
@@ -6657,10 +6684,15 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
     // Per-worker scratch inside `try_map_on`: converted coordinates, latitude/scale arrays,
     // simplifier work and the rebuilt geometry (~128 B/coord). On polygon layers, each worker then
     // runs `made_invalid` after simplifier scratch is dropped: `s.geometry` plus one
-    // `validity::check` sweep (~120 B/coord, plus relate scratch on touching rings, bounded by
-    // `validity::MAX_WORK`), so polygons reserve 10x coord bytes per worker (160 B/coord).
-    let per_coord = if ds.geometry_type == GeometryType::Polygon { 10 } else { 8 };
-    let threads = geometry_threads(input_rows.len(), threads, || Ok(largest_geometry_bytes(ds, &input_rows)?.saturating_mul(per_coord)))?;
+    // `validity::check` sweep (~120 B/coord, plus relate headroom and pairwise contact storage
+    // bounded by `validity::MAX_CONTACTS`).
+    let threads = geometry_threads(input_rows.len(), threads, || {
+        if ds.geometry_type == GeometryType::Polygon {
+            largest_polygon_simplify_bytes(ds, &input_rows)
+        } else {
+            Ok(largest_geometry_bytes(ds, &input_rows)?.saturating_mul(8))
+        }
+    })?;
     let simplified = crate::parallel::try_map_on(
         &input_rows,
         threads,
@@ -13265,6 +13297,9 @@ mod tests {
         let dense_notch = Geometry::Polygon(vec![vec![dense_square], vec![triangle]]);
         assert_eq!(made_invalid_within(&dense_notch, &simplified, 600), [0; INVALID_KINDS]);
         assert_eq!(made_invalid_within(&dense_notch, &simplified, crate::validity::MAX_WORK), kinds);
+        // Many-part polygons include pairwise contact storage in the worker scratch estimate.
+        let many_parts = Geometry::Polygon((0..200).map(|_| vec![square.clone()]).collect());
+        assert!(polygon_simplify_scratch(&many_parts) > coord_bytes(&many_parts) * 10);
         let mut all = SimplifyNotes::default();
         all.add(&notes);
         all.add(&notes);
