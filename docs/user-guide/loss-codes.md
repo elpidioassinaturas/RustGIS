@@ -725,7 +725,7 @@ Polygons or lines were written as the boolean overlay gave them: coordinates rou
 
 A valid polygon feature became invalid after simplifying (for example, rings that cross or parts that overlap), because Douglas-Peucker simplification does not preserve topology.
 
-**Where you see it:** Simplify (`simplify`) and Mobile Map Package (`map.package` with `"mobile": true`), when simplifying turns a valid polygon feature into an invalid one. The notice counts the affected features by Check Geometry problem code.
+**Where you see it:** Simplify (`simplify`), Mobile Map Package (`map.package` with `"mobile": true`), and Publication Layout (`layout.publication` when building a globe locator), when simplifying turns a valid polygon feature into an invalid one. The notice counts the affected features by Check Geometry problem code.
 
 **What to do:** Run Repair Geometry on the output (its default Shells Minus Holes rule joins overlapping parts; Even-Odd excludes the overlap), or simplify again with a smaller tolerance.
 

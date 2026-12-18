@@ -1281,6 +1281,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         None => (0.3 * fw.min(fh)).clamp(18.0, 45.0),
     };
     let mut locator_cut = None;
+    let mut locator_losses: Vec<rustgis_data::loss::Note> = Vec::new();
     let globe_locator = match locators.contains(&Locator::Globe) {
         false => None,
         true => {
@@ -1396,7 +1397,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 })
                 .collect::<Result<_, String>>()?;
             // All but reaching beyond 85.05°, which any world map does (`without_polar`).
-            warnings.extend(notes.get().without_polar().messages("the globe locator, simplifying its polygons"));
+            // Keep any coded loss so `--strict`, Python and MCP see it too (#4520).
+            for note in notes.get().without_polar().notes("the globe locator, simplifying its polygons") {
+                warnings.push(note.text.clone());
+                if note.loss.is_some() {
+                    locator_losses.push(note);
+                }
+            }
             let name = m.name.clone();
             match orphan.and_then(|i| s.project.maps.get_mut(i)) {
                 Some(old) => {
@@ -2437,6 +2444,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     s.active_layout = Some(i);
     for cut in [name_cut, locator_cut].into_iter().flatten() {
         s.notify(cut, false);
+    }
+    for note in locator_losses {
+        s.say(note);
     }
     if mosaic {
         for said in panel_ignored_keys(p) {

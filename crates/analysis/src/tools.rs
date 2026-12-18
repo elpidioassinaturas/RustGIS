@@ -6654,9 +6654,13 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
     let (mut before, mut after, mut without) = (0usize, 0usize, 0usize);
     let mut notes = SimplifyNotes::default();
     let input_rows = rows(inp, p, "input", ds);
-    // Converted coordinates, latitude/scale arrays, simplifier work and the rebuilt geometry
-    // (128 B/coord); the subsequent sequential validity checks peak at ~120 B/coord within that.
-    let threads = geometry_threads(input_rows.len(), threads, || Ok(largest_geometry_bytes(ds, &input_rows)?.saturating_mul(8)))?;
+    // Per-worker scratch inside `try_map_on`: converted coordinates, latitude/scale arrays,
+    // simplifier work and the rebuilt geometry (~128 B/coord). On polygon layers, each worker then
+    // runs `made_invalid` after simplifier scratch is dropped: `s.geometry` plus one
+    // `validity::check` sweep (~120 B/coord, plus relate scratch on touching rings, bounded by
+    // `validity::MAX_WORK`), so polygons reserve 10x coord bytes per worker (160 B/coord).
+    let per_coord = if ds.geometry_type == GeometryType::Polygon { 10 } else { 8 };
+    let threads = geometry_threads(input_rows.len(), threads, || Ok(largest_geometry_bytes(ds, &input_rows)?.saturating_mul(per_coord)))?;
     let simplified = crate::parallel::try_map_on(
         &input_rows,
         threads,

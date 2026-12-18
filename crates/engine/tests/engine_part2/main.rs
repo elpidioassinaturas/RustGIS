@@ -12584,9 +12584,46 @@ fn a_globe_locator_says_what_simplifying_did() {
         vec![c(0.0, 70.0), c(20.0, 70.0), c(20.0, 80.0), c(10.0, 82.0), c(0.0, 80.0), c(0.0, 70.0)],
         vec![c(0.0, 70.0), c(20.0, 70.0), c(20.0, 80.0), c(10.0, 89.0), c(0.0, 80.0), c(0.0, 70.0)],
     ] {
-        let clean = warned(ring);
+        let mut s = new_session(Project::default());
+        let mut ds = Dataset::new("areas", GeometryType::Polygon, vec![]);
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        s.map_mut().add_dataset(ds);
+        let r = s.run("layout.publication", &json!({"extent": [0, 60, 20, 85], "locator": "globe"})).unwrap();
+        let clean: Vec<&str> = r["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w.as_str())
+            .filter(|w| w.starts_with("the globe locator, simplifying"))
+            .collect();
         assert!(clean.is_empty(), "{clean:?}");
+        assert!(s.losses_given().is_empty(), "{:?}", s.losses_given());
     }
+    // A valid multipolygon whose notch is simplified away on the globe locator reports both the
+    // layout warning and LossCode::ChangedInvalidGeometry (#4520).
+    let mut s = new_session(Project::default());
+    let mut ds = Dataset::new("areas", GeometryType::Polygon, vec![]);
+    // Large square with a ~17 km notch (below the globe locator's ~25 km tolerance) and a triangle
+    // sitting in the notch; at the equator 1 deg ~= 111 km.
+    let notch_square = vec![c(0.0, 0.0), c(10.0, 0.0), c(10.0, 10.0), c(5.0, 9.85), c(0.0, 10.0), c(0.0, 0.0)];
+    let notch_tri = vec![c(4.0, 9.9), c(6.0, 9.9), c(5.0, 9.98), c(4.0, 9.9)];
+    ds.push(Some(Geometry::Polygon(vec![vec![notch_square], vec![notch_tri]])), vec![]);
+    s.map_mut().add_dataset(ds);
+    let r = s.run("layout.publication", &json!({"extent": [0, -5, 10, 10], "locator": "globe"})).unwrap();
+    let invalid_warn: Vec<&str> = r["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w.as_str())
+        .filter(|w| w.starts_with("the globe locator, simplifying"))
+        .collect();
+    assert_eq!(
+        invalid_warn,
+        [
+            "the globe locator, simplifying its polygons: 1 polygon feature(s) that were valid are now invalid (parts_overlap: 1): simplifying doesn't keep topology"
+        ]
+    );
+    assert_eq!(s.losses_given(), &[(rustgis_data::loss::LossCode::ChangedInvalidGeometry, 1)]);
 }
 
 /// An orbit draws the map at a bearing a frame and puts the view back: a whole turn stops one
