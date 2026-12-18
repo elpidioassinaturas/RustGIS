@@ -599,8 +599,8 @@ pub(crate) fn need_feature_layer(s: &Session) -> Option<&'static str> {
     }
 }
 
-/// A feature (vector) layer is active, or the command is given a standalone table as its `layer` (it
-/// refuses it, saying why: [`table_given_as_layer`]).
+/// A feature (vector) layer is active, or the command names a standalone table (by `"table"` or
+/// as `"layer"`: [`table_given_as_layer`]).
 pub(crate) fn need_feature_layer_or_table(s: &Session) -> Option<&'static str> {
     if s.condition_table.is_some() { None } else { need_feature_layer(s) }
 }
@@ -649,17 +649,16 @@ pub(crate) fn holds_tile_data(m: &rustgis_map::Map) -> bool {
     })
 }
 
+/// The condition a command that needs a selection gives without one, coded as such when it fails.
+pub(crate) const NOTHING_SELECTED: &str = "nothing is selected";
+
 pub(crate) fn need_selection(s: &Session) -> Option<&'static str> {
-    if s.map().selection_count() == 0 { Some("nothing is selected") } else { None }
+    if s.map().selection_count() == 0 { Some(NOTHING_SELECTED) } else { None }
 }
 
 /// Something is selected: features of a layer, or rows of a standalone table.
 pub(crate) fn need_any_selection(s: &Session) -> Option<&'static str> {
-    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) {
-        Some("nothing is selected")
-    } else {
-        None
-    }
+    if s.map().selection_count() == 0 && s.project.tables.iter().all(|t| t.selection.is_empty()) { Some(NOTHING_SELECTED) } else { None }
 }
 
 /// Borrowed executor selectors for a known ordered map activation. Project data is never cloned.

@@ -1903,7 +1903,7 @@ fn input<'a>(inp: &'a dyn Inputs, p: &Json, k: &str) -> Result<&'a Dataset, Stri
     if inp.is_raster(name) {
         return Err(format!("'{name}' is a raster layer, and '{k}' doesn't take rasters"));
     }
-    inp.dataset(name).ok_or_else(|| format!("no layer named '{name}'"))
+    inp.dataset(name).ok_or_else(|| rustgis_data::error::ErrorCode::LayerNotFound.message(format!("no layer named '{name}'")))
 }
 
 /// The selected rows of `len`, or all of them when nothing is selected.
@@ -2108,7 +2108,7 @@ fn keep_source_crs(out: &mut Dataset, ds: &Dataset, overlay: &Dataset) {
 /// If multiple fields in `ds.fields` match `name` case-insensitively, returns an error
 /// detailing the collision rather than silently selecting an arbitrary field.
 pub fn find_field_case_insensitive(ds: &Dataset, name: &str) -> Result<usize, String> {
-    ds.find_field(name)?.ok_or_else(|| format!("no field named '{name}'"))
+    ds.find_field(name)?.ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{name}'")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2260,7 +2260,7 @@ fn buffer(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 /// Independent complexity and retained-output budgets; injectable for small boundary tests.
 fn buffer_with_limits(inp: &dyn Inputs, p: &Json, limit: usize, bytes: usize) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
-    let d = num(p, "distance").ok_or("Distance must be a number")?;
+    let d = num(p, "distance").ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Distance must be a number"))?;
     let metres = to_metres(d, s(p, "units"))?;
     if metres.abs() > 5_000_000.0 {
         return Err("Distance is too large (limit 5000 km)".into());
@@ -5867,18 +5867,17 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     // poles there.
     let own_plane = crate::convert::plane() == crate::convert::Plane::Own;
     // Finite in meters too: 1e308 miles is not a distance.
-    let step = num(p, "distance")
-        .map(|d| d * unit)
-        .filter(|m| m.is_finite() && *m > 0.0)
-        .ok_or_else(|| format!("{TOOL}: Distance must be a number above 0, and not too large"))?;
+    let step = num(p, "distance").map(|d| d * unit).filter(|m| m.is_finite() && *m > 0.0).ok_or_else(|| {
+        rustgis_data::error::ErrorCode::InvalidParameter.message(format!("{TOOL}: Distance must be a number above 0, and not too large"))
+    })?;
     // An offset left blank is none.
     let offset = |k: &str, label: &str| match p.get(k) {
         None | Some(Json::Null) => Ok(0.0),
         Some(Json::String(t)) if t.trim().is_empty() => Ok(0.0),
-        Some(_) => num(p, k)
-            .map(|d| d * unit)
-            .filter(|m| m.is_finite() && *m >= 0.0)
-            .ok_or_else(|| format!("{TOOL}: {label} must be a number, 0 or more, and not too large")),
+        Some(_) => num(p, k).map(|d| d * unit).filter(|m| m.is_finite() && *m >= 0.0).ok_or_else(|| {
+            rustgis_data::error::ErrorCode::InvalidParameter
+                .message(format!("{TOOL}: {label} must be a number, 0 or more, and not too large"))
+        }),
     };
     let spacing = Spacing {
         step,
@@ -6576,7 +6575,9 @@ fn simplify(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 /// distance per vertex, so only a feature of tens of millions of vertices holds the run for long.
 fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
-    let tol = num(p, "tolerance").ok_or("Tolerance must be a number")?.abs() * 1000.0;
+    let tol =
+        num(p, "tolerance").ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Tolerance must be a number"))?.abs()
+            * 1000.0;
     let mut out = copy_schema(ds, out_name(p, format!("{}_Simplified", ds.name)), ds.geometry_type);
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     let (mut before, mut after, mut without) = (0usize, 0usize, 0usize);
@@ -6698,7 +6699,7 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             // Empty means 0; a value given that isn't a number is refused rather than taken as 0,
             // which add, remove and subset would then apply.
             let d = match (given_dist, num(p, "distance")) {
-                (Some(_), None) => return Err("Search Distance must be a number".into()),
+                (Some(_), None) => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("Search Distance must be a number")),
                 (_, d) => d.unwrap_or(0.0),
             };
             if d < 0.0 {
@@ -6714,7 +6715,8 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             if given_dist.is_none() {
                 return Err("Within a distance needs a Search Distance".into());
             }
-            let d = num(p, "distance").ok_or("Search Distance must be a number")?;
+            let d = num(p, "distance")
+                .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Search Distance must be a number"))?;
             if d < 0.0 {
                 return Err("Search Distance can't be negative".into());
             }
@@ -6961,7 +6963,9 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     };
     let power = match num(p, "power") {
         Some(v) => v,
-        None if given("power") => return Err("the distance coefficient must be a number".into()),
+        None if given("power") => {
+            return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("the distance coefficient must be a number"));
+        }
         None => 2.0,
     };
     let name = out_name(p, format!("{}_{field}_idw", ds.name));
@@ -7168,11 +7172,10 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     let crs_note = in_its_units(p, crs, crs_note, &extent, &pts, keys);
     let max_neighbours = crate::kriging::MAX_NEIGHBOURS;
     let (neighbours, neighbours_note) = if given("neighbours") {
-        let asked = p
-            .get("neighbours")
-            .and_then(whole_u64)
-            .filter(|&n| n >= 2)
-            .ok_or_else(|| format!("neighbours must be a whole number from 2 to {max_neighbours}"))?;
+        let asked = p.get("neighbours").and_then(whole_u64).filter(|&n| n >= 2).ok_or_else(|| {
+            rustgis_data::error::ErrorCode::InvalidParameter
+                .message(format!("neighbours must be a whole number from 2 to {max_neighbours}"))
+        })?;
         if asked > max_neighbours as u64 {
             (
                 max_neighbours,
@@ -7199,19 +7202,19 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     match num(p, "nugget") {
         Some(v) if v >= 0.0 => params.nugget = v,
         Some(_) => return Err("nugget must be a non-negative number".into()),
-        None if given("nugget") => return Err("nugget must be a number".into()),
+        None if given("nugget") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("nugget must be a number")),
         None => {}
     }
     match num(p, "sill") {
         Some(v) if v > 0.0 => params.sill = v,
         Some(_) => return Err("sill must be a positive number".into()),
-        None if given("sill") => return Err("sill must be a number".into()),
+        None if given("sill") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("sill must be a number")),
         None => {}
     }
     match num(p, "range") {
         Some(v) if v > 0.0 => params.range = v,
         Some(_) => return Err("range must be a positive number".into()),
-        None if given("range") => return Err("range must be a number".into()),
+        None if given("range") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("range must be a number")),
         None => {}
     }
 
@@ -7941,7 +7944,10 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
     let field_name = s(p, "field").trim();
     let fi = if !field_name.is_empty() {
         let idx = find_field_case_insensitive(ds, field_name)?;
-        let f = ds.fields.get(idx).ok_or_else(|| format!("no field named '{field_name}'"))?;
+        let f = ds
+            .fields
+            .get(idx)
+            .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{field_name}'")))?;
         if !f.ty.is_numeric() {
             return Err(format!("field '{field_name}' must be numeric (is {})", f.ty.label()));
         }
@@ -8050,7 +8056,7 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
         Some(h) if h > 0.0 => (h, true),
         Some(0.0) => (crate::density::silverman_bandwidth(&pts, &pt_extent), false),
         Some(_) => return Err("search radius must be a positive number".into()),
-        None if given("radius") => return Err("search radius must be a number".into()),
+        None if given("radius") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("search radius must be a number")),
         None => (crate::density::silverman_bandwidth(&pts, &pt_extent), false),
     };
 
@@ -8065,7 +8071,7 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
             c
         }
         Some(_) => return Err("pixel size must be a positive number".into()),
-        None if given("pixelSize") => return Err("pixel size must be a number".into()),
+        None if given("pixelSize") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("pixel size must be a number")),
         None => {
             let auto = crate::density::auto_cell_size(&grid_ext);
             if user_radius { auto.min(bandwidth) } else { auto }
@@ -11370,7 +11376,8 @@ fn near_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRes
     let limit = match given {
         None => None,
         Some(_) => {
-            let d = num(p, "distance").ok_or("Search Distance must be a number")?;
+            let d = num(p, "distance")
+                .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Search Distance must be a number"))?;
             if d < 0.0 {
                 return Err("Search Distance can't be negative".into());
             }
@@ -11523,7 +11530,8 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         None => None,
         Some(_) if !by_distance => return Err("Search Distance applies only to Closest and Within a distance".into()),
         Some(_) => {
-            let d = num(p, "distance").ok_or("Search Distance must be a number")?;
+            let d = num(p, "distance")
+                .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Search Distance must be a number"))?;
             if d < 0.0 {
                 return Err("Search Distance can't be negative".into());
             }
@@ -11903,7 +11911,7 @@ pub fn zonal_bands(value: &Json, total_bands: usize) -> Result<Vec<usize>, Strin
             }
             Ok(out)
         }
-        _ => Err("bands must be a number, string, or array of numbers/strings".into()),
+        _ => Err(rustgis_data::error::ErrorCode::InvalidParameter.message("bands must be a number, string, or array of numbers/strings")),
     }
 }
 
@@ -14578,10 +14586,16 @@ mod tests {
             crate::run("pointsAlongLines", &m, &serde_json::json!({"input": "lines", "includeEnd": v})).map(|_| ()).unwrap_err()
         };
         for v in [serde_json::json!("yes"), serde_json::json!(1), serde_json::json!([true])] {
-            assert_eq!(refuse(&v), format!("Points Along Lines: 'Include End Point' must be true or false (not {v})"));
+            assert_eq!(
+                refuse(&v),
+                format!("[error.invalid-parameter] Points Along Lines: 'Include End Point' must be true or false (not {v})")
+            );
         }
         let long = serde_json::json!("y".repeat(10_000));
-        assert_eq!(refuse(&long), format!("Points Along Lines: 'Include End Point' must be true or false (not \"{}…)", "y".repeat(79)));
+        assert_eq!(
+            refuse(&long),
+            format!("[error.invalid-parameter] Points Along Lines: 'Include End Point' must be true or false (not \"{}…)", "y".repeat(79))
+        );
         // Null is the default for every built-in on-off parameter: Merge's is on.
         let merge = crate::tool("merge").unwrap();
         let p = crate::resolve_params(merge, &serde_json::json!({"inputs": ["a"], "attributes": null})).unwrap();
@@ -14642,10 +14656,11 @@ mod tests {
         for distance in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!("x"), serde_json::json!(1e308)] {
             assert_eq!(
                 run(serde_json::json!({"input": "lines", "distance": distance, "units": "Miles"})),
-                "Points Along Lines: Distance must be a number above 0, and not too large"
+                "[error.invalid-parameter] Points Along Lines: Distance must be a number above 0, and not too large"
             );
         }
-        let offset = |label: &str| format!("Points Along Lines: {label} must be a number, 0 or more, and not too large");
+        let offset =
+            |label: &str| format!("[error.invalid-parameter] Points Along Lines: {label} must be a number, 0 or more, and not too large");
         assert_eq!(run(serde_json::json!({"input": "lines", "startOffset": -1})), offset("Start Offset"));
         assert_eq!(run(serde_json::json!({"input": "lines", "endOffset": "far"})), offset("End Offset"));
         assert!(run(serde_json::json!({"input": "lines", "units": "Parsecs"})).contains("must be one of"));
@@ -23118,7 +23133,7 @@ mod tests {
             refused(serde_json::json!({"fields": ["k"], "merge": [{"field": "Pop", "rule": "sum"}]})),
             "the merge rule for 'pop' needs 'pop' in Fields to Add (`fields`)"
         );
-        assert_eq!(refused(serde_json::json!({"fields": ["k", "zzz"]})), "no field named 'zzz'");
+        assert_eq!(refused(serde_json::json!({"fields": ["k", "zzz"]})), "[error.field-not-found] no field named 'zzz'");
         assert_eq!(refused(serde_json::json!({"fields": ["k", "K"]})), "join field 'K' is listed twice");
         assert_eq!(refused(serde_json::json!({"fields": false})), "Join field must be a field name or a list of them");
         assert_eq!(refused(serde_json::json!({"fields": ["k", 3]})), "Join fields must be field names");
