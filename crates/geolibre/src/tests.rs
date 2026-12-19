@@ -2507,13 +2507,13 @@ fn field_names_arrays_join_with_commas_and_other_option_arrays_are_refused() {
         let j = prepare_job(json!({"input": "pts", "explanatory_fields": given})).unwrap();
         assert_eq!(
             j.argv("/work"),
-            ["--input=/work/in0-pts.geojson", "--explanatory_fields=x1,id", "--output=/work/output.geojson"],
+            ["--input=/work/in0-pts.geojson", "--explanatory_fields=x1,id", "--output=/work/output.parquet"],
             "{given}"
         );
     }
     // Single-element array produces the single name; an array matching a string default is omitted.
     let j = prepare_job(json!({"input": "pts", "explanatory_fields": ["x1"], "fields": ["x1", "id"]})).unwrap();
-    assert_eq!(j.argv("/work"), ["--input=/work/in0-pts.geojson", "--explanatory_fields=x1", "--output=/work/output.geojson"]);
+    assert_eq!(j.argv("/work"), ["--input=/work/in0-pts.geojson", "--explanatory_fields=x1", "--output=/work/output.parquet"]);
 
     // Malformed arrays on a FieldNames param are refused with the parameter name and accepted form.
     for bad in [json!(["x1", 3]), json!([{"a": 1}]), json!([["x1"]]), json!(["x1", "  "]), json!([""]), json!([])] {
@@ -2559,7 +2559,7 @@ fn field_names_arrays_join_with_commas_and_other_option_arrays_are_refused() {
             "--explanatory_fields=x1,id",
             "--distance=10.5",
             "--standardize=true",
-            "--output=/work/output.geojson",
+            "--output=/work/output.parquet",
         ]
     );
 }
@@ -3069,6 +3069,14 @@ fn a_geoparquet_output_is_held_in_its_own_system() {
         assert_eq!(ds.features[0], square(epsg, x, y).features[0], "{epsg}: to the last bit");
         assert!(messages.is_empty() && losses.is_empty(), "{messages:?} {losses:?}");
     }
+    // One in a WGS 84 UTM zone is held in longitude/latitude, as its GeoJSON was (#4195), at the
+    // places the zone's numbers give, without a word.
+    let (ds, messages, losses) = read_parquet(&parquet_job(Some(crs(32617))), &written(32617, 500_000.0, 4_000_000.0));
+    assert_eq!((ds.coord_crs(), ds.crs), (Crs::LonLat, Some(Crs::LonLat)));
+    let mut at = square(32617, 500_000.0, 4_000_000.0);
+    at.hold_as(Crs::LonLat, Some(Crs::LonLat)).unwrap();
+    assert_eq!(ds.features[0], at.features[0], "converted as RustGIS converts the zone's numbers");
+    assert!(messages.is_empty() && losses.is_empty(), "{messages:?} {losses:?}");
     let (x, y) = (600_000.0, 5_500_000.0);
     // The inputs' system is ED50 / UTM zone 32N, and the file says ELD79's: a loss.
     let wrong = written(2077, x, y);

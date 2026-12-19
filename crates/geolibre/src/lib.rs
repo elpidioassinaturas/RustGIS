@@ -15,9 +15,10 @@
 //! in-memory `/work` folder in the browser): raster layers as their own file (or the embedded
 //! copy), vector layers as GeoJSON. Vector data goes in a metric coordinate system (the first
 //! raster input's, or the UTM zone of the data), so distances and areas are in metres. Vector
-//! outputs come back as new layers: in longitude/latitude, as GeoJSON, where the data went in a
-//! WGS 84 system RustGIS stages in, else in the input's own system, as GeoParquet; Reproject
-//! Vector's is always GeoJSON ([`output_ext`]).
+//! outputs come back as new layers: as GeoJSON where the data went in longitude/latitude, else as
+//! GeoParquet, held in the input's own system, or in longitude/latitude where that is a WGS 84 UTM
+//! zone (as the GeoJSON gave them before, #4195); Reproject Vector's is always GeoJSON
+//! ([`output_ext`]).
 //!
 //! Like Add Data, a tool reads any file named in its parameters (a layer name that isn't a
 //! layer is taken as a path, and LiDAR inputs are paths), with the user's permissions. The
@@ -2215,6 +2216,13 @@ fn load(
                     }
                     if matches!(ext.as_str(), "geojson" | "json") {
                         losses.extend(unshifted_note(&ds, layer_name, job));
+                    }
+                    // A WGS 84 UTM zone is one RustGIS staged in (or a file's), not a system the user
+                    // chose for the output: held in longitude/latitude, as when it came back as
+                    // GeoJSON, then as asked or in the project's system like any tool's (#4195).
+                    // Converted in place; one that can't be stays in the zone, where it is right.
+                    if ext == "parquet" && matches!(ds.held_in.epsg(), 32601..=32660 | 32701..=32760) {
+                        let _ = ds.hold_as(Crs::LonLat, Some(Crs::LonLat));
                     }
                     hold_as_asked(&mut ds, layer_name, job, losses);
                     Some(if ds.features.rows().all(|f| f.geometry().is_none()) { OutputLayer::Table(ds) } else { OutputLayer::Vector(ds) })
