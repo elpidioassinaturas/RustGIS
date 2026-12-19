@@ -200,9 +200,9 @@ fn outputs_are_named_by_the_output_field() {
         assert_eq!(named(p.clone()).unwrap(), ["Contours From Raster"], "{p}");
     }
     let given = job(json!({"input": "dem", "output": " Contours 10 m "})).unwrap();
-    assert_eq!(given.outputs, [("output.geojson".to_string(), "Contours 10 m".to_string())]);
+    assert_eq!(given.outputs, [("output.parquet".to_string(), "Contours 10 m".to_string())]);
     // The file the runner writes doesn't change: the name is only the layer's.
-    assert_eq!(given.argv("/work"), ["--input=/work/in0-dem.tif", "--output=/work/output.geojson"]);
+    assert_eq!(given.argv("/work"), ["--input=/work/in0-dem.tif", "--output=/work/output.parquet"]);
     assert!(given.notes.is_empty(), "{:?}", given.notes);
     // A layer has the name already: numbered, and said.
     let taken = job(json!({"input": "dem", "output": "pts"})).unwrap();
@@ -1043,13 +1043,13 @@ fn prepare_and_finish_without_a_runner() {
             "--input=/work/in0-pts.geojson",
             "--others=/work/in1-dem.tif;/work/in2-dem.tif",
             "--distance=250",
-            "--output=/work/output.geojson"
+            "--output=/work/output.parquet"
         ]
     );
     // Whole numbers go as integers (the form sends numbers as floats).
     assert_eq!(option_value(&json!(3.0), Data::Number), json!(3));
     assert_eq!(option_value(&json!("2.5"), Data::Number), json!(2.5));
-    assert!(job.argv("C:\\scratch").iter().any(|a| a == "--output=C:\\scratch\\output.geojson"), "Windows folders");
+    assert!(job.argv("C:\\scratch").iter().any(|a| a == "--output=C:\\scratch\\output.parquet"), "Windows folders");
     // A scan has no coordinates to hand a tool: refused before anything is staged.
     let scan = rustgis_analysis::resolve_params(&spec, &json!({"input": "pts", "others": "scan", "distance": "250"})).unwrap();
     let e = prepare_with(&spec, &meta, &f, &scan).unwrap_err();
@@ -1058,15 +1058,16 @@ fn prepare_and_finish_without_a_runner() {
     assert!(e.contains("scan: dem has no coordinates"), "{e}");
     assert!(e.contains("no coordinates"), "{e}");
 
-    // Finish from what a runner returns: the output in UTM, and a JSON results line.
+    // Finish from what a runner returns: the output in UTM (GeoJSON text, which a `.parquet` output
+    // is read as too), and a JSON results line.
     let utm = Crs::from_epsg(32617).unwrap().transformer().unwrap();
     let c = utm.from_lonlat(f.points.extent().center()).unwrap();
     let out = format!(
         r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{"id":1}},"geometry":{{"type":"Point","coordinates":[{},{}]}}}}]}}"#,
         c.x, c.y
     );
-    let lines = vec!["working…".to_string(), r#"{"output":"/work/output.geojson","log":"/work/my_output.geojson","count":1}"#.to_string()];
-    let r = finish(&job, &mut [("output.geojson".into(), out.clone().into_bytes())], &lines, None);
+    let lines = vec!["working…".to_string(), r#"{"output":"/work/output.parquet","log":"/work/my_output.geojson","count":1}"#.to_string()];
+    let r = finish(&job, &mut [("output.parquet".into(), out.clone().into_bytes())], &lines, None);
     let Output::Layers(layers) = r.output else { panic!("layers") };
     let Some(OutputLayer::Vector(ds)) = layers.first() else { panic!("a vector: {layers:?}") };
     assert_eq!(ds.name, "Test Buffer");
@@ -1083,14 +1084,14 @@ fn prepare_and_finish_without_a_runner() {
         r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::32617"}},"#,
         1,
     );
-    let again = finish(&job, &mut [("output.geojson".into(), named.into_bytes())], &[], None);
+    let again = finish(&job, &mut [("output.parquet".into(), named.into_bytes())], &[], None);
     let Output::Layers(layers) = again.output else { panic!("layers") };
     let Some(OutputLayer::Vector(ds)) = layers.first() else { panic!("a vector: {layers:?}") };
     assert_eq!(ds.coord_crs(), Crs::Epsg(32617));
     assert_eq!(ds.features[0].geometry, Some(Geometry::Point(c)));
     assert!(r.messages.contains(&"working…".to_string()));
     assert!(r.messages.iter().any(|m| m == "Count: 1"), "results, without the output path: {:?}", r.messages);
-    assert!(!r.messages.iter().any(|m| m.contains("/work/output.geojson")), "the output came back as a layer");
+    assert!(!r.messages.iter().any(|m| m.contains("/work/output.parquet")), "the output came back as a layer");
     assert!(r.messages.iter().any(|m| m.contains("my_output.geojson")), "another file isn't mistaken for it");
     // No files back: a message, not a crash.
     let empty = finish(&job, &mut [], &[], None);
@@ -2963,8 +2964,9 @@ fn one_vector_output(id: &str, data: &str) -> (ToolSpec, Meta) {
 
 /// The runner writes GeoJSON in longitude/latitude without the datum shift, so a vector output of
 /// data in another system than those RustGIS stages in is written as GeoParquet (#4504): of a
-/// raster layer, or of a file named by its path, also one whose system isn't known. What is staged
-/// in longitude/latitude or a WGS 84 UTM zone, and Reproject Vector, keep GeoJSON.
+/// raster layer, of a layer staged in a WGS 84 UTM zone, whose GeoJSON comes back up to about 0.1 mm
+/// away (#4195), or of a file named by its path, also one whose system isn't known. What is staged
+/// in longitude/latitude, and Reproject Vector, keep GeoJSON.
 #[test]
 fn a_vector_output_is_geoparquet_where_the_runners_geojson_moves_it() {
     let dir = Scratch::new("ext");
@@ -2975,8 +2977,8 @@ fn a_vector_output_is_geoparquet_where_the_runners_geojson_moves_it() {
     };
     let (parquet, geojson) = ("output.parquet".to_string(), "output.geojson".to_string());
     let f = Fixture::new();
-    assert_eq!(ext("polygonize", "raster", &f, "dem"), (geojson.clone(), Some(f.dem.crs)), "a raster in UTM 17N");
-    assert_eq!(ext("buffer_vector", "vector", &f, "pts"), (geojson.clone(), Some(f.dem.crs)), "a layer, staged in UTM 17N");
+    assert_eq!(ext("polygonize", "raster", &f, "dem"), (parquet.clone(), Some(f.dem.crs)), "a raster in UTM 17N");
+    assert_eq!(ext("buffer_vector", "vector", &f, "pts"), (parquet.clone(), Some(f.dem.crs)), "a layer, staged in UTM 17N");
     for (epsg, x, y) in SHIFTED {
         let crs = Crs::from_epsg(epsg);
         assert_eq!(ext("polygonize", "raster", &OneRaster(square_raster(epsg, x, y)), "grid"), (parquet.clone(), crs), "{epsg}");
@@ -2996,7 +2998,7 @@ fn a_vector_output_is_geoparquet_where_the_runners_geojson_moves_it() {
     // A file in UTM 23S on WGS 84, and one that doesn't say its system where RustGIS looks.
     let path = dir.file("utm.gpkg");
     rustgis_data::io::write_path_in(&square(32723, 600_000.0, 7_800_000.0), Path::new(&path), Crs::from_epsg(32723).unwrap()).unwrap();
-    assert_eq!(ext("buffer_vector", "vector", &f, &path), (geojson.clone(), Crs::from_epsg(32723)));
+    assert_eq!(ext("buffer_vector", "vector", &f, &path), (parquet.clone(), Crs::from_epsg(32723)));
     let path = dir.file("other.gml");
     std::fs::write(&path, "<gml/>").unwrap();
     assert_eq!(ext("buffer_vector", "vector", &f, &path), (parquet.clone(), None));
@@ -3363,10 +3365,10 @@ fn a_system_given_by_a_parameter_counts() {
     std::fs::write(&unknown, r#"{"crs":{}}"#).unwrap();
     assert_eq!(listed(tifs.join(";")), (parquet.clone(), sad));
     assert_eq!(listed(unknown), (parquet.clone(), None));
-    assert_eq!(listed(path.clone()), (geojson.clone(), Crs::from_epsg(32723)));
+    assert_eq!(listed(path.clone()), (parquet.clone(), Crs::from_epsg(32723)));
     assert_eq!(listed("a, b".into()), (geojson.clone(), None));
     // Another tool's `epsg` isn't its output's system.
-    assert_eq!(run("idw_3d", "vector", json!({"input": path, "epsg": 29193})), (geojson, Crs::from_epsg(32723)));
+    assert_eq!(run("idw_3d", "vector", json!({"input": path, "epsg": 29193})), (parquet, Crs::from_epsg(32723)));
 }
 
 /// The issue's table (#4504), through the runner: the 100 m square polygonized from a raster layer,

@@ -540,8 +540,8 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent], held: &[Crs]) -> Crs {
 /// their extents in longitude/latitude), such as a NAD83 or ETRS89 system (#4645): staged in it, a
 /// layer is written as it is held, as a file named by its path is passed in its own system.
 /// Longitude/latitude, another geographic system, Web Mercator, a system without an EPSG code, and
-/// one on a datum with a shift (ED50, NAD27: the runner's GeoJSON outputs leave the shift out,
-/// [`exact_in_geojson`]) stage as before. The engine gives a GeoLibre tool its map layers held as
+/// one on a datum with a shift (ED50, NAD27: the runner leaves the shift out, as its GeoJSON
+/// outputs show, [`exact_in_geojson`]) stage as before. The engine gives a GeoLibre tool its map layers held as
 /// they are when this finds their system (`work_system`), in longitude/latitude otherwise.
 pub fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
     let first = *held.first()?;
@@ -582,13 +582,14 @@ fn takes_lonlat(id: &str, params: &Value) -> bool {
             && value_of(params, "measurement_mode").and_then(Value::as_str).is_some_and(|m| m.trim().eq_ignore_ascii_case("geodesic")))
 }
 
-/// Whether the runner's GeoJSON holds places of `crs` where they are: longitude/latitude and the
-/// WGS 84 UTM zones, the systems [`working_crs`] picks (layers' own system aside, [`own_system`]). It writes GeoJSON in
-/// longitude/latitude, and leaves the datum shift out for many systems, so ED50, SAD69 or Córrego
+/// Whether the runner's GeoJSON holds places of `crs` where they are: only longitude/latitude, which
+/// it writes GeoJSON in. It leaves the datum shift out for many systems, so ED50, SAD69 or Córrego
 /// Alegre data come back tens of metres away, and a few projections are off by hundreds of metres or
-/// more (#4504). Which ones depends on the runner's version, so no other system is taken as right.
+/// more (#4504); which ones depends on the runner's version. Even a WGS 84 UTM zone's places come
+/// back up to about 0.1 mm away, towards the equator, enough for an exact Select By Location to miss
+/// them (#4195).
 fn exact_in_geojson(crs: Crs) -> bool {
-    crs == Crs::LonLat || matches!(crs.epsg(), 32601..=32660 | 32701..=32760)
+    crs == Crs::LonLat
 }
 
 /// The system the file at `path` holds its places in, as RustGIS reads it from the file's header
