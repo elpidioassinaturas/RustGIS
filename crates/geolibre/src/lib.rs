@@ -1395,7 +1395,11 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                     e
                 });
                 vector_extents.push(whole);
-                held_systems.push(ds.coord_crs());
+                // A layer with no geometry holds no places: it takes no part, as in the engine's
+                // `geolibre_held_system`.
+                if ds.features.rows().any(|f| f.geometry().is_some()) {
+                    held_systems.push(ds.coord_crs());
+                }
             } else if inputs.dataset(n).is_none() && !matches!(p.data, Data::Table | Data::Text | Data::Json) && on_disk(n) {
                 systems.push(path_crs(n));
             }

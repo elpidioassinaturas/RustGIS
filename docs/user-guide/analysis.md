@@ -1907,9 +1907,9 @@ needs different list syntax, and check the tool's own help for what a weight fie
   one projected system with an EPSG code (other than Web Mercator) whose datum has no shift from
   WGS 84 where the data are (NAD83 and ETRS89 systems, not ED50 or NAD27 ones), such as layers read
   from files in EPSG:5070 or made by **Reproject Vector**, are written in that system, as they are
-  held. The
-  run's messages name it, give its unit when it isn't the metre (a tool reads the distances it is
-  given in that unit: a buffer of 100 in a system in US survey feet is 100 ft), and say how far its
+  held. The run's messages name it, give its unit when it isn't the metre (a tool reads the
+  distances it is given in that unit: a buffer of 100 in a system in US survey feet is 100 ft), and
+  say how far its
   scale strays over the data when lengths measured on the plane would be more than 0.5% off; such a
   run isn't refused. Other layers are written in the UTM zone around the data. The zone uses
   metres; data spanning more than 40° of longitude stays in degrees. Tools

@@ -6997,6 +6997,15 @@ fn geolibre_is_given_layers_held_in_one_projected_system_as_held() {
     // Its output is asked for as GeoParquet, which holds its numbers in that system; GeoJSON would
     // come back through longitude/latitude.
     assert!(run.argv.iter().any(|a| a.ends_with(".parquet")), "{:?}", run.argv);
+    // Reproject Vector to longitude/latitude writes GeoJSON in it: its output is kept as read, not
+    // taken for the layers' system (CodeRabbit on #4995: it came back near 96°W, 23°N, EPSG:5070's
+    // origin). Run by the runner.
+    s.run("gp.run", &json!({"tool": "geolibre:reproject_vector", "params": {"input": "conus", "epsg": 4326, "output": "conus_ll"}}))
+        .unwrap();
+    let out = &s.map().layer_by_name("conus_ll").expect("the output is added").dataset;
+    assert_eq!(out.coord_crs(), Crs::LonLat);
+    let at = out.lonlat_extent();
+    assert!((at.min_x + 120.0).abs() < 1e-6 && (at.min_y - 35.0).abs() < 1e-6 && (at.max_x + 75.0).abs() < 1e-6, "{at:?}");
 }
 
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,
