@@ -3506,34 +3506,46 @@ fn a_layer_held_in_a_projected_system_is_staged_from_where_it_is_held() {
     assert!(points(degrees).iter().zip([(-96.0, 40.0), (-95.5, 40.5)]).all(|(p, (x, y))| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9));
 }
 
-/// Layers all held in one projected system with an EPSG code are staged in it, and the run says
-/// so, with the unit when it isn't the metre and the scale where it strays over the data, but
-/// doesn't refuse it (#4645). Others are staged as before.
+/// Layers all held in one projected system with an EPSG code and no datum shift from WGS 84 are
+/// staged in it, and the run says so, with the unit when it isn't the metre and the scale where it
+/// strays over the data, but doesn't refuse it (#4645). Others are staged as before.
 #[test]
 fn layers_held_in_one_projected_system_are_staged_in_it() {
     let e = |min_x, min_y, max_x, max_y| Extent { min_x, min_y, max_x, max_y };
     let albers = Crs::from_epsg(5070).unwrap();
     let dakota = e(-99.0, 45.0, -98.0, 46.0);
     assert_eq!(working_crs(&[], &[dakota], &[albers, albers]), albers);
-    // Not all in it, in degrees, in Web Mercator, or with a raster: as before.
+    let ease = Crs::from_epsg(6933).unwrap();
+    assert_eq!(working_crs(&[], &[dakota], &[ease]), ease);
+    // Not all in it, in degrees, in Web Mercator, with a raster, with no data, or on a datum with a
+    // shift from WGS 84 (ED50 / UTM zone 30N, whose GeoJSON outputs would lose it): as before.
     let zone = working_crs(&[], &[dakota], &[]);
     assert_eq!(zone.epsg(), 32614);
-    assert_eq!(working_crs(&[], &[dakota], &[albers, Crs::from_epsg(6933).unwrap()]), zone);
+    assert_eq!(working_crs(&[], &[dakota], &[albers, ease]), zone);
     assert_eq!(working_crs(&[], &[dakota], &[albers, Crs::LonLat]), zone);
     assert_eq!(working_crs(&[], &[dakota], &[Crs::WebMercator]), zone);
     let raster = Crs::from_epsg(32615).unwrap();
     assert_eq!(working_crs(&[raster], &[dakota], &[albers]), raster);
-    let note = |crs: Crs, x: Extent| staging_note(crs, &x, &crs.transformer().unwrap(), true, true).unwrap().unwrap();
-    // Near the system's standard parallel (45.5°N), its scale is within half a percent: the system alone.
-    let said = note(albers, dakota);
+    assert_eq!(own_system(&[albers], &[Extent::EMPTY]), None);
+    let madrid = e(-4.0, 40.0, -3.5, 40.5);
+    let ed50 = Crs::from_epsg(23030).unwrap();
+    assert_eq!(own_system(&[ed50], &[madrid]), None);
+    assert_eq!(working_crs(&[], &[madrid], &[ed50]).epsg(), 32630);
+    let note = |crs: Crs, x: Extent| staging_note(crs, &x, &crs.transformer().unwrap(), true, true).unwrap();
+    // Near the system's standard parallel (45.5°N), its scale is within half a percent: the system
+    // alone, as no loss.
+    let said = note(albers, dakota).unwrap();
     assert_eq!(said.text, "the map's vector layers are staged in EPSG:5070, the system they are held in");
     assert_eq!(said.loss, None);
+    assert_eq!(note(albers, Extent::EMPTY), None);
     // A continent-wide layer: the scale strays past half a percent, said, not refused.
-    let conus = note(albers, e(-125.0, 24.0, -66.0, 50.0)).text;
-    assert!(conus.starts_with("the map's vector layers are staged in EPSG:5070, the system they are held in; over the data a tool that measures on the plane measures lengths from "), "{conus}");
-    assert!(conus.ends_with("% too large, by the system's own scale"), "{conus}");
-    // A system in US survey feet says its unit.
-    let feet = Crs::from_epsg(2263).unwrap();
-    let long_island = note(feet, e(-74.0, 40.6, -73.8, 40.8)).text;
-    assert!(long_island.contains("; its unit is 0.3048006096 m, so a distance a tool is given is read in that unit"), "{long_island}");
+    assert_eq!(
+        note(albers, e(-125.0, 24.0, -66.0, 50.0)).unwrap().text,
+        "the map's vector layers are staged in EPSG:5070, the system they are held in; over the data a tool that measures on the plane measures lengths from 1.7% too small to 1.8% too large, by the system's own scale"
+    );
+    // A system in US survey feet says its unit, and, near its origin, nothing of its scale.
+    assert_eq!(
+        note(Crs::from_epsg(2263).unwrap(), e(-74.0, 40.6, -73.8, 40.8)).unwrap().text,
+        "the map's vector layers are staged in EPSG:2263, the system they are held in; its unit is 0.3048006096 m, so a distance a tool is given is read in that unit"
+    );
 }

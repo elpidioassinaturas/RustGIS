@@ -523,7 +523,7 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent], held: &[Crs]) -> Crs {
     if let Some(c) = rasters.first() {
         return *c;
     }
-    if let Some(c) = own_system(held) {
+    if let Some(c) = own_system(held, vectors) {
         return c;
     }
     let e = vectors.iter().fold(Extent::EMPTY, |a, b| a.union(b));
@@ -536,19 +536,28 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent], held: &[Crs]) -> Crs {
 }
 
 /// The projected system every vector input of a run is held in ([`Dataset::coord_crs`]), when they
-/// share one a staged GeoJSON names by its EPSG code and RustGIS converts to (#4645): staged in it,
-/// a layer is written as it is held, as a file named by its path is passed in its own system.
-/// Longitude/latitude, another geographic system, Web Mercator and a system without an EPSG code
-/// stage as before.
-fn own_system(held: &[Crs]) -> Option<Crs> {
+/// share one named by an EPSG code whose datum has no shift from WGS 84 at the data (`vectors`,
+/// their extents in longitude/latitude), such as a NAD83 or ETRS89 system (#4645): staged in it, a
+/// layer is written as it is held, as a file named by its path is passed in its own system.
+/// Longitude/latitude, another geographic system, Web Mercator, a system without an EPSG code, and
+/// one on a datum with a shift (ED50, NAD27: the runner's GeoJSON outputs leave the shift out,
+/// [`exact_in_geojson`]) stage as before.
+fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
     let first = *held.first()?;
-    let usable = first != Crs::LonLat
-        && first != Crs::WebMercator
-        && first != Crs::Engineering
-        && !first.is_geographic()
-        && first.epsg() != 0
-        && first.transformer().is_ok();
-    (usable && held.iter().all(|c| *c == first)).then_some(first)
+    if !matches!(first, Crs::Epsg(_)) || first == Crs::WebMercator || first.is_geographic() || held.iter().any(|c| *c != first) {
+        return None;
+    }
+    first.transformer().ok()?;
+    let e = vectors.iter().fold(Extent::EMPTY, |a, b| a.union(b));
+    if e.is_empty() {
+        return None;
+    }
+    // Where the system's own datum puts the data's centre, against WGS 84: within a centimetre,
+    // no shift. A shift that can't be measured (a grid not at hand) counts as one.
+    let (def, _) = rustgis_data::raster::crs::definition_and_label(first)?;
+    let at = Coord::new((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0);
+    let on = rustgis_data::raster::crs::lonlat_on_datum_of(&def, at)?;
+    (wgs84_distance_m(at, on) < 0.01).then_some(first)
 }
 
 /// Whether tool `id` reads its vector input as longitude/latitude: one of [`LONLAT_TOOLS`], or Add
@@ -560,7 +569,7 @@ fn takes_lonlat(id: &str, params: &Value) -> bool {
 }
 
 /// Whether the runner's GeoJSON holds places of `crs` where they are: longitude/latitude and the
-/// WGS 84 UTM zones, the systems [`working_crs`] stages layers in. It writes GeoJSON in
+/// WGS 84 UTM zones, the systems [`working_crs`] picks (layers' own system aside, [`own_system`]). It writes GeoJSON in
 /// longitude/latitude, and leaves the datum shift out for many systems, so ED50, SAD69 or Córrego
 /// Alegre data come back tens of metres away, and a few projections are off by hundreds of metres or
 /// more (#4504). Which ones depends on the runner's version, so no other system is taken as right.
@@ -797,9 +806,11 @@ fn own_system_note(crs: Crs, e: &Extent, tf: &Transformer) -> Note {
 
 /// The least and the most a system's scale (`tf`, its unit `unit` metres) takes over extent `e`
 /// (longitude/latitude): a length along the parallel and along the meridian, as staged, over its
-/// length on the WGS 84 ellipsoid, at 5 × 5 places across the extent. `None` when no place could
-/// be converted.
+/// length on the WGS 84 ellipsoid, at 5 × 5 places across the extent. `None` when a place couldn't
+/// be converted, so a range from some of them isn't taken for the whole. Measuring converts no
+/// data, so it isn't recorded as a conversion.
 fn scale_range(e: &Extent, tf: &Transformer, unit: f64) -> Option<(f64, f64)> {
+    let tf = tf.clone().unnoted();
     let (semi_major, ecc2) = (rustgis_geom::body::EARTH.a, rustgis_geom::body::EARTH.e2());
     let step = 1e-5_f64;
     let apart = |p: Coord, q: Coord| -> Option<f64> {
@@ -819,7 +830,8 @@ fn scale_range(e: &Extent, tf: &Transformer, unit: f64) -> Option<(f64, f64)> {
                 apart(Coord::new(lon - step, lat), Coord::new(lon + step, lat)).map(|d| d / parallel),
                 apart(Coord::new(lon, lat - step), Coord::new(lon, lat + step)).map(|d| d / meridian),
             ];
-            for k in scales.into_iter().flatten().filter(|k| k.is_finite() && *k > 0.0) {
+            for k in scales {
+                let k = k.filter(|k| k.is_finite() && *k > 0.0)?;
                 range = Some(range.map_or((k, k), |(low, high)| (low.min(k), high.max(k))));
             }
         }
@@ -848,7 +860,8 @@ fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer, fields
     if !rows.is_empty() {
         out.features = rows.iter().filter_map(|&r| ds.features.row(r).map(|f| f.to_feature())).collect();
     }
-    let held = ds.coord_crs();
+    // A layer in a local engineering system has no place on the Earth: written as before.
+    let held = if ds.coord_crs() == Crs::Engineering { Crs::LonLat } else { ds.coord_crs() };
     let lost = if held == crs {
         0
     } else if held == Crs::LonLat {
@@ -1312,9 +1325,10 @@ pub fn staged_names<'a>(spec: &ToolSpec, params: &'a Value) -> Result<Vec<&'a st
 /// Validates input name lists before choosing a CRS or staging files, preserving their order.
 fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Value) -> Result<Job, String> {
     let id = spec.id.strip_prefix(PREFIX).ok_or("not a GeoLibre tool")?;
-    // It labels the numbers it is given with another system, and a map layer's are never its own:
-    // an external tool is given its layers in longitude/latitude, and they are staged in a working
-    // system (a UTM zone). So it would move the layer, not label it (#4193). Refused before
+    // It labels the numbers it is given with another system, and a map layer's are mostly not its
+    // own: they are staged in a working system (a UTM zone), or in the layers' own where they are
+    // all held in one ([`own_system`]). So it would move the layer, not label it (#4193), and
+    // where it wouldn't, Define Projection is still the tool that labels a layer. Refused before
     // anything is staged; the built-in Define Projection labels the layer's own numbers. A file
     // named by its path is passed as it is, so its own numbers are labelled, as before.
     if id == ASSIGN_PROJECTION_VECTOR {
@@ -1339,7 +1353,8 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     let value_of = |name: &str| value_of(params, name);
     let names = rustgis_analysis::layer_list;
 
-    // Rasters set the coordinate system; otherwise the UTM zone of the layers staged as features
+    // Rasters set the coordinate system; otherwise the layers' own ([`own_system`]) or the UTM zone
+    // of the layers staged as features
     // (longitude/latitude for a tool that reads it, [`takes_lonlat`]).
     // A layer written as a table keeps longitude/latitude, so it takes no part.
     let mut raster_crs = Vec::new();
@@ -1392,7 +1407,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         ));
     }
     let crs = if lonlat { Crs::LonLat } else { working_crs(&raster_crs, &vector_extents, &held_systems) };
-    let held_own = !lonlat && raster_crs.is_empty() && own_system(&held_systems) == Some(crs);
+    let held_own = !lonlat && raster_crs.is_empty() && own_system(&held_systems, &vector_extents) == Some(crs);
     if !vector_extents.is_empty() {
         systems.push(Some(crs));
     }
