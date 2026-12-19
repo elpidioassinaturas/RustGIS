@@ -576,9 +576,20 @@ pub fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
 
 /// Whether a system with no EPSG code (a raster's, read from its WKT or `.prj`) is on a datum with
 /// no shift from WGS 84 at `at`, in longitude/latitude: within a centimetre, as [`own_system`]
-/// measures. Not where it has no PROJ definition to measure by, or a grid shift.
+/// measures. Not where it has no PROJ definition to measure by, a grid shift, or a WKT whose
+/// datum transformation the PROJ definition doesn't hold ([`CustomCrs::wkt_needed`]): RustGIS then
+/// places it by its WKT, with a shift the definition would leave out.
+///
+/// [`CustomCrs::wkt_needed`]: rustgis_data::raster::crs::CustomCrs::wkt_needed
 fn unshifted_custom(crs: Crs, at: Coord) -> bool {
-    let Some(def) = crs.custom_def().map(|d| d.proj4.clone()).filter(|d| !d.trim().is_empty()) else { return false };
+    let Some(custom) = crs.custom_def() else { return false };
+    if custom.wkt_needed() {
+        return false;
+    }
+    let def = custom.proj4.clone();
+    if def.trim().is_empty() {
+        return false;
+    }
     if def.split_whitespace().any(|t| t.starts_with("+nadgrids=")) {
         return false;
     }
@@ -1471,7 +1482,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
             let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
             if !unshifted_custom(crs, e.center()) {
                 return Err(format!(
-                    "{}: the raster's coordinate system ({}) has no EPSG code, and its datum isn't WGS 84's where the data are, so the map's vector layers can't be handed to the tool in it; project the raster to a system with an EPSG code first (Project Raster)",
+                    "{}: the raster's coordinate system ({}) has no EPSG code, and RustGIS can't confirm its datum is WGS 84's where the data are, so the map's vector layers can't be handed to the tool in it; project the raster to a system with an EPSG code first (Project Raster)",
                     spec.name,
                     crs.label()
                 ));

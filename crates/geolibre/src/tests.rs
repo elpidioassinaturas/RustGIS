@@ -3628,6 +3628,12 @@ fn layers_with_a_raster_in_a_system_without_a_code_go_in_longitude_latitude() {
     let v: Value = serde_json::from_slice(staged).unwrap();
     let Some(Geometry::Point(near)) = f.points.features.first().and_then(|f| f.geometry.clone()) else { panic!() };
     assert_eq!(v["features"][0]["geometry"]["coordinates"], json!([near.x, near.y]), "as held, in longitude/latitude");
+    assert_eq!((job.crs, job.own), (Crs::LonLat, Some(f.dem.crs)), "staged in longitude/latitude, outputs read in the raster's");
+    // The same read from the raster's `.prj`, as in the issue: a WKT on WGS 84.
+    f.dem.crs = rustgis_data::raster::wkt::crs_from_wkt(WKT_ALBERS).unwrap();
+    assert!(f.dem.crs.custom_def().is_some_and(|d| d.wkt.is_some()), "{:?}", f.dem.crs);
+    let job = prepare_with(&spec, &meta, &f, &json!({"input": "dem", "polygons": "pts"})).unwrap();
+    assert_eq!(job.crs, Crs::LonLat);
     // On another datum (the International ellipsoid, shifted from WGS 84), refused, naming it.
     f.dem.crs = Crs::parse(
         "+proj=aea +lat_1=-2 +lat_2=-22 +lat_0=-12 +lon_0=-54 +x_0=0 +y_0=0 +ellps=intl +towgs84=-206,172,-6,0,0,0,0 +units=m +no_defs",
@@ -3636,7 +3642,10 @@ fn layers_with_a_raster_in_a_system_without_a_code_go_in_longitude_latitude() {
     let e = prepare_with(&spec, &meta, &f, &json!({"input": "dem", "polygons": "pts"})).unwrap_err();
     assert!(
         e.starts_with("Clip Raster To Polygon: the raster's coordinate system (")
-            && e.contains("has no EPSG code, and its datum isn't WGS 84's"),
+            && e.contains("has no EPSG code, and RustGIS can't confirm its datum is WGS 84's"),
         "{e}"
     );
 }
+
+/// The custom Albers of #4506 and #5030, as its `.prj` holds it: no EPSG code, on WGS 84.
+const WKT_ALBERS: &str = r#"PROJCS["Albers_custom",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Albers"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",-54.0],PARAMETER["Standard_Parallel_1",-2.0],PARAMETER["Standard_Parallel_2",-22.0],PARAMETER["Latitude_Of_Origin",-12.0],UNIT["Meter",1.0]]"#;
