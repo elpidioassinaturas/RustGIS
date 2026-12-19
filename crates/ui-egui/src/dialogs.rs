@@ -131,8 +131,10 @@ pub struct Dialogs {
     pub list: Vec<String>,
     /// The database or GeoPackage file whose tables were last listed.
     pub listed: Option<String>,
-    /// The package whose tables are being listed off the frame (#4650): what lands is for it.
-    pub listing: Option<String>,
+    /// The package whose tables are being listed off the frame (#4650), and where its own answer
+    /// lands: a newer listing replaces it, so an older one's answer is never taken for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub listing: Option<(String, crate::Slot<crate::Landed>)>,
     /// Add Delimited Text's file, picked before the dialog opens.
     pub csv: Option<CsvFile>,
     /// Explicit column selections survive coordinate-system changes, including a pick of None.
@@ -1178,6 +1180,11 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         }
         if which == "addCsv" {
             app.dialogs.csv = None;
+        }
+        // A package's listing still on its way: its answer is dropped with the dialog.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.dialogs.listing = None;
         }
         if which == "addDxf" {
             app.dialogs.dxf = None;
@@ -2879,6 +2886,8 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     // Listed here, on the frame: a GeoPackage's tables in place, without reading their features;
     // a file of several layers (a KML, a zip) only within the size every computer reads, as
     // before #2408, as it is read whole to list it.
+    #[cfg(not(target_arch = "wasm32"))]
+    tables_landed(app);
     let path = app.dialogs.a.trim().to_string();
     // Only a file of several layers is refused past the floor: it is read whole to list it. Others
     // are listed as before #2408 (a Shapefile or FlatGeobuf by name, a spreadsheet by its sheets).
@@ -2904,10 +2913,10 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         // An ArcGIS package is unpacked and listed off the frame (#4650); what lands fills the list.
         #[cfg(not(target_arch = "wasm32"))]
         if app.reads_off_frame && rustgis_engine::cmd::layer::lists_package_ahead(&p) {
-            app.dialogs.listing = Some(path.clone());
-            if let Err(e) = crate::readjob::run_then(app, "info.fileLayers", p, Some(tables_landed)) {
-                app.dialogs.listing = None;
-                tables_listed(app, &path, Err(e));
+            let slot = crate::Slot::default();
+            match crate::readjob::run_with_reply(app, "info.fileLayers", p, slot.clone()) {
+                Ok(_) => app.dialogs.listing = Some((path.clone(), slot)),
+                Err(e) => tables_listed(app, &path, Err(e)),
             }
         } else {
             let listed = app.run("info.fileLayers", p);
@@ -3871,11 +3880,13 @@ fn tables_listed(app: &mut RustGisApp, path: &str, listed: Result<Value, String>
     }
 }
 
-/// List Tables' answer for a package, as it lands off the frame (#4650): for the package it was
-/// asked for ([`Dialogs::listing`]).
+/// List Tables' answer for a package, once it has landed off the frame (#4650): the answer to
+/// the latest listing asked for ([`Dialogs::listing`]), put in the dialog for its own package.
 #[cfg(not(target_arch = "wasm32"))]
-fn tables_landed(app: &mut RustGisApp, landed: crate::Landed) {
-    let Some(path) = app.dialogs.listing.take() else { return };
+fn tables_landed(app: &mut RustGisApp) {
+    let Some((_, slot)) = &app.dialogs.listing else { return };
+    let Some(landed) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
+    let Some((path, _)) = app.dialogs.listing.take() else { return };
     let listed = match landed {
         crate::Landed::Ran(listed) => listed,
         crate::Landed::NotRun(why) => Err(why),
@@ -3888,23 +3899,33 @@ mod tests {
     use super::*;
 
     /// List Tables' package listing lands off the frame (#4650): it fills the list for the package
-    /// it was asked for, says why when it failed, and a landing nobody waits for changes nothing.
+    /// it was asked for, says why when it failed, and an older listing's answer, landing after a
+    /// newer one was asked for, is never put under the newer package.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn list_tables_fills_its_list_when_a_package_listing_lands() {
+        let landed = |slot: &crate::Slot<crate::Landed>, l: crate::Landed| *slot.lock().unwrap() = Some(l);
         let mut app = RustGisApp::with_sample();
-        app.dialogs.listing = Some("/data/Towns.lpkx".into());
-        tables_landed(&mut app, crate::Landed::Ran(Ok(json!({"layers": ["p20/towns.shp", "p20/roads.shp"]}))));
+        let (first, second): (crate::Slot<crate::Landed>, crate::Slot<crate::Landed>) = Default::default();
+        app.dialogs.listing = Some(("/data/A.lpkx".into(), first.clone()));
+        // B asked for while A is still being listed: A's answer, landing first, isn't B's.
+        app.dialogs.listing = Some(("/data/B.lpkx".into(), second.clone()));
+        landed(&first, crate::Landed::Ran(Ok(json!({"layers": ["a/one.shp"]}))));
+        tables_landed(&mut app);
+        assert!(app.dialogs.list.is_empty() && app.dialogs.listed.is_none(), "{:?}", app.dialogs.list);
+        tables_landed(&mut app);
+        assert!(app.dialogs.listing.is_some(), "still waiting for B");
+        landed(&second, crate::Landed::Ran(Ok(json!({"layers": ["p20/towns.shp", "p20/roads.shp"]}))));
+        tables_landed(&mut app);
         assert_eq!(app.dialogs.list, ["p20/towns.shp", "p20/roads.shp"]);
-        assert_eq!(app.dialogs.listed.as_deref(), Some("/data/Towns.lpkx"));
+        assert_eq!(app.dialogs.listed.as_deref(), Some("/data/B.lpkx"));
         assert_eq!(app.dialogs.info.as_deref(), Some("2 tables with geometry"));
         assert!(app.dialogs.listing.is_none() && app.dialogs.error.is_none());
-        // A second landing, with nothing asked: the list stays.
-        tables_landed(&mut app, crate::Landed::Ran(Ok(json!({"layers": []}))));
-        assert_eq!(app.dialogs.list.len(), 2);
         // Stopped before it ran: why, and no list.
-        app.dialogs.listing = Some("/data/Towns.lpkx".into());
-        tables_landed(&mut app, crate::Landed::NotRun("Cancelled".into()));
+        let third: crate::Slot<crate::Landed> = Default::default();
+        app.dialogs.listing = Some(("/data/B.lpkx".into(), third.clone()));
+        landed(&third, crate::Landed::NotRun("Cancelled".into()));
+        tables_landed(&mut app);
         assert!(app.dialogs.list.is_empty() && app.dialogs.listed.is_none());
         assert_eq!(app.dialogs.error.as_deref(), Some("Cancelled"));
     }
