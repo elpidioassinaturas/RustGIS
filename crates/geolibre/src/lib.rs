@@ -541,8 +541,9 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent], held: &[Crs]) -> Crs {
 /// layer is written as it is held, as a file named by its path is passed in its own system.
 /// Longitude/latitude, another geographic system, Web Mercator, a system without an EPSG code, and
 /// one on a datum with a shift (ED50, NAD27: the runner's GeoJSON outputs leave the shift out,
-/// [`exact_in_geojson`]) stage as before.
-fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
+/// [`exact_in_geojson`]) stage as before. The engine gives a GeoLibre tool its map layers held as
+/// they are when this finds their system (`work_system`), in longitude/latitude otherwise.
+pub fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
     let first = *held.first()?;
     if !matches!(first, Crs::Epsg(_)) || first == Crs::WebMercator || first.is_geographic() || held.iter().any(|c| *c != first) {
         return None;
@@ -555,6 +556,11 @@ fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
     // Where the system's own datum puts the data's centre, against WGS 84: within a centimetre,
     // no shift. A shift that can't be measured (a grid not at hand) counts as one.
     let (def, _) = rustgis_data::raster::crs::definition_and_label(first)?;
+    // A shift by a grid (NAD27's, NZGD49's) isn't measured below, as the datum's longitude/latitude
+    // leaves the grid out: counted as a shift.
+    if def.split_whitespace().any(|t| t.starts_with("+nadgrids=")) {
+        return None;
+    }
     let at = Coord::new((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0);
     let on = rustgis_data::raster::crs::lonlat_on_datum_of(&def, at)?;
     (wgs84_distance_m(at, on) < 0.01).then_some(first)

@@ -3530,6 +3530,8 @@ fn layers_held_in_one_projected_system_are_staged_in_it() {
     let madrid = e(-4.0, 40.0, -3.5, 40.5);
     let ed50 = Crs::from_epsg(23030).unwrap();
     assert_eq!(own_system(&[ed50], &[madrid]), None);
+    // NAD27 / UTM zone 14N, a datum shifted by a grid: as before too.
+    assert_eq!(own_system(&[Crs::from_epsg(26714).unwrap()], &[dakota]), None);
     assert_eq!(working_crs(&[], &[madrid], &[ed50]).epsg(), 32630);
     let note = |crs: Crs, x: Extent| staging_note(crs, &x, &crs.transformer().unwrap(), true, true).unwrap();
     // Near the system's standard parallel (45.5°N), its scale is within half a percent: the system
