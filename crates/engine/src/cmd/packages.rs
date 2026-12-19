@@ -848,14 +848,69 @@ pub(crate) fn say_unremoved(s: &mut Session, (named, total): &(Vec<PathBuf>, usi
     }
 }
 
+/// `info.fileLayers`' read of a package: the package unpacked (or its folder found) and its
+/// datasets' layers listed, each in a session of its own whose notices are said by the command.
+struct ListRead {
+    listed: Result<(Opened, Vec<Option<DatasetLayers>>), String>,
+}
+
+/// One dataset's listing ([`super::layer::listed_layers`]) and what it said; `None` for a raster
+/// GDAL reads, listed by its name.
+struct DatasetLayers {
+    listing: Result<Value, String>,
+    said: Vec<(String, bool, Option<rustgis_data::loss::LossCode>)>,
+}
+
+/// The key a package's listing is placed under: the whole call.
+fn list_key(p: &Value) -> String {
+    format!("package-layers:{p}")
+}
+
+/// `info.fileLayers`' read of a package, made on its read thread (#4650): unpacked, and each of
+/// its datasets listed, as [`list`] would here, its progress and Cancel the read's. The command
+/// takes it ([`list`]).
+pub(crate) fn list_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    let path = ps(p, "path")?.to_string();
+    let packages = folder(s, &path).ok()?;
+    let p = p.clone();
+    Some(super::reads::ahead("List Layers in File", list_key(&p), move || ListRead { listed: unpack_and_list(&path, &packages, &p) }))
+}
+
+/// The package at `path` unpacked and its datasets listed ([`ListRead`]).
+fn unpack_and_list(path: &str, packages: &Path, p: &Value) -> Result<(Opened, Vec<Option<DatasetLayers>>), String> {
+    let opened = open(path, packages, &json!({"path": path}))?;
+    let mut listed = Vec::with_capacity(opened.contents.items.len());
+    for item in &opened.contents.items {
+        // Cancel looked at between datasets too, which a reader may not.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        // Listed by its name: its subdatasets aren't `info.fileLayers`'s to list.
+        if is_gdal_raster(item) {
+            listed.push(None);
+            continue;
+        }
+        let mut own = Session::new(crate::Project::default());
+        let before = own.notices.len();
+        let listing = super::layer::listed_layers(&mut own, &listing_params(&opened.unpacked.folder.join(item), p));
+        let said = own.notices[before..].iter().map(|n| (n.text.clone(), n.error, n.loss())).collect();
+        listed.push(Some(DatasetLayers { listing, said }));
+    }
+    Ok((opened, listed))
+}
+
 /// `info.fileLayers` of a package: unpacks it (or finds its folder) and lists its datasets, a
-/// file holding several layers by each of them (`p30/chile.gdb/roads`).
+/// file holding several layers by each of them (`p30/chile.gdb/roads`). On the desktop the unpack
+/// and the listings are made ahead, on a read thread ([`list_ahead`]).
 pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let path = super::layer::s_req(p, "path")?;
-    let packages = folder(s, path)?;
-    let opened = open(path, &packages, &json!({"path": path}));
+    let read = match super::reads::take::<ListRead>(s, &list_key(p)) {
+        Some(read) => read.listed,
+        None => {
+            let packages = folder(s, path)?;
+            unpack_and_list(path, &packages, p)
+        }
+    };
     s.say_packages_left_behind();
-    let Opened { contents, unpacked, .. } = opened?;
+    let (Opened { contents, unpacked, .. }, listings) = read?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
     // Said once a session for each package, as Add Data says them.
     if s.packages_said.insert((unpacked.folder.clone(), unpacked.id.clone())) {
@@ -864,15 +919,19 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let mut layers = Vec::new();
     let mut rasters = Vec::new();
     let mut unlisted: Vec<String> = Vec::new();
-    for item in &contents.items {
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    for (item, listed) in contents.items.iter().zip(listings) {
         let name = item_name(item);
-        // Listed by its name: its subdatasets aren't `info.fileLayers`'s to list.
-        if is_gdal_raster(item) {
+        let Some(DatasetLayers { listing, said }) = listed else {
             layers.push(name);
             continue;
+        };
+        // What each listing said, said here, as a listing made here says it.
+        for (text, error, loss) in said {
+            match loss {
+                Some(code) => s.say(rustgis_data::loss::Note::loss(code, text)),
+                None => s.notify(text, error),
+            }
         }
-        let listing = super::layer::listed_layers(s, &listing_params(&unpacked.folder.join(item), p));
         // Listed by its name still, for Add Data to say what is wrong with it; said after, once.
         if let Err(e) = &listing {
             unlisted.push(format!("{name} ({e})"));
