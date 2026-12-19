@@ -4463,6 +4463,9 @@ fn shaded_relief_says_the_lights_it_brings_into_range() {
     let mark = s.notice_mark();
     s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 1e20})).unwrap();
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("zFactor 1e20 is outside")), "{:?}", s.notices_since(mark));
+    let mark = s.notice_mark();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 1e-7})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("zFactor 1e-7 is outside")), "{:?}", s.notices_since(mark));
     // A refused run says only its error.
     let mark = s.notice_mark();
     assert!(s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 5000, "texture": 2})).is_err());
