@@ -3592,4 +3592,13 @@ fn a_table_held_in_a_projected_system_is_written_in_longitude_latitude() {
     let column = |name: &str| header.split(',').position(|h| h == name).unwrap_or_else(|| panic!("{header}"));
     let (lon, lat): (f64, f64) = (row[column("longitude")].parse().unwrap(), row[column("latitude")].parse().unwrap());
     assert!((lon + 96.0).abs() < 1e-9 && (lat - 40.0).abs() < 1e-9, "{text}");
+    // A local engineering drawing's table is written as it is, as before, not refused (review on
+    // #4995).
+    let mut drawing = Dataset::new("rows", rustgis_data::GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    drawing.push(Some(Geometry::Point(Coord::new(12.0, 34.0))), vec![rustgis_data::Value::Int(1)]);
+    drawing.held_in = Crs::Engineering;
+    drawing.crs = Some(Crs::Engineering);
+    let job = prepare_with(&spec, &meta, &One(drawing), &params).unwrap();
+    let (_, csv) = job.files.iter().find(|(n, _)| n.ends_with(".csv")).expect("staged as CSV");
+    assert!(String::from_utf8_lossy(csv).contains("12,34,1"), "{}", String::from_utf8_lossy(csv));
 }

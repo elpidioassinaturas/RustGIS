@@ -1909,10 +1909,9 @@ needs different list syntax, and check the tool's own help for what a weight fie
   from files in EPSG:5070 or made by **Reproject Vector**, are written in that system, as they are
   held. The run's messages name it, give its unit when it isn't the metre (a tool reads the
   distances it is given in that unit: a buffer of 100 in a system in US survey feet is 100 ft), and
-  say how far its
-  scale strays over the data when lengths measured on the plane would be more than 0.5% off; such a
-  run isn't refused. Other layers are written in the UTM zone around the data. The zone uses
-  metres; data spanning more than 40° of longitude stays in degrees. Tools
+  say how far its scale strays over the data when lengths measured on the plane would be more than
+  0.5% off; such a run isn't refused. Other layers are written in the UTM zone around the data. The
+  zone uses metres; data spanning more than 40° of longitude stays in degrees. Tools
   that read longitude/latitude (Calculate UTM Zone, Calculate Grid Convergence Angle, Geodetic
   Densify, and Add Geometry Attributes measuring geodesically) get the layers in WGS 84
   longitude/latitude instead, the system they read a file in, and the rest of this item doesn't

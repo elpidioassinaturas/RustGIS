@@ -1066,7 +1066,12 @@ fn stage(
         if as_table(ds, data) {
             // Written in longitude/latitude, as its columns say: a layer the engine gave held in the
             // run's projected system (#4645) is converted (a copy), one already in it is as it is.
-            let lonlat = ds.in_lonlat().map_err(|e| format!("{value}: {e}"))?;
+            // A local engineering drawing has no longitude/latitude: written as it is, as before.
+            let lonlat = if ds.coord_crs() == Crs::Engineering {
+                std::borrow::Cow::Borrowed(ds)
+            } else {
+                ds.in_lonlat().map_err(|e| format!("{value}: {e}"))?
+            };
             let text = rustgis_data::io::to_csv(&lonlat).map_err(|e| format!("{value}: {e}"))?;
             return Ok(job.stage(value, "csv", text.into_bytes()));
         }
