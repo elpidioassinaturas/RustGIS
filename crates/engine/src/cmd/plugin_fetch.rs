@@ -484,7 +484,7 @@ impl Asked {
         }
         // A POST sends what it was given or nothing: a misspelt key (`content_type`) or one it
         // can't send (`headers`) isn't left out quietly.
-        const KEYS: [&str; 7] = ["url", "json", "maxBytes", "encoding", "method", "body", "contentType"];
+        const KEYS: [&str; 8] = ["url", "json", "maxBytes", "encoding", "method", "body", "contentType", "wait"];
         if let Some(k) = p.as_object().and_then(|o| o.keys().find(|k| !KEYS.contains(&k.as_str()))) {
             return Err(format!("a POST takes {}; not {k}", KEYS.join(", ")));
         }
@@ -2397,7 +2397,7 @@ mod tests {
 
     /// On the desktop a fetch within [`MAX_BYTES`] that asks not to wait (`"wait": false`) leaves the
     /// frame too (#4605): it answers pending, as one over the limit does, instead of waiting for the
-    /// network on the window's thread. A wrong `wait` is refused.
+    /// network on the window's thread; a POST given it does too. A wrong `wait` is refused.
     #[test]
     fn the_desktop_leaves_a_small_fetch_off_the_frame() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2406,10 +2406,12 @@ mod tests {
         let mut app = Calls::for_plugin("eng-small-app").leaving(true);
         let answer = app.fetch(&json!({"url": url, "wait": false})).unwrap();
         let refused = app.fetch(&json!({"url": url, "wait": "no"})).unwrap_err();
+        let post = app.fetch(&json!({"url": url, "method": "POST", "body": "{}", "wait": false})).unwrap();
         TEST.with(|t| t.set((false, true)));
         assert_eq!(answer["pending"], true, "{answer}");
         assert_eq!(refused, "wait must be true or false");
-        assert_eq!(app.pending.len(), 1);
+        assert_eq!(post["pending"], true, "a POST takes wait too: {post}");
+        assert_eq!(app.pending.len(), 2);
         drop(listener);
     }
 
