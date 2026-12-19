@@ -545,7 +545,15 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent], held: &[Crs]) -> Crs {
 /// they are when this finds their system (`work_system`), in longitude/latitude otherwise.
 pub fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
     let first = *held.first()?;
-    if !matches!(first, Crs::Epsg(_)) || first == Crs::WebMercator || first.is_geographic() || held.iter().any(|c| *c != first) {
+    // Not a map system either: a geocentric one (X, Y and Z from the Earth's centre) or another
+    // body's, whose datum can't be measured against WGS 84.
+    if !matches!(first, Crs::Epsg(_))
+        || first == Crs::WebMercator
+        || first.is_geographic()
+        || first.is_geocentric()
+        || first.is_planetary()
+        || held.iter().any(|c| *c != first)
+    {
         return None;
     }
     first.transformer().ok()?;
