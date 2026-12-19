@@ -3663,6 +3663,7 @@ fn dbf_shapefile_key(path: &str) -> String {
 pub(crate) fn duckdb_data_key(path: &str, p: &Value) -> String {
     format!("duckdb:{}", json!([path, ps(p, "layer"), ps(p, "crs")]))
 }
+
 /// The key Add Data's whole read of `path` is taken by (see [`super::reads`]).
 fn whole_key(path: &str) -> String {
     format!("whole:{path}")
