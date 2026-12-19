@@ -2219,10 +2219,26 @@ fn load(
                     }
                     // A WGS 84 UTM zone is one RustGIS staged in (or a file's), not a system the user
                     // chose for the output: held in longitude/latitude, as when it came back as
-                    // GeoJSON, then as asked or in the project's system like any tool's (#4195).
-                    // Converted in place; one that can't be stays in the zone, where it is right.
-                    if ext == "parquet" && matches!(ds.held_in.epsg(), 32601..=32660 | 32701..=32760) {
-                        let _ = ds.hold_as(Crs::LonLat, Some(Crs::LonLat));
+                    // GeoJSON, then as asked or in the project's system like any tool's (#4195). Once
+                    // every place is known to convert, each row's geometry is replaced in turn, so the
+                    // geometry isn't held twice; one that can't be stays in the zone, where it is right.
+                    if ext == "parquet"
+                        && matches!(ds.held_in.epsg(), 32601..=32660 | 32701..=32760)
+                        && let Ok(to) = ds.held_in.to(Crs::LonLat)
+                    {
+                        let converts =
+                            |g: Option<&Geometry>| g.is_none() || g.is_some_and(|g| Dataset::converted_to_lonlat(&to, g).is_some());
+                        if ds.features.rows().all(|r| converts(r.geometry())) {
+                            for i in 0..ds.features.len() {
+                                let g = ds.features.row(i).and_then(|r| {
+                                    r.geometry().and_then(|g| Dataset::converted_to_lonlat(&to, g)).map(std::borrow::Cow::into_owned)
+                                });
+                                if g.is_some() {
+                                    ds.features.set_geometry(i, g);
+                                }
+                            }
+                            (ds.held_in, ds.crs) = (Crs::LonLat, Some(Crs::LonLat));
+                        }
                     }
                     hold_as_asked(&mut ds, layer_name, job, losses);
                     Some(if ds.features.rows().all(|f| f.geometry().is_none()) { OutputLayer::Table(ds) } else { OutputLayer::Vector(ds) })
