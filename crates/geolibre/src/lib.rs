@@ -514,12 +514,17 @@ fn safe(name: &str) -> String {
     if s.is_empty() { "layer".into() } else { s }
 }
 
-/// The coordinate system vector inputs are written in: the first raster input's, else the UTM
-/// zone around the vector data (metres), else longitude/latitude for data spanning the world. A tool
-/// that reads longitude/latitude is staged in it instead ([`takes_lonlat`]).
-fn working_crs(rasters: &[Crs], vectors: &[Extent]) -> Crs {
+/// The coordinate system vector inputs are written in: the first raster input's; else the
+/// projected system every vector input is held in ([`own_system`], #4645), `held` holding each
+/// one's; else the UTM zone around the vector data (metres), else longitude/latitude for data
+/// spanning the world. A tool that reads longitude/latitude is staged in it instead
+/// ([`takes_lonlat`]).
+fn working_crs(rasters: &[Crs], vectors: &[Extent], held: &[Crs]) -> Crs {
     if let Some(c) = rasters.first() {
         return *c;
+    }
+    if let Some(c) = own_system(held) {
+        return c;
     }
     let e = vectors.iter().fold(Extent::EMPTY, |a, b| a.union(b));
     if e.is_empty() || e.width() > 40.0 {
@@ -528,6 +533,22 @@ fn working_crs(rasters: &[Crs], vectors: &[Extent]) -> Crs {
     let c = e.center();
     let zone = (((c.x + 180.0) / 6.0).floor() as i64 + 1).clamp(1, 60) as u32;
     Crs::from_epsg(if c.y >= 0.0 { 32600 + zone } else { 32700 + zone }).unwrap_or(Crs::LonLat)
+}
+
+/// The projected system every vector input of a run is held in ([`Dataset::coord_crs`]), when they
+/// share one a staged GeoJSON names by its EPSG code and RustGIS converts to (#4645): staged in it,
+/// a layer is written as it is held, as a file named by its path is passed in its own system.
+/// Longitude/latitude, another geographic system, Web Mercator and a system without an EPSG code
+/// stage as before.
+fn own_system(held: &[Crs]) -> Option<Crs> {
+    let first = *held.first()?;
+    let usable = first != Crs::LonLat
+        && first != Crs::WebMercator
+        && first != Crs::Engineering
+        && !first.is_geographic()
+        && first.epsg() != 0
+        && first.transformer().is_ok();
+    (usable && held.iter().all(|c| *c == first)).then_some(first)
 }
 
 /// Whether tool `id` reads its vector input as longitude/latitude: one of [`LONLAT_TOOLS`], or Add
@@ -676,9 +697,12 @@ fn told_crs(id: &str, epsg: Option<&Value>) -> Option<Option<Crs>> {
 ///   far they reach, by how much, and how to proceed. `refuse` false (a tool that converts
 ///   coordinates rather than measures, such as Reproject Vector) says the zone only.
 /// - Longitude/latitude for data too wide for one zone; nothing for no data.
-fn staging_note(crs: Crs, e: &Extent, tf: &Transformer, refuse: bool) -> Result<Option<Note>, String> {
+fn staging_note(crs: Crs, e: &Extent, tf: &Transformer, refuse: bool, own: bool) -> Result<Option<Note>, String> {
     if e.is_empty() {
         return Ok(None);
+    }
+    if own {
+        return Ok(Some(own_system_note(crs, e, tf)));
     }
     let code = crs.epsg();
     let zone = match code {
@@ -734,6 +758,75 @@ fn staging_note(crs: Crs, e: &Extent, tf: &Transformer, refuse: bool) -> Result<
     ))
 }
 
+/// What a run says of layers staged in the projected system they are all held in ([`own_system`],
+/// #4645), `e` the extent staged (longitude/latitude): the system; its unit when it isn't the metre,
+/// as a tool reads the distances it is given in it; and, where its scale over the data strays
+/// more than [`STAGING_SCALE_LIMIT`] from 1, how far ([`scale_range`]), or that it couldn't be
+/// measured. Not refused: the system is the layers' own, as a file named by its path is passed in
+/// its own.
+fn own_system_note(crs: Crs, e: &Extent, tf: &Transformer) -> Note {
+    let label = crs.label();
+    let name = if label.starts_with("EPSG:") { label } else { format!("{label} (EPSG:{})", crs.epsg()) };
+    let mut said = format!("the map's vector layers are staged in {name}, the system they are held in");
+    let unit = crs.metres_per_unit();
+    if (unit - 1.0).abs() > 1e-12 {
+        let shown = format!("{unit:.10}");
+        said.push_str(&format!(
+            "; its unit is {} m, so a distance a tool is given is read in that unit",
+            shown.trim_end_matches('0').trim_end_matches('.')
+        ));
+    }
+    // Rounded up, as the most they come out too large or too small.
+    let percent = |f: f64| (f * 1000.0).ceil() / 10.0;
+    match scale_range(e, tf, unit) {
+        None => said.push_str(
+            "; its scale over the data couldn't be measured, so a tool that measures on the plane may measure them too large or too small",
+        ),
+        Some((low, high)) if high - 1.0 > STAGING_SCALE_LIMIT || 1.0 - low > STAGING_SCALE_LIMIT => {
+            let far = match (low < 1.0, high > 1.0) {
+                (true, true) => format!("from {:.1}% too small to {:.1}% too large", percent(1.0 - low), percent(high - 1.0)),
+                (true, false) => format!("up to {:.1}% too small", percent(1.0 - low)),
+                _ => format!("up to {:.1}% too large", percent(high - 1.0)),
+            };
+            said.push_str(&format!("; over the data a tool that measures on the plane measures lengths {far}, by the system's own scale"));
+        }
+        Some(_) => {}
+    }
+    Note::plain(said)
+}
+
+/// The least and the most a system's scale (`tf`, its unit `unit` metres) takes over extent `e`
+/// (longitude/latitude): a length along the parallel and along the meridian, as staged, over its
+/// length on the WGS 84 ellipsoid, at 5 × 5 places across the extent. `None` when no place could
+/// be converted.
+fn scale_range(e: &Extent, tf: &Transformer, unit: f64) -> Option<(f64, f64)> {
+    let (semi_major, ecc2) = (rustgis_geom::body::EARTH.a, rustgis_geom::body::EARTH.e2());
+    let step = 1e-5_f64;
+    let apart = |p: Coord, q: Coord| -> Option<f64> {
+        let (p, q) = (tf.from_lonlat(p)?, tf.from_lonlat(q)?);
+        Some((q.x - p.x).hypot(q.y - p.y) * unit)
+    };
+    let mut range: Option<(f64, f64)> = None;
+    for i in 0..=4 {
+        for j in 0..=4 {
+            let lon = e.min_x + (e.max_x - e.min_x) * f64::from(i) / 4.0;
+            // A place at a pole has no parallel to measure along: the places stop a hair short.
+            let lat = (e.min_y + (e.max_y - e.min_y) * f64::from(j) / 4.0).clamp(-89.9, 89.9);
+            let w = (1.0 - ecc2 * lat.to_radians().sin().powi(2)).sqrt();
+            let parallel = semi_major / w * lat.to_radians().cos() * (2.0 * step).to_radians();
+            let meridian = semi_major * (1.0 - ecc2) / w.powi(3) * (2.0 * step).to_radians();
+            let scales = [
+                apart(Coord::new(lon - step, lat), Coord::new(lon + step, lat)).map(|d| d / parallel),
+                apart(Coord::new(lon, lat - step), Coord::new(lon, lat + step)).map(|d| d / meridian),
+            ];
+            for k in scales.into_iter().flatten().filter(|k| k.is_finite() && *k > 0.0) {
+                range = Some(range.map_or((k, k), |(low, high)| (low.min(k), high.max(k))));
+            }
+        }
+    }
+    range
+}
+
 /// How much too large, as a fraction, lengths measured in a UTM zone RustGIS picked may come out
 /// before a run is refused ([`staging_note`]): areas about twice that. Reached about 6° from the
 /// meridian at the equator, farther at higher latitudes (6.4° at 22°, 8.4° at 45°), so data in one
@@ -747,14 +840,28 @@ struct InputFields {
     changes: rustgis_data::io::FieldRenames,
 }
 
-/// A vector layer (its selection, if any) as GeoJSON in `crs`, and how many features' geometry
+/// A vector layer (its selection, if any) as GeoJSON in `crs`, converted from the system it is held
+/// in ([`Dataset::coord_crs`]; as it is when that is `crs`), and how many features' geometry
 /// couldn't be converted (they're written without geometry).
 fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer, fields: &mut InputFields) -> Result<(Vec<u8>, usize), String> {
     let mut out = ds.clone();
     if !rows.is_empty() {
         out.features = rows.iter().filter_map(|&r| ds.features.row(r).map(|f| f.to_feature())).collect();
     }
-    let lost = if crs != Crs::LonLat { convert_features(&mut out, |c| tf.from_lonlat(c)) } else { 0 };
+    let held = ds.coord_crs();
+    let lost = if held == crs {
+        0
+    } else if held == Crs::LonLat {
+        convert_features(&mut out, |c| tf.from_lonlat(c))
+    } else {
+        // Held in a projected system (#4645): through longitude/latitude, not taken for it.
+        let from = held.transformer().map_err(|e| format!("{}: its system ({}) can't be converted: {e}", ds.name, held.label()))?;
+        if crs == Crs::LonLat {
+            convert_features(&mut out, |c| from.to_lonlat(c))
+        } else {
+            convert_features(&mut out, |c| from.to_lonlat(c).and_then(|l| tf.from_lonlat(l)))
+        }
+    };
     // Written as it is walked, its properties in the layer's order, which a `Json` made of it would
     // sort (#4196); a nested write, so the tool's own progress isn't counted on.
     let mut bytes = Vec::new();
@@ -1237,6 +1344,8 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     // A layer written as a table keeps longitude/latitude, so it takes no part.
     let mut raster_crs = Vec::new();
     let mut vector_extents = Vec::new();
+    // The system each vector input is held in ([`own_system`]).
+    let mut held_systems = Vec::new();
     // What is staged of each: its selection, else the whole layer. The zone is chosen around whole
     // layers, as before; how far the data reach from its meridian is measured over what is staged.
     let mut staged_extents = Vec::new();
@@ -1265,6 +1374,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                     e
                 });
                 vector_extents.push(whole);
+                held_systems.push(ds.coord_crs());
             } else if inputs.dataset(n).is_none() && !matches!(p.data, Data::Table | Data::Text | Data::Json) && on_disk(n) {
                 systems.push(path_crs(n));
             }
@@ -1281,7 +1391,8 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
             other.label()
         ));
     }
-    let crs = if lonlat { Crs::LonLat } else { working_crs(&raster_crs, &vector_extents) };
+    let crs = if lonlat { Crs::LonLat } else { working_crs(&raster_crs, &vector_extents, &held_systems) };
+    let held_own = !lonlat && raster_crs.is_empty() && own_system(&held_systems) == Some(crs);
     if !vector_extents.is_empty() {
         systems.push(Some(crs));
     }
@@ -1307,7 +1418,9 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     // Longitude/latitude for a tool that reads it is the input it takes, not a fallback to say.
     let staging = if raster_crs.is_empty() && !lonlat {
         let e = staged_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
-        staging_note(crs, &e, &tf, id != REPROJECT_VECTOR).map_err(|e| format!("{}: {e}", spec.name))?.map(|n| n.prefixed(spec.name))
+        staging_note(crs, &e, &tf, id != REPROJECT_VECTOR, held_own)
+            .map_err(|e| format!("{}: {e}", spec.name))?
+            .map(|n| n.prefixed(spec.name))
     } else {
         None
     };
