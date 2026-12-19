@@ -225,10 +225,9 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         f.error = Some(tl!("Enter an EPSG code as a number, such as 32650").to_string());
     } else if calculate {
         match app.run("edit.calculateGeometry", params(&f, epsg)) {
-            Ok(result) => {
-                app.session.notify(crate::i18n::fmt("Calculated {rows} features", &[("rows", &result["rows"].to_string())]), false);
-                close = true;
-            }
+            // The count is said when the measures are written: at once here, or as they land
+            // from the desktop's worker (#4568).
+            Ok(_) => close = true,
             Err(error) => f.error = Some(error),
         }
     }

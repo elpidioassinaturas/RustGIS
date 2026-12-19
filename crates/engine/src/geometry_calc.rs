@@ -37,6 +37,109 @@ pub fn units(property: &str) -> &'static [(&'static str, &'static str)] {
 /// with `property` in `unit`, as one undo step; on any error nothing changes. A feature with a
 /// place that can't be given in longitude/latitude gets an empty value, and a notice counts them.
 pub fn run(s: &mut Session, p: &Json) -> CmdResult {
+    // Measured on a thread of its own (#4568): written here, unless the layer changed meanwhile.
+    if let Some(computed) = crate::cmd::reads::take::<Computed>(s, KEY) {
+        return land_computed(s, p, computed);
+    }
+    let plan = plan(s, p)?;
+    let l = s.map().layer(plan.id).ok_or("no layer")?;
+    let measured = measure(&plan, &l.dataset)?;
+    land(s, plan, measured)
+}
+
+/// The key Calculate Geometry's measures, made on a thread of their own, are placed under.
+const KEY: &str = "edit.calculateGeometry";
+
+/// What `p` asks of its layer, checked before any feature is measured. Its conversions are made
+/// here, on the thread that runs the command, so a datum conversion they make is noted there
+/// wherever they are used.
+struct Plan {
+    id: u32,
+    kind: GeometryType,
+    property: String,
+    unit: String,
+    epsg: Option<Json>,
+    engineering: bool,
+    transformer: Option<rustgis_data::raster::Transformer>,
+    planar: Option<(rustgis_data::raster::Transformer, f64, String)>,
+    /// The layer's way into longitude/latitude, or why there is none (said at the first feature
+    /// with a geometry); `None` for a local engineering drawing.
+    conversion: Option<Result<rustgis_data::raster::Reprojection, String>>,
+    field: String,
+    create: bool,
+    existing: Option<usize>,
+    ty: FieldType,
+    /// Whether `rows` are the selection, which must not change before they are written.
+    selected: bool,
+    rows: Vec<usize>,
+    measure: Option<Measure>,
+    divisor: f64,
+}
+
+/// The values [`measure`] gives the plan's rows, and what it counts for the notices.
+struct Measured {
+    values: Vec<(usize, Value)>,
+    nulls: usize,
+    /// Those left empty as a place of theirs can't be given in longitude/latitude.
+    unplaced: usize,
+    /// Planar measures more than `DISTORTED` off the ellipsoid's.
+    distorted: usize,
+    /// Measured on the plane, so the notice that says so is said only when one was.
+    on_plane: usize,
+}
+
+/// Calculate Geometry's measures made on a thread of their own for the desktop (#4568), with the
+/// layer they were made from, to refuse them if it changed before they are written.
+struct Computed {
+    opened: u64,
+    instance: u64,
+    input: rustgis_data::Dataset,
+    plan: Plan,
+    measured: Result<Measured, String>,
+}
+
+/// Calculate Geometry's measures, made on a thread of their own so a large layer doesn't hold the
+/// window, with progress and Cancel (#4568). What is asked is checked here first, so a refusal
+/// comes at once; the values are written when they land, as one undo step.
+pub(crate) fn ahead(s: &mut Session, p: &Json, _: crate::cmd::reads::ReadContext) -> Result<crate::cmd::reads::Preparation, String> {
+    let plan = plan(s, p)?;
+    let l = s.map().layer(plan.id).ok_or("no layer")?;
+    // A clone shares the rows; none is copied.
+    let (opened, instance, input) = (s.opened, l.instance_id(), l.dataset.clone());
+    let dataset = input.clone();
+    Ok(Some(crate::cmd::reads::ahead("Calculate Geometry", KEY.into(), move || {
+        let measured = measure(&plan, &dataset);
+        Computed { opened, instance, input, plan, measured }
+    }))
+    .into())
+}
+
+/// Writes measures made on another thread, refused when the layer, its fields, its features or the
+/// selection measured changed meanwhile.
+fn land_computed(s: &mut Session, p: &Json, c: Computed) -> CmdResult {
+    let id = s.layer_id(p)?;
+    let layer = s.map().layer(id).ok_or("no layer")?;
+    let selection_changed = c.plan.selected && {
+        let mut now = layer.selection.clone();
+        now.sort_unstable();
+        now.dedup();
+        now != c.plan.rows
+    };
+    if s.opened != c.opened
+        || id != c.plan.id
+        || layer.instance_id() != c.instance
+        || layer.dataset.fields != c.input.fields
+        || !layer.dataset.features.shares(&c.input.features)
+        || selection_changed
+    {
+        return Err("the layer changed while its geometry was calculated: run Calculate Geometry again".into());
+    }
+    let measured = c.measured?;
+    land(s, c.plan, measured)
+}
+
+/// What `p` asks of its layer, or why it can't be done.
+fn plan(s: &Session, p: &Json) -> Result<Plan, String> {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no layer")?;
     let property = p.get("property").and_then(Json::as_str).ok_or("property is required")?;
@@ -104,6 +207,7 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
         }
         ty
     };
+    let selected = p.get("scope").and_then(Json::as_str) == Some("selected");
     let mut rows: Vec<usize> = match p.get("scope").and_then(Json::as_str) {
         Some("all") => (0..l.dataset.features.len()).collect(),
         Some("selected") if !l.selection.is_empty() => l.selection.clone(),
@@ -115,36 +219,56 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
     if rows.is_empty() {
         return Err("no features to calculate".into());
     }
-    // Read in longitude/latitude, where a ring through both poles is ambiguous; one with a place
-    // that can't be given there is left empty below, and said, not refused.
-    if property == "area"
-        && planar.is_none()
-        && let Ok(to) = l.dataset.lonlat_conversion()
-        && let Some(message) = rustgis_data::ambiguous_area_message(
-            rows.iter().filter_map(|&r| rustgis_data::Dataset::converted_to_lonlat(&to, l.dataset.features.geometry(r)?)),
-        )
-    {
-        return Err(format!("{}: {message}", l.dataset.name));
-    }
     let measure = Measure::from_key(property);
     let divisor = match measure {
         Some(m) => m.unit(unit).ok_or("unit does not match the property")?,
         None => 1.0,
     };
-    let mut values = Vec::with_capacity(rows.len());
-    let mut nulls = 0;
-    // Those left empty as a place of theirs can't be given in longitude/latitude.
-    let mut unplaced = 0usize;
-    // Planar measures more than `DISTORTED` off the ellipsoid's.
-    let mut distorted = 0usize;
-    // Measured on the plane, so the notice that says so is said only when one was.
-    let mut on_plane_count = 0usize;
-    // Made at the first feature with a geometry, once for the layer.
-    let mut conversion = None;
-    for row in &rows {
-        let f = l.dataset.features.row(*row).ok_or("selection contains a missing feature")?;
+    let conversion = (!engineering).then(|| l.dataset.lonlat_conversion());
+    Ok(Plan {
+        id,
+        kind: l.geometry_type(),
+        property: property.into(),
+        unit: unit.into(),
+        epsg: epsg.cloned(),
+        engineering,
+        transformer,
+        planar,
+        conversion,
+        field: field.into(),
+        create,
+        existing,
+        ty,
+        selected,
+        rows,
+        measure,
+        divisor,
+    })
+}
+
+/// The plan's `property` of each of its rows of `ds`, with progress and Cancel.
+fn measure(plan: &Plan, ds: &rustgis_data::Dataset) -> Result<Measured, String> {
+    let Plan { kind, engineering, measure, divisor, ty, .. } = *plan;
+    let (property, transformer, planar) = (plan.property.as_str(), &plan.transformer, &plan.planar);
+    // Read in longitude/latitude, where a ring through both poles is ambiguous; one with a place
+    // that can't be given there is left empty below, and said, not refused.
+    if property == "area"
+        && planar.is_none()
+        && let Some(Ok(to)) = &plan.conversion
+        && let Some(message) = rustgis_data::ambiguous_area_message(
+            plan.rows.iter().filter_map(|&r| rustgis_data::Dataset::converted_to_lonlat(to, ds.features.geometry(r)?)),
+        )
+    {
+        return Err(format!("{}: {message}", ds.name));
+    }
+    let mut values = Vec::with_capacity(plan.rows.len());
+    let (mut nulls, mut unplaced, mut distorted, mut on_plane_count) = (0, 0usize, 0usize, 0usize);
+    rustgis_data::progress::begin(plan.rows.len());
+    for row in &plan.rows {
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+        let f = ds.features.row(*row).ok_or("selection contains a missing feature")?;
         let value = if let Some(g) = f.geometry() {
-            if g.kind() != l.geometry_type() {
+            if g.kind() != kind {
                 return Err("feature geometry does not match the layer".into());
             }
             // A local engineering drawing is measured and placed in its own coordinates, its
@@ -165,9 +289,10 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
             }
             // Measured and placed in longitude/latitude, from the layer's own coordinates through
             // WGS 84, whatever map it is shown on.
-            let to = match &mut conversion {
-                Some(to) => &*to,
-                slot @ None => slot.insert(l.dataset.lonlat_conversion().map_err(|e| format!("feature {}: {e}", f.id()))?),
+            let to = match &plan.conversion {
+                Some(Ok(to)) => to,
+                Some(Err(e)) => return Err(format!("feature {}: {e}", f.id())),
+                None => return Err("no way into longitude/latitude".into()),
             };
             let Some(g) = rustgis_data::Dataset::converted_to_lonlat(to, g) else {
                 unplaced += 1;
@@ -194,12 +319,12 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
                     Geometry::MultiPoint(v) => spherical_centre(v),
                     _ => None,
                 };
-                let c = match (c, &transformer) {
+                let c = match (c, transformer) {
                     (Some(c), Some(t)) => Some(t.from_lonlat(c).ok_or_else(|| format!("feature {} cannot be projected", f.id()))?),
                     (c, _) => c,
                 };
                 c.map(|c| if property == "x" { c.x } else { c.y })
-            } else if let (Some(m), Some((t, metres, label))) = (measure, &planar) {
+            } else if let (Some(m), Some((t, metres, label))) = (measure, planar) {
                 // A straight line on a plane can't follow the full-turn edge the ellipsoid counts as
                 // a whole parallel; a polygon's short step or seam across ±180° is projected as it
                 // is. A line's step of whole turns joins one place to itself on the ellipsoid, but a projection
@@ -241,6 +366,15 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
         };
         values.push((*row, calculated(value, property, ty, &mut nulls)?));
     }
+    Ok(Measured { values, nulls, unplaced, distorted, on_plane: on_plane_count })
+}
+
+/// Writes `measured` into the plan's field as one undo step, and says what it left empty or
+/// measured on a plane.
+fn land(s: &mut Session, plan: Plan, measured: Measured) -> CmdResult {
+    let Plan { id, property, unit, epsg, planar, field, create, existing, measure, rows, .. } = plan;
+    let Measured { values, nulls, unplaced, distorted, on_plane: on_plane_count } = measured;
+    let (property, field) = (property.as_str(), field.as_str());
     let l = s.map_mut().layer_mut(id).ok_or("no layer")?;
     let fi = if create { l.dataset.ensure_field(field, FieldType::Double) } else { existing.ok_or("no field")? };
     // The reply names the field written as it is named, not as it was asked for.
