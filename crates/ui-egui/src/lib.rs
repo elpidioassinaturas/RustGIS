@@ -2377,7 +2377,6 @@ pub struct RustGisApp {
 }
 
 /// Says how many features Calculate Geometry wrote, as it ran here or once it lands (#4568).
-#[cfg(not(target_arch = "wasm32"))]
 fn geometry_said(app: &mut RustGisApp, landed: Landed) {
     let Landed::Ran(Ok(v)) = landed else { return };
     app.session.notify(i18n::fmt("Calculated {rows} features", &[("rows", &v["rows"].to_string())]), false);
@@ -5008,6 +5007,17 @@ impl RustGisApp {
         if id.starts_with(rustgis_engine::plugins::PREFIX) {
             return self.ask_plugin(id, params).map(|()| Value::Null);
         }
+        // Calculate Geometry's work grows with the features: on a thread of its own on the desktop,
+        // with progress and Cancel; its count said once it lands, or at once where it runs here (#4568).
+        if id == "edit.calculateGeometry" {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.reads_off_frame {
+                return readjob::run_then(self, "edit.calculateGeometry", params, Some(geometry_said));
+            }
+            let result = self.run(id, params);
+            geometry_said(self, Landed::Ran(result.clone()));
+            return result;
+        }
         if id == "raster.imageGrid" {
             #[cfg(not(target_arch = "wasm32"))]
             if self.reads_off_frame {
@@ -5275,8 +5285,8 @@ impl RustGisApp {
             {
                 return readjob::run(self, command, params);
             }
-            // Calculate Geometry's work grows with the features: on a thread of its own, with
-            // progress and Cancel, and the count said once it lands (#4568).
+            // Calculate Geometry asked by a script line, the Assistant or an attached agent: on a
+            // thread of its own as well, its count said once it lands (#4568).
             if id == "edit.calculateGeometry" {
                 return readjob::run_then(self, "edit.calculateGeometry", params, Some(geometry_said));
             }

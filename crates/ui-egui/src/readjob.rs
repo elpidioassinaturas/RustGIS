@@ -4396,6 +4396,28 @@ mod tests {
         assert_eq!(app.session.undo_depth(), depth);
         assert!(app.session.map().layer_by_name("Countries").unwrap().dataset.field_index("km2").is_none());
         assert!(app.session.notices.iter().any(|n| n.text.contains("the layer changed while its geometry was calculated")));
+        // Nor after Define Projection, which may keep the rows and change their system.
+        app.session.run("edit.deleteField", &json!({"layer":"Countries", "field":"other"})).unwrap();
+        app.run_by_user(
+            "edit.calculateGeometry",
+            json!({"layer":"Countries", "field":"km2", "create":true, "property":"area", "unit":"km2", "scope":"all"}),
+        )
+        .unwrap();
+        app.session.run("layer.defineProjection", &json!({"layer":"Countries", "crs":"EPSG:3857"})).unwrap();
+        let mark = app.session.notice_mark();
+        landed(&mut app, 60);
+        assert!(app.session.map().layer_by_name("Countries").unwrap().dataset.field_index("km2").is_none());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("the layer changed while its geometry was calculated")));
+    }
+    /// Run here, with no worker (as in the browser), Calculate Geometry says its count once too (#4568).
+    #[test]
+    fn calculate_geometry_says_its_count_once_where_it_runs_here() {
+        let mut app = RustGisApp::with_sample();
+        let mark = app.session.notice_mark();
+        let p = json!({"layer":"Countries", "field":"km2", "create":true, "property":"area", "unit":"km2", "scope":"all"});
+        let rows = app.run_by_user("edit.calculateGeometry", p).unwrap()["rows"].clone();
+        let said = format!("Calculated {rows} features");
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.text == said).count(), 1, "{:?}", app.session.notices_since(mark));
     }
     /// A queued preview cannot silently read rows edited after the user's format choice.
     #[test]

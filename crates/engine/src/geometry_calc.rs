@@ -50,9 +50,8 @@ pub fn run(s: &mut Session, p: &Json) -> CmdResult {
 /// The key Calculate Geometry's measures, made on a thread of their own, are placed under.
 const KEY: &str = "edit.calculateGeometry";
 
-/// What `p` asks of its layer, checked before any feature is measured. Its conversions are made
-/// here, on the thread that runs the command, so a datum conversion they make is noted there
-/// wherever they are used.
+/// What `p` asks of its layer, checked before any feature is measured, with the conversions its
+/// measures use.
 struct Plan {
     id: u32,
     kind: GeometryType,
@@ -96,6 +95,9 @@ struct Computed {
     input: rustgis_data::Dataset,
     plan: Plan,
     measured: Result<Measured, String>,
+    /// The systems the worker converted through an approximation (a missing datum grid), said by
+    /// the command as it lands, as if it had converted them itself.
+    converted: Vec<(String, String)>,
 }
 
 /// Calculate Geometry's measures, made on a thread of their own so a large layer doesn't hold the
@@ -108,8 +110,11 @@ pub(crate) fn ahead(s: &mut Session, p: &Json, _: crate::cmd::reads::ReadContext
     let (opened, instance, input) = (s.opened, l.instance_id(), l.dataset.clone());
     let dataset = input.clone();
     Ok(Some(crate::cmd::reads::ahead("Calculate Geometry", KEY.into(), move || {
-        let measured = measure(&plan, &dataset);
-        Computed { opened, instance, input, plan, measured }
+        // The conversions this thread makes are its own: taken here, said by the command as it lands.
+        let _ = rustgis_data::raster::crs::take_approximated();
+        let measured = rustgis_data::raster::crs::on_worker(|| measure(&plan, &dataset));
+        let converted = rustgis_data::raster::crs::take_approximated();
+        Computed { opened, instance, input, plan, measured, converted }
     }))
     .into())
 }
@@ -130,11 +135,15 @@ fn land_computed(s: &mut Session, p: &Json, c: Computed) -> CmdResult {
         || layer.instance_id() != c.instance
         || layer.dataset.fields != c.input.fields
         || !layer.dataset.features.shares(&c.input.features)
+        // Define Projection keeps the rows and changes the system they are read in.
+        || layer.dataset.coord_crs() != c.input.coord_crs()
+        || layer.dataset.crs != c.input.crs
         || selection_changed
     {
         return Err("the layer changed while its geometry was calculated: run Calculate Geometry again".into());
     }
     let measured = c.measured?;
+    s.crs_converted_elsewhere.extend(c.converted);
     land(s, c.plan, measured)
 }
 
@@ -251,19 +260,31 @@ fn measure(plan: &Plan, ds: &rustgis_data::Dataset) -> Result<Measured, String> 
     let Plan { kind, engineering, measure, divisor, ty, .. } = *plan;
     let (property, transformer, planar) = (plan.property.as_str(), &plan.transformer, &plan.planar);
     // Read in longitude/latitude, where a ring through both poles is ambiguous; one with a place
-    // that can't be given there is left empty below, and said, not refused.
-    if property == "area"
-        && planar.is_none()
-        && let Some(Ok(to)) = &plan.conversion
-        && let Some(message) = rustgis_data::ambiguous_area_message(
-            plan.rows.iter().filter_map(|&r| rustgis_data::Dataset::converted_to_lonlat(to, ds.features.geometry(r)?)),
-        )
-    {
-        return Err(format!("{}: {message}", ds.name));
+    // that can't be given there is left empty below, and said, not refused. That look is a pass of
+    // its own over the rows, with its own progress and Cancel.
+    let scan = property == "area" && planar.is_none() && matches!(plan.conversion, Some(Ok(_)));
+    rustgis_data::progress::begin(plan.rows.len() * if scan { 2 } else { 1 });
+    if scan && let Some(Ok(to)) = &plan.conversion {
+        let mut stopped = None;
+        let rows = plan.rows.iter().map_while(|&r| match rustgis_data::progress::step(1) {
+            Ok(_) => Some(r),
+            Err(e) => {
+                stopped = Some(e.to_string());
+                None
+            }
+        });
+        let message = rustgis_data::ambiguous_area_message(
+            rows.filter_map(|r| rustgis_data::Dataset::converted_to_lonlat(to, ds.features.geometry(r)?)),
+        );
+        if let Some(e) = stopped {
+            return Err(e);
+        }
+        if let Some(message) = message {
+            return Err(format!("{}: {message}", ds.name));
+        }
     }
     let mut values = Vec::with_capacity(plan.rows.len());
     let (mut nulls, mut unplaced, mut distorted, mut on_plane_count) = (0, 0usize, 0usize, 0usize);
-    rustgis_data::progress::begin(plan.rows.len());
     for row in &plan.rows {
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
         let f = ds.features.row(*row).ok_or("selection contains a missing feature")?;
