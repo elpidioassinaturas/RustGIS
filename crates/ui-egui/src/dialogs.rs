@@ -131,6 +131,8 @@ pub struct Dialogs {
     pub list: Vec<String>,
     /// The database or GeoPackage file whose tables were last listed.
     pub listed: Option<String>,
+    /// The package whose tables are being listed off the frame (#4650): what lands is for it.
+    pub listing: Option<String>,
     /// Add Delimited Text's file, picked before the dialog opens.
     pub csv: Option<CsvFile>,
     /// Explicit column selections survive coordinate-system changes, including a pick of None.
@@ -2898,22 +2900,23 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             &[("limit", &(rustgis_engine::data::io::BYTES_FLOOR >> 20).to_string())],
         ));
     } else if list {
-        // Listed here, for its answer now: a package by `app.run` would be listed off the frame and
-        // answer only that it started (#4650).
-        match app.session.run("info.fileLayers", &json!({"path": path})) {
-            Ok(v) => {
-                app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
-                app.dialogs.listed = Some(path.clone());
-                app.dialogs.error = None;
-                app.dialogs.info = Some(crate::i18n::fmt("{n} tables with geometry", &[("n", &app.dialogs.list.len().to_string())]));
+        let p = json!({"path": path});
+        // An ArcGIS package is unpacked and listed off the frame (#4650); what lands fills the list.
+        #[cfg(not(target_arch = "wasm32"))]
+        if app.reads_off_frame && rustgis_engine::cmd::layer::lists_package_ahead(&p) {
+            app.dialogs.listing = Some(path.clone());
+            if let Err(e) = crate::readjob::run_then(app, "info.fileLayers", p, Some(tables_landed)) {
+                app.dialogs.listing = None;
+                tables_listed(app, &path, Err(e));
             }
-            Err(e) => {
-                app.dialogs.listed = None;
-                app.dialogs.list.clear();
-                app.dialogs.c.clear();
-                app.dialogs.info = None;
-                app.dialogs.error = Some(e);
-            }
+        } else {
+            let listed = app.run("info.fileLayers", p);
+            tables_listed(app, &path, listed);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let listed = app.run("info.fileLayers", p);
+            tables_listed(app, &path, listed);
         }
     }
     buttons(app, ui, "Load", |app| {
@@ -3849,9 +3852,62 @@ fn calculation_preview(rows: &[rustgis_engine::cmd::edit::CalculationPreview]) -
     crate::i18n::fmt("Preview: {values}", &[("values", &values.join(" · "))])
 }
 
+/// Puts List Tables' answer for the file at `path` in the dialog: its tables, or why there are none.
+fn tables_listed(app: &mut RustGisApp, path: &str, listed: Result<Value, String>) {
+    match listed {
+        Ok(v) => {
+            app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
+            app.dialogs.listed = Some(path.to_string());
+            app.dialogs.error = None;
+            app.dialogs.info = Some(crate::i18n::fmt("{n} tables with geometry", &[("n", &app.dialogs.list.len().to_string())]));
+        }
+        Err(e) => {
+            app.dialogs.listed = None;
+            app.dialogs.list.clear();
+            app.dialogs.c.clear();
+            app.dialogs.info = None;
+            app.dialogs.error = Some(e);
+        }
+    }
+}
+
+/// List Tables' answer for a package, as it lands off the frame (#4650): for the package it was
+/// asked for ([`Dialogs::listing`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn tables_landed(app: &mut RustGisApp, landed: crate::Landed) {
+    let Some(path) = app.dialogs.listing.take() else { return };
+    let listed = match landed {
+        crate::Landed::Ran(listed) => listed,
+        crate::Landed::NotRun(why) => Err(why),
+    };
+    tables_listed(app, &path, listed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// List Tables' package listing lands off the frame (#4650): it fills the list for the package
+    /// it was asked for, says why when it failed, and a landing nobody waits for changes nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn list_tables_fills_its_list_when_a_package_listing_lands() {
+        let mut app = RustGisApp::with_sample();
+        app.dialogs.listing = Some("/data/Towns.lpkx".into());
+        tables_landed(&mut app, crate::Landed::Ran(Ok(json!({"layers": ["p20/towns.shp", "p20/roads.shp"]}))));
+        assert_eq!(app.dialogs.list, ["p20/towns.shp", "p20/roads.shp"]);
+        assert_eq!(app.dialogs.listed.as_deref(), Some("/data/Towns.lpkx"));
+        assert_eq!(app.dialogs.info.as_deref(), Some("2 tables with geometry"));
+        assert!(app.dialogs.listing.is_none() && app.dialogs.error.is_none());
+        // A second landing, with nothing asked: the list stays.
+        tables_landed(&mut app, crate::Landed::Ran(Ok(json!({"layers": []}))));
+        assert_eq!(app.dialogs.list.len(), 2);
+        // Stopped before it ran: why, and no list.
+        app.dialogs.listing = Some("/data/Towns.lpkx".into());
+        tables_landed(&mut app, crate::Landed::NotRun("Cancelled".into()));
+        assert!(app.dialogs.list.is_empty() && app.dialogs.listed.is_none());
+        assert_eq!(app.dialogs.error.as_deref(), Some("Cancelled"));
+    }
 
     /// Export Table's picker tells apart standalone tables that share a name, which the project
     /// allows, so the one written is the one meant; a name used once stays as it is.

@@ -881,6 +881,8 @@ pub(crate) fn list_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWor
 fn unpack_and_list(path: &str, packages: &Path, p: &Value) -> Result<(Opened, Vec<Option<DatasetLayers>>), String> {
     let opened = open(path, packages, &json!({"path": path}))?;
     let mut listed = Vec::with_capacity(opened.contents.items.len());
+    // One session for the listings, its notices taken after each.
+    let mut own = Session::new(crate::Project::default());
     for item in &opened.contents.items {
         // Cancel looked at between datasets too, which a reader may not.
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -889,11 +891,11 @@ fn unpack_and_list(path: &str, packages: &Path, p: &Value) -> Result<(Opened, Ve
             listed.push(None);
             continue;
         }
-        let mut own = Session::new(crate::Project::default());
-        let before = own.notices.len();
         let listing = super::layer::listed_layers(&mut own, &listing_params(&opened.unpacked.folder.join(item), p));
+        // A listing Cancel stopped is the read's outcome, not this dataset's failure.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let warning = |n: &crate::Notice| n.severity == rustgis_data::diagnostics::Severity::Warning;
-        let said = own.notices[before..].iter().map(|n| (n.text.clone(), n.error, n.loss(), warning(n))).collect();
+        let said = own.notices.drain(..).map(|n| (n.text.clone(), n.error, n.loss(), warning(&n))).collect();
         listed.push(Some(DatasetLayers { listing, said }));
     }
     Ok((opened, listed))
