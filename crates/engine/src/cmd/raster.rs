@@ -2469,6 +2469,8 @@ fn say_clamped_relief_lights(s: &mut Session, p: &Value) {
         return;
     }
     let layer = s.layer_id(p).ok().and_then(|id| s.map().layer(id)).map(|l| l.name.clone()).unwrap_or_default();
+    // A huge number in exponent form, not as all its digits.
+    let shown = |v: f64| if v.abs() >= 1e9 { format!("{v:e}") } else { v.to_string() };
     for &(key, lowest, highest) in super::relief_presets::CLAMPED {
         let Some(given) = f(p, key).filter(|v| v.is_finite()) else { continue };
         let kept = given.clamp(lowest, highest);
@@ -2478,7 +2480,7 @@ fn say_clamped_relief_lights(s: &mut Session, p: &Value) {
                 [
                     ("layer", layer.clone().into()),
                     ("key", key.to_string().into()),
-                    ("given", given.to_string().into()),
+                    ("given", shown(given).into()),
                     ("lowest", lowest.to_string().into()),
                     ("highest", highest.to_string().into()),
                     ("kept", kept.to_string().into()),

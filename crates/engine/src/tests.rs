@@ -4451,7 +4451,7 @@ fn shaded_relief_says_the_lights_it_brings_into_range() {
         let text = format!("{layer}: the Shaded Relief's zFactor {given} is outside 0.001 to 1000, so it is set to {kept}");
         assert_eq!(said, [(text, Some(rustgis_data::loss::LossCode::ChangedRepaired))]);
     }
-    // One notice per light, in the pane's resend of every key (#4564's step 1b).
+    // One notice per light, when a request repeats every key, as #4564's step 1b does.
     let mark = s.notice_mark();
     let p = json!({"type": "shadedRelief", "azimuth": 300, "altitude": 120, "zFactor": 5000, "shadow": 0, "sky": 0, "fill": 0});
     s.run("raster.symbology", &p).unwrap();
@@ -4459,6 +4459,14 @@ fn shaded_relief_says_the_lights_it_brings_into_range() {
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said.iter().any(|t| t.contains("altitude 120 is outside 0 to 90, so it is set to 90")), "{said:?}");
+    // A huge value is shown in exponent form.
+    let mark = s.notice_mark();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 1e20})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("zFactor 1e20 is outside")), "{:?}", s.notices_since(mark));
+    // A refused run says only its error.
+    let mark = s.notice_mark();
+    assert!(s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 5000, "texture": 2})).is_err());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("Shaded Relief's")), "{:?}", s.notices_since(mark));
     // Another renderer takes no light: nothing said.
     let mark = s.notice_mark();
     s.run("raster.symbology", &json!({"type": "stretch", "zFactor": 5000})).unwrap();
