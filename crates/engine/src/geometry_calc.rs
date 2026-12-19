@@ -107,11 +107,12 @@ struct Computed {
 /// window, with progress and Cancel (#4568). What is asked is checked here first, so a refusal
 /// comes at once; the values are written when they land, as one undo step.
 pub(crate) fn ahead(s: &mut Session, p: &Json, _: crate::cmd::reads::ReadContext) -> Result<crate::cmd::reads::Preparation, String> {
+    // Read before the plan makes its conversions: a grid that arrives after them is a change at landing.
+    let grid = rustgis_data::raster::crs::grid_generation();
     let plan = plan(s, p)?;
     let l = s.map().layer(plan.id).ok_or("no layer")?;
     // A clone shares the rows; none is copied.
     let (opened, instance, input) = (s.opened, l.instance_id(), l.dataset.clone());
-    let grid = rustgis_data::raster::crs::grid_generation();
     let dataset = input.clone();
     Ok(Some(crate::cmd::reads::ahead("Calculate Geometry", KEY.into(), move || {
         // The conversions this thread makes are its own: taken here, said by the command as it lands.
@@ -149,6 +150,8 @@ fn land_computed(s: &mut Session, p: &Json, c: Computed) -> CmdResult {
     if rustgis_data::raster::crs::grid_generation() != c.grid {
         return Err("a datum grid arrived while the geometry was calculated: run Calculate Geometry again".into());
     }
+    // Released before the cells are written: held, the first write below would copy the whole table.
+    drop(c.input);
     // Said even when measuring failed, as a run here says them.
     s.crs_converted_elsewhere.extend(c.converted);
     let measured = c.measured?;

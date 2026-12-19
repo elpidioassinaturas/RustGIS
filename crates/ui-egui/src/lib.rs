@@ -5014,6 +5014,8 @@ impl RustGisApp {
             // what was entered.
             #[cfg(not(target_arch = "wasm32"))]
             if self.reads_off_frame && !readjob::opening(self) {
+                let mut params = params;
+                i18n::logical_params(&mut params);
                 return readjob::run_then(self, "edit.calculateGeometry", params, Some(geometry_said));
             }
             let result = self.run(id, params);
