@@ -3077,6 +3077,70 @@ fn a_geoparquet_output_is_held_in_its_own_system() {
     at.hold_as(Crs::LonLat, Some(Crs::LonLat)).unwrap();
     assert_eq!(ds.features[0], at.features[0], "converted as RustGIS converts the zone's numbers");
     assert!(messages.is_empty() && losses.is_empty(), "{messages:?} {losses:?}");
+    // A WGS 84 UTM zone the run explicitly asked for (Assign Projection, CSV Points To Vector)
+    // stays in that zone as written.
+    let assign_utm = Job {
+        tool: "assign_projection_vector".into(),
+        args: vec![("epsg".into(), Arg::Value(json!(32617)))],
+        ..parquet_job(Some(crs(32617)))
+    };
+    let (ds, messages, losses) = read_parquet(&assign_utm, &written(32617, 500_000.0, 4_000_000.0));
+    assert_eq!((ds.coord_crs(), ds.crs), (crs(32617), Some(crs(32617))));
+    assert_eq!(ds.features[0], square(32617, 500_000.0, 4_000_000.0).features[0]);
+    assert!(messages.is_empty() && losses.is_empty(), "{messages:?} {losses:?}");
+    // One in a WGS 84 UTM zone with an unplaceable feature stays untouched in the zone, with its
+    // loss, rather than converting earlier features partway.
+    let mut partial = square(32617, 500_000.0, 4_000_000.0);
+    partial.push(square(32617, 1e30, 1e30).features[0].geometry.clone(), vec![rustgis_data::Value::Int(2)]);
+    let partial_bytes = rustgis_data::source::parquet::write_in(&partial, crs(32617)).unwrap();
+    let (ds, _, losses) = read_parquet(&parquet_job(Some(crs(32617))), &partial_bytes);
+    assert_eq!((ds.coord_crs(), ds.crs), (crs(32617), Some(crs(32617))));
+    assert_eq!(ds.features[0], partial.features[0], "earlier feature left in the zone");
+    assert!(losses.iter().any(|l| l.code == LossCode::DroppedGeometry), "{losses:?}");
+    // Cancelling during the row-by-row UTM conversion discards the output rather than returning
+    // partially converted geometry.
+    let mut many = square(32617, 500_000.0, 4_000_000.0);
+    let geom = many.features[0].geometry.clone();
+    for i in 1..300 {
+        many.push(geom.clone(), vec![rustgis_data::Value::Int(i)]);
+    }
+    let many_bytes = rustgis_data::source::parquet::write_in(&many, crs(32617)).unwrap();
+    struct CountChecks(std::sync::atomic::AtomicUsize);
+    impl rustgis_data::progress::Probe for CountChecks {
+        fn cancelled(&self) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    let counter = std::sync::Arc::new(CountChecks(0.into()));
+    {
+        let _probe = rustgis_data::progress::install(Some(counter.clone()));
+        let r = finish(&parquet_job(Some(crs(32617))), &mut [("output.parquet".into(), many_bytes.clone())], &[], None);
+        let Output::Layers(layers) = r.output else { panic!("layers") };
+        let [OutputLayer::Vector(ds)] = layers.as_slice() else { panic!("{layers:?}") };
+        assert_eq!((ds.coord_crs(), ds.features.len()), (Crs::LonLat, 300));
+    }
+    let total_checks = counter.0.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(total_checks >= 3, "expected cancel checks in hold_in_lonlat_in_place: {total_checks}");
+    struct CancelAfter(std::sync::atomic::AtomicUsize);
+    impl rustgis_data::progress::Probe for CancelAfter {
+        fn cancelled(&self) -> bool {
+            let left = self.0.load(std::sync::atomic::Ordering::SeqCst);
+            self.0.store(left.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
+            left == 0
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    // Cancel on the final two checks (inside hold_in_lonlat_in_place): output is discarded.
+    for asked in [total_checks - 2, total_checks - 1] {
+        let _probe = rustgis_data::progress::install(Some(std::sync::Arc::new(CancelAfter(asked.into()))));
+        let r = finish(&parquet_job(Some(crs(32617))), &mut [("output.parquet".into(), many_bytes.clone())], &[], None);
+        let Output::Layers(layers) = r.output else { panic!("layers") };
+        assert!(layers.is_empty(), "cancelled at check {asked}/{total_checks}: {layers:?}");
+    }
     let (x, y) = (600_000.0, 5_500_000.0);
     // The inputs' system is ED50 / UTM zone 32N, and the file says ELD79's: a loss.
     let wrong = written(2077, x, y);
