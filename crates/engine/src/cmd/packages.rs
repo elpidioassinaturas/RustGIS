@@ -1210,6 +1210,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A package's listing says again what its datasets' own listings said, as the session listing
+    /// them heard it: clean datasets give no loss notice, and a dataset that couldn't be listed is
+    /// said once, listed by its name (#4650).
+    #[test]
+    fn a_package_listing_says_its_datasets_notices_once() {
+        let dir = scratch("package-layers-notices");
+        let gpkg = many_tables(&dir, 3, 2);
+        let towns = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let path = package_of(
+            &dir,
+            &[
+                ("esriinfo/item.pkinfo", INFO),
+                ("p30/many.gpkg", &gpkg),
+                ("p30/bad.gpkg", b"not a GeoPackage"),
+                ("p30/towns.geojson", towns),
+            ],
+        );
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let mark = s.notice_mark();
+        let listed = list(&mut s, &json!({"path": path.display().to_string()})).unwrap();
+        assert_eq!(listed["count"], 7, "{listed}");
+        let notices = s.notices_since(mark);
+        assert!(notices.iter().all(|n| n.loss().is_none() && !n.error), "{notices:?}");
+        let unlisted: Vec<_> = notices.iter().filter(|n| n.text.contains("couldn't be listed")).collect();
+        assert_eq!(unlisted.len(), 1, "{notices:?}");
+        assert!(
+            unlisted[0].text.starts_with("P.mpkx: the layers of 1 dataset couldn't be listed, so it is listed by its name: p30/bad.gpkg ("),
+            "{}",
+            unlisted[0].text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A selection of datasets looks through the package once, however many it names; a later
     /// request looks again, so what changed in the folder is seen (#4652).
     #[test]
