@@ -2883,6 +2883,10 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         app.dialogs.c.clear();
         app.dialogs.info = None;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.dialogs.listing.as_ref().is_some_and(|(path, _)| path != app.dialogs.a.trim()) {
+        app.dialogs.listing = None;
+    }
     // Listed here, on the frame: a GeoPackage's tables in place, without reading their features;
     // a file of several layers (a KML, a zip) only within the size every computer reads, as
     // before #2408, as it is read whole to list it.
@@ -2899,6 +2903,14 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     };
     #[cfg(target_arch = "wasm32")]
     let too_large = || false;
+    if list {
+        // Any new List Tables request supersedes a package listing still on its way, including
+        // synchronous listings, size refusals and admission failures.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.dialogs.listing = None;
+        }
+    }
     if list && too_large() {
         app.dialogs.listed = None;
         app.dialogs.list.clear();
@@ -3863,6 +3875,10 @@ fn calculation_preview(rows: &[rustgis_engine::cmd::edit::CalculationPreview]) -
 
 /// Puts List Tables' answer for the file at `path` in the dialog: its tables, or why there are none.
 fn tables_listed(app: &mut RustGisApp, path: &str, listed: Result<Value, String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.dialogs.listing = None;
+    }
     match listed {
         Ok(v) => {
             app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
@@ -3881,10 +3897,15 @@ fn tables_listed(app: &mut RustGisApp, path: &str, listed: Result<Value, String>
 }
 
 /// List Tables' answer for a package, once it has landed off the frame (#4650): the answer to
-/// the latest listing asked for ([`Dialogs::listing`]), put in the dialog for its own package.
+/// the latest listing asked for ([`Dialogs::listing`]), put in the dialog only when it still
+/// matches the current path.
 #[cfg(not(target_arch = "wasm32"))]
 fn tables_landed(app: &mut RustGisApp) {
-    let Some((_, slot)) = &app.dialogs.listing else { return };
+    let Some((path, slot)) = &app.dialogs.listing else { return };
+    if path != app.dialogs.a.trim() {
+        app.dialogs.listing = None;
+        return;
+    }
     let Some(landed) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
     let Some((path, _)) = app.dialogs.listing.take() else { return };
     let listed = match landed {
@@ -3899,16 +3920,18 @@ mod tests {
     use super::*;
 
     /// List Tables' package listing lands off the frame (#4650): it fills the list for the package
-    /// it was asked for, says why when it failed, and an older listing's answer, landing after a
-    /// newer one was asked for, is never put under the newer package.
+    /// it was asked for, says why when it failed, and an older listing's answer is dropped when a
+    /// newer package, a synchronous file listing, or a path edit supersedes it.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn list_tables_fills_its_list_when_a_package_listing_lands() {
         let landed = |slot: &crate::Slot<crate::Landed>, l: crate::Landed| *slot.lock().unwrap() = Some(l);
         let mut app = RustGisApp::with_sample();
         let (first, second): (crate::Slot<crate::Landed>, crate::Slot<crate::Landed>) = Default::default();
+        app.dialogs.a = "/data/A.lpkx".into();
         app.dialogs.listing = Some(("/data/A.lpkx".into(), first.clone()));
         // B asked for while A is still being listed: A's answer, landing first, isn't B's.
+        app.dialogs.a = "/data/B.lpkx".into();
         app.dialogs.listing = Some(("/data/B.lpkx".into(), second.clone()));
         landed(&first, crate::Landed::Ran(Ok(json!({"layers": ["a/one.shp"]}))));
         tables_landed(&mut app);
@@ -3928,6 +3951,29 @@ mod tests {
         tables_landed(&mut app);
         assert!(app.dialogs.list.is_empty() && app.dialogs.listed.is_none());
         assert_eq!(app.dialogs.error.as_deref(), Some("Cancelled"));
+        // Synchronous non-package listing while a package is pending: the older package's late
+        // answer does not replace or clear the GeoPackage's tables.
+        let fourth: crate::Slot<crate::Landed> = Default::default();
+        app.dialogs.a = "/data/A.lpkx".into();
+        app.dialogs.listing = Some(("/data/A.lpkx".into(), fourth.clone()));
+        app.dialogs.a = "/data/G.gpkg".into();
+        tables_listed(&mut app, "/data/G.gpkg", Ok(json!({"layers": ["roads"]})));
+        assert!(app.dialogs.listing.is_none());
+        landed(&fourth, crate::Landed::NotRun("Cancelled".into()));
+        tables_landed(&mut app);
+        assert_eq!(app.dialogs.list, ["roads"]);
+        assert_eq!(app.dialogs.listed.as_deref(), Some("/data/G.gpkg"));
+        assert!(app.dialogs.error.is_none());
+        // Editing the path while a package is pending drops the pending reply instead of showing
+        // its result or error beside the new path.
+        let fifth: crate::Slot<crate::Landed> = Default::default();
+        app.dialogs.a = "/data/A.lpkx".into();
+        app.dialogs.listing = Some(("/data/A.lpkx".into(), fifth.clone()));
+        app.dialogs.a = "/data/C.gpkg".into();
+        landed(&fifth, crate::Landed::NotRun("Failed".into()));
+        tables_landed(&mut app);
+        assert!(app.dialogs.listing.is_none());
+        assert!(app.dialogs.error.is_none());
     }
 
     /// Export Table's picker tells apart standalone tables that share a name, which the project
