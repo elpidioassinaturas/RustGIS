@@ -95,6 +95,9 @@ struct Computed {
     input: rustgis_data::Dataset,
     plan: Plan,
     measured: Result<Measured, String>,
+    /// The datum grids' generation when it was asked: a grid that arrives meanwhile changes the
+    /// conversion later rows would be measured through.
+    grid: u64,
     /// The systems the worker converted through an approximation (a missing datum grid), said by
     /// the command as it lands, as if it had converted them itself.
     converted: Vec<(String, String)>,
@@ -108,13 +111,14 @@ pub(crate) fn ahead(s: &mut Session, p: &Json, _: crate::cmd::reads::ReadContext
     let l = s.map().layer(plan.id).ok_or("no layer")?;
     // A clone shares the rows; none is copied.
     let (opened, instance, input) = (s.opened, l.instance_id(), l.dataset.clone());
+    let grid = rustgis_data::raster::crs::grid_generation();
     let dataset = input.clone();
     Ok(Some(crate::cmd::reads::ahead("Calculate Geometry", KEY.into(), move || {
         // The conversions this thread makes are its own: taken here, said by the command as it lands.
         let _ = rustgis_data::raster::crs::take_approximated();
         let measured = rustgis_data::raster::crs::on_worker(|| measure(&plan, &dataset));
         let converted = rustgis_data::raster::crs::take_approximated();
-        Computed { opened, instance, input, plan, measured, converted }
+        Computed { opened, instance, input, plan, measured, grid, converted }
     }))
     .into())
 }
@@ -142,8 +146,12 @@ fn land_computed(s: &mut Session, p: &Json, c: Computed) -> CmdResult {
     {
         return Err("the layer changed while its geometry was calculated: run Calculate Geometry again".into());
     }
-    let measured = c.measured?;
+    if rustgis_data::raster::crs::grid_generation() != c.grid {
+        return Err("a datum grid arrived while the geometry was calculated: run Calculate Geometry again".into());
+    }
+    // Said even when measuring failed, as a run here says them.
     s.crs_converted_elsewhere.extend(c.converted);
+    let measured = c.measured?;
     land(s, c.plan, measured)
 }
 
@@ -223,8 +231,11 @@ fn plan(s: &Session, p: &Json) -> Result<Plan, String> {
         Some("selected") => return Err("no features selected".into()),
         _ => return Err("scope must be all or selected".into()),
     };
-    rows.sort_unstable();
-    rows.dedup();
+    // All the features are in order already; a selection is put in order, once each.
+    if selected {
+        rows.sort_unstable();
+        rows.dedup();
+    }
     if rows.is_empty() {
         return Err("no features to calculate".into());
     }
