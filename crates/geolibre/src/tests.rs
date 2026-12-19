@@ -3553,3 +3553,43 @@ fn layers_held_in_one_projected_system_are_staged_in_it() {
         "the map's vector layers are staged in EPSG:2263, the system they are held in; its unit is 0.3048006096 m, so a distance a tool is given is read in that unit"
     );
 }
+
+/// A point layer given as a table, held in a projected system (as the engine gives it in a run
+/// working in the layers' own system), is written as CSV in longitude/latitude, as its columns say,
+/// not with its metres under them (review on #4995).
+#[test]
+fn a_table_held_in_a_projected_system_is_written_in_longitude_latitude() {
+    struct One(Dataset);
+    impl Inputs for One {
+        fn dataset(&self, layer: &str) -> Option<&Dataset> {
+            (layer == "rows").then_some(&self.0)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+        fn raster(&self, _: &str) -> Option<RasterInput<'_>> {
+            None
+        }
+    }
+    let mut rows = Dataset::new("rows", rustgis_data::GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    rows.push(Some(Geometry::Point(Coord::new(-96.0, 40.0))), vec![rustgis_data::Value::Int(1)]);
+    rows.hold_in(Crs::from_epsg(5070).unwrap()).unwrap();
+    let table = json!({
+        "id": "join_table", "display_name": "Join Table", "category": "Data", "summary": "",
+        "params": [
+            {"name": "rows", "io_role": "input", "data_kind": "table", "required": true, "schema": {"kind": "input"}},
+            {"name": "output", "io_role": "output", "data_kind": "table", "required": true, "schema": {"kind": "output"}}
+        ]
+    });
+    let (spec, meta) = spec_of(&table).unwrap();
+    let params = rustgis_analysis::resolve_params(&spec, &json!({"rows": "rows"})).unwrap();
+    let job = prepare_with(&spec, &meta, &One(rows), &params).unwrap();
+    let (_, csv) = job.files.iter().find(|(n, _)| n.ends_with(".csv")).expect("staged as CSV");
+    let text = String::from_utf8(csv.clone()).unwrap();
+    let mut lines = text.lines();
+    let header = lines.next().unwrap();
+    let row: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let column = |name: &str| header.split(',').position(|h| h == name).unwrap_or_else(|| panic!("{header}"));
+    let (lon, lat): (f64, f64) = (row[column("longitude")].parse().unwrap(), row[column("latitude")].parse().unwrap());
+    assert!((lon + 96.0).abs() < 1e-9 && (lat - 40.0).abs() < 1e-9, "{text}");
+}

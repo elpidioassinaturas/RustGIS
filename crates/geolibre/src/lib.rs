@@ -1064,7 +1064,10 @@ fn stage(
     }
     if let Some(ds) = inputs.dataset(value) {
         if as_table(ds, data) {
-            let text = rustgis_data::io::to_csv(ds).map_err(|e| format!("{value}: {e}"))?;
+            // Written in longitude/latitude, as its columns say: a layer the engine gave held in the
+            // run's projected system (#4645) is converted (a copy), one already in it is as it is.
+            let lonlat = ds.in_lonlat().map_err(|e| format!("{value}: {e}"))?;
+            let text = rustgis_data::io::to_csv(&lonlat).map_err(|e| format!("{value}: {e}"))?;
             return Ok(job.stage(value, "csv", text.into_bytes()));
         }
         let (bytes, lost) = vector_bytes(ds, inputs.selection(value), job.crs, tf, fields)?;
