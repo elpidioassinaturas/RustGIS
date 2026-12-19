@@ -3602,3 +3602,41 @@ fn a_table_held_in_a_projected_system_is_written_in_longitude_latitude() {
     let (_, csv) = job.files.iter().find(|(n, _)| n.ends_with(".csv")).expect("staged as CSV");
     assert!(String::from_utf8_lossy(csv).contains("12,34,1"), "{}", String::from_utf8_lossy(csv));
 }
+
+/// A raster whose system has no EPSG code (a custom Albers, read from its WKT) can't be declared in
+/// the GeoJSON, which said EPSG:0, a system the runner refuses (#5030): the vector layers go in
+/// longitude/latitude, which the runner reprojects to the raster's system, where its datum is
+/// WGS 84's; on another datum the run is refused.
+#[test]
+fn layers_with_a_raster_in_a_system_without_a_code_go_in_longitude_latitude() {
+    let spec_json = json!({
+        "id": "clip_raster_to_polygon", "display_name": "Clip Raster To Polygon", "category": "Raster", "summary": "",
+        "params": [
+            {"name": "input", "io_role": "input", "data_kind": "raster", "required": true, "schema": {"kind": "input"}},
+            {"name": "polygons", "io_role": "input", "data_kind": "vector", "required": true, "schema": {"kind": "input"}},
+            {"name": "output", "io_role": "output", "data_kind": "raster", "required": true, "schema": {"kind": "output"}}
+        ]
+    });
+    let (spec, meta) = spec_of(&spec_json).unwrap();
+    let mut f = Fixture::new();
+    f.dem.crs = Crs::parse("+proj=aea +lat_1=-2 +lat_2=-22 +lat_0=-12 +lon_0=-54 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs").unwrap();
+    assert!(matches!(f.dem.crs, Crs::Custom(_)), "{:?}", f.dem.crs);
+    let job = prepare_with(&spec, &meta, &f, &json!({"input": "dem", "polygons": "pts"})).unwrap();
+    let (_, staged) = job.files.iter().find(|(n, _)| n.ends_with(".geojson")).expect("the layer is staged");
+    let text = String::from_utf8_lossy(staged);
+    assert!(!text.contains("EPSG::0") && !text.contains("\"crs\""), "{text}");
+    let v: Value = serde_json::from_slice(staged).unwrap();
+    let Some(Geometry::Point(near)) = f.points.features.first().and_then(|f| f.geometry.clone()) else { panic!() };
+    assert_eq!(v["features"][0]["geometry"]["coordinates"], json!([near.x, near.y]), "as held, in longitude/latitude");
+    // On another datum (the International ellipsoid, shifted from WGS 84), refused, naming it.
+    f.dem.crs = Crs::parse(
+        "+proj=aea +lat_1=-2 +lat_2=-22 +lat_0=-12 +lon_0=-54 +x_0=0 +y_0=0 +ellps=intl +towgs84=-206,172,-6,0,0,0,0 +units=m +no_defs",
+    )
+    .unwrap();
+    let e = prepare_with(&spec, &meta, &f, &json!({"input": "dem", "polygons": "pts"})).unwrap_err();
+    assert!(
+        e.starts_with("Clip Raster To Polygon: the raster's coordinate system (")
+            && e.contains("has no EPSG code, and its datum isn't WGS 84's"),
+        "{e}"
+    );
+}

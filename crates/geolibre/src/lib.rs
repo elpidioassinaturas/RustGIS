@@ -574,6 +574,17 @@ pub fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
     (wgs84_distance_m(at, on) < 0.01).then_some(first)
 }
 
+/// Whether a system with no EPSG code (a raster's, read from its WKT or `.prj`) is on a datum with
+/// no shift from WGS 84 at `at`, in longitude/latitude: within a centimetre, as [`own_system`]
+/// measures. Not where it has no PROJ definition to measure by, or a grid shift.
+fn unshifted_custom(crs: Crs, at: Coord) -> bool {
+    let Some(def) = crs.custom_def().map(|d| d.proj4.clone()).filter(|d| !d.trim().is_empty()) else { return false };
+    if def.split_whitespace().any(|t| t.starts_with("+nadgrids=")) {
+        return false;
+    }
+    rustgis_data::raster::crs::lonlat_on_datum_of(&def, at).is_some_and(|on| wgs84_distance_m(at, on) < 0.01)
+}
+
 /// Whether tool `id` reads its vector input as longitude/latitude: one of [`LONLAT_TOOLS`], or Add
 /// Geometry Attributes measuring geodesically, which runs haversine on what it is given (#4505).
 fn takes_lonlat(id: &str, params: &Value) -> bool {
@@ -1451,6 +1462,24 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         systems.push(told);
     }
     let own = systems.first().copied().flatten().filter(|c| systems.iter().all(|s| *s == Some(*c)));
+    // A raster's system with no EPSG code can't be declared in the GeoJSON, which would say EPSG:0, a
+    // system the runner refuses (#5030). The vector layers go in longitude/latitude instead, which
+    // the runner reprojects to the raster's WKT itself, where that system's datum has no shift from
+    // WGS 84 over the data; else the run is refused, not staged where the runner might misplace it.
+    let crs = match crs {
+        Crs::Custom(_) if !vector_extents.is_empty() => {
+            let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
+            if !unshifted_custom(crs, e.center()) {
+                return Err(format!(
+                    "{}: the raster's coordinate system ({}) has no EPSG code, and its datum isn't WGS 84's where the data are, so the map's vector layers can't be handed to the tool in it; project the raster to a system with an EPSG code first (Project Raster)",
+                    spec.name,
+                    crs.label()
+                ));
+            }
+            Crs::LonLat
+        }
+        c => c,
+    };
     let geojson = systems.iter().all(|s| s.is_some_and(exact_in_geojson));
     let tf = crs.transformer()?;
     // Refused here, before anything is staged or run, on every path: `gp.run` natively and the
