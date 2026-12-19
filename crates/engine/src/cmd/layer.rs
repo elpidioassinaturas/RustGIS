@@ -5080,7 +5080,7 @@ pub fn lists_package_ahead(p: &Value) -> bool {
 }
 
 /// [`file_layers`]' read made ahead: an ArcGIS package unpacked and its datasets listed on the read
-/// thread (#4650). Other files are listed as the command runs: a catalog, not their rows.
+/// thread (#4650). Other files are listed as the command runs, as before.
 fn file_layers_prepare(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if ps(p, "path").is_some_and(super::packages::is_package) {

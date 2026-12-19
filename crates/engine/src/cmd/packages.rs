@@ -858,7 +858,8 @@ struct ListRead {
 /// GDAL reads, listed by its name.
 struct DatasetLayers {
     listing: Result<Value, String>,
-    said: Vec<(String, bool, Option<rustgis_data::loss::LossCode>)>,
+    /// Each notice's text, whether it is an error, its loss code, and whether it is a warning.
+    said: Vec<(String, bool, Option<rustgis_data::loss::LossCode>, bool)>,
 }
 
 /// The key a package's listing is placed under: the whole call.
@@ -891,15 +892,17 @@ fn unpack_and_list(path: &str, packages: &Path, p: &Value) -> Result<(Opened, Ve
         let mut own = Session::new(crate::Project::default());
         let before = own.notices.len();
         let listing = super::layer::listed_layers(&mut own, &listing_params(&opened.unpacked.folder.join(item), p));
-        let said = own.notices[before..].iter().map(|n| (n.text.clone(), n.error, n.loss())).collect();
+        let warning = |n: &crate::Notice| n.severity == rustgis_data::diagnostics::Severity::Warning;
+        let said = own.notices[before..].iter().map(|n| (n.text.clone(), n.error, n.loss(), warning(n))).collect();
         listed.push(Some(DatasetLayers { listing, said }));
     }
     Ok((opened, listed))
 }
 
 /// `info.fileLayers` of a package: unpacks it (or finds its folder) and lists its datasets, a
-/// file holding several layers by each of them (`p30/chile.gdb/roads`). On the desktop the unpack
-/// and the listings are made ahead, on a read thread ([`list_ahead`]).
+/// file holding several layers by each of them (`p30/chile.gdb/roads`). Run by the desktop's
+/// `app.run` (Command Search, the Assistant), the unpack and the listings are made ahead, on a
+/// read thread ([`list_ahead`]); other callers list on their own thread.
 pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let path = super::layer::s_req(p, "path")?;
     let read = match super::reads::take::<ListRead>(s, &list_key(p)) {
@@ -925,10 +928,11 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
             layers.push(name);
             continue;
         };
-        // What each listing said, said here, as a listing made here says it.
-        for (text, error, loss) in said {
+        // What each listing said, said here: a loss with its code, a warning as a warning.
+        for (text, error, loss, warning) in said {
             match loss {
                 Some(code) => s.say(rustgis_data::loss::Note::loss(code, text)),
+                None if warning && !error => s.warn(text),
                 None => s.notify(text, error),
             }
         }

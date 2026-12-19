@@ -2898,7 +2898,9 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             &[("limit", &(rustgis_engine::data::io::BYTES_FLOOR >> 20).to_string())],
         ));
     } else if list {
-        match app.run("info.fileLayers", json!({"path": path})) {
+        // Listed here, for its answer now: a package by `app.run` would be listed off the frame and
+        // answer only that it started (#4650).
+        match app.session.run("info.fileLayers", &json!({"path": path})) {
             Ok(v) => {
                 app.dialogs.list = v["layers"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
                 app.dialogs.listed = Some(path.clone());
