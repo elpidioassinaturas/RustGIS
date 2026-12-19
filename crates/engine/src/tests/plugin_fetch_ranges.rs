@@ -267,9 +267,9 @@ fn plugins_fetch_ranges_in_the_browser() {
     rustgis_plugins::unload("eng-fetch-range-web");
 }
 
-/// In the desktop app (downloads left to the app) a fetch doesn't hold the window: it answers
-/// pending, is made off the frame, and the command runs again with it; one within the default
-/// limit too (#4605).
+/// In the desktop app (downloads left to the app) a fetch over the default limit doesn't hold the
+/// window: it answers pending, is made off the frame, and the command runs again with it. One
+/// within the default still waits for its answer, as before.
 #[test]
 fn plugins_fetch_large_documents_off_the_frame_in_the_desktop_app() {
     let mut s = world();
@@ -277,27 +277,20 @@ fn plugins_fetch_large_documents_off_the_frame_in_the_desktop_app() {
     plugin("eng-fetch-app", &["network"]);
     let (base, seen) = serve_ranges();
     fetch_mode(true, true);
-    let resumed = |s: &mut crate::Session| {
-        let t0 = std::time::Instant::now();
-        loop {
-            let ran = s.poll_plugin_retries();
-            if !ran.is_empty() || t0.elapsed() > std::time::Duration::from_secs(10) {
-                break ran;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: polling for the resumed plugin command
-        }
-    };
-    let small_url = format!("{base}/small");
-    let small = forward(&mut s, "eng-fetch-app", "host.fetch", json!({"url": small_url, "encoding": "base64"})).unwrap();
-    assert_eq!(small["pending"], true, "not waited for: {small}");
-    let ran = resumed(&mut s);
-    assert_eq!(ran.len(), 1);
-    assert_eq!(decoded(ran.first().unwrap().1.as_ref().unwrap()), octets(50));
+    let small = forward(&mut s, "eng-fetch-app", "host.fetch", json!({"url": format!("{base}/small"), "encoding": "base64"})).unwrap();
+    assert_eq!(decoded(&small), octets(50), "waited for");
     let url = format!("{base}/json3");
     let r = forward(&mut s, "eng-fetch-app", "host.fetch", json!({"url": url, "maxBytes": 4_000_000})).unwrap();
     assert_eq!(r["pending"], true, "{r}");
     assert_eq!(r["fetching"], json!([url]));
-    let ran = resumed(&mut s);
+    let t0 = std::time::Instant::now();
+    let ran = loop {
+        let ran = s.poll_plugin_retries();
+        if !ran.is_empty() || t0.elapsed() > std::time::Duration::from_secs(10) {
+            break ran;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: polling for the resumed plugin command
+    };
     assert_eq!(ran.len(), 1);
     let answer = ran.first().unwrap().1.as_ref().unwrap();
     assert_eq!(answer["json"]["v"].as_str().map(str::len), Some(3_000_000));

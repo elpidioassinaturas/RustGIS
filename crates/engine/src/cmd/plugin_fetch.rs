@@ -13,8 +13,9 @@
 //!
 //! Natively the request waits for the answer, at most [`TIMEOUT`] each and [`CALL_BUDGET`] for
 //! all of one plugin call's fetches, except in a command the desktop app runs ([`Calls::leaves`]),
-//! where a fetch goes as in the browser (#4605): one over [`MAX_BYTES`] always, one within it while
-//! the call's pending answers fit what the cache keeps for its next run ([`Calls::small_fits`]).
+//! where a fetch goes as in the browser: one over [`MAX_BYTES`] always, and one within it that asks
+//! not to wait (`"wait": false`, #4605) while the call's pending answers fit what the cache keeps
+//! for its next run ([`Calls::small_fits`]).
 //! In the browser nothing may wait: the fetch starts, the
 //! request answers `{"pending": true, "url"}`, and once every pending answer has landed the
 //! plugin command runs again from the start ([`Session::poll_plugin_retries`]), when the cache
@@ -666,8 +667,8 @@ pub(super) struct Calls {
     asked: usize,
     /// The desktop app: the command runs again for what it leaves to the app
     /// (`Session::run_leaving_downloads`), so a fetch is made off the frame, as in the browser,
-    /// instead of holding the window: one over [`MAX_BYTES`] always, one within it while it fits
-    /// ([`Calls::small_fits`], #4605).
+    /// instead of holding the window: one over [`MAX_BYTES`] always, one within it that asks not to
+    /// wait while it fits ([`Calls::small_fits`], #4605).
     leaves: bool,
     /// The bytes this call's fetches within [`MAX_BYTES`] left off the frame on the desktop asked
     /// for, in all ([`Calls::small_fits`]).
@@ -687,7 +688,8 @@ impl Calls {
         Calls { plugin: plugin.to_string(), ..Calls::default() }
     }
 
-    /// On the desktop, whether a fetch within [`MAX_BYTES`] may be left off the frame too (#4605):
+    /// On the desktop, whether a fetch within [`MAX_BYTES`] that asks not to wait may be left off
+    /// the frame (#4605):
     /// while this call leaves fewer than [`MAX_PENDING`] and its small answers, counted twice
     /// (a JSON answer is kept as text and parsed), fit the cache, so its next run still finds them
     /// all. One that doesn't waits for its answer, as before.
@@ -727,6 +729,14 @@ impl Calls {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("json must be true or false".into()),
         };
+        // `"wait": false`: on the desktop, a fetch within the default limit answers pending, as in
+        // the web app, instead of holding the window (#4605). A plugin that doesn't ask waits, as
+        // before; one over the limit and every fetch in the web app answer pending anyway.
+        let wait = match p.get("wait") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("wait must be true or false".into()),
+        };
         let asked = Asked::read(p)?;
         if self.count >= MAX_PER_CALL {
             return Err(format!("a plugin call may fetch at most {MAX_PER_CALL} documents"));
@@ -751,7 +761,7 @@ impl Calls {
         let kept = cache().get(&key);
         let answer = if let Some(answer) = kept {
             answer
-        } else if !waits() || (self.leaves && (asked.large() || self.pending.contains(&key) || self.small_fits(&asked))) {
+        } else if !waits() || (self.leaves && (asked.large() || (!wait && (self.pending.contains(&key) || self.small_fits(&asked))))) {
             if !self.pending.contains(&key) {
                 if self.pending.len() >= MAX_PENDING {
                     self.give_back(&asked);
@@ -764,7 +774,7 @@ impl Calls {
                     return Err(crate::sources::message_with_address(&url, NOT_SENT_TWICE));
                 }
                 if waits() && !asked.large() {
-                    self.small_pending += asked.max;
+                    self.small_pending = self.small_pending.saturating_add(asked.max);
                 }
                 self.pending.push(key.clone());
                 start(&key, &url, &asked);
@@ -2385,17 +2395,20 @@ mod tests {
         assert!(!app.small_fits(&asked), "past MAX_PENDING it waits rather than fails");
     }
 
-    /// On the desktop a fetch within [`MAX_BYTES`] leaves the frame too (#4605): it answers pending,
-    /// as one over it does, instead of waiting for the network on the window's thread.
+    /// On the desktop a fetch within [`MAX_BYTES`] that asks not to wait (`"wait": false`) leaves the
+    /// frame too (#4605): it answers pending, as one over the limit does, instead of waiting for the
+    /// network on the window's thread. A wrong `wait` is refused.
     #[test]
     fn the_desktop_leaves_a_small_fetch_off_the_frame() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/small", listener.local_addr().unwrap());
         TEST.with(|t| t.set((true, true)));
         let mut app = Calls::for_plugin("eng-small-app").leaving(true);
-        let answer = app.fetch(&json!({"url": url})).unwrap();
+        let answer = app.fetch(&json!({"url": url, "wait": false})).unwrap();
+        let refused = app.fetch(&json!({"url": url, "wait": "no"})).unwrap_err();
         TEST.with(|t| t.set((false, true)));
         assert_eq!(answer["pending"], true, "{answer}");
+        assert_eq!(refused, "wait must be true or false");
         assert_eq!(app.pending.len(), 1);
         drop(listener);
     }
@@ -2441,15 +2454,8 @@ mod tests {
         Calls::for_plugin("eng-post-run").in_run(7).fetch(&post).unwrap();
         Calls::for_plugin("eng-post-run").in_run(7).fetch(&post).unwrap();
         assert_eq!(sends(), 2);
-        // In the desktop app, where the command runs again: sent off the frame (#4605), and read
-        // by that run.
+        // In the desktop app, where the command may run again: waited for, and read by that run.
         let app = || Calls::for_plugin("eng-post-app").leaving(true).in_run(8);
-        let mut sent_by_app = app();
-        assert_eq!(sent_by_app.fetch(&post).unwrap()["pending"], true);
-        let t0 = Instant::now();
-        while !sent_by_app.pending.iter().all(|k| cache().landed(k)) && t0.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polling for the POST to land
-        }
         assert_eq!(app().fetch(&post).unwrap()["text"], "2");
         assert_eq!(app().fetch(&post).unwrap()["text"], "2");
         assert_eq!(sends(), 3, "not sent again for the next run");
@@ -2490,23 +2496,12 @@ mod tests {
         assert_eq!((rerun.count, rerun.posts.len()), (0, 0), "nothing fetched: given back");
         assert_eq!(sends(), 5);
         // A POST tried again after an error: the next run, later than an error is usually kept,
-        // reads the error and then the answer, as the first run did. On the desktop the POST and
-        // its retry are made off the frame (#4605), as in the browser.
-        let landed = |calls: &Calls| {
-            let t0 = Instant::now();
-            while !calls.pending.iter().all(|k| cache().landed(k)) && t0.elapsed() < Duration::from_secs(10) {
-                std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polling for the POST to land
-            }
-        };
+        // reads the error and then the answer, as the first run did.
         let once = json!({"url": format!("{base}/once"), "method": "POST", "body": "{}"});
         let retry = || Calls::for_plugin("eng-post-retry").leaving(true).in_run(11);
         let mut first = retry();
-        assert_eq!(first.fetch(&once).unwrap()["pending"], true);
-        landed(&first);
-        let mut second = retry();
-        assert!(second.fetch(&once).unwrap_err().contains("http status: 500"));
-        assert_eq!(second.fetch(&once).unwrap()["pending"], true, "the retry");
-        landed(&second);
+        assert!(first.fetch(&once).unwrap_err().contains("http status: 500"));
+        assert_eq!(first.fetch(&once).unwrap()["text"], "6");
         for e in cache().entries.iter_mut().filter(|e| e.url.starts_with("eng-post-retry ")) {
             e.at = Instant::now().checked_sub(ERROR_TTL + Duration::from_secs(1)).unwrap();
         }
@@ -2518,6 +2513,12 @@ mod tests {
         // The same in the browser, where the POST and its retry are made off the frame.
         let once = json!({"url": format!("{base}/once-web"), "method": "POST", "body": "{}"});
         let web = || Calls::for_plugin("eng-post-retry-web").in_run(12);
+        let landed = |calls: &Calls| {
+            let t0 = Instant::now();
+            while !calls.pending.iter().all(|k| cache().landed(k)) && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polling for the POST to land
+            }
+        };
         TEST.with(|t| t.set((true, false)));
         let mut first = web();
         assert_eq!(first.fetch(&once).unwrap()["pending"], true);
