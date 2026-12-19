@@ -564,36 +564,43 @@ pub fn own_system(held: &[Crs], vectors: &[Extent]) -> Option<Crs> {
     // Where the system's own datum puts the data's centre, against WGS 84: within a centimetre,
     // no shift. A shift that can't be measured (a grid not at hand) counts as one.
     let (def, _) = rustgis_data::raster::crs::definition_and_label(first)?;
-    // A shift by a grid (NAD27's, NZGD49's) isn't measured below, as the datum's longitude/latitude
-    // leaves the grid out: counted as a shift.
-    if def.split_whitespace().any(|t| t.starts_with("+nadgrids=")) {
-        return None;
-    }
     let at = Coord::new((e.min_x + e.max_x) / 2.0, (e.min_y + e.max_y) / 2.0);
-    let on = rustgis_data::raster::crs::lonlat_on_datum_of(&def, at)?;
-    (wgs84_distance_m(at, on) < 0.01).then_some(first)
+    on_wgs84_datum(&def, at).then_some(first)
+}
+
+/// Whether PROJ definition `def` puts `at` (in longitude/latitude) within a centimetre of WGS 84
+/// on its own datum. A blank definition or one with a grid shift (`+nadgrids=`, which
+/// `lonlat_on_datum_of` leaves out) counts as shifted.
+fn on_wgs84_datum(def: &str, at: Coord) -> bool {
+    if def.trim().is_empty() || def.split_whitespace().any(|t| t.starts_with("+nadgrids=")) {
+        return false;
+    }
+    rustgis_data::raster::crs::lonlat_on_datum_of(def, at).is_some_and(|on| wgs84_distance_m(at, on) < 0.01)
 }
 
 /// Whether a system with no EPSG code (a raster's, read from its WKT or `.prj`) is on a datum with
-/// no shift from WGS 84 at `at`, in longitude/latitude: within a centimetre, as [`own_system`]
-/// measures. Not where it has no PROJ definition to measure by, a grid shift, or a WKT whose
-/// datum transformation the PROJ definition doesn't hold ([`CustomCrs::wkt_needed`]): RustGIS then
-/// places it by its WKT, with a shift the definition would leave out.
+/// no shift from WGS 84 across `extent` (in longitude/latitude): within a centimetre at the centre
+/// and corners, as [`own_system`] measures. Not for another body or a geocentric system, nor where
+/// it lacks a datum shift (an ellipsoid alone, where `lonlat_on_datum_of` would return a ballpark
+/// identity), has a grid shift or no PROJ definition, or has a WKT whose datum transformation the
+/// PROJ definition doesn't hold ([`CustomCrs::wkt_needed`]): RustGIS then places it by its WKT,
+/// with a shift the definition would leave out.
 ///
 /// [`CustomCrs::wkt_needed`]: rustgis_data::raster::crs::CustomCrs::wkt_needed
-fn unshifted_custom(crs: Crs, at: Coord) -> bool {
+fn unshifted_custom(crs: Crs, extent: &Extent) -> bool {
     let Some(custom) = crs.custom_def() else { return false };
-    if custom.wkt_needed() {
+    if crs.lacks_datum_shift() || crs.is_planetary() || crs.is_geocentric() || custom.wkt_needed() {
         return false;
     }
-    let def = custom.proj4.clone();
-    if def.trim().is_empty() {
-        return false;
-    }
-    if def.split_whitespace().any(|t| t.starts_with("+nadgrids=")) {
-        return false;
-    }
-    rustgis_data::raster::crs::lonlat_on_datum_of(&def, at).is_some_and(|on| wgs84_distance_m(at, on) < 0.01)
+    let def = &custom.proj4;
+    let samples = [
+        extent.center(),
+        Coord::new(extent.min_x, extent.min_y),
+        Coord::new(extent.min_x, extent.max_y),
+        Coord::new(extent.max_x, extent.min_y),
+        Coord::new(extent.max_x, extent.max_y),
+    ];
+    samples.into_iter().all(|at| on_wgs84_datum(def, at))
 }
 
 /// Whether tool `id` reads its vector input as longitude/latitude: one of [`LONLAT_TOOLS`], or Add
@@ -1033,6 +1040,7 @@ fn stage(
     inputs: &dyn Inputs,
     value: &str,
     data: Data,
+    stage_crs: Crs,
     tf: &Transformer,
     job: &mut Job,
     fields: &mut InputFields,
@@ -1097,7 +1105,7 @@ fn stage(
             let text = rustgis_data::io::to_csv(&lonlat).map_err(|e| format!("{value}: {e}"))?;
             return Ok(job.stage(value, "csv", text.into_bytes()));
         }
-        let (bytes, lost) = vector_bytes(ds, inputs.selection(value), job.crs, tf, fields)?;
+        let (bytes, lost) = vector_bytes(ds, inputs.selection(value), stage_crs, tf, fields)?;
         if lost > 0 {
             job.notes.push(Note::loss(
                 LossCode::DroppedGeometry,
@@ -1476,11 +1484,13 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
     // A raster's system with no EPSG code can't be declared in the GeoJSON, which would say EPSG:0, a
     // system the runner refuses (#5030). The vector layers go in longitude/latitude instead, which
     // the runner reprojects to the raster's WKT itself, where that system's datum has no shift from
-    // WGS 84 over the data; else the run is refused, not staged where the runner might misplace it.
-    let crs = match crs {
+    // WGS 84 over the staged data; else the run is refused, not staged where the runner might
+    // misplace it. `job.crs` keeps the raster's system so outputs without a `.prj` still read back
+    // in it even when `job.own` is `None`.
+    let stage_crs = match crs {
         Crs::Custom(_) if !vector_extents.is_empty() => {
-            let e = vector_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
-            if !unshifted_custom(crs, e.center()) {
+            let e = staged_extents.iter().fold(Extent::EMPTY, |a, b| a.union(b));
+            if !e.is_empty() && !unshifted_custom(crs, &e) {
                 return Err(format!(
                     "{}: the raster's coordinate system ({}) has no EPSG code, and RustGIS can't confirm its datum is WGS 84's where the data are, so the map's vector layers can't be handed to the tool in it; project the raster to a system with an EPSG code first (Project Raster)",
                     spec.name,
@@ -1492,7 +1502,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         c => c,
     };
     let geojson = systems.iter().all(|s| s.is_some_and(exact_in_geojson));
-    let tf = crs.transformer()?;
+    let tf = stage_crs.transformer()?;
     // Refused here, before anything is staged or run, on every path: `gp.run` natively and the
     // browser's `external_start` both prepare through this. Reproject Vector converts rather than
     // measures, so it isn't refused.
@@ -1553,8 +1563,10 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                     list = order;
                     job.notes.extend(note.map(|n| Note::plain(format!("{}: {n}", spec.name))));
                 }
-                let files =
-                    list.into_iter().map(|n| stage(inputs, n, p.data, &tf, &mut job, &mut fields)).collect::<Result<Vec<_>, _>>()?;
+                let files = list
+                    .into_iter()
+                    .map(|n| stage(inputs, n, p.data, stage_crs, &tf, &mut job, &mut fields))
+                    .collect::<Result<Vec<_>, _>>()?;
                 if !files.is_empty() {
                     job.args.push((p.name.clone(), Arg::Files(files)));
                 }
