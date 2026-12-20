@@ -1286,7 +1286,8 @@ impl RasterLayer {
             && self.embedded.is_none()
             && let Some(path) = self.path.clone()
         {
-            let (subdataset, crs, placement, undef_kept) = (self.subdataset.clone(), self.crs.clone(), self.scan_placement(), self.undef_kept);
+            let (subdataset, crs, placement, undef_kept) =
+                (self.subdataset.clone(), self.crs.clone(), self.scan_placement(), self.undef_kept);
             // Read with them, which says they are ignored; forgotten once the read lands
             // ([`RasterLayer::land`]), so one that fails keeps them, as a waited read does.
             let scaled = self.scaled;
