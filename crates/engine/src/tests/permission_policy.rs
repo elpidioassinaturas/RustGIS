@@ -4271,6 +4271,28 @@ fn permission_policy_an_approved_unguarded_add_reads_no_picture_file_a_style_nam
     assert!(users.contains("sites.qml") && !users.contains("isn't read for a call"), "{users}");
 }
 
+/// After a map rename, an exact plan refuses Identify WMS Layer only when it reads its tile
+/// layer's mask (#2530): a layer without one, or an answer given as text, is planned as before.
+#[test]
+fn identifying_a_wms_layer_after_a_map_rename_is_refused_only_when_it_reads_a_mask() {
+    let mut s = world();
+    let url = "https://maps.example.com/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=roads&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image/png";
+    s.map_mut().tiles.push(rustgis_map::tiles::TileLayer::new("Roads", rustgis_map::tiles::TileKind::Raster, url));
+    let (scope, _) = assistant(132);
+    let after_rename = |params: Value| Call::script(&format!("map.rename {}\nidentify.featureInfo {params}", json!({"name": "Renamed"})));
+    let at = json!({"layer": "Roads", "lon": 8.5, "lat": 47.4, "request": true});
+    let text = json!({"layer": "Roads", "text": "{}"});
+    assert!(!matches!(s.review(&scope, &after_rename(at.clone())), Outcome::Refused(_)), "no mask");
+    s.map_mut().tiles[0].mask = Some("Countries".into());
+    assert!(!matches!(s.review(&scope, &after_rename(text)), Outcome::Refused(_)), "an answer given");
+    let Outcome::Refused(why) = s.review(&scope, &after_rename(at.clone())) else { panic!("masked: not refused") };
+    let refusal = "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself";
+    assert_eq!(why, format!("line 2 (identify.featureInfo): {refusal}"));
+    // A mask naming no polygon layer reads none.
+    s.map_mut().tiles[0].mask = Some("Gone".into());
+    assert!(!matches!(s.review(&scope, &after_rename(at)), Outcome::Refused(_)), "no mask layer");
+}
+
 /// After a map rename, an exact plan refuses a later call that binds a layer by its name. Add Tile
 /// Layer and Add Service Layer bind one only through a mask (#2530): without one they are planned
 /// as before; with one they are refused, saying why.

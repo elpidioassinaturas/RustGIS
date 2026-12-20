@@ -733,8 +733,9 @@ project reads its service's capabilities again on its first click (once for all 
 from that service), so until then Topmost takes it as one that can be asked. `identify` lists the
 requests in `featureInfo`, and `identify.featureInfo` reads an answer (or, on the command line, asks
 the service and waits). A WMS layer masked by a polygon layer (**Masking** in its menu in the Layers
-pane) isn't asked about a point outside the mask's polygons, where it draws nothing, and
-identify says so ("Relief wasn't asked what is here: the point is outside its mask, Area"); one
+pane) isn't asked about a point outside the mask's polygons (where two of them overlap, too, as
+drawn), where it draws nothing, and identify says so ("Relief wasn't asked what is here: the point
+is outside its mask (Area)"); one
 whose mask layer is streamed from its source is asked as before.
 
 A tile layer's row in Layers can be clicked to select it, as a map layer's can (`map.selectTiles`;

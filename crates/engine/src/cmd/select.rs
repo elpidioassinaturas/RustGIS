@@ -15,6 +15,12 @@ use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 #[path = "select_info.rs"]
 mod info;
 
+/// Whether an Identify WMS Layer call reads a polygon layer, its tile layer's mask (#2530), so
+/// its inputs name a layer.
+pub(crate) fn feature_info_reads_mask(map: &rustgis_map::Map, p: &Value) -> bool {
+    info::mask_read(map, p).is_some()
+}
+
 pub fn commands() -> Vec<C> {
     let mut commands = vec![
         C::new("select.byAttributes", "Select By Attributes", "Home › Selection", by_attributes).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -927,6 +933,14 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
     };
     // Said whichever layer is reported: a WMS layer whose request reaches past it is never asked.
     let refused = if web { info::refused(s, lon, lat, picked, &outside) } else { None };
+    // Topmost tries the WMS layers drawn there from the top down to the one asked, each when it
+    // is drawn over what was found or nothing was: only those were left out by their masks.
+    let mut told = outside.clone();
+    if first_layer {
+        let asked = if asks.is_empty() { None } else { info::topmost(s, lon, lat, &outside) };
+        let under = asked.map_or(usize::MAX, |i| place(rustgis_map::Drawn::Tile(i)));
+        told.retain(|(i, ..)| (results.is_empty() || over_top(*i)) && place(rustgis_map::Drawn::Tile(*i)) < under);
+    }
     let mut raster_notices = if matches!(mode, PopupMode::Topmost | PopupMode::Visible) {
         super::raster::extent_unknown_notices(s, keep, |i| !first_layer || place(rustgis_map::Drawn::Layer(i)) < top.unwrap_or(usize::MAX))
     } else {
@@ -977,7 +991,7 @@ fn identify_candidates(s: &mut Session, p: &Value) -> CmdResult {
         s.notify(notice, false);
     }
     // Nor is one whose mask leaves the point out.
-    if let Some(notice) = info::outside_notice(&outside) {
+    if let Some(notice) = info::outside_notice(&told) {
         s.notify(notice, false);
     }
     for notice in raster_notices {

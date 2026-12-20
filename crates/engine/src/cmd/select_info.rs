@@ -27,10 +27,28 @@ const MAX_TEXT: usize = 2 * ogc::MAX_INFO_BYTES;
 
 pub(super) fn commands() -> Vec<C> {
     vec![
-        C::new("identify.featureInfo", "Identify WMS Layer", "Home › Inspect", feature_info).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).view().params(
+        C::new("identify.featureInfo", "Identify WMS Layer", "Home › Inspect", feature_info).inputs(feature_info_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).view().params(
             r#"{"layer": "a WMS tile layer's name", "lon"?, "lat"?: the point (for a request), "text"?: "the GetFeatureInfo answer, when already fetched (identify lists the requests)", "url"?: "the request text answers: with lon and lat, the service's error in its format gives the request in the next format the layer offers ({url}), and features answered in a later format keep the layer asking in it", "capabilities"?: "the service's capabilities document, when the layer doesn't know its request (identify then asks for it)", "request"?: bool (only say what to fetch next: {url} or {capabilities})} → results, as identify's (with "tileLayer"), or with request or after an error, what to fetch"#,
         ),
     ]
+}
+
+/// Binds the polygon layer an Identify WMS Layer call reads ([`mask_read`]): none without one.
+fn feature_info_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
+    let map = input.map();
+    Ok(crate::cmd::Inputs::layers(mask_read(map, p).map(|l| (map, l))))
+}
+
+/// The polygon layer an Identify WMS Layer call reads (#2530): the named WMS tile layer's mask,
+/// when it asks at a point (not when it reads an answer given as `text`) and the mask names a
+/// polygon layer on the map.
+pub(super) fn mask_read<'a>(map: &'a rustgis_map::Map, p: &Value) -> Option<&'a rustgis_map::Layer> {
+    if ps(p, "text").is_some() {
+        return None;
+    }
+    let name = ps(p, "layer")?;
+    let t = map.tiles.iter().find(|t| t.name == name && (t.feature_info.is_some() || ogc::wms_layer_of(&t.url).is_some()))?;
+    map.layers.get(map.mask_polygon_layer(t.mask.as_deref()?)?)
 }
 
 /// Web Mercator metres per pixel at a point, as tiles are drawn (in another projection, the
@@ -142,8 +160,11 @@ pub(super) fn outside_masks(s: &mut Session, lon: f64, lat: f64, picked: Option<
 pub(super) fn outside_notice(outside: &[Outside]) -> Option<String> {
     let (_, layer, mask) = outside.first()?;
     Some(match outside.len() {
-        1 => format!("{layer} wasn't asked what is here: the point is outside its mask, {mask}"),
-        n => format!("{n} WMS layers weren't asked what is here: the point is outside their masks, such as {layer}'s, {mask}"),
+        1 => format!("{layer} wasn't asked what is here: the point is outside its mask ({mask})"),
+        n => format!(
+            "{n} WMS layers weren't asked what is here: the point is outside their masks ({layer}, masked by {mask}, and {} more)",
+            n - 1
+        ),
     })
 }
 
@@ -492,7 +513,7 @@ mod tests {
             json!({"results": []})
         );
         assert_eq!(asked.load(SeqCst), 3, "the service isn't asked outside the mask");
-        let note = "Relief wasn't asked what is here: the point is outside its mask, Area";
+        let note = "Relief wasn't asked what is here: the point is outside its mask (Area)";
         assert_eq!(said(&s, mark), [note, note]);
         let mark = s.notice_mark();
         assert_eq!(listed(&mut s, 9.5), 0);
@@ -525,10 +546,43 @@ mod tests {
         assert_eq!(listed(&mut s, 9.5), 0);
         assert_eq!(
             said(&s, mark),
-            [format!("2 WMS layers weren't asked what is here: the point is outside their masks, such as {top}'s, Area")]
+            [format!("2 WMS layers weren't asked what is here: the point is outside their masks ({top}, masked by Area, and 1 more)")]
         );
         assert_eq!(listed(&mut s, 8.5), 2);
         assert_eq!(asked.load(SeqCst), 5);
+
+        // Topmost tries the WMS layers from the top down to the one asked: only those above it
+        // are said, and none when no WMS layer would have been tried.
+        let mut s = relief_and_area(&base);
+        let mut second = s.map().tiles[0].clone();
+        second.name = "Rivers".into();
+        s.map_mut().tiles.push(second);
+        let order: Vec<String> = s.map().tiles_in_draw_order().iter().map(|i| s.map().tiles[*i].name.clone()).collect();
+        let (top, under) = (order[0].clone(), order[1].clone());
+        let topmost = |s: &mut Session| -> (Vec<String>, Vec<String>) {
+            let mark = s.notice_mark();
+            let v = s.run("identify", &json!({"lon": 9.5, "lat": 47.5, "mode": "topmost"})).unwrap();
+            let asks = v["featureInfo"].as_array().into_iter().flatten();
+            (asks.map(|a| a["tileLayer"].as_str().unwrap_or_default().to_string()).collect(), said(s, mark))
+        };
+        // The top one masked: the one under it is asked, and only the top one said.
+        s.run("map.setTiles", &json!({"name": top, "mask": "Area"})).unwrap();
+        let note = format!("{top} wasn't asked what is here: the point is outside its mask (Area)");
+        assert_eq!(topmost(&mut s), (vec![under.clone()], vec![note]));
+        // The one under it masked: the top one is asked, and nothing said.
+        s.run("map.setTiles", &json!({"name": top, "mask": null})).unwrap();
+        s.run("map.setTiles", &json!({"name": under, "mask": "Area"})).unwrap();
+        assert_eq!(topmost(&mut s), (vec![top.clone()], Vec::new()));
+        // Both masked, under a feature drawn over them: no WMS layer is tried, and nothing said.
+        s.run("map.setTiles", &json!({"name": top, "mask": "Area"})).unwrap();
+        for t in &mut s.map_mut().tiles {
+            t.over = None;
+        }
+        let mut lake = rustgis_data::Dataset::new("Lake", rustgis_data::GeometryType::Polygon, Vec::new());
+        let ring = [(9.0, 47.0), (10.0, 47.0), (10.0, 48.0), (9.0, 48.0), (9.0, 47.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+        lake.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), Vec::new());
+        s.map_mut().add_dataset(lake);
+        assert_eq!(topmost(&mut s), (Vec::new(), Vec::new()));
     }
 
     /// Capabilities supplied by anything but the app (the Assistant, MCP, a plugin) say nothing
