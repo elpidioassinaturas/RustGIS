@@ -4597,7 +4597,7 @@ mod native {
             Some(url) => rustgis_data::http::error_text(&e, &host(url)),
             None if rustgis_data::http::handshake_refused(&e) => rustgis_data::http::error_text(&e, ""),
             None => match &e {
-                ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => "redirect destination is not allowed".into(),
+                ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => redirect_refused(&io.to_string()),
                 _ if reason == Reason::Timeout => "redirect destination timed out".into(),
                 _ => "redirect destination could not be reached".into(),
             },
@@ -6367,7 +6367,12 @@ mod tests {
             ))
         };
         let hidden_resolver = native::unanswered(resolver_err(), None);
-        assert_eq!((hidden_resolver.message.as_str(), hidden_resolver.reason), ("redirect destination is not allowed", Reason::Other));
+        assert_eq!(
+            (hidden_resolver.message.as_str(), hidden_resolver.reason),
+            ("redirect destination is not allowed: resolves to this computer or the local network", Reason::Other)
+        );
+        assert!(crate::address::is_refusal(&hidden_resolver.message));
+        assert!(!hidden_resolver.message.contains("secret-hop.example"));
         assert!(native::unanswered(resolver_err(), Some("https://secret-hop.example/")).message.contains("secret-hop.example"));
 
         let cert_err = ureq::Error::Io(std::io::Error::other("certificate not valid for name \"secret-hop.example\""));
