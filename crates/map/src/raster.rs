@@ -80,6 +80,11 @@ pub struct RasterLayer {
     /// was laid over when added, so it is laid there again when the project opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<[f64; 4]>,
+    /// The scan was laid out with its JPEG orientation applied. Older projects placed
+    /// the stored pixels, even when a mirror or square turn left the size unchanged.
+    /// An extent placement embeds the turned pixels and keeps their file grid here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_exif: Option<rustgis_data::raster::ScanExif>,
     /// For the rows of a box read from a GRIB record (#3055): the record's address, range and box,
     /// saved with the box's cells the layer holds, so a project reopened says which window it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -711,6 +716,7 @@ impl RasterLayer {
             crs: self.crs.clone().filter(|_| !elevation && !set_aside),
             time_zarr: None,
             placement: self.placement,
+            scan_exif: self.placement.and(self.scan_exif),
             rows: None,
             // Kept for a GrADS descriptor only: another file has no UNDEF.
             undef_kept: self.undef_kept && rustgis_data::raster::grads::is_descriptor_name(path),
@@ -786,6 +792,7 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            scan_exif: None,
             rows: None,
             undef_kept: false,
             style,
@@ -830,7 +837,9 @@ impl RasterLayer {
     /// band), kept in the project: [`RasterLayer::written_file`] gives that file back while neither
     /// changes.
     pub fn from_written(raster: Raster, file_name: impl Into<String>, bytes: Vec<u8>) -> RasterLayer {
+        let mapping = raster.scan_mapping();
         let mut layer = Self::from_bytes(raster, file_name, bytes);
+        layer.scan_exif = mapping;
         layer.written = layer.data.as_ref().map(Arc::downgrade).zip(layer.embedded.as_ref().map(Arc::downgrade));
         layer
     }
@@ -860,6 +869,7 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            scan_exif: None,
             rows: None,
             undef_kept: false,
             style,
@@ -941,6 +951,7 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            scan_exif: None,
             rows: None,
             undef_kept: false,
             style: RasterStyle::placeholder(),
@@ -1226,7 +1237,7 @@ impl RasterLayer {
                 .unwrap_or("raster.tif")
                 .to_string();
             let fetch_path = self.fetch_address().unwrap_or(std::borrow::Cow::Borrowed(path)).into_owned();
-            let placement = self.placement;
+            let placement = self.scan_placement();
             let scaled = self.scaled;
             // A PDF's page, read again from the download.
             let page = self.subdataset.clone();
@@ -1275,7 +1286,7 @@ impl RasterLayer {
             && self.embedded.is_none()
             && let Some(path) = self.path.clone()
         {
-            let (subdataset, crs, placement, undef_kept) = (self.subdataset.clone(), self.crs.clone(), self.placement, self.undef_kept);
+            let (subdataset, crs, placement, undef_kept) = (self.subdataset.clone(), self.crs.clone(), self.scan_placement(), self.undef_kept);
             // Read with them, which says they are ignored; forgotten once the read lands
             // ([`RasterLayer::land`]), so one that fails keeps them, as a waited read does.
             let scaled = self.scaled;
@@ -1296,7 +1307,10 @@ impl RasterLayer {
                 self.placement.is_none(),
                 self.crs.as_deref(),
             )
-            .and_then(|r| placed(r, self.placement))
+            .and_then(|r| match (self.scan_placement(), self.scan_exif) {
+                (None, Some(mapping)) => r.with_scan_mapping(mapping),
+                (placement, _) => placed(r, placement),
+            })
         } else if let Some(p) = &self.path {
             self.read_placed(p, self.subdataset.as_deref(), true)
         } else {
@@ -1634,6 +1648,7 @@ impl RasterLayer {
             crs,
             time_zarr,
             placement,
+            scan_exif: _, // Applied to the pixels in data.
             // Where its cells came from, not how they draw.
             rows: _,
             // How its pixels were read, which `data` holds.
@@ -2357,7 +2372,7 @@ impl RasterLayer {
     ///   placed it gone) still opens, and says so, rather than being drawn at its stand-in near
     ///   0°, 0° without a word. (A source repaired to another file says nothing of the first.)
     fn read_placed(&self, path: &str, subdataset: Option<&str>, reopening: bool) -> rustgis_data::Result<Raster> {
-        read_placed(path, subdataset, self.crs.as_deref(), self.placement, reopening, self.undef_kept)
+        read_placed(path, subdataset, self.crs.as_deref(), self.scan_placement(), reopening, self.undef_kept)
     }
 
     /// Drops the subdataset and coordinate system of an SRTM tile or DTED file read from its path
@@ -2387,6 +2402,19 @@ impl RasterLayer {
     }
 }
 
+/// The box and pixel order used when a scan was added, also for a background read.
+#[derive(Clone, Copy)]
+struct ScanPlacement {
+    bbox: [f64; 4],
+    exif: Option<rustgis_data::raster::ScanExif>,
+}
+
+impl RasterLayer {
+    fn scan_placement(&self) -> Option<ScanPlacement> {
+        self.placement.map(|bbox| ScanPlacement { bbox, exif: self.scan_exif })
+    }
+}
+
 /// [`RasterLayer::read_placed`] of a layer whose coordinate system is `crs` and placement
 /// `placement`, which needs no layer: for a read on a thread of its own too. A GrADS descriptor's
 /// cells equal to `UNDEF` are kept as values when `undef_kept` ([`RasterLayer::undef_kept`]).
@@ -2394,7 +2422,7 @@ fn read_placed(
     path: &str,
     subdataset: Option<&str>,
     crs: Option<&str>,
-    placement: Option<[f64; 4]>,
+    placement: Option<ScanPlacement>,
     reopening: bool,
     undef_kept: bool,
 ) -> rustgis_data::Result<Raster> {
@@ -2428,7 +2456,7 @@ fn read_whole_off_frame(
     path: String,
     subdataset: Option<String>,
     crs: Option<String>,
-    placement: Option<[f64; 4]>,
+    placement: Option<ScanPlacement>,
     undef_kept: bool,
     scaled: bool,
     inputs: Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>,
@@ -2526,7 +2554,7 @@ struct WholeRead {
     path: String,
     subdataset: Option<String>,
     crs: Option<String>,
-    placement: Option<[f64; 4]>,
+    placement: Option<ScanPlacement>,
     /// [`RasterLayer::undef_kept`].
     undef_kept: bool,
     /// Put in physical units as it is read ([`physical_units`]), inside its turn: the scaling
@@ -2811,14 +2839,11 @@ pub fn physical_units(raster: &mut Raster, scaled: bool) -> rustgis_data::raster
 }
 
 /// Reapplies a scan's placement to pixels read again, without copying their bands.
-fn placed(mut raster: Raster, placement: Option<[f64; 4]>) -> rustgis_data::Result<Raster> {
-    if let Some(bbox) = placement {
-        if raster.georeferenced {
-            raster = raster.into_scan()?;
-        }
-        raster.place(bbox)?;
+fn placed(raster: Raster, placement: Option<ScanPlacement>) -> rustgis_data::Result<Raster> {
+    match placement {
+        Some(ScanPlacement { bbox, exif }) => raster.into_saved_scan(bbox, exif),
+        None => Ok(raster),
     }
-    Ok(raster)
 }
 
 /// The most steps a Zarr layer following the time slider lists (as the slider itself does).
@@ -5336,6 +5361,7 @@ impl RasterLayer {
             crs: _,
             time_zarr,
             placement: _,
+            scan_exif: _,
             rows,
             undef_kept: _,
             style: _,
