@@ -318,12 +318,6 @@ fn sign_out(_s: &mut Session, _p: &Value) -> CmdResult {
 mod tests {
     use super::*;
 
-    /// A test's turn at the Earth Engine session, which the process's tests share.
-    fn turn() -> std::sync::MutexGuard<'static, ()> {
-        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        TURN.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn refusal(p: Value) -> String {
         Session::new(crate::Project::default()).run("ee.signIn", &p).unwrap_err()
     }
@@ -336,7 +330,7 @@ mod tests {
     /// on to the sign-in, which is missing.
     #[test]
     fn add_refuses_bad_parameters_and_a_missing_sign_in() {
-        let _turn = turn();
+        let _turn = one_at_a_time();
         let _ = ee_auth::sign_out();
         let asset = "asset is an Earth Engine image's asset ID (text, such as USGS/SRTMGL1_003)";
         assert_eq!(add_refusal(json!({})), format!("[error.missing-parameter] {asset}"));
@@ -471,7 +465,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn add_makes_a_map_and_adds_its_tiles() {
-        let _turn = turn();
+        let _turn = one_at_a_time();
         let (base, asked) = earth_engine("200 OK", r#"{"name":"projects/my-ee-project/maps/m-1"}"#);
         ee_maps::set_test_api(Some(&base));
         signed_in(None);
@@ -503,7 +497,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn add_never_asks_earth_engine_on_the_window_thread() {
-        let _turn = turn();
+        let _turn = one_at_a_time();
         let _ = ee_auth::sign_out();
         let (base, asked) = earth_engine("200 OK", r#"{"name":"projects/my-ee-project/maps/m-2"}"#);
         ee_maps::set_test_api(Some(&base));
@@ -527,7 +521,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn add_says_a_refused_sign_in() {
-        let _turn = turn();
+        let _turn = one_at_a_time();
         let (base, asked) = earth_engine("401 Unauthorized", r#"{"error":{"code":401,"status":"UNAUTHENTICATED"}}"#);
         ee_maps::set_test_api(Some(&base));
         signed_in(None);
@@ -631,7 +625,6 @@ mod tests {
     fn status_says_an_expired_session() {
         let _turn = one_at_a_time();
         use crate::render::rustgis_tiles::arcgis_auth::Grant;
-        let _turn = turn();
         let mut s = Session::new(crate::Project::default());
         assert_eq!(s.run("ee.status", &json!({})).unwrap()["session"], Value::Null);
         assert_eq!(s.run("ee.signOut", &json!({})).unwrap(), json!({"signedOut": false, "session": null}));
