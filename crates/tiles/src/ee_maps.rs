@@ -233,26 +233,44 @@ mod native {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let project = crate::ee_auth::signed_in().ok_or(super::NOT_SIGNED_IN)?.project;
         let body = super::map_request(asset, look).to_string();
-        let url = super::maps_url(&project);
-        let mut auth = crate::ee_auth::authorization_fresh_for_using(&project, |u, b| renew(u, b)).ok_or(super::EXPIRED)?;
-        let mut renewed = false;
+        let answer = post_renewing(&project, &super::maps_url(&project), &body, &mut false, post, renew)?;
+        super::map_name(&answer, &project)
+    }
+
+    /// Sends `body` to `url` with `project`'s token (renewed first when it is about to expire) and
+    /// returns a successful answer. Refused with HTTP 401 while `renewed` is false, the token is
+    /// renewed once and the request sent again; any other refusal says Earth Engine's message,
+    /// without the token. Looks at Cancel before each request and before a renewal.
+    pub(crate) fn post_renewing(
+        project: &str,
+        url: &str,
+        body: &str,
+        renewed: &mut bool,
+        post: &mut dyn FnMut(&str, &str, &str) -> Result<(u16, Vec<u8>), String>,
+        renew: &mut dyn FnMut(&str, &str) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
+        let mut auth = crate::ee_auth::authorization_fresh_for_using(project, |u, b| renew(u, b)).ok_or(super::EXPIRED)?;
         loop {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let (status, answer) = post(&url, &auth, &body)?;
+            let (status, answer) = post(url, &auth, body)?;
             match status {
-                200..=299 => return super::map_name(&answer, &project),
+                200..=299 => return Ok(answer),
                 // Renewed once (or renewed since by another request), then sent again.
-                401 if !renewed => {
+                401 if !*renewed => {
                     rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                    renewed = true;
+                    *renewed = true;
                     crate::ee_auth::refused(Some(&auth));
-                    match crate::ee_auth::authorization_fresh_for_using(&project, |u, b| renew(u, b)) {
+                    match crate::ee_auth::authorization_fresh_for_using(project, |u, b| renew(u, b)) {
                         Some(fresh) if fresh != auth => auth = fresh,
                         _ => return Err(super::REFUSED.into()),
                     }
                 }
                 401 => return Err(super::REFUSED.into()),
-                _ => return Err(super::refusal(status, &answer)),
+                _ => {
+                    let said = super::refusal(status, &answer);
+                    let token = auth.strip_prefix("Bearer ").unwrap_or(&auth);
+                    return Err(if token.is_empty() { said } else { said.replace(token, "…") });
+                }
             }
         }
     }
