@@ -589,12 +589,16 @@ const UNDEF_KEPT: &str = ", kept as values";
 /// `UNDEF` as values (`"undef": false`, #3888): `r` is left with no no-data value, its bands'
 /// statistics are worked out again with those cells in, and the notice counting them says they are
 /// kept. The reader holds each cell's stored value, `UNDEF`'s too, so no cell is read again or
-/// copied. An `UNDEF` that isn't a finite number gives no no-data value to take away, and its cells
-/// are left as the read left them, as its notice says. Whether it took one.
+/// copied. Returns whether it took the no-data value away: not for an `UNDEF` that isn't a finite
+/// number (there is none to take, and its cells are left as the read left them, as its notice
+/// says), nor when no cell equals `UNDEF` (nothing is hidden, so the grid is left as read).
 pub fn keep_undef(r: &mut Raster) -> bool {
-    if r.nodata.take().is_none() {
+    let Some(undef) = r.nodata.map(|v| v as f32) else { return false };
+    // The cells the no-data value hides, as the statistics leave them out (compared in `f32`).
+    if !r.bands.iter().any(|b| b.data.contains(&undef)) {
         return false;
     }
+    r.nodata = None;
     // A GrADS grid has one band and no alpha: each band counts every finite cell now.
     for band in &mut r.bands {
         band.stats = super::BandStats::of_band(&band.data, f32::is_finite, None, 0.0, None);
@@ -605,6 +609,12 @@ pub fn keep_undef(r: &mut Raster) -> bool {
         r.lost.push(if counted { note.map_text(|t| format!("{}{UNDEF_KEPT}", t.strip_suffix(UNDEF_NO_DATA).unwrap_or(&t))) } else { note });
     }
     true
+}
+
+/// Whether `r`, a grid [`read_file`] or [`read_pack`] read, had its cells equal to `UNDEF` kept as
+/// values by [`keep_undef`]: what a read of a layer again tells it to keep its choice, or not.
+pub fn undef_kept_in(r: &Raster) -> bool {
+    r.lost.iter().any(|n| n.text.ends_with(UNDEF_KEPT) && n.text.contains(" UNDEF ("))
 }
 
 /// A degree value for a notice, without the noise of its binary sum (359.95000000000005).
@@ -795,10 +805,12 @@ mod tests {
             ["TDEF gives 31 times, but the data file holds 1 time", "7 of its 12 cells are UNDEF (0), kept as values"]
         );
         assert_eq!(r.lost.get(2).and_then(|n| n.loss), None, "nothing is lost");
-        // A grid with no UNDEF cell has no count to change, and no no-data value either.
+        assert!(undef_kept_in(&r));
+        // A grid with no UNDEF cell has nothing to keep: it is left as read, its no-data value too.
         let mut clean = read_bytes(RAIN, &[1u8, 0].repeat(12)).unwrap();
-        assert!(keep_undef(&mut clean));
-        assert_eq!(clean.nodata, None);
+        assert!(!keep_undef(&mut clean));
+        assert_eq!(clean.nodata, Some(0.0));
+        assert!(!undef_kept_in(&clean));
         assert!(!texts(&clean).iter().any(|t| t.contains("UNDEF")), "{:?}", clean.lost);
         // A NaN UNDEF gives no no-data value: its cells stay what the read made them, as said.
         let nan = "DSET ^f.bin\nUNDEF NaN\nXDEF 1 LINEAR 0 1\nYDEF 1 LINEAR 0 1\nZDEF 1 LINEAR 1 1\nTDEF 1 LINEAR 00Z01JAN2000 1hr\n\
