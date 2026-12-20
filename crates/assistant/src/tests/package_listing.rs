@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rustgis_engine::analysis::control::Control;
 use rustgis_engine::{Project, Session};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::agent::{Agent, Entry, Step};
 
@@ -47,6 +47,22 @@ pub(crate) fn unpacked(dir: &Path) -> bool {
     under(&dir.join("Packages"))
 }
 
+/// The folder a package made by [`package`] in `dir` is unpacked to.
+pub(crate) fn towns_folder(dir: &Path) -> String {
+    dir.join("Packages").join("Towns").display().to_string()
+}
+
+/// The Assistant's `run_command` results that didn't fail, in order.
+fn listings(a: &Agent) -> Vec<Value> {
+    a.transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Tool { name, result, error: false, .. } if name == "run_command" => serde_json::from_str(result).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Approved, the Assistant's listing of a package waits for its read (`Step::Read`): nothing is
 /// unpacked before the read runs, and the listing lands with the package's layer. A file that
 /// isn't a package is listed as the command runs, as before.
@@ -54,6 +70,7 @@ pub(crate) fn unpacked(dir: &Path) -> bool {
 fn the_assistant_lists_a_package_on_a_read_thread() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, path) = package(dir.path());
+    let mark = s.notice_mark();
     let mut a = Agent::new(super::cfg("openai"), &s);
     let Step::Send(_) = a.ask("list the layers in the package", &s) else { panic!("expected a request") };
     let args = json!({"command": "info.fileLayers", "params": {"path": path}});
@@ -63,18 +80,16 @@ fn the_assistant_lists_a_package_on_a_read_thread() {
     let done = a.take_read().expect("the listing's read").run(&Control::stoppable());
     assert!(unpacked(dir.path()));
     let Step::Send(_) = a.finish_read(a.generation(), done, &mut s) else { panic!("expected a request") };
-    let listed: Vec<_> = a
-        .transcript
-        .iter()
-        .filter_map(|entry| match entry {
-            Entry::Tool { name, result, error: false, .. } if name == "run_command" => Some(result.clone()),
-            _ => None,
-        })
-        .collect();
+    let listed = listings(&a);
     assert_eq!(listed.len(), 1, "{:?}", a.transcript);
-    assert!(listed[0].contains("p30/towns.geojson"), "{}", listed[0]);
+    assert_eq!(listed[0], json!({"count": 1, "folder": towns_folder(dir.path()), "layers": ["p30/towns.geojson"]}));
 
     let args = json!({"command": "info.fileLayers", "params": {"path": plain_file(dir.path())}});
     assert_eq!(a.receive(a.generation(), super::ok(super::call("fl2", "run_command", args)), &mut s), Step::Confirm);
     assert!(matches!(super::answer(&mut a, true, false, &mut s), Step::Send(_)), "a plain file is listed at once");
+    let listed = listings(&a);
+    assert_eq!(listed.len(), 2, "{:?}", a.transcript);
+    assert_eq!(listed[1], json!({"count": 1, "layers": ["plain"]}));
+    // Clean files: no warning, no loss, nothing said.
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
 }

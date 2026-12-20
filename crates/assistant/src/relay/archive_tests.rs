@@ -791,9 +791,10 @@ fn shape_conversion_preview_uses_the_worker_without_implicitly_applying() {
 /// isn't a package is answered as the relay polls, as before.
 #[test]
 fn an_approved_package_listing_pauses_for_the_read_worker() {
-    use crate::tests::package_listing::{package, plain_file, unpacked};
+    use crate::tests::package_listing::{package, plain_file, towns_folder, unpacked};
     let dir = tempfile::tempdir().unwrap();
     let (mut s, path) = package(dir.path());
+    let mark = s.notice_mark();
     let relay = Relay::start(0).unwrap();
     let grant = relay.grant_reviewed(false).unwrap();
     let (id, rx) = queue(&relay, &grant, command(1, "info.fileLayers", json!({"path": path})));
@@ -806,7 +807,9 @@ fn an_approved_package_listing_pauses_for_the_read_worker() {
     finish(&relay, &mut s, worker(ahead));
     let answer = reply(&rx);
     assert_eq!(answer["result"]["isError"], false, "{answer}");
-    assert!(answer.to_string().contains("p30/towns.geojson"), "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    let listed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(listed, json!({"count": 1, "folder": towns_folder(dir.path()), "layers": ["p30/towns.geojson"]}));
 
     let (id, rx) = queue(&relay, &grant, command(2, "info.fileLayers", json!({"path": plain_file(dir.path())})));
     relay.poll(&mut s);
@@ -817,4 +820,6 @@ fn an_approved_package_listing_pauses_for_the_read_worker() {
     let answer = reply(&rx);
     assert_eq!(answer["result"]["isError"], false, "{answer}");
     assert_eq!(answer["result"]["content"][0]["text"], r#"{"count":1,"layers":["plain"]}"#, "{answer}");
+    // Clean files: no warning, no loss, nothing said.
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
 }
