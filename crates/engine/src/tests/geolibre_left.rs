@@ -238,3 +238,56 @@ fn a_geolibre_run_refuses_an_input_created_in_the_same_plugin_command() {
     assert!(s.started.is_empty() && s.next_geolibre_run().is_none() && !s.plugin_retries_waiting());
     rustgis_plugins::unload(id);
 }
+
+#[test]
+fn a_geolibre_file_input_created_in_the_same_plugin_command_is_refused() {
+    if isolate_process_test("tests::geolibre_left::a_geolibre_file_input_created_in_the_same_plugin_command_is_refused") {
+        return;
+    }
+    external_load_manifests(
+        &json!([{
+            "id": "copy_file", "display_name": "Copy File", "params": [
+                {"name": "input", "data_kind": "file", "io_role": "input", "required": true},
+                {"name": "output", "data_kind": "raster", "io_role": "output"}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": utm_tiff_b64()})).unwrap();
+    s.geolibre_runs_left = true;
+    let id = "eng-gl-file-same-call";
+    let wasm = rustgis_plugins::testing::wasm_with_host_calls(&[
+        json!({"op": "layer.addDataBytes", "params": {"fileName": "prepared.tif", "data": utm_tiff_b64()}}),
+        json!({"op": "gp.run", "params": {"tool": "geolibre:copy_file", "params": {"input": "prepared"}}}),
+    ]);
+    let manifest = rustgis_plugins::testing::manifest(id, &["edit", "files"]);
+    let zip = rustgis_plugins::testing::zip_of(&[("plugin.json", manifest.as_bytes()), ("plugin.wasm", &wasm)]);
+    rustgis_plugins::load(rustgis_plugins::Package::from_zip(&zip).unwrap(), "test").unwrap();
+
+    let err = s.run_leaving_downloads(&format!("plugin:{id}/h"), &json!({})).unwrap_err();
+    assert!(err.contains("prepared"), "error should name the created layer: {err}");
+    assert!(s.started.is_empty() && s.next_geolibre_run().is_none() && !s.plugin_retries_waiting());
+    rustgis_plugins::unload(id);
+}
+
+#[test]
+fn an_unloaded_geolibre_call_without_permission_reports_the_permission_error() {
+    if isolate_process_test("tests::geolibre_left::an_unloaded_geolibre_call_without_permission_reports_the_permission_error") {
+        return;
+    }
+    external_load_manifests("[]").unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": utm_tiff_b64()})).unwrap();
+    s.geolibre_runs_left = true;
+    let id = "eng-gl-no-files-perm";
+    // Only `edit`, missing `files` which a GeoLibre run requires.
+    let package = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package(id, &["edit"])).unwrap();
+    rustgis_plugins::load(package, "test").unwrap();
+
+    let err = ask(&mut s, &format!("plugin:{id}/f"), "scene").unwrap_err();
+    assert!(err.contains("permission"), "expected permission refusal, got: {err}");
+    assert!(!err.contains("load the GeoLibre tools"), "must not show load hint before permission check: {err}");
+    rustgis_plugins::unload(id);
+}

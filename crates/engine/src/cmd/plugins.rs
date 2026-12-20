@@ -1028,7 +1028,10 @@ impl Session {
         let outer = self.call_requests.replace(Vec::new());
         let outer_summaries = std::mem::take(&mut self.call_summaries);
         let outer_runs = std::mem::take(&mut self.call_geolibre_runs);
-        let outer_baseline = self.call_geolibre_baseline.replace(geolibre_runs::CallBaseline::of(self));
+        let outer_baseline = self.call_geolibre_baseline.take();
+        if geolibre_runs::leaves_runs(self) && self.leave_downloads {
+            self.call_geolibre_baseline = Some(geolibre_runs::CallBaseline::of(self));
+        }
         let mark = self.notice_mark();
         let res = self.guarded(label, mutates, |s| {
             let fetches = fetch::Calls::for_plugin(&plugin.manifest.id).leaving(s.leave_downloads).in_run(s.retry_run);
@@ -1109,8 +1112,9 @@ impl Session {
         // No JSON request can create a fresh User admission after the rollback.
         let suspended_keys: Vec<u64> = suspended.iter().map(|q| q.key).collect();
         let giving_up = self.retry_tries >= fetch::MAX_RETRIES;
-        if !giving_up {
-            self.restore_plugin_requests(suspended)?;
+        if !giving_up && let Err(e) = self.restore_plugin_requests(suspended) {
+            self.leave_geolibre_runs(runs, id);
+            return Err(e);
         }
         // A service's document is read here, once the run is kept: the app adds nothing for it,
         // and with no command waiting nothing would take it.

@@ -1067,10 +1067,18 @@ impl Session {
             return Err(why);
         }
         // A plugin's GeoLibre run in the web app before the tools are loaded names no tool: said
-        // so (#3890), rather than as a tool no one published.
+        // so (#3890), rather than as a tool no one published, after checking the permissions a
+        // GeoLibre run needs so permission errors still come first.
         let op = self.authorize_unchecked(id, params).map_err(|e| match rustgis_data::error::ErrorCode::from_message(&e) {
             Some(rustgis_data::error::ErrorCode::UnknownTool) => {
-                crate::cmd::plugins::geolibre_runs::unloaded(self, id, params).unwrap_or(e)
+                if let Some(hint) = crate::cmd::plugins::geolibre_runs::unloaded(self, id, params) {
+                    match self.host_effect(super::Effects::NONE.with(super::Effect::Edits).with(super::Effect::Files), "gp.run") {
+                        Ok(()) => hint,
+                        Err(perm) => perm,
+                    }
+                } else {
+                    e
+                }
             }
             _ => e,
         })?;
@@ -1564,10 +1572,9 @@ impl Session {
     }
     /// Layer and table targets bound on the currently executing `gp.run` tool node, so a deferred
     /// GeoLibre run can refuse inputs created during the same plugin command before staging.
-    pub(crate) fn current_tool_targets(&self) -> (Vec<(u64, u32, u64)>, Vec<u32>) {
-        let Some(node) = self.policy.nodes.last().and_then(|n| n.children.first()) else {
-            return (Vec::new(), Vec::new());
-        };
+    /// Returns `None` if the expected `gp.run` tool child is missing so callers fail closed.
+    pub(crate) fn current_tool_targets(&self) -> Option<(Vec<(u64, u32, u64)>, Vec<u32>)> {
+        let node = self.policy.nodes.last().and_then(|n| n.children.first())?;
         let mut layers = Vec::new();
         let mut tables = Vec::new();
         for target in &node.targets {
@@ -1585,7 +1592,7 @@ impl Session {
                 _ => {}
             }
         }
-        (layers, tables)
+        Some((layers, tables))
     }
     /// Captures restricted authority only while an admitted operation is executing.
     pub(crate) fn continuation(&self) -> Result<Continuation, String> {

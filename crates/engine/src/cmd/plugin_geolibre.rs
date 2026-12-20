@@ -109,13 +109,15 @@ pub(super) fn tool_of(q: &Value) -> Value {
 
 /// Whether this session leaves the GeoLibre runs of plugin commands to the app: the web app's,
 /// whose runner answers on a later turn (and a test's that says so).
-fn leaves_runs(s: &Session) -> bool {
+pub(super) fn leaves_runs(_s: &Session) -> bool {
     #[cfg(test)]
-    if s.geolibre_runs_left {
-        return true;
+    {
+        _s.geolibre_runs_left || cfg!(target_arch = "wasm32")
     }
-    let _ = s;
-    cfg!(target_arch = "wasm32")
+    #[cfg(not(test))]
+    {
+        cfg!(target_arch = "wasm32")
+    }
 }
 
 /// Whether a `gp.run` of a GeoLibre tool made now leaves its run to the app: in a plugin's call
@@ -124,12 +126,11 @@ fn leaves(s: &Session) -> bool {
     leaves_runs(s) && s.leave_downloads && s.call_requests.is_some()
 }
 
-/// The GeoLibre tool `tool` names, as `gp.run` resolves it (by id in any case, or by name): its id
-/// and name. `None` for another tool, or none.
-fn geolibre_tool(tool: &str) -> Option<(&'static str, &'static str)> {
+/// The GeoLibre tool `tool` names, as `gp.run` resolves it (by id in any case, or by name).
+/// `None` for another tool, or none.
+fn geolibre_tool(tool: &str) -> Option<rustgis_analysis::ResolvedTool> {
     let resolved = rustgis_analysis::resolve(tool)?;
-    let spec = resolved.spec();
-    (resolved.source() == Some(SOURCE)).then_some((spec.id, spec.name))
+    (resolved.source() == Some(SOURCE)).then_some(resolved)
 }
 
 /// `gp.run` of `tool` with `params` when its run is left to the app: what the run gave, in the
@@ -138,8 +139,8 @@ pub(crate) fn left(s: &mut Session, tool: &str, params: &Value) -> Option<CmdRes
     if !leaves(s) {
         return None;
     }
-    let (id, name) = geolibre_tool(tool)?;
-    Some(s.left_geolibre_run(tool, id, name, params))
+    let resolved = geolibre_tool(tool)?;
+    Some(s.left_geolibre_run(tool, resolved, params))
 }
 
 /// Why command `id` with `p` names no tool, when it is a `gp.run` of a GeoLibre tool whose run
@@ -175,7 +176,9 @@ fn started(s: &Session) -> usize {
 }
 
 impl Session {
-    fn left_geolibre_run(&mut self, tool: &str, id: &str, name: &str, params: &Value) -> CmdResult {
+    fn left_geolibre_run(&mut self, tool: &str, resolved: rustgis_analysis::ResolvedTool, params: &Value) -> CmdResult {
+        let spec = resolved.spec();
+        let (id, name) = (spec.id, spec.name);
         // By the tool's id, however the call named it.
         let asked = json!({RUN: id, "params": params});
         if let Some((answer, _)) = self.rerun_answer(&asked) {
@@ -200,7 +203,7 @@ impl Session {
             // One run at a time for a call: this one is left when the command runs again.
             None if now.iter().any(|(_, q)| is_run(q)) => return Ok(json!({"pending": true})),
             None => {
-                self.check_geolibre_baseline(name)?;
+                self.check_geolibre_baseline(resolved, params)?;
                 if started(self) >= MAX_ASYNC_RUNS {
                     return Err(format!(
                         "{name}: {MAX_ASYNC_RUNS} GeoLibre runs are waiting already; run the command again once they have finished"
@@ -235,15 +238,29 @@ impl Session {
 
     /// Refuses inputs created in the current plugin call before [`external_start`] stages them:
     /// suspending the call rolls those inputs back, so [`external_complete`] would fail after
-    /// running the tool.
-    fn check_geolibre_baseline(&self, name: &str) -> Result<(), String> {
+    /// running the tool (or a file-typed input would stage a layer that disappears on rollback).
+    fn check_geolibre_baseline(&self, resolved: rustgis_analysis::ResolvedTool, params: &Value) -> Result<(), String> {
         let Some(baseline) = &self.call_geolibre_baseline else { return Ok(()) };
+        let spec = resolved.spec();
+        let name = spec.name;
         if self.map().instance_id() != baseline.map {
             return Err(format!(
                 "{name}: the active map changed in this plugin command; run the GeoLibre tool on a map that existed before the command"
             ));
         }
-        let (layers, tables) = self.current_tool_targets();
+        let Some((layers, tables)) = self.current_tool_targets() else {
+            return Err(format!("{name}: could not verify the GeoLibre tool's input targets for this plugin command"));
+        };
+        let refuse_layer = |layer: &str| {
+            format!(
+                "{name}: layer '{layer}' was created in this plugin command and won't exist while the GeoLibre tool runs; create it in a separate command first"
+            )
+        };
+        let refuse_table = |table: &str| {
+            format!(
+                "{name}: table '{table}' was created in this plugin command and won't exist while the GeoLibre tool runs; create it in a separate command first"
+            )
+        };
         for (map, id, instance) in layers {
             if !baseline.layers.contains(&(map, id, instance)) {
                 let layer = self
@@ -253,19 +270,36 @@ impl Session {
                     .find(|m| m.instance_id() == map)
                     .and_then(|m| m.layer(id))
                     .map_or("input layer", |l| l.name.as_str());
-                return Err(format!(
-                    "{name}: layer '{layer}' was created in this plugin command and won't exist while the GeoLibre tool runs; create it in a separate command first"
-                ));
+                return Err(refuse_layer(layer));
             }
         }
         for id in tables {
             if !baseline.tables.contains(&id) {
                 let table = self.project.tables.iter().find(|t| t.id == id).map_or("input table", |t| t.name.as_str());
-                return Err(format!(
-                    "{name}: table '{table}' was created in this plugin command and won't exist while the GeoLibre tool runs; create it in a separate command first"
-                ));
+                return Err(refuse_table(table));
             }
         }
+        // Policy target binding excludes `data_kind: "file"` inputs (`ParamKind::Path`/`Text`),
+        // which GeoLibre still stages when they name a map layer or table. Check every name
+        // `staged_names` will stage against the pre-call baseline as well.
+        #[cfg(feature = "geolibre")]
+        {
+            let resolved_params = resolved.resolve_params(params)?;
+            let map_id = self.map().instance_id();
+            for input in rustgis_geolibre::staged_names(spec, &resolved_params)? {
+                if let Some(layer) = self.map().layer_by_name(input) {
+                    if !baseline.layers.contains(&(map_id, layer.id, layer.instance_id())) {
+                        return Err(refuse_layer(&layer.name));
+                    }
+                } else if let Some(table) = self.project.tables.iter().find(|t| t.name.eq_ignore_ascii_case(input))
+                    && !baseline.tables.contains(&table.id)
+                {
+                    return Err(refuse_table(&table.name));
+                }
+            }
+        }
+        #[cfg(not(feature = "geolibre"))]
+        let _ = params;
         Ok(())
     }
 
@@ -273,7 +307,8 @@ impl Session {
     /// call would.
     #[cfg(all(test, feature = "geolibre", not(target_arch = "wasm32")))]
     pub(crate) fn leave_test_geolibre_run(&mut self, tool: &str, params: &Value, command: &str) -> Result<(), String> {
-        let (id, name) = geolibre_tool(tool).ok_or("not a GeoLibre tool")?;
+        let spec = geolibre_tool(tool).ok_or("not a GeoLibre tool")?.spec();
+        let (id, name) = (spec.id, spec.name);
         let run = external_start(self, tool, params)?;
         self.next_request += 1;
         let n = self.next_request;
@@ -320,7 +355,8 @@ impl Session {
     /// command, which then runs again. A run its command no longer waits for is said and not
     /// applied.
     pub fn geolibre_run_landed(&mut self, running: &Running, out: ExternalOutput) {
-        if self.url_waits.owner(running.request).is_some_and(|c| self.check_delivery_owner(c).is_err()) {
+        if let Some(err) = self.url_waits.owner(running.request).and_then(|c| self.check_delivery_owner(c).err()) {
+            self.notify(format!("{}: {err}", running.name), true);
             return;
         }
         if !self.url_waits.waits_for(running.request) {
