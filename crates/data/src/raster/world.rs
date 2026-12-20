@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A world file is six numbers: a larger file isn't one.
-const MAX_BYTES: u64 = 4096;
+pub(crate) const MAX_BYTES: u64 = 4096;
 
 /// The six numbers of a world file, as written.
 #[derive(Clone, Copy, Debug, PartialEq)]
