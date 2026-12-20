@@ -862,7 +862,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ),
         (
             "ee.add",
-            "its read ahead is one request to Earth Engine, bounded by the 30 s request timeout, with no check inside it (as service.add's single download); the sweep's cases would each need a signed-in session and a mock Earth Engine, which its shared fixtures don't hold (cmd::ee tests run it ahead and on the command line)",
+            "its read ahead makes up to four sequential HTTP requests (token renewal, map POST, and one 401 retry) with Cancel checks (rustgis_data::progress::check) between them, while each blocking request itself has no check inside it and is bounded by the 30 s request timeout; the sweep's cases would each need a signed-in session and a mock Earth Engine, which its shared fixtures don't hold (cmd::ee and ee_maps tests cover it, including Cancel between requests)",
         ),
     ];
     let covered = covered.into_inner();

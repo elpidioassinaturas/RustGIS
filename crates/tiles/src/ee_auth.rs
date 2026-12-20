@@ -235,8 +235,21 @@ pub fn holds_client(client_id: &str) -> bool {
 /// The `Authorization` header's value for an Earth Engine request, while the access token hasn't
 /// expired.
 pub fn authorization() -> Option<String> {
+    authorization_inner(None)
+}
+
+/// The `Authorization` header's value for an Earth Engine request to `project`, while the current
+/// session belongs to `project` and its access token hasn't expired.
+pub fn authorization_for(project: &str) -> Option<String> {
+    authorization_inner(Some(project))
+}
+
+fn authorization_inner(project: Option<&str>) -> Option<String> {
     let now = now_secs();
-    session().as_ref().filter(|s| s.expires_at > now).map(|s| format!("Bearer {}", s.access_token))
+    session()
+        .as_ref()
+        .filter(|s| project.is_none_or(|p| s.project == p) && s.expires_at > now)
+        .map(|s| format!("Bearer {}", s.access_token))
 }
 
 /// A renewal to send: the token request renewing the session.
@@ -251,9 +264,16 @@ pub struct Renewal {
 /// The renewal the session needs: it has a refresh token, its access token is about to expire,
 /// and Google wasn't just found unreachable.
 pub fn renewal_due() -> Option<Renewal> {
+    renewal_due_for(None)
+}
+
+fn renewal_due_for(project: Option<&str>) -> Option<Renewal> {
     let now = now_secs();
     let guard = session();
     let s = guard.as_ref()?;
+    if project.is_some_and(|p| s.project != p) {
+        return None;
+    }
     let refresh = s.refresh_token.as_ref()?;
     ((s.forcing || s.expires_at - now <= REFRESH_MARGIN) && now >= s.retry_at).then(|| Renewal {
         endpoint: TOKEN.to_string(),
@@ -641,6 +661,13 @@ mod native {
         authorization_fresh_using(|url, body| post_form_to("Google", url, body))
     }
 
+    /// Like [`authorization_for`](super::authorization_for), renewing the access token first when
+    /// `project`'s session is about to expire. Returns `None` if the session no longer belongs to
+    /// `project` after renewal.
+    pub fn authorization_fresh_for(project: &str) -> Option<String> {
+        authorization_fresh_for_using(project, |url, body| post_form_to("Google", url, body))
+    }
+
     fn renewing() -> &'static Mutex<()> {
         static RENEWING: Mutex<()> = Mutex::new(());
         &RENEWING
@@ -648,15 +675,24 @@ mod native {
 
     /// [`authorization_fresh`], its token request sent by `post` (a test's token endpoint).
     pub(crate) fn authorization_fresh_using(post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
-        if super::renewal_due().is_some() {
+        authorization_fresh_inner(None, post)
+    }
+
+    /// [`authorization_fresh_for`], its token request sent by `post` (a test's token endpoint).
+    pub(crate) fn authorization_fresh_for_using(project: &str, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
+        authorization_fresh_inner(Some(project), post)
+    }
+
+    fn authorization_fresh_inner(project: Option<&str>, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
+        if super::renewal_due_for(project).is_some() {
             // One renewal at a time: the others wait for it, then find the token fresh.
             let _one = renewing().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(r) = super::renewal_due() {
+            if let Some(r) = super::renewal_due_for(project) {
                 let answer = post(&r.endpoint, &r.body);
                 super::renewal_done(&r, answer.as_deref().map_err(String::clone));
             }
         }
-        super::authorization()
+        super::authorization_inner(project)
     }
 }
 

@@ -13,6 +13,7 @@
 //! and is added again with `ee.add`. The requests and answers are built and read here; the request
 //! itself is desktop only.
 
+#[cfg(any(test, feature = "testing"))]
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
@@ -36,11 +37,15 @@ pub const TILE_REFUSED: &str = "Earth Engine refused this layer's tiles (HTTP 40
 pub const MAP_GONE: &str = "Earth Engine no longer has this layer's map (HTTP 404): it has expired; add the asset again (ee.add)";
 
 /// A test's Earth Engine on 127.0.0.1, in place of [`API`].
+#[cfg(any(test, feature = "testing"))]
 static TEST_API: Mutex<Option<String>> = Mutex::new(None);
 /// Whether a test's Earth Engine is set: until one is, no address is looked up under a lock.
+#[cfg(any(test, feature = "testing"))]
 static TESTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Sends Earth Engine requests to a test's server on 127.0.0.1 instead (`None`: Google's).
+/// Sends Earth Engine requests to a test's server on 127.0.0.1 instead (`None`: Google's), for
+/// tests (`testing` feature). Panics on any other address, so a token is never sent elsewhere.
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn set_test_api(url: Option<&str>) {
     // The host itself, not a prefix: `http://127.0.0.1:@elsewhere/` has 127.0.0.1 as user info.
@@ -55,7 +60,11 @@ pub fn set_test_api(url: Option<&str>) {
 
 /// Where Earth Engine requests go.
 pub fn api() -> String {
-    TEST_API.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| API.to_string())
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(url) = TEST_API.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return url;
+    }
+    API.to_string()
 }
 
 /// Whether `id` can be an Earth Engine asset ID (`USGS/SRTMGL1_003`,
@@ -133,6 +142,7 @@ pub fn tiles_url(name: &str) -> String {
 pub fn map_tile_project(url: &str) -> Option<&str> {
     let rest = match url.strip_prefix(API) {
         Some(rest) => rest,
+        #[cfg(any(test, feature = "testing"))]
         None if TESTING.load(std::sync::atomic::Ordering::Relaxed) => {
             let test = TEST_API.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
             url.strip_prefix(test.as_str())?
@@ -144,12 +154,6 @@ pub fn map_tile_project(url: &str) -> Option<&str> {
     let digits = |t: &str| !t.is_empty() && t.len() <= 10 && t.bytes().all(|b| b.is_ascii_digit());
     let map_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
     (crate::ee_auth::valid_project(project) && map_id && digits(z) && digits(x) && digits(y)).then_some(project)
-}
-
-/// Whether `url` is a map tile of the session's project, the requests its token goes to.
-#[cfg(not(target_arch = "wasm32"))]
-fn is_session_map(url: &str) -> bool {
-    map_tile_project(url).is_some_and(|p| crate::ee_auth::signed_in().is_some_and(|i| i.project == p))
 }
 
 /// What an Earth Engine refusal says: its own message, when it gives one.
@@ -171,9 +175,11 @@ pub use native::*;
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     /// The bearer token for a request to `url`, a map tile of the session's project (renewed
-    /// first when it is about to expire); `None` for any other address.
+    /// first when it is about to expire); `None` for any other address or if the session changed
+    /// project during renewal.
     pub fn authorization_for(url: &str) -> Option<String> {
-        super::is_session_map(url).then(crate::ee_auth::authorization_fresh).flatten()
+        let project = super::map_tile_project(url)?;
+        crate::ee_auth::authorization_fresh_for(project)
     }
 
     /// What an Earth Engine map's tile answering `status` says: refused (401; a saved layer
@@ -182,10 +188,10 @@ mod native {
     /// session's project has its token renewed with the next request, once
     /// ([`crate::ee_auth::refused`]). `None` for another address or status.
     pub fn tile_refused(url: &str, status: u16) -> Option<&'static str> {
-        super::map_tile_project(url)?;
+        let project = super::map_tile_project(url)?;
         match status {
             401 => {
-                if super::is_session_map(url) {
+                if crate::ee_auth::signed_in().is_some_and(|i| i.project == project) {
                     crate::ee_auth::refused(None);
                 }
                 Some(super::TILE_REFUSED)
@@ -215,27 +221,32 @@ mod native {
     }
 
     /// [`create_map`], its requests sent by `post` (Earth Engine's) and `renew` (the token
-    /// endpoint's).
+    /// endpoint's). Looks at Cancel ([`rustgis_data::progress::check`]) between its up to four
+    /// sequential HTTP requests; each blocking request itself has no check inside it and is bounded
+    /// by `arcgis_auth`'s 30 s timeout.
     pub(crate) fn create_map_using(
         asset: &str,
         look: &super::Look,
         post: &mut dyn FnMut(&str, &str, &str) -> Result<(u16, Vec<u8>), String>,
         renew: &mut dyn FnMut(&str, &str) -> Result<Vec<u8>, String>,
     ) -> Result<String, String> {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let project = crate::ee_auth::signed_in().ok_or(super::NOT_SIGNED_IN)?.project;
         let body = super::map_request(asset, look).to_string();
         let url = super::maps_url(&project);
-        let mut auth = crate::ee_auth::authorization_fresh_using(|u, b| renew(u, b)).ok_or(super::EXPIRED)?;
+        let mut auth = crate::ee_auth::authorization_fresh_for_using(&project, |u, b| renew(u, b)).ok_or(super::EXPIRED)?;
         let mut renewed = false;
         loop {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let (status, answer) = post(&url, &auth, &body)?;
             match status {
                 200..=299 => return super::map_name(&answer, &project),
                 // Renewed once (or renewed since by another request), then sent again.
                 401 if !renewed => {
+                    rustgis_data::progress::check().map_err(|e| e.to_string())?;
                     renewed = true;
                     crate::ee_auth::refused(Some(&auth));
-                    match crate::ee_auth::authorization_fresh_using(|u, b| renew(u, b)) {
+                    match crate::ee_auth::authorization_fresh_for_using(&project, |u, b| renew(u, b)) {
                         Some(fresh) if fresh != auth => auth = fresh,
                         _ => return Err(super::REFUSED.into()),
                     }

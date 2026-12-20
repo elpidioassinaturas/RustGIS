@@ -15,6 +15,7 @@ fn sign_in(token: &str, refresh: Option<&str>) {
 /// given; with none, it names only the image and the tiles' format.
 #[test]
 fn the_map_request_loads_the_asset_and_draws_it() {
+    let _turn = crate::ee_auth::turn();
     let look = Look { bands: vec!["elevation".into()], range: Some((0.0, 4000.0)), palette: vec!["0000ff".into(), "ff0000".into()] };
     assert_eq!(
         map_request("USGS/SRTMGL1_003", &look),
@@ -262,4 +263,69 @@ fn a_forced_renewal_google_doesnt_answer_keeps_the_token() {
     let info = crate::ee_auth::signed_in().unwrap();
     let _ = crate::ee_auth::sign_out();
     assert_eq!((fresh.as_deref(), asked, info.expired), (Some("Bearer kept"), 1, false));
+}
+
+/// Cancelling during a 401 map request stops before renewing the token or sending a second POST.
+#[test]
+fn cancelled_during_map_request_skips_renewal_and_retry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let _turn = crate::ee_auth::turn();
+    sign_in("old", Some("1//r"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _probe = rustgis_data::progress::also_stop_when(cancel.clone());
+    let (mut posts, mut renewals) = (0, 0);
+    let cancelled = create_map_using(
+        "A/b",
+        &Look::default(),
+        &mut |_, _, _| {
+            posts += 1;
+            cancel.store(true, Ordering::Relaxed);
+            Ok((401, Vec::new()))
+        },
+        &mut |_, _| {
+            renewals += 1;
+            Ok(br#"{"access_token":"new","expires_in":3599}"#.to_vec())
+        },
+    );
+    let _ = crate::ee_auth::sign_out();
+    assert!(cancelled.is_err(), "{cancelled:?}");
+    assert_eq!((posts, renewals), (1, 0));
+}
+
+/// If a sign-in for another project replaces the session while a renewal is in flight, the new
+/// project's token is never returned or sent for the old project's request.
+#[test]
+fn project_change_during_renewal_never_sends_new_token_to_old_project() {
+    let _turn = crate::ee_auth::turn();
+    // Session for project A that is due for renewal.
+    let expiring =
+        Grant { access_token: "token-a".into(), refresh_token: Some("1//ra".into()), expires_at: now() + 30, username: String::new() };
+    crate::ee_auth::sign_in("project-a", "42-x.apps.googleusercontent.com", None, expiring);
+    let mut posts = 0;
+    let err = create_map_using(
+        "A/b",
+        &Look::default(),
+        &mut |_, _, _| {
+            posts += 1;
+            Ok((200, br#"{"name":"projects/project-a/maps/m1"}"#.to_vec()))
+        },
+        &mut |_, _| {
+            // While project A's renewal runs, the user signs in to project B.
+            let other = Grant {
+                access_token: "token-b".into(),
+                refresh_token: Some("1//rb".into()),
+                expires_at: now() + 3600,
+                username: String::new(),
+            };
+            crate::ee_auth::sign_in("project-b", "42-x.apps.googleusercontent.com", None, other);
+            Ok(br#"{"access_token":"renewed-a","expires_in":3599}"#.to_vec())
+        },
+    );
+    let still_b = crate::ee_auth::authorization_for("project-b");
+    let not_a = crate::ee_auth::authorization_for("project-a");
+    let _ = crate::ee_auth::sign_out();
+    assert_eq!((err, posts, still_b.as_deref(), not_a), (Err(EXPIRED.to_string()), 0, Some("Bearer token-b"), None));
 }

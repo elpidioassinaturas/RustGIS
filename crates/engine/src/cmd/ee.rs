@@ -57,7 +57,11 @@ struct Request {
     asset: String,
     look: ee_maps::Look,
     name: String,
+    name_cut: bool,
 }
+
+/// A tile layer's name takes at most 120 characters (see `TileLayer::sanitize` and `map.setTiles`).
+const MAX_TILE_NAME: usize = 120;
 
 /// Reads `ee.add`'s parameters, for the command and for the request made before it.
 fn request(p: &Value) -> Result<Request, String> {
@@ -127,13 +131,27 @@ fn request(p: &Value) -> Result<Request, String> {
         Some(Value::String(n)) => Some(n.trim()).filter(|n| !n.is_empty()),
         Some(_) => return Err(invalid("name is text: the layer's name")),
     };
-    let name = name.unwrap_or_else(|| asset.rsplit('/').next().unwrap_or(asset)).to_string();
-    Ok(Request { asset: asset.to_string(), look: ee_maps::Look { bands, range, palette }, name })
+    let (name, name_cut) = match name {
+        Some(n) => (super::within("name", "a tile layer's name", n, MAX_TILE_NAME)?, false),
+        None => {
+            let derived = asset.rsplit('/').next().unwrap_or(asset);
+            if derived.chars().count() > MAX_TILE_NAME {
+                (format!("{}\u{2026}", derived.chars().take(MAX_TILE_NAME - 1).collect::<String>()), true)
+            } else {
+                (derived.to_string(), false)
+            }
+        }
+    };
+    Ok(Request { asset: asset.to_string(), look: ee_maps::Look { bands, range, palette }, name, name_cut })
 }
 
 /// Makes the asset's map off the window's thread when the parameters are good (otherwise the
-/// command says what is wrong): with no session, the request says so there, and one signed in
-/// since is used there too, so the window never waits for Earth Engine.
+/// command says what is wrong). The read-ahead always runs even with no session yet, and `add`
+/// takes whatever result the worker produced (including a missing-session error), so the window's
+/// thread never calls Earth Engine even if a sign-in finishes after the worker ran.
+/// `ee_maps::create_map` checks Cancel (`rustgis_data::progress::check`) between its up to four
+/// sequential HTTP requests (token renewal, map POST, and one 401 retry), while each blocking
+/// request itself has no Cancel check inside it and is bounded by `arcgis_auth`'s 30 s timeout.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_add(_s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let Ok(r) = request(p) else { return Ok(None.into()) };
@@ -153,6 +171,15 @@ fn add(s: &mut Session, p: &Value) -> CmdResult {
     let tiles =
         json!({"url": ee_maps::tiles_url(&map), "kind": "raster", "name": r.name, "overlay": true, "attribution": "Google Earth Engine"});
     let mut added = s.run_part("map.addTiles", &tiles)?;
+    if r.name_cut {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ChangedCut,
+            crate::notice_text::NoticeText::format(
+                "{name}: layer name cut to {max} characters",
+                [("name", r.name.clone().into()), ("max", MAX_TILE_NAME.to_string().into())],
+            ),
+        );
+    }
     s.notify(kept_note(&r.name), false);
     added["map"] = json!(map);
     Ok(added)
@@ -387,6 +414,13 @@ mod tests {
             "[error.invalid-parameter] a palette colours one band: give one band in bands, or no palette"
         );
         assert_eq!(with("name", json!(false)), "[error.invalid-parameter] name is text: the layer's name");
+        assert_eq!(
+            with("name", json!("a".repeat(MAX_TILE_NAME + 1))),
+            format!(
+                "[error.invalid-parameter] name is {} characters: a tile layer's name takes at most {MAX_TILE_NAME}",
+                MAX_TILE_NAME + 1
+            )
+        );
         let no_box = "[error.invalid-parameter] bbox and cellSize (reading a box of the asset as a raster) aren't supported yet: ee.add shows the asset as tiles; leave them out";
         assert_eq!(with("bbox", json!([0, 0, 1, 1])), no_box);
         assert_eq!(with("cellSize", json!(30)), no_box);
@@ -490,6 +524,30 @@ mod tests {
         assert!(!tile.url.contains("ee-token"));
         let note = "SRTMGL1_003: Earth Engine keeps this layer's map for a limited time. The project saves its address, never the sign-in: reopened later, its tiles say when the map has expired (HTTP 404) or when there is no sign-in for its project (HTTP 401); then sign in (ee.signIn) if needed and add the asset again (ee.add).";
         assert!(s.notices.iter().any(|n| n.text == note), "{:?}", s.notices);
+        assert!(s.notices.iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::ChangedCut)), "{:?}", s.notices);
+    }
+
+    /// A default layer name derived from an asset segment past `MAX_TILE_NAME` is cut with a
+    /// `ChangedCut` loss notice.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_cuts_overlong_derived_name_with_loss_notice() {
+        let _turn = one_at_a_time();
+        let (base, asked) = earth_engine("200 OK", r#"{"name":"projects/my-ee-project/maps/m-cut"}"#);
+        ee_maps::set_test_api(Some(&base));
+        signed_in(None);
+        let long_seg = "x".repeat(MAX_TILE_NAME + 5);
+        let asset = format!("USGS/{long_seg}");
+        let mut s = Session::new(crate::Project::default());
+        let added = s.run("ee.add", &json!({"asset": asset}));
+        let _ = asked.recv().unwrap();
+        let _ = ee_auth::sign_out();
+        ee_maps::set_test_api(None);
+        assert!(added.is_ok(), "{added:?}");
+        let tile = s.map().tiles.last().unwrap();
+        assert_eq!(tile.name.chars().count(), MAX_TILE_NAME);
+        assert!(tile.name.ends_with('\u{2026}'), "{}", tile.name);
+        assert!(s.notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedCut)), "{:?}", s.notices);
     }
 
     /// The map is asked for off the window's thread even when no session was kept then: one
