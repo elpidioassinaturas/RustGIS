@@ -4030,7 +4030,7 @@ mod native {
                     req.config().timeout_global(agent.config().timeouts().global).build()
                 };
                 crate::logins::check(url).map_err(str::to_string)?;
-                let (resp, reached) = connected(|| req.call()).map_err(unanswered)?;
+                let (resp, reached) = connected(|| req.call()).map_err(|e| unanswered(e, &at))?;
                 ceiling = ceiling.narrow(reached);
                 diagnostics.answered(resp.status().as_u16());
                 let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
@@ -4123,7 +4123,7 @@ mod native {
             }
             super::check_current()?;
             crate::logins::check(url).map_err(str::to_string)?;
-            let (mut resp, reached) = connected(|| req.send(post.body.as_str())).map_err(unanswered)?;
+            let (mut resp, reached) = connected(|| req.send(post.body.as_str())).map_err(|e| unanswered(e, target))?;
             let status = resp.status().as_u16();
             diagnostics.answered(status);
             if !(200..300).contains(&status) {
@@ -4186,7 +4186,8 @@ mod native {
             crate::logins::check(url).map_err(str::to_string)?;
             let (mut resp, sha256) = match body {
                 super::Body::Json(text) => {
-                    let (resp, _) = connected(|| req.header("Content-Type", "application/json").send(text)).map_err(unanswered)?;
+                    let (resp, _) =
+                        connected(|| req.header("Content-Type", "application/json").send(text)).map_err(|e| unanswered(e, target))?;
                     (resp, None)
                 }
                 super::Body::File { field, name, path } => {
@@ -4217,7 +4218,7 @@ mod native {
                     {
                         return Err(e.to_string().into());
                     }
-                    let (resp, _) = sent.map_err(unanswered)?;
+                    let (resp, _) = sent.map_err(|e| unanswered(e, target))?;
                     (resp, Some(upload.digest()))
                 }
             };
@@ -4564,8 +4565,9 @@ mod native {
         }
     }
 
-    /// A request that never got an answer: what kind of failure, for the user (#509).
-    pub(super) fn unanswered(e: ureq::Error) -> Failure {
+    /// A request to `url` that never got an answer: what kind of failure, for the user (#509), and a
+    /// handshake the server refused said as such, with its host (#3891).
+    pub(super) fn unanswered(e: ureq::Error, url: &str) -> Failure {
         let reason = match &e {
             ureq::Error::Timeout(_) => Reason::Timeout,
             ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => Reason::Timeout,
@@ -4578,7 +4580,7 @@ mod native {
             | ureq::Error::Rustls(_) => Reason::Unreachable,
             _ => Reason::Other,
         };
-        Failure::without_answer("", e.to_string(), reason)
+        Failure::without_answer("", rustgis_data::http::error_text(&e, &host(url)), reason)
     }
 
     /// An answer's `Retry-After` header, as sent.
@@ -5036,7 +5038,7 @@ mod native {
                 crate::logins::check(url).map_err(str::to_string)?;
                 let (mut resp, reached) = connected(|| req.call()).map_err(|e| {
                     dropped_now.set(matches!(&e, ureq::Error::Io(io) if dropped(io)));
-                    unanswered(e)
+                    unanswered(e, &at)
                 })?;
                 ceiling = ceiling.narrow(reached);
                 let status = resp.status().as_u16();
@@ -6155,7 +6157,7 @@ mod tests {
         assert_eq!(cause(&native::agent(), &format!("{base}/missing-4972")), None);
 
         // A time limit the OS reports as an I/O error is a time-out too, not an unreachable server.
-        let timed_out = native::unanswered(ureq::Error::Io(std::io::ErrorKind::TimedOut.into()));
+        let timed_out = native::unanswered(ureq::Error::Io(std::io::ErrorKind::TimedOut.into()), "https://example.com/");
         assert_eq!(timed_out.reason.transport(), Some(Transport::Timeout));
         assert!(timed_out.coded_text().starts_with("[error.network-timeout] "), "{}", timed_out.coded_text());
     }
@@ -6205,6 +6207,37 @@ mod tests {
 
         let base = serve_bytes(vec![refusal("404 Not Found", "", b"")]);
         assert_eq!(download_blocking(&format!("{base}/missing-4972.fgb")).unwrap_err(), "http status: 404");
+    }
+
+    /// A server that ends the TLS handshake with a fatal `handshake_failure` alert, as one that
+    /// accepts only RSA key exchange answers rustls (#3891): the download names its host and what
+    /// happened, keeps ureq's words after it and its network code before it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_handshake_names_the_host() {
+        use std::io::{Read, Write};
+        let _turn = turn();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut hello = [0u8; 16 << 10];
+            let _ = stream.read(&mut hello);
+            // An alert record (TLS 1.2): fatal, handshake_failure.
+            stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]).unwrap();
+            // Read on until the client closes, so unread bytes don't reset the connection first.
+            while matches!(stream.read(&mut hello), Ok(n) if n > 0) {}
+        });
+        let e = download_blocking(&format!("https://{at}/parcels-3891.fgb")).unwrap_err();
+        server.join().unwrap();
+        let expected = format!(
+            "[error.network-unreachable] {at} refused every secure connection RustGIS offers. It may accept only \
+             older TLS settings (RSA key exchange), which RustGIS's TLS doesn't support, so the desktop app and \
+             the command line can't reach it; the web app connects through the browser's TLS and may. \
+             Details: io: received fatal alert: HandshakeFailure"
+        );
+        assert_eq!(e, expected);
     }
 
     /// A local read (a PMTiles archive's part on disk) that fails is not network traffic: the

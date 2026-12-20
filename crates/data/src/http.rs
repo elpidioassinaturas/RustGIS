@@ -35,6 +35,36 @@ pub fn bundled_roots() -> bool {
     BUNDLED.load(Ordering::Relaxed)
 }
 
+/// Whether `e` is a server ending the TLS handshake with a fatal `handshake_failure` or
+/// `protocol_version` alert (#3891): it refused every version and cipher suite this client offers.
+/// Some servers accept only TLS 1.2 with RSA key exchange, which rustls doesn't implement.
+pub fn handshake_refused(e: &ureq::Error) -> bool {
+    use rustls::AlertDescription::{HandshakeFailure, ProtocolVersion};
+    // ureq gives rustls's handshake errors inside an I/O error (`complete_io`), others as its own.
+    let alert = match e {
+        ureq::Error::Rustls(r) => Some(r),
+        ureq::Error::Io(io) => io.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+        _ => None,
+    };
+    matches!(alert, Some(rustls::Error::AlertReceived(HandshakeFailure | ProtocolVersion)))
+}
+
+/// A native request's error `e` as the user reads it, `host` (`host[:port]`) being the server
+/// asked: a refused handshake ([`handshake_refused`]) says who refused, why it likely did and what
+/// still reaches the server, ending with ureq's own text; any other error is ureq's text as is.
+pub fn error_text(e: &ureq::Error, host: &str) -> String {
+    let detail = e.to_string();
+    if !handshake_refused(e) {
+        return detail;
+    }
+    let host = if host.is_empty() { "The server" } else { host };
+    format!(
+        "{host} refused every secure connection RustGIS offers. It may accept only older TLS settings \
+         (RSA key exchange), which RustGIS's TLS doesn't support, so the desktop app and the command \
+         line can't reach it; the web app connects through the browser's TLS and may. Details: {detail}"
+    )
+}
+
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 fn system_roots() -> RootCerts {
     roots(std::env::var_os("SSL_CERT_FILE"), std::env::var_os("SSL_CERT_DIR"), || {
@@ -74,7 +104,56 @@ fn roots(file: Option<std::ffi::OsString>, dirs: Option<std::ffi::OsString>, no_
 
 #[cfg(test)]
 mod tests {
-    use super::{RootCerts, roots};
+    use super::{RootCerts, error_text, handshake_refused, roots};
+
+    /// The error ureq gives when the server answers the handshake with `alert`.
+    fn alerted(alert: rustls::AlertDescription) -> ureq::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::AlertReceived(alert)).into()
+    }
+
+    #[test]
+    fn a_refused_handshake_names_the_host_and_keeps_the_cause() {
+        let e = alerted(rustls::AlertDescription::HandshakeFailure);
+        assert!(handshake_refused(&e));
+        assert_eq!(
+            error_text(&e, "geoserver.car.gov.br"),
+            "geoserver.car.gov.br refused every secure connection RustGIS offers. It may accept only older \
+             TLS settings (RSA key exchange), which RustGIS's TLS doesn't support, so the desktop app and \
+             the command line can't reach it; the web app connects through the browser's TLS and may. \
+             Details: io: received fatal alert: HandshakeFailure"
+        );
+        // A server refusing every protocol version this client offers (TLS 1.3 and 1.2).
+        let version = error_text(&alerted(rustls::AlertDescription::ProtocolVersion), "old.example:8443");
+        assert!(version.starts_with("old.example:8443 refused every secure connection RustGIS offers."), "{version}");
+        assert!(version.ends_with("Details: io: received fatal alert: ProtocolVersion"), "{version}");
+        // As ureq's own variant too, and with no host known.
+        let own = ureq::Error::Rustls(rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure));
+        let text = error_text(&own, "");
+        assert!(
+            text.starts_with("The server refused every secure connection")
+                && text.ends_with("Details: rustls: received fatal alert: HandshakeFailure"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn other_errors_keep_their_text() {
+        use rustls::{AlertDescription, CertificateError, Error as Tls};
+        let io = |e: std::io::Error| ureq::Error::Io(e);
+        let others = [
+            io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+            io(std::io::Error::new(std::io::ErrorKind::InvalidData, Tls::InvalidCertificate(CertificateError::UnknownIssuer))),
+            io(std::io::Error::new(std::io::ErrorKind::InvalidData, Tls::AlertReceived(AlertDescription::BadCertificate))),
+            io(std::io::Error::other("received fatal alert: HandshakeFailure")),
+            ureq::Error::HostNotFound,
+            ureq::Error::StatusCode(525),
+        ];
+        for e in others {
+            assert!(!handshake_refused(&e), "{e}");
+            let expected = e.to_string();
+            assert_eq!(error_text(&e, "example.com"), expected);
+        }
+    }
 
     #[test]
     fn bundled_roots_only_without_a_named_source_or_system_roots() {
