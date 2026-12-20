@@ -1572,6 +1572,9 @@ pub struct Session {
     /// The GeoLibre runs the plugin call running now left to the app in the web app (#3890), by
     /// request number, with their tools' names, until the call is kept to run again.
     pub(crate) call_geolibre_runs: Vec<(u64, cmd::gp::ExternalRun, String)>,
+    /// The map, layers and tables that existed when the plugin call running now started, so a
+    /// deferred GeoLibre run refuses inputs created in the same call before staging.
+    pub(crate) call_geolibre_baseline: Option<cmd::plugins::geolibre_runs::CallBaseline>,
     /// While a plugin command runs again for its downloads: what each one asked for, and what
     /// adding it answered, for its `layer.addUrl` to answer once.
     pub(crate) rerun_landed: Vec<(serde_json::Value, CmdResult, cmd::plugins::fetch::Added)>,
@@ -2179,6 +2182,7 @@ impl Session {
             call_requests: None,
             call_summaries: Vec::new(),
             call_geolibre_runs: Vec::new(),
+            call_geolibre_baseline: None,
             rerun_landed: Vec::new(),
             rerun_told: Vec::new(),
             rerun_said: Vec::new(),

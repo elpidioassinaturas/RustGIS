@@ -2,7 +2,7 @@
 //! runner (here, pretend) answers on a later turn, and the command runs again with what it gave.
 //! The tool list is process-wide, so each test runs in a process of its own.
 
-use super::{isolate_process_test, isolate_process_test_with, utm_tiff_b64};
+use super::{isolate_process_test, utm_tiff_b64};
 use crate::cmd::gp::{ExternalOutput, ExternalRun, external_load_manifests, external_start};
 use crate::{CmdResult, Project, Session};
 use serde_json::json;
@@ -96,18 +96,13 @@ fn a_cancelled_geolibre_run_answers_its_command_cancelled() {
 
 #[test]
 fn a_geolibre_run_waits_for_the_runner_to_be_loaded() {
-    // A process of its own, where the installed runner isn't found.
-    let empty = std::env::temp_dir().join("rustgis-geolibre-left-unloaded");
-    std::fs::create_dir_all(&empty).unwrap();
-    let vars = [("HOME", empty.as_path()), ("XDG_DATA_HOME", empty.as_path()), ("APPDATA", empty.as_path())];
-    if isolate_process_test_with("tests::geolibre_left::a_geolibre_run_waits_for_the_runner_to_be_loaded", &vars) {
+    if isolate_process_test("tests::geolibre_left::a_geolibre_run_waits_for_the_runner_to_be_loaded") {
         return;
     }
+    // Empty manifests make the tool list empty deterministically, even if a native runner is installed.
+    external_load_manifests("[]").unwrap();
     let (mut s, command) = session("eng-gl-unloaded", false);
-    if s.run("gp.geolibre", &serde_json::Value::Null).unwrap()["available"] == true {
-        eprintln!("skipped: a GeoLibre runner is found (RUSTGIS_GEOLIBRE, or on PATH)");
-        return;
-    }
+    assert!(crate::cmd::gp::geolibre_tools().is_empty());
     let e = ask(&mut s, &command, "scene").unwrap_err();
     assert_eq!(e, "Forward: geolibre:slope: load the GeoLibre tools in the Tools pane first (about 25 MB), then run the command again");
     assert!(s.next_geolibre_run().is_none() && !s.plugin_retries_waiting() && s.started.is_empty(), "nothing is left to run");
@@ -186,4 +181,60 @@ fn a_failed_command_forgets_the_geolibre_runs_it_left() {
     assert!(s.started.is_empty(), "its run holds no staged files, nor counts toward the limit");
     assert!(s.next_geolibre_run().is_none());
     rustgis_plugins::unload("eng-gl-rollback");
+}
+
+#[test]
+fn a_refused_geolibre_completion_retires_its_started_slot() {
+    if isolate_process_test("tests::geolibre_left::a_refused_geolibre_completion_retires_its_started_slot") {
+        return;
+    }
+    let (mut s, command) = session("eng-gl-retire", true);
+    // Repeat past MAX_ASYNC_RUNS (8): each refused completion must free its slot in `s.started`.
+    for i in 0..9 {
+        let name = format!("scene-{i}");
+        s.run("layer.addDataBytes", &json!({"fileName": format!("{name}.tif"), "data": utm_tiff_b64()})).unwrap();
+        assert_eq!(ask(&mut s, &command, &name).unwrap(), json!({"pending": true, "running": ["geolibre:slope"]}));
+        let (run, running) = s.next_geolibre_run().unwrap().start();
+        // Removing the input layer makes `external_complete`'s continuation check fail.
+        s.run("layer.remove", &json!({"layer": name})).unwrap();
+        s.geolibre_run_landed(&running, ran(&run));
+        assert!(s.started.is_empty(), "refused completion must retire its started slot (iteration {i})");
+        let again = s.poll_plugin_retries();
+        assert_eq!(again.len(), 1);
+        assert!(again[0].1.is_err());
+    }
+    rustgis_plugins::unload("eng-gl-retire");
+}
+
+#[test]
+fn a_geolibre_run_refuses_an_input_created_in_the_same_plugin_command() {
+    if isolate_process_test("tests::geolibre_left::a_geolibre_run_refuses_an_input_created_in_the_same_plugin_command") {
+        return;
+    }
+    external_load_manifests(
+        &json!([{
+            "id": "slope", "display_name": "Slope", "params": [
+                {"name": "input", "data_kind": "raster", "io_role": "input", "required": true},
+                {"name": "output", "data_kind": "raster", "io_role": "output"}
+            ]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addDataBytes", &json!({"fileName": "scene.tif", "data": utm_tiff_b64()})).unwrap();
+    s.geolibre_runs_left = true;
+    let id = "eng-gl-same-call";
+    let wasm = rustgis_plugins::testing::wasm_with_host_calls(&[
+        json!({"op": "layer.addDataBytes", "params": {"fileName": "prepared.tif", "data": utm_tiff_b64()}}),
+        json!({"op": "gp.run", "params": {"tool": "geolibre:slope", "params": {"input": "prepared"}}}),
+    ]);
+    let manifest = rustgis_plugins::testing::manifest(id, &["edit", "files"]);
+    let zip = rustgis_plugins::testing::zip_of(&[("plugin.json", manifest.as_bytes()), ("plugin.wasm", &wasm)]);
+    rustgis_plugins::load(rustgis_plugins::Package::from_zip(&zip).unwrap(), "test").unwrap();
+
+    let err = s.run_leaving_downloads(&format!("plugin:{id}/h"), &json!({})).unwrap_err();
+    assert!(err.contains("prepared"), "error should name the created layer: {err}");
+    assert!(s.started.is_empty() && s.next_geolibre_run().is_none() && !s.plugin_retries_waiting());
+    rustgis_plugins::unload(id);
 }

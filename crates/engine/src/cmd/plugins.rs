@@ -1028,6 +1028,7 @@ impl Session {
         let outer = self.call_requests.replace(Vec::new());
         let outer_summaries = std::mem::take(&mut self.call_summaries);
         let outer_runs = std::mem::take(&mut self.call_geolibre_runs);
+        let outer_baseline = self.call_geolibre_baseline.replace(geolibre_runs::CallBaseline::of(self));
         let mark = self.notice_mark();
         let res = self.guarded(label, mutates, |s| {
             let fetches = fetch::Calls::for_plugin(&plugin.manifest.id).leaving(s.leave_downloads).in_run(s.retry_run);
@@ -1088,6 +1089,7 @@ impl Session {
         let summaries = std::mem::replace(&mut self.call_summaries, outer_summaries);
         // And the GeoLibre runs it left to the app (#3890), queued once it is kept.
         let runs = std::mem::replace(&mut self.call_geolibre_runs, outer_runs);
+        self.call_geolibre_baseline = outer_baseline;
         // A session's program this command found failed, and started again: the command line
         // has no poll, so this is where it hears of it.
         #[cfg(not(target_arch = "wasm32"))]

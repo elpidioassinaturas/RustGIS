@@ -38,6 +38,26 @@ const SOURCE: &str = "geolibre";
 /// The prefix of the GeoLibre tools' ids.
 const PREFIX: &str = "geolibre:";
 
+/// The map, layers and tables that existed before a plugin command's call ran: any layer or table
+/// created during the call is rolled back when the call suspends for a GeoLibre run, so
+/// [`external_complete`] would refuse it after the runner finishes.
+#[derive(Clone, Default)]
+pub(crate) struct CallBaseline {
+    map: u64,
+    layers: Vec<(u64, u32, u64)>,
+    tables: Vec<u32>,
+}
+
+impl CallBaseline {
+    pub(crate) fn of(s: &Session) -> Self {
+        Self {
+            map: s.map().instance_id(),
+            layers: s.project.maps.iter().flat_map(|m| m.layers.iter().map(|l| (m.instance_id(), l.id, l.instance_id()))).collect(),
+            tables: s.project.tables.iter().map(|t| t.id).collect(),
+        }
+    }
+}
+
 /// A GeoLibre run a plugin command left to the app, queued for it. Its staged files are shared
 /// ([`ExternalRun::files`]), so copies of the queue hold no second copy of them.
 #[derive(Clone)]
@@ -124,7 +144,8 @@ pub(crate) fn left(s: &mut Session, tool: &str, params: &Value) -> Option<CmdRes
 
 /// Why command `id` with `p` names no tool, when it is a `gp.run` of a GeoLibre tool whose run
 /// would be left to the app and the user hasn't loaded the GeoLibre tools: none is listed then.
-/// Nothing is left to run, and the tools aren't loaded for it.
+/// Matches only the `geolibre:` tool id prefix (display names can only be resolved once the tool
+/// list is loaded). Nothing is left to run, and the tools aren't loaded for it.
 pub(crate) fn unloaded(s: &Session, id: &str, p: &Value) -> Option<String> {
     let tool = p.get("tool").and_then(Value::as_str).filter(|_| id == "gp.run")?;
     let geolibre = tool.get(..PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(PREFIX));
@@ -179,6 +200,7 @@ impl Session {
             // One run at a time for a call: this one is left when the command runs again.
             None if now.iter().any(|(_, q)| is_run(q)) => return Ok(json!({"pending": true})),
             None => {
+                self.check_geolibre_baseline(name)?;
                 if started(self) >= MAX_ASYNC_RUNS {
                     return Err(format!(
                         "{name}: {MAX_ASYNC_RUNS} GeoLibre runs are waiting already; run the command again once they have finished"
@@ -211,9 +233,45 @@ impl Session {
         }
     }
 
+    /// Refuses inputs created in the current plugin call before [`external_start`] stages them:
+    /// suspending the call rolls those inputs back, so [`external_complete`] would fail after
+    /// running the tool.
+    fn check_geolibre_baseline(&self, name: &str) -> Result<(), String> {
+        let Some(baseline) = &self.call_geolibre_baseline else { return Ok(()) };
+        if self.map().instance_id() != baseline.map {
+            return Err(format!(
+                "{name}: the active map changed in this plugin command; run the GeoLibre tool on a map that existed before the command"
+            ));
+        }
+        let (layers, tables) = self.current_tool_targets();
+        for (map, id, instance) in layers {
+            if !baseline.layers.contains(&(map, id, instance)) {
+                let layer = self
+                    .project
+                    .maps
+                    .iter()
+                    .find(|m| m.instance_id() == map)
+                    .and_then(|m| m.layer(id))
+                    .map_or("input layer", |l| l.name.as_str());
+                return Err(format!(
+                    "{name}: layer '{layer}' was created in this plugin command and won't exist while the GeoLibre tool runs; create it in a separate command first"
+                ));
+            }
+        }
+        for id in tables {
+            if !baseline.tables.contains(&id) {
+                let table = self.project.tables.iter().find(|t| t.id == id).map_or("input table", |t| t.name.as_str());
+                return Err(format!(
+                    "{name}: table '{table}' was created in this plugin command and won't exist while the GeoLibre tool runs; create it in a separate command first"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Tests: leaves a run of `tool` with `params` to the app as plugin command `command`'s kept
     /// call would.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "geolibre", not(target_arch = "wasm32")))]
     pub(crate) fn leave_test_geolibre_run(&mut self, tool: &str, params: &Value, command: &str) -> Result<(), String> {
         let (id, name) = geolibre_tool(tool).ok_or("not a GeoLibre tool")?;
         let run = external_start(self, tool, params)?;
@@ -262,6 +320,9 @@ impl Session {
     /// command, which then runs again. A run its command no longer waits for is said and not
     /// applied.
     pub fn geolibre_run_landed(&mut self, running: &Running, out: ExternalOutput) {
+        if self.url_waits.owner(running.request).is_some_and(|c| self.check_delivery_owner(c).is_err()) {
+            return;
+        }
         if !self.url_waits.waits_for(running.request) {
             drop_started(self, running.id);
             self.url_waits.refused(running.request);

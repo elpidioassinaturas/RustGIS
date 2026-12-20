@@ -834,9 +834,12 @@ A cancelled run is that call's error; a run the page has already started still f
 result isn't added, and the next run starts after it. Several in one call run one after another:
 the first is started, and a later one answers `{"pending": true}` and starts when the command runs
 again. Until the user has loaded the GeoLibre tools in the Tools pane (the web app loads them again
-on later visits once they have), no GeoLibre tool is listed and the call fails at once, saying to
-load them first: the call never loads the tool list itself. Once the list is loaded, the runner's
-code is fetched on the first run, which may be the plugin's. Up to 8 GeoLibre runs wait at a time,
+on later visits once they have), no GeoLibre tool is listed and a call naming one by its `geolibre:`
+id fails at once, saying to load them first (display names can only be resolved once the tool list
+is loaded): the call never loads the tool list itself. Once the list is loaded, the runner's
+code is fetched on the first run, which may be the plugin's. Inputs created earlier in the same
+plugin command are refused before staging because suspending the command rolls them back; add
+them in a separate command first. Up to 8 GeoLibre runs wait at a time,
 the Tools pane's included: past that a plugin's call fails, while a Tools pane run drops the
 oldest waiting run, whose command then fails saying so. On the desktop the call runs the tool
 while it waits, as before.

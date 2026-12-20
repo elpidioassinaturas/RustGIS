@@ -1562,6 +1562,31 @@ impl Session {
         }
         Some((ids, made))
     }
+    /// Layer and table targets bound on the currently executing `gp.run` tool node, so a deferred
+    /// GeoLibre run can refuse inputs created during the same plugin command before staging.
+    pub(crate) fn current_tool_targets(&self) -> (Vec<(u64, u32, u64)>, Vec<u32>) {
+        let Some(node) = self.policy.nodes.last().and_then(|n| n.children.first()) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut layers = Vec::new();
+        let mut tables = Vec::new();
+        for target in &node.targets {
+            match target {
+                Target::Layer { key, .. } => layers.push((key.map, key.id, key.instance)),
+                Target::LayerInMap { map, id, instance, .. } => layers.push((*map, *id, *instance)),
+                Target::Table { id, .. } => tables.push(*id),
+                Target::Default { .. } => {
+                    for id in self.selected_layers().into_iter().chain(self.active_layer) {
+                        if let Some(layer) = self.map().layer(id) {
+                            layers.push((self.map().instance_id(), layer.id, layer.instance_id()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (layers, tables)
+    }
     /// Captures restricted authority only while an admitted operation is executing.
     pub(crate) fn continuation(&self) -> Result<Continuation, String> {
         let node = self.policy.nodes.last().cloned().ok_or("late work needs an authorized initiating operation")?;
