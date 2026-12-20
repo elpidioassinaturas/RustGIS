@@ -156,6 +156,17 @@ struct Session {
     refresh_token: Option<String>,
     /// Unix seconds before which a renewal isn't tried again (after Google couldn't be reached).
     retry_at: i64,
+    /// A renewal asked for by a refusal ([`refused`]) is under way.
+    forcing: bool,
+    /// The access token came from such a renewal: a refusal of it isn't renewed again.
+    came_by_force: bool,
+}
+
+/// A test's turn at the session, which the process's tests share.
+#[cfg(test)]
+pub(crate) fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn session() -> std::sync::MutexGuard<'static, Option<Session>> {
@@ -199,6 +210,8 @@ pub fn sign_in(project: &str, client_id: &str, client_secret: Option<&str>, gran
         expires_at: grant.expires_at,
         refresh_token: grant.refresh_token,
         retry_at: 0,
+        forcing: false,
+        came_by_force: false,
     });
     info
 }
@@ -269,6 +282,7 @@ pub fn renewal_done(r: &Renewal, answer: Result<&[u8], String>) {
             if grant.refresh_token.is_some() {
                 s.refresh_token = grant.refresh_token;
             }
+            s.came_by_force = std::mem::take(&mut s.forcing);
         }
         Ok(Err(e)) => {
             log::warn!("{}: the Earth Engine sign-in ended: {e}", s.project);
@@ -279,6 +293,21 @@ pub fn renewal_done(r: &Renewal, answer: Result<&[u8], String>) {
             s.retry_at = now_secs() + RETRY_RENEWAL;
         }
     }
+}
+
+/// Earth Engine refused the access token (`sent`, the `Authorization` value a request carried;
+/// `None`: the one kept): it is taken as expired, so the next request renews it. Once: a token a
+/// refusal renewed isn't renewed again when it is refused too, nor one that can't be renewed.
+/// Returns whether a renewal is due.
+pub fn refused(sent: Option<&str>) -> bool {
+    let mut guard = session();
+    let Some(s) = guard.as_mut() else { return false };
+    if s.refresh_token.is_none() || s.forcing || s.came_by_force || sent.is_some_and(|a| a != format!("Bearer {}", s.access_token)) {
+        return false;
+    }
+    s.forcing = true;
+    s.expires_at = s.expires_at.min(now_secs());
+    true
 }
 
 /// The revocation of a grant: its refresh token, or its access token when it has none (Google
@@ -619,7 +648,7 @@ mod native {
     }
 
     /// [`authorization_fresh`], its token request sent by `post` (a test's token endpoint).
-    pub(super) fn authorization_fresh_using(post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
+    pub(crate) fn authorization_fresh_using(post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
         if super::renewal_due().is_some() {
             // One renewal at a time: the others wait for it, then find the token fresh.
             let _one = renewing().lock().unwrap_or_else(|e| e.into_inner());
