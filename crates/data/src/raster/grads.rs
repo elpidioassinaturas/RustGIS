@@ -586,19 +586,25 @@ const UNDEF_NO_DATA: &str = ", read as no data";
 const UNDEF_KEPT: &str = ", kept as values";
 
 /// Keeps the cells of `r`, a grid [`read_file`] or [`read_pack`] read, that equal its descriptor's
-/// `UNDEF` as values (`"undef": false`, #3888): `r` is left with no no-data value, and the notice
-/// counting them says they are kept. The reader holds each cell's stored value, `UNDEF`'s too, so
-/// no cell is read or copied. An `UNDEF` that isn't a finite number gives no no-data value to take
-/// away, and its cells are left as the read left them, as its notice says.
-pub fn keep_undef(r: &mut Raster) {
+/// `UNDEF` as values (`"undef": false`, #3888): `r` is left with no no-data value, its bands'
+/// statistics are worked out again with those cells in, and the notice counting them says they are
+/// kept. The reader holds each cell's stored value, `UNDEF`'s too, so no cell is read again or
+/// copied. An `UNDEF` that isn't a finite number gives no no-data value to take away, and its cells
+/// are left as the read left them, as its notice says. Whether it took one.
+pub fn keep_undef(r: &mut Raster) -> bool {
     if r.nodata.take().is_none() {
-        return;
+        return false;
+    }
+    // A GrADS grid has one band and no alpha: each band counts every finite cell now.
+    for band in &mut r.bands {
+        band.stats = super::BandStats::of_band(&band.data, f32::is_finite, None, 0.0, None);
     }
     let notes: Vec<crate::loss::Note> = r.lost.drain(..).collect();
     for note in notes {
         let counted = note.text.ends_with(UNDEF_NO_DATA) && note.text.contains(" UNDEF (");
         r.lost.push(if counted { note.map_text(|t| format!("{}{UNDEF_KEPT}", t.strip_suffix(UNDEF_NO_DATA).unwrap_or(&t))) } else { note });
     }
+    true
 }
 
 /// A degree value for a notice, without the noise of its binary sum (359.95000000000005).
@@ -777,8 +783,13 @@ mod tests {
         let cells: [u16; 12] = [0, 603, 0, 1, 2, 0, 0, 9, 0, 0, 7, 0];
         let data: Vec<u8> = cells.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut r = read_bytes(RAIN, &data).unwrap();
-        keep_undef(&mut r);
+        let s = &r.bands[0].stats;
+        assert_eq!((s.count, s.min, s.max, s.no_value), (5, 1.0, 603.0, 7), "UNDEF left out as read");
+        assert!(keep_undef(&mut r));
         assert_eq!((r.nodata, r.value(0, 0, 0), r.value(0, 1, 0)), (None, Some(0.0), Some(603.0)));
+        // The statistics count the cells kept: the stretch, colour bar and raster statistics see them.
+        let s = &r.bands[0].stats;
+        assert_eq!((s.count, s.min, s.max, s.no_value), (12, 0.0, 603.0, 0));
         assert_eq!(
             texts(&r)[1..],
             ["TDEF gives 31 times, but the data file holds 1 time", "7 of its 12 cells are UNDEF (0), kept as values"]
@@ -786,14 +797,14 @@ mod tests {
         assert_eq!(r.lost.get(2).and_then(|n| n.loss), None, "nothing is lost");
         // A grid with no UNDEF cell has no count to change, and no no-data value either.
         let mut clean = read_bytes(RAIN, &[1u8, 0].repeat(12)).unwrap();
-        keep_undef(&mut clean);
+        assert!(keep_undef(&mut clean));
         assert_eq!(clean.nodata, None);
         assert!(!texts(&clean).iter().any(|t| t.contains("UNDEF")), "{:?}", clean.lost);
         // A NaN UNDEF gives no no-data value: its cells stay what the read made them, as said.
         let nan = "DSET ^f.bin\nUNDEF NaN\nXDEF 1 LINEAR 0 1\nYDEF 1 LINEAR 0 1\nZDEF 1 LINEAR 1 1\nTDEF 1 LINEAR 00Z01JAN2000 1hr\n\
             VARS 1\nv 0 99 v\nENDVARS\n";
         let mut r = read_bytes(nan, &f32::NAN.to_le_bytes()).unwrap();
-        keep_undef(&mut r);
+        assert!(!keep_undef(&mut r), "nothing taken");
         assert!(texts(&r).iter().any(|t| t == "1 of its 1 cells is UNDEF (NaN), read as no data"), "{:?}", r.lost);
     }
 

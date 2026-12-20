@@ -1121,10 +1121,8 @@ fn add_path_read(
     undef: bool,
 ) -> CmdResult {
     let ReadRaster { raster: mut r, admission } = read?;
-    let undef_kept = !undef && raster::grads::is_descriptor_name(path);
-    if undef_kept {
-        raster::grads::keep_undef(&mut r);
-    }
+    // Kept with the layer only when a no-data value was taken: a NaN UNDEF has none to take.
+    let undef_kept = !undef && raster::grads::is_descriptor_name(path) && raster::grads::keep_undef(&mut r);
     let keep_crs = keeps_crs(path, scan, &r);
     #[cfg(not(target_arch = "wasm32"))]
     let preview = matches!(&admission, RasterAdmission::Preview(_));
@@ -1524,7 +1522,8 @@ pub(crate) fn read_grads_pack(name: &str, pack: &[u8], undef: bool) -> Result<Ra
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("grads");
     let mut r = raster::grads::read_pack(pack, stem, raster::max_samples()).map_err(|e| format!("{name}: {e}"))?;
     if !undef {
-        raster::grads::keep_undef(&mut r);
+        // The GeoTIFF written of it says no no-data value either way.
+        let _ = raster::grads::keep_undef(&mut r);
     }
     Ok(r)
 }

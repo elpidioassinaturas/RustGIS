@@ -2402,7 +2402,8 @@ fn read_placed(
     let p = std::path::Path::new(path);
     let keep = |mut r: Raster| {
         if undef_kept && grads::is_descriptor_name(path) {
-            grads::keep_undef(&mut r);
+            // One whose UNDEF is no longer finite has none to take: read as it says.
+            let _ = grads::keep_undef(&mut r);
         }
         r
     };

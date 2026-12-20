@@ -440,6 +440,7 @@ fn undef_false_by_address_keeps_the_cells_in_the_grid_kept() {
     let result = s.run("layer.addUrl", &json!({"url": url, "undef": false})).unwrap();
     let r = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert_eq!((r.nodata, r.value(0, 0, 0), r.value(0, 1, 0)), (None, Some(0.0), Some(603.0)));
+    assert_eq!((r.bands[0].stats.count, r.bands[0].stats.min), (12, 0.0), "the kept cells are counted");
     let notices = s.notices_since(mark);
     assert_eq!(said(&s, mark, "7 of its 12 cells are UNDEF (0), kept as values"), 1, "{notices:?}");
     assert_eq!(said(&s, mark, "read as no data"), 0, "{notices:?}");
