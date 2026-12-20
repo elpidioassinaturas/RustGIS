@@ -5095,11 +5095,8 @@ mod native {
                 if status == 401 && !prepared.anonymous && crate::copernicus::is_data_host(&at) {
                     return Err(Failure::without_answer("", crate::copernicus::refused_message(url), Reason::Status(status)));
                 }
-                // An Earth Engine map's tile: its token is renewed with the next request, once.
-                if status == 401
-                    && !bare
-                    && let Some(message) = crate::ee_maps::tile_refused(&at)
-                {
+                // An Earth Engine map's tile refused, or its map gone (not a routine missing tile).
+                if !bare && let Some(message) = crate::ee_maps::tile_refused(&at, status) {
                     return Err(Failure::without_answer("", message.to_string(), Reason::Status(status)));
                 }
                 // A store that serves ranges but not the last bytes by their count (GitHub's release

@@ -182,8 +182,13 @@ fn answer(status: &str, body: &[u8]) -> Vec<u8> {
 fn tiles_carry_the_token_and_a_refusal_is_said() {
     let _cache = crate::cache::turn();
     let _turn = crate::ee_auth::turn();
-    let (base, asked) =
-        serve(vec![answer("200 OK", b"png"), answer("200 OK", b"other"), answer("401 Unauthorized", b""), answer("401 Unauthorized", b"")]);
+    let (base, asked) = serve(vec![
+        answer("200 OK", b"png"),
+        answer("200 OK", b"other"),
+        answer("401 Unauthorized", b""),
+        answer("401 Unauthorized", b""),
+        answer("404 Not Found", b""),
+    ]);
     set_test_api(Some(&base));
     sign_in("tile-token", Some("1//r"));
     let tile = format!("{base}/v1/projects/my-ee-project/maps/m1/tiles/3/1/2");
@@ -198,6 +203,9 @@ fn tiles_carry_the_token_and_a_refusal_is_said() {
     let _ = crate::ee_auth::sign_out();
     let unsigned = crate::cache::download_blocking(&tile);
     let fourth = asked.recv().unwrap();
+    // A map Earth Engine no longer has: said, not taken as a routine missing tile.
+    let gone = crate::cache::download_blocking(&tile);
+    let _ = asked.recv().unwrap();
     set_test_api(None);
     assert_eq!(got.as_deref(), Ok(&b"png"[..]));
     assert!(first.to_ascii_lowercase().contains("authorization: bearer tile-token"), "{first}");
@@ -208,4 +216,50 @@ fn tiles_carry_the_token_and_a_refusal_is_said() {
     assert!(due, "a refused tile's token is renewed with the next request");
     assert!(!fourth.to_ascii_lowercase().contains("authorization"), "{fourth}");
     assert_eq!(unsigned, Err(TILE_REFUSED.to_string()));
+    assert_eq!(gone, Err(MAP_GONE.to_string()));
+    assert!(!crate::cache::routine_tile_failure(MAP_GONE) && !crate::cache::routine_tile_failure(TILE_REFUSED));
+}
+
+/// Only an exact map tile address of Earth Engine is one: the token goes nowhere else.
+#[test]
+fn only_exact_map_tile_addresses_are_earth_engine_tiles() {
+    let tile = "https://earthengine.googleapis.com/v1/projects/my-ee-project/maps/a_B-9/tiles/3/1/2";
+    assert_eq!(map_tile_project(tile), Some("my-ee-project"));
+    for bad in [
+        "https://earthengine.googleapis.com/v1/projects/my-ee-project2/maps/a/tiles/3/1/2x",
+        "https://earthengine.googleapis.com/v1/projects/my-ee-project/mapsX/a/tiles/3/1/2",
+        "https://earthengine.googleapis.com.evil/v1/projects/my-ee-project/maps/a/tiles/3/1/2",
+        "https://earthengine.googleapis.com/v1/projects/my-ee-project/maps/%2e%2e/tiles/3/1/2",
+        "https://earthengine.googleapis.com/v1/projects/my-ee-project/maps/a/b/tiles/3/1/2",
+        "https://earthengine.googleapis.com/v1/projects/my-ee-project/maps/a/tiles/3/1/2/extra",
+        "https://earthengine.googleapis.com/v1/projects/my-ee-project/maps/a/tiles/3/1/2?x=1",
+        "https://earthengine.googleapis.com/v1/projects/My Project/maps/a/tiles/3/1/2",
+        "https://example.com/v1/projects/my-ee-project/maps/a/tiles/3/1/2",
+    ] {
+        assert_eq!(map_tile_project(bad), None, "{bad}");
+    }
+    // Another project's map is a map, whose tiles get no token.
+    let _turn = crate::ee_auth::turn();
+    sign_in("t", None);
+    let theirs = "https://earthengine.googleapis.com/v1/projects/my-ee-project2/maps/a/tiles/3/1/2";
+    let (mine, other) = (authorization_for(tile), authorization_for(theirs));
+    let _ = crate::ee_auth::sign_out();
+    assert_eq!((mine.as_deref(), other), (Some("Bearer t"), None));
+}
+
+/// A refusal's renewal that can't reach Google keeps the token: tiles still carry it, and the
+/// sign-in isn't said to have expired.
+#[test]
+fn a_forced_renewal_google_doesnt_answer_keeps_the_token() {
+    let _turn = crate::ee_auth::turn();
+    sign_in("kept", Some("1//r"));
+    assert!(crate::ee_auth::refused(Some("Bearer kept")));
+    let mut asked = 0;
+    let fresh = crate::ee_auth::authorization_fresh_using(|_, _| {
+        asked += 1;
+        Err("couldn't reach Google".into())
+    });
+    let info = crate::ee_auth::signed_in().unwrap();
+    let _ = crate::ee_auth::sign_out();
+    assert_eq!((fresh.as_deref(), asked, info.expired), (Some("Bearer kept"), 1, false));
 }

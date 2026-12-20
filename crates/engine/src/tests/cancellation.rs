@@ -862,7 +862,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ),
         (
             "ee.add",
-            "its one request goes to Earth Engine with a signed-in session, which this sweep doesn't hold; without one it reads nothing ahead and the command refuses (cmd::ee tests)",
+            "its read ahead is one request to Earth Engine, bounded by the 30 s request timeout, with no check inside it (as service.add's single download); the sweep's cases would each need a signed-in session and a mock Earth Engine, which its shared fixtures don't hold (cmd::ee tests run it ahead and on the command line)",
         ),
     ];
     let covered = covered.into_inner();

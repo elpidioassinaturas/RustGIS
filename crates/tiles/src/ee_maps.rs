@@ -32,8 +32,13 @@ pub const EXPIRED: &str = "the Earth Engine sign-in has expired: sign in again (
 /// What a refused tile says.
 pub const TILE_REFUSED: &str = "Earth Engine refused this layer's tiles (HTTP 401): its map or the sign-in has expired; sign in (ee.signIn) and add the asset again (ee.add)";
 
+/// What a tile of a map Earth Engine no longer has says.
+pub const MAP_GONE: &str = "Earth Engine no longer has this layer's map (HTTP 404): it has expired; add the asset again (ee.add)";
+
 /// A test's Earth Engine on 127.0.0.1, in place of [`API`].
 static TEST_API: Mutex<Option<String>> = Mutex::new(None);
+/// Whether a test's Earth Engine is set: until one is, no address is looked up under a lock.
+static TESTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Sends Earth Engine requests to a test's server on 127.0.0.1 instead (`None`: Google's).
 #[doc(hidden)]
@@ -45,6 +50,7 @@ pub fn set_test_api(url: Option<&str>) {
     };
     assert!(url.is_none_or(local), "a test Earth Engine is on 127.0.0.1");
     *TEST_API.lock().unwrap_or_else(|e| e.into_inner()) = url.map(str::to_string);
+    TESTING.store(url.is_some(), std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Where Earth Engine requests go.
@@ -121,11 +127,29 @@ pub fn tiles_url(name: &str) -> String {
     format!("{}/v1/{name}/tiles/{{z}}/{{x}}/{{y}}", api())
 }
 
+/// The project of `url` when it is exactly an Earth Engine map tile,
+/// `{api}/v1/projects/{project}/maps/{id}/tiles/{z}/{x}/{y}`: no other segment, query or
+/// fragment. Another host is told apart by its first bytes, without a lock.
+pub fn map_tile_project(url: &str) -> Option<&str> {
+    let rest = match url.strip_prefix(API) {
+        Some(rest) => rest,
+        None if TESTING.load(std::sync::atomic::Ordering::Relaxed) => {
+            let test = TEST_API.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+            url.strip_prefix(test.as_str())?
+        }
+        None => return None,
+    };
+    let parts: Vec<&str> = rest.strip_prefix("/v1/projects/")?.split('/').collect();
+    let &[project, "maps", id, "tiles", z, x, y] = parts.as_slice() else { return None };
+    let digits = |t: &str| !t.is_empty() && t.len() <= 10 && t.bytes().all(|b| b.is_ascii_digit());
+    let map_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+    (crate::ee_auth::valid_project(project) && map_id && digits(z) && digits(x) && digits(y)).then_some(project)
+}
+
 /// Whether `url` is a map tile of the session's project, the requests its token goes to.
 #[cfg(not(target_arch = "wasm32"))]
 fn is_session_map(url: &str) -> bool {
-    let Some(project) = crate::ee_auth::signed_in().map(|i| i.project) else { return false };
-    url.strip_prefix(&api()).and_then(|rest| rest.strip_prefix(&format!("/v1/projects/{project}/maps/"))).is_some()
+    map_tile_project(url).is_some_and(|p| crate::ee_auth::signed_in().is_some_and(|i| i.project == p))
 }
 
 /// What an Earth Engine refusal says: its own message, when it gives one.
@@ -152,18 +176,23 @@ mod native {
         super::is_session_map(url).then(crate::ee_auth::authorization_fresh).flatten()
     }
 
-    /// An Earth Engine map's tile refused with HTTP 401 (a saved layer reopened without a sign-in,
-    /// too): what the refusal says. A tile of the session's project has its token renewed with the
-    /// next request, once ([`crate::ee_auth::refused`]).
-    pub fn tile_refused(url: &str) -> Option<&'static str> {
-        let map =
-            url.strip_prefix(&super::api()).and_then(|rest| rest.strip_prefix("/v1/projects/")).is_some_and(|rest| rest.contains("/maps/"));
-        map.then(|| {
-            if super::is_session_map(url) {
-                crate::ee_auth::refused(None);
+    /// What an Earth Engine map's tile answering `status` says: refused (401; a saved layer
+    /// reopened without a sign-in too), or its map gone (404: Earth Engine draws a place without
+    /// data as a transparent tile, so a missing tile means a missing map). A refused tile of the
+    /// session's project has its token renewed with the next request, once
+    /// ([`crate::ee_auth::refused`]). `None` for another address or status.
+    pub fn tile_refused(url: &str, status: u16) -> Option<&'static str> {
+        super::map_tile_project(url)?;
+        match status {
+            401 => {
+                if super::is_session_map(url) {
+                    crate::ee_auth::refused(None);
+                }
+                Some(super::TILE_REFUSED)
             }
-            super::TILE_REFUSED
-        })
+            404 => Some(super::MAP_GONE),
+            _ => None,
+        }
     }
 
     /// Makes a map of `asset` drawn with `look` in the session's project and returns its name.

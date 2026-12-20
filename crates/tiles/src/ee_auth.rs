@@ -255,7 +255,7 @@ pub fn renewal_due() -> Option<Renewal> {
     let guard = session();
     let s = guard.as_ref()?;
     let refresh = s.refresh_token.as_ref()?;
-    (s.expires_at - now <= REFRESH_MARGIN && now >= s.retry_at).then(|| Renewal {
+    ((s.forcing || s.expires_at - now <= REFRESH_MARGIN) && now >= s.retry_at).then(|| Renewal {
         endpoint: TOKEN.to_string(),
         body: refresh_body(&s.client_id, s.client_secret.as_deref(), refresh),
         refresh: refresh.clone(),
@@ -296,9 +296,9 @@ pub fn renewal_done(r: &Renewal, answer: Result<&[u8], String>) {
 }
 
 /// Earth Engine refused the access token (`sent`, the `Authorization` value a request carried;
-/// `None`: the one kept): it is taken as expired, so the next request renews it. Once: a token a
-/// refusal renewed isn't renewed again when it is refused too, nor one that can't be renewed.
-/// Returns whether a renewal is due.
+/// `None`: the one kept): the next request renews it, still sending it until a renewal lands
+/// (Google not reached, it stays). Once: a token a refusal renewed isn't renewed again when it is
+/// refused too, nor one that can't be renewed. Returns whether a renewal is due.
 pub fn refused(sent: Option<&str>) -> bool {
     let mut guard = session();
     let Some(s) = guard.as_mut() else { return false };
@@ -306,7 +306,6 @@ pub fn refused(sent: Option<&str>) -> bool {
         return false;
     }
     s.forcing = true;
-    s.expires_at = s.expires_at.min(now_secs());
     true
 }
 
