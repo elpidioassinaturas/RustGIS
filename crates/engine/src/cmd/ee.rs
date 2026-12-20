@@ -473,8 +473,9 @@ mod tests {
         let p = json!({"asset": "USGS/SRTMGL1_003", "bands": ["elevation"], "min": 0, "max": 4000, "palette": ["#0000FF", "f00"]});
         let added = s.run("ee.add", &p);
         let request = asked.recv().unwrap();
-        ee_maps::set_test_api(None);
+        // Signed out first: no request with its token goes to Google in between.
         let _ = ee_auth::sign_out();
+        ee_maps::set_test_api(None);
         let added = added.unwrap();
         assert_eq!(added["map"], "projects/my-ee-project/maps/m-1");
         let (head, body) = request.split_once("\r\n\r\n").unwrap();
@@ -510,8 +511,9 @@ mod tests {
         signed_in(None);
         let result = super::super::reads::placing(&mut s, Some(ready), |s| s.run("ee.add", &p));
         let reached = asked.recv_timeout(std::time::Duration::from_millis(300)).is_ok();
-        ee_maps::set_test_api(None);
+        // Signed out first: no request with its token goes to Google in between.
         let _ = ee_auth::sign_out();
+        ee_maps::set_test_api(None);
         assert_eq!(result.unwrap_err(), "sign in to Earth Engine first (ee.signIn)");
         assert!(!reached, "the window's thread asked Earth Engine");
         assert!(s.map().tiles.is_empty());
@@ -528,8 +530,9 @@ mod tests {
         let mut s = Session::new(crate::Project::default());
         let refused = s.run("ee.add", &json!({"asset": "USGS/SRTMGL1_003", "name": "Relief"}));
         let _ = asked.recv();
-        ee_maps::set_test_api(None);
+        // Signed out first: no request with its token goes to Google in between.
         let _ = ee_auth::sign_out();
+        ee_maps::set_test_api(None);
         assert_eq!(refused.unwrap_err(), "Earth Engine refused the sign-in (HTTP 401): sign in again (ee.signIn)");
         assert!(s.map().tiles.is_empty());
     }
