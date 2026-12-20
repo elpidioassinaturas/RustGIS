@@ -5752,6 +5752,42 @@ impl Map {
         }
     }
 
+    /// The place of the polygon layer a mask names (a layer's or a tile layer's, #2530): the first
+    /// polygon layer of that name, whatever its case, as `layer.mask` finds it. `None` when there
+    /// is none, so the mask leaves nothing out.
+    pub fn mask_polygon_layer(&self, name: &str) -> Option<usize> {
+        self.layers.iter().position(|l| l.name.eq_ignore_ascii_case(name) && l.geometry_type() == GeometryType::Polygon)
+    }
+
+    /// Whether the mask `by` names ([`Map::mask_polygon_layer`]) leaves out a point in the camera's
+    /// coordinates, as a frame fills it: outside its polygons, which are filled even-odd, all
+    /// rings together, so where two of them overlap is outside too. Every feature counts, as for
+    /// the frame. Only the shapes whose kept box ([`Layer::projected_extents`]) holds the point are
+    /// read. `None` when it leaves nothing out there that this can tell: no polygon layer has that
+    /// name (the layer is drawn whole), or its shapes are streamed from their source, which only
+    /// a frame reads.
+    pub fn mask_leaves_out(&mut self, by: &str, p: Coord) -> Option<bool> {
+        let (flat, key) = (self.flat(), self.projection.code());
+        let mi = self.mask_polygon_layer(by)?;
+        let l = self.layers.get_mut(mi)?;
+        if l.source.as_ref().and_then(|s| s.chunk_source()).is_some() {
+            return None;
+        }
+        l.projected_in(&flat, &key);
+        let boxes = l.projected_extents();
+        let mut inside = false;
+        for (row, g) in l.projected_cache().iter().enumerate() {
+            if let Some(Geometry::Polygon(polys)) = g
+                && boxes.get(row).is_none_or(|e| e.contains(p))
+            {
+                for ring in polys.iter().flatten() {
+                    inside ^= rustgis_data::geometry::ring_contains(ring, p);
+                }
+            }
+        }
+        Some(!inside)
+    }
+
     /// The feature drawn on top under a point in the camera's coordinates, among the visible layers
     /// `keep` accepts: (layer id, row). Draw order and the rows drawn are those of [`Map::hits_at`].
     pub fn hit(&mut self, p: Coord, tol: f64, scale: f64, keep: impl Fn(&Layer) -> bool) -> Option<(u32, usize)> {
