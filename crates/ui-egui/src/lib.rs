@@ -1199,6 +1199,8 @@ pub struct ServiceBrowse {
     /// Feature layers are asked only for the features crossing the map's view (Only the map's
     /// area), not whole.
     pub area: bool,
+    /// The polygon layer map tile layers are added masked by (#2530), by name; none when `None`.
+    pub mask: Option<String>,
     /// The directories (and their types) opened before the one shown, the last most recent.
     pub back: Vec<(String, &'static str)>,
 }
@@ -14590,7 +14592,8 @@ mod download_service_tests {
                 .session
                 .run("service.layers", &json!({"url":a,"type":"ogcapi","text":text,"documents":documents,"connection":connection}))
                 .unwrap();
-            crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, false, None, Some(&connection)).unwrap();
+            crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, false, None, Some(&connection), None)
+                .unwrap();
             app.ws.recording = Some(Vec::new());
             for _ in 0..3 {
                 app.poll_service_steps();
@@ -15796,7 +15799,7 @@ mod peer_output_tests {
                 let listing = app.session.run("service.layers", &json!({"url":api,"type":"ogcapi","text":caps})).unwrap();
                 let source = crate::serviceui::ServiceSource { url: api.into(), kind: "ogcapi", text: caps, documents: Vec::new() };
                 for layer in listing["layers"].as_array().unwrap() {
-                    crate::serviceui::add_layer_from(&mut app, &source, layer, "", None, ready, None, None).unwrap();
+                    crate::serviceui::add_layer_from(&mut app, &source, layer, "", None, ready, None, None, None).unwrap();
                 }
                 let caps = r#"<wcs:Capabilities version="2.0.1" xmlns:wcs="http://www.opengis.net/wcs/2.0" xmlns:ows="http://www.opengis.net/ows/2.0">
                 <wcs:Contents><wcs:CoverageSummary><wcs:CoverageId>soc</wcs:CoverageId><ows:Title>Old coverage</ows:Title>
@@ -15805,7 +15808,7 @@ mod peer_output_tests {
                 let url = "https://review29-service.invalid/wcs";
                 let listing = app.session.run("service.layers", &json!({"url":url,"type":"wcs","text":caps})).unwrap();
                 let source = crate::serviceui::ServiceSource { url: url.into(), kind: "wcs", text: caps.into(), documents: Vec::new() };
-                crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, ready, None, None).unwrap();
+                crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, ready, None, None, None).unwrap();
                 assert_eq!(app.ui.service_steps.len(), 3);
                 assert_eq!(sent.lock().unwrap().len(), 3);
                 let finish = || {
