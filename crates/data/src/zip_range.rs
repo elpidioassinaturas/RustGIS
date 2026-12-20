@@ -83,16 +83,12 @@ fn end64(tail: &[u8], locator: usize) -> Option<(u64, u64, u64, usize, u64)> {
     let field64 = |at: usize| u64_at(tail, record + at);
     let (here, entries, size, offset) = (field64(24)?, field64(32)?, field64(40)?, field64(48)?);
     // The directory comes before the record, with nothing between them except an optional ZIP
-    // digital signature (at most 6 + 65,535 bytes).
+    // digital signature (whose header must lie in `tail` so it can be verified).
     let cd_end = offset.checked_add(size)?;
     let gap = record_offset.checked_sub(cd_end)?;
     if gap > 0 {
-        if gap > 6 + u64::from(u16::MAX) {
-            return None;
-        }
-        if let Some(sig) = usize::try_from(gap).ok().and_then(|g| record.checked_sub(g))
-            && (u32_at(tail, sig) != Some(DIGITAL_SIG) || u16_at(tail, sig + 4).map(|n| u64::from(n) + 6) != Some(gap))
-        {
+        let sig = usize::try_from(gap).ok().and_then(|g| record.checked_sub(g))?;
+        if u32_at(tail, sig) != Some(DIGITAL_SIG) || u16_at(tail, sig + 4).map(|n| u64::from(n) + 6) != Some(gap) {
             return None;
         }
     }
@@ -883,6 +879,9 @@ mod tests {
         assert!(unsupported(&damaged(locator + 8, &u64::MAX.to_le_bytes())));
         let shifted = u64_at(&archive, locator + 8).unwrap() + 100;
         assert!(unsupported(&damaged(locator + 8, &shifted.to_le_bytes())));
+        // A locator shifted past `record` in `tail` so any claimed signature can't be verified.
+        let far_shifted = u64_at(&archive, locator + 8).unwrap() + 65_541;
+        assert!(unsupported(&damaged(locator + 8, &far_shifted.to_le_bytes())));
         // A directory past the entry or byte cap is refused before fetching or indexing.
         let mut many = archive.clone();
         let too_many = (MAX_DIRECTORY_ENTRIES as u64) + 1;

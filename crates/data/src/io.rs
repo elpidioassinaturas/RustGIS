@@ -7643,17 +7643,20 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     let spelled =
         |paths: Vec<std::path::PathBuf>| -> Vec<String> { paths.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect() };
     let in_zip = |names: &[String]| -> Vec<String> {
-        // As written first, then every case-insensitive match in candidate order, without
-        // duplicates, so a damaged exact-case or earlier-case world file doesn't hide a good one.
+        // As written first, then case-insensitive matches in candidate order (capped per spelling
+        // so a hostile archive with thousands of case variants can't trigger quadratic scans or
+        // starve later extensions), without duplicates.
+        const MAX_CASE_VARIANTS: usize = 4;
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut found: Vec<String> = Vec::new();
         for w in names {
-            if files.contains(w) && !found.contains(w) {
+            if files.contains(w) && seen.insert(w.as_str()) {
                 found.push(w.clone());
             }
         }
         for w in names {
-            for f in files.iter().filter(|f| f.eq_ignore_ascii_case(w)) {
-                if !found.contains(f) {
+            for f in files.iter().filter(|f| f.eq_ignore_ascii_case(w)).take(MAX_CASE_VARIANTS) {
+                if seen.insert(f.as_str()) {
                     found.push(f.clone());
                 }
             }
