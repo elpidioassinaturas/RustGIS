@@ -2328,7 +2328,7 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                     .on_hover_text(tl!("Feature layers: ask the service only for the features that cross the map's view"));
             }
             // Map tile layers can be added masked by one of the map's polygon layers (#2530).
-            if layers.iter().any(crate::serviceui::takes_mask) {
+            if browse.mask.is_some() || layers.iter().any(crate::serviceui::takes_mask) {
                 let polygons = crate::serviceui::mask_layers(app.session.map());
                 let enabled = !polygons.is_empty() || browse.mask.is_some();
                 ui.add_enabled_ui(enabled, |ui| {
@@ -2502,6 +2502,14 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             Err(e) => app.dialogs.error = Some(e),
         }
     }
+    // Import All adds feature collections, which can't be given a mask (#2530).
+    let import = match crate::serviceui::mask_refused(app.ui.service_browse.mask.as_deref(), None) {
+        Err(e) if import.is_some() => {
+            app.dialogs.error = Some(e);
+            None
+        }
+        _ => import,
+    };
     if let Some(mut p) = import {
         let connection = app.ui.service.as_ref().and_then(|source| source.connection.clone());
         let url = p.get("url").and_then(Value::as_str).unwrap_or("");

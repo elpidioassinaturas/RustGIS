@@ -7320,9 +7320,10 @@ impl RustGisApp {
                 }
                 // The Type shown is the connection's.
                 self.dialogs.mode = kind;
-                // Another service: its own list, unfiltered (Open keeps the way back).
+                // Another service: its own list, unfiltered and unmasked (Open keeps the way back).
                 self.ui.service_browse.filter.clear();
                 self.ui.service_browse.back.clear();
+                self.ui.service_browse.mask = None;
                 let mut source = json!({"url":url});
                 if let Some(connection) = &connection {
                     source["connection"] = json!(connection);

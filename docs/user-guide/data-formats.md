@@ -373,7 +373,8 @@ from scripts, the command line and MCP).
 **Mask**, shown when the service lists a layer added as map tiles (a WMS, WMTS, OGC API map tiles
 or map service layer), picks one of the map's polygon layers: such a layer is then added drawn only
 inside its shapes (`service.add` with `"mask"`), and another layer (features, a coverage, a style
-or vector tiles) is refused until **No mask** is picked again.
+or vector tiles) is refused until **No mask** is picked again, as is **Import All**. Another
+service starts with **No mask**.
 A layer already on the active map shows **Remove** instead: the row removes it with
 `layer.remove` (`map.removeTiles` for a tile layer), so the removal is undone like any other edit.
 A layer is known by the address it was added from (a tile layer's template), never by its title,

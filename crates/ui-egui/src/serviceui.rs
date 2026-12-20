@@ -153,6 +153,15 @@ pub(crate) fn takes_mask(l: &Value) -> bool {
     l["offer"]["type"] == "tiles"
 }
 
+/// Refuses a mask (#2530), before anything is asked for, for what isn't added as map tiles: a
+/// listed layer `l` that isn't, or (`None`) Import All's feature collections.
+pub(crate) fn mask_refused(mask: Option<&str>, l: Option<&Value>) -> Result<(), String> {
+    match mask {
+        Some(_) if !l.is_some_and(takes_mask) => Err(rustgis_engine::cmd::service::MASK_NOT_TILES.into()),
+        _ => Ok(()),
+    }
+}
+
 /// The names of the map's polygon layers, which a tile layer can be masked by (#2530), as the
 /// Layers pane's Masking menu lists them.
 pub(crate) fn mask_layers(map: &rustgis_engine::map::Map) -> Vec<String> {
@@ -197,11 +206,8 @@ pub(crate) fn add_layer_from(
     let name = l.get("name").and_then(Value::as_str).unwrap_or("").to_string();
     let title = l.get("title").and_then(Value::as_str).unwrap_or(&name).to_string();
     let offer = l.get("offer").cloned().unwrap_or_default();
-    // A mask is a map tile layer's (#2530): a feature or coverage layer is refused one, not added
-    // without it.
-    if mask.is_some() && matches!(offer.get("type").and_then(Value::as_str), Some("features" | "coverage")) {
-        return Err(rustgis_engine::cmd::service::MASK_NOT_TILES.into());
-    }
+    // A mask is a map tile layer's (#2530): another layer is refused one, not added without it.
+    mask_refused(mask, Some(l))?;
     if offer.get("type").and_then(Value::as_str) == Some("features") {
         let items = offer.get("url").and_then(Value::as_str).unwrap_or("");
         // Over an area when its request can carry one (not a WFS 1.0's, nor across the
@@ -1410,12 +1416,29 @@ mod tests {
         let tiles = &app.session.map().tiles;
         assert_eq!(tiles.len(), 1);
         assert_eq!(tiles[0].mask.as_deref(), Some("Area"));
+        let refused = "mask is only supported for a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer";
         let feature = json!({"name": "points", "offer": {"type": "features", "url": "http://127.0.0.1:9/points.geojson"}});
-        assert_eq!(
-            add_layer(&mut app, &src, &feature, "", None, true, Some("Area")),
-            Err("mask is only supported for a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer".into())
-        );
+        assert_eq!(add_layer(&mut app, &src, &feature, "", None, true, Some("Area")), Err(refused.into()));
+        // Vector tiles from an OGC API tileset: refused before their tileset is asked for.
+        let vector = json!({"name": "roads", "offer": {"type": "vectorTiles", "url": "http://127.0.0.1:9/{z}/{x}/{y}.pbf"},
+            "tilesets": "http://127.0.0.1:9/collections/roads/tiles"});
+        assert_eq!(add_layer(&mut app, &src, &vector, "", None, true, Some("Area")), Err(refused.into()));
         assert!(app.ui.service_steps.is_empty());
+        // Import All adds feature collections: refused while a mask is chosen.
+        assert_eq!(mask_refused(Some("Area"), None), Err(refused.into()));
+        assert_eq!(mask_refused(None, None), Ok(()));
         assert_eq!(app.session.map().layers.len(), 1);
+    }
+
+    /// Another service, opened or reached by Open or Back, starts with no mask (#2530): one kept
+    /// would refuse its layers while the Mask may be hidden.
+    #[test]
+    fn another_service_starts_unmasked() {
+        let _turn = crate::fetching::turn();
+        cache::set_fetcher(|_, done| done(Err("held".into())));
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.ui.service_browse.mask = Some("Area".into());
+        app.run("ui.addService", json!({"url": "http://127.0.0.1:9/wfs", "type": "wfs"})).unwrap();
+        assert_eq!(app.ui.service_browse.mask, None);
     }
 }
