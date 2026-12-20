@@ -1066,6 +1066,10 @@ impl Session {
             }
             return Err(why);
         }
+        // A plugin's GeoLibre run in the web app before the tools are loaded (#3890).
+        if let Some(why) = crate::cmd::plugins::geolibre_runs::unloaded(self, id, params) {
+            return Err(why);
+        }
         let op = self.authorize_unchecked(id, params)?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(check) = &self.journal_replay

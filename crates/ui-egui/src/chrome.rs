@@ -725,6 +725,7 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Data cubes' summaries plugin commands left to read off the frame (#3183), with callbacks in
     // the browser (#3883).
     summaries_status(app, ui, t);
+    geolibre_run_status(app, ui, t);
     crate::geocodeui::status(app, ui);
 }
 
@@ -853,8 +854,28 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
 }
 
+/// The GeoLibre run a plugin command left to the app in the web app (#3890), naming its tool and
+/// command, with Cancel: the command runs again once the run has landed, or says it was cancelled.
+/// The runner gives no count, so only the spinner shows it is running.
+fn geolibre_run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let Some((left, _)) = &app.gp.left_run else { return };
+    let (name, command) = (left.name.clone(), left.command.clone());
+    let size = StripSize::of(app);
+    sep(ui, t);
+    ui.spinner();
+    let mut cancel = size.cancel_first(ui, true);
+    cancel |= size.cancel_last(ui, true);
+    let title = crate::pluginstart::title(app, &command);
+    let running = crate::i18n::fmt("Running {tool} for {command}…", &[("tool", &name), ("command", &title)]);
+    ui.add(egui::Label::new(egui::RichText::new(running).size(size.text).color(t.text_dim)).truncate());
+    if cancel && let Some((left, _)) = app.gp.left_run.take() {
+        app.session.geolibre_run_cancelled(&left);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+}
+
 /// Whether work is running that the status bar shows with its progress and Cancel: an export, a
-/// file or a layer being read, a download, a plugin command's summary.
+/// file or a layer being read, a download, a plugin command's summary or GeoLibre run.
 pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     #[cfg(target_arch = "wasm32")]
     if crate::surfaceui::busy(app) {
@@ -865,7 +886,7 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || overviews_opening(app).next().is_some() {
         return true;
     }
-    if !app.session.plugin_summaries().is_empty() {
+    if !app.session.plugin_summaries().is_empty() || app.gp.left_run.is_some() {
         return true;
     }
     app.ui.history_jump.is_some() || !app.ui.downloads.is_empty() || reads_under_way(app)
@@ -894,6 +915,7 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
         overview_status(app, ui, &t);
     }
     summaries_status(app, ui, &t);
+    geolibre_run_status(app, ui, &t);
     if !app.ui.downloads.is_empty() || reads_under_way(app) {
         downloads_status(app, ui, &t);
     }

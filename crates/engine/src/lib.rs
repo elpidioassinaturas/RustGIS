@@ -1485,6 +1485,10 @@ pub struct Session {
     /// A smaller limit than [`cmd::exports::MAX_DOWNLOAD_BYTES`] for a test to reach.
     #[cfg(test)]
     pub(crate) download_cap: Option<usize>,
+    /// Exercises the web app's GeoLibre runs left to the app by plugin commands
+    /// ([`cmd::plugins::geolibre_runs`]) in native engine tests.
+    #[cfg(test)]
+    pub(crate) geolibre_runs_left: bool,
     /// Asynchronous runs started and not yet complete: (id, job, resolved params, start time).
     #[cfg(feature = "geolibre")]
     pub(crate) started: Vec<(u64, rustgis_geolibre::Job, serde_json::Value, u64, policy::Continuation)>,
@@ -1565,6 +1569,9 @@ pub struct Session {
     /// The data cube summaries the plugin call running now left to read off the frame (#3183),
     /// until the call is kept to run again.
     pub(crate) call_summaries: Vec<cmd::plugins::summary::Left>,
+    /// The GeoLibre runs the plugin call running now left to the app in the web app (#3890), by
+    /// request number, with their tools' names, until the call is kept to run again.
+    pub(crate) call_geolibre_runs: Vec<(u64, cmd::gp::ExternalRun, String)>,
     /// While a plugin command runs again for its downloads: what each one asked for, and what
     /// adding it answered, for its `layer.addUrl` to answer once.
     pub(crate) rerun_landed: Vec<(serde_json::Value, CmdResult, cmd::plugins::fetch::Added)>,
@@ -2155,6 +2162,8 @@ impl Session {
             queue_gp_files: false,
             #[cfg(test)]
             download_cap: None,
+            #[cfg(test)]
+            geolibre_runs_left: false,
             request_only: false,
             attempt: Default::default(),
             shared_steps: StepTally::default(),
@@ -2169,6 +2178,7 @@ impl Session {
             last_url_requests: None,
             call_requests: None,
             call_summaries: Vec::new(),
+            call_geolibre_runs: Vec::new(),
             rerun_landed: Vec::new(),
             rerun_told: Vec::new(),
             rerun_said: Vec::new(),

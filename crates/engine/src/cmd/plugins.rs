@@ -16,6 +16,8 @@ use crate::{CmdResult, CommandSpec as C, Session};
 
 #[path = "plugin_fetch.rs"]
 pub mod fetch;
+#[path = "plugin_geolibre.rs"]
+pub mod geolibre_runs;
 #[path = "plugin_summary.rs"]
 pub mod summary;
 
@@ -1025,6 +1027,7 @@ impl Session {
         // The downloads this call leaves to the app: its own, apart from a calling command's.
         let outer = self.call_requests.replace(Vec::new());
         let outer_summaries = std::mem::take(&mut self.call_summaries);
+        let outer_runs = std::mem::take(&mut self.call_geolibre_runs);
         let mark = self.notice_mark();
         let res = self.guarded(label, mutates, |s| {
             let fetches = fetch::Calls::for_plugin(&plugin.manifest.id).leaving(s.leave_downloads).in_run(s.retry_run);
@@ -1083,6 +1086,8 @@ impl Session {
         self.call_requests = outer;
         // The summaries this call left to read off the frame (#3183), read once it is kept.
         let summaries = std::mem::replace(&mut self.call_summaries, outer_summaries);
+        // And the GeoLibre runs it left to the app (#3890), queued once it is kept.
+        let runs = std::mem::replace(&mut self.call_geolibre_runs, outer_runs);
         // A session's program this command found failed, and started again: the command line
         // has no poll, so this is where it hears of it.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1090,6 +1095,7 @@ impl Session {
             self.say_session_ended(&plugin_name, ended);
         }
         if pending.is_empty() && requested.is_empty() {
+            self.leave_geolibre_runs(runs, id);
             // Suspended attempts restore their input state and run again. Publish its losses
             // only when this attempt is terminal, so a download retry cannot repeat them.
             for text in [refused.notice(), moved].into_iter().flatten() {
@@ -1129,6 +1135,7 @@ impl Session {
                 self.url_waits.read_summary(left, id);
             }
         }
+        self.leave_geolibre_runs(runs, id);
         res
     }
 

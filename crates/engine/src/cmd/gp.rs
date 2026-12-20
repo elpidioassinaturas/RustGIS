@@ -388,7 +388,7 @@ pub fn external_load_manifests(json: &str) -> Result<usize, String> {
 }
 
 /// How many asynchronous runs (started, or finished and not yet applied) the session keeps.
-const MAX_ASYNC_RUNS: usize = 8;
+pub(crate) const MAX_ASYNC_RUNS: usize = 8;
 
 /// A GeoLibre run to carry out asynchronously (the browser's WASI runner): run `tool` with
 /// `argv` in a working folder `/work` holding `files`, then pass the new files and the printed
@@ -396,6 +396,8 @@ const MAX_ASYNC_RUNS: usize = 8;
 #[derive(Clone)]
 pub struct ExternalRun {
     continuation: crate::policy::Continuation,
+    /// Set by [`ExternalRun::cancel`], shared by its copies.
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub id: u64,
     pub tool: String,
     pub argv: Vec<String>,
@@ -408,8 +410,13 @@ impl ExternalRun {
     }
     /// An owned principal-free predicate for preparation and the actual browser tool start.
     pub fn still(&self) -> crate::render::rustgis_tiles::cache::Still {
-        let c = self.continuation.clone();
-        std::sync::Arc::new(move || c.check().is_ok())
+        let (c, cancelled) = (self.continuation.clone(), self.cancelled.clone());
+        std::sync::Arc::new(move || !cancelled.load(std::sync::atomic::Ordering::Relaxed) && c.check().is_ok())
+    }
+    /// Cancels the run: [`ExternalRun::still`] is false from now on, so a runner that hasn't
+    /// started it doesn't. One the runner has started finishes, and its answer is not taken.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -448,6 +455,7 @@ pub fn external_start(s: &mut Session, tool: &str, params: &Value) -> Result<Ext
             argv: job.argv("/work"),
             files: job.files.clone(),
             continuation: continuation.clone(),
+            cancelled: std::sync::Arc::default(),
         };
         s.started.push((id, job, params, now_ms(), continuation));
         // A run whose runner never answers is dropped eventually (it holds its input files).
@@ -3942,6 +3950,10 @@ impl Inputs for MapInputs<'_> {
 fn run(s: &mut Session, p: &Value) -> CmdResult {
     let tool = ps(p, "tool").ok_or_else(|| rustgis_data::error::ErrorCode::MissingParameter.message("tool is required"))?.to_string();
     let params = p.get("params").cloned().unwrap_or(json!({}));
+    // A plugin's command in the web app leaves a GeoLibre tool's run to the app (#3890).
+    if let Some(left) = super::plugins::geolibre_runs::left(s, &tool, &params) {
+        return left;
+    }
     run_tool_saying(s, &tool, &params)
 }
 

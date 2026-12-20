@@ -823,6 +823,20 @@ Search, a script, the assistant) answers `{"pending": true, "summary": n}` inste
 are added once read ([In the web app](user-guide/analysis.md#trend-analysis)); those reads take
 their turns with the plugins' and count toward the same limits of 4 and 512 MB.
 
+`gp.run` of a GeoLibre tool (`"tool": "geolibre:…"`) is left to the app the same way in the web
+app, where the tools run in the page and answer on a later turn (#3890). The call checks the
+tool's parameters and stages its inputs as the Tools pane does, then answers `{"pending": true}`
+(and the command's answer names the tool in `"running"`). Once the call is kept the tool runs, the status bar naming it and the command, with a Cancel, and
+its result is added when it ends, with its own undo step and history entry, as a Tools pane run's
+is. The command then runs again, and the same call, with the same parameters, answers what that
+run answered (`{"layers"}`), or its error; a cancelled run is that call's error (a run the page has
+already started still finishes, and its result isn't added). Several in one call run one after
+another: the first is started, and a later one answers `{"pending": true}` and starts when the
+command runs again. Until the user has loaded the GeoLibre tools in the Tools pane, the call fails
+at once, saying to load them first: RustGIS never loads them for a plugin. Up to 8 runs wait at a
+time, the Tools pane's included, and asking for more fails. On the desktop the call runs the tool
+while it waits, as before.
+
 While a command waits the window answers, so the user can work and the project can change. The
 status bar says the command is running, and asking for it again with the same parameters does
 nothing. A run again sees the view the command first ran with, and the window's size then, unless
