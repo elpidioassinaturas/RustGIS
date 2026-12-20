@@ -33,10 +33,14 @@ pub(super) fn commands() -> Vec<C> {
     ]
 }
 
-/// Binds the polygon layer an Identify WMS Layer call reads ([`mask_read`]): none without one.
+/// Binds the polygon layer an Identify WMS Layer call reads ([`mask_read`]), keeping the dataset
+/// selector and default target it had without a mask (as `service.add` does).
 fn feature_info_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let map = input.map();
-    Ok(crate::cmd::Inputs::layers(mask_read(map, p).map(|l| (map, l))))
+    let mut inputs = crate::cmd::Inputs::layers(mask_read(map, p).map(|l| (map, l)));
+    inputs.uses_default = true;
+    inputs.state = json!({"dataset": p.get("layer")});
+    Ok(inputs)
 }
 
 /// The polygon layer an Identify WMS Layer call reads (#2530): the named WMS tile layer's mask,
@@ -72,7 +76,7 @@ pub(super) fn merc_at(s: &Session, lon: f64, lat: f64) -> Option<(Coord, f64)> {
 
 /// Whether a tile layer is a WMS layer that can be asked: drawn, and queryable or not known yet.
 /// One `picked` in the Layers pane is asked whichever it is.
-fn askable(t: &rustgis_map::tiles::TileLayer, picked: bool) -> bool {
+pub(super) fn askable(t: &rustgis_map::tiles::TileLayer, picked: bool) -> bool {
     // As for vector tiles' features: a basemap (one from the catalog) isn't asked, an added layer is.
     t.kind == TileKind::Raster
         && (picked || t.id.is_empty() || t.overlay)
@@ -152,7 +156,23 @@ pub(super) fn outside_masks(s: &mut Session, lon: f64, lat: f64, picked: Option<
         .filter(|(i, ..)| map.tiles.get(*i).is_some_and(|t| next_fetch(t, lon, lat, at, m_per_px).is_some()))
         .collect();
     let map = s.map_mut();
-    masked.into_iter().filter(|(.., by)| map.mask_leaves_out(by, p) == Some(true)).collect()
+    // Memoise per distinct mask name (case-insensitively, as `mask_polygon_layer` matches) so
+    // multiple WMS layers sharing one mask scan its polygons only once per click.
+    let mut checked: Vec<(String, Option<bool>)> = Vec::new();
+    masked
+        .into_iter()
+        .filter(|(.., by)| {
+            let out = match checked.iter().find(|(k, _)| k.eq_ignore_ascii_case(by)) {
+                Some((_, r)) => *r,
+                None => {
+                    let r = map.mask_leaves_out(by, p);
+                    checked.push((by.clone(), r));
+                    r
+                }
+            };
+            out == Some(true)
+        })
+        .collect()
 }
 
 /// The notice for the WMS tile layers [`outside_masks`] found: one, naming the first of them and

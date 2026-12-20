@@ -5770,7 +5770,7 @@ impl Map {
         let (flat, key) = (self.flat(), self.projection.code());
         let mi = self.mask_polygon_layer(by)?;
         let l = self.layers.get_mut(mi)?;
-        if l.source.as_ref().and_then(|s| s.chunk_source()).is_some() {
+        if l.source.is_some() || l.dataset.windowed {
             return None;
         }
         l.projected_in(&flat, &key);
@@ -5781,7 +5781,11 @@ impl Map {
                 && boxes.get(row).is_none_or(|e| e.contains(p))
             {
                 for ring in polys.iter().flatten() {
-                    inside ^= rustgis_data::geometry::ring_contains(ring, p);
+                    // Split at non-finite vertices and close each finite run, matching the
+                    // renderer's `Ctx::ring_path`.
+                    for run in ring.split(|c| !c.is_finite()) {
+                        inside ^= rustgis_data::geometry::ring_contains(run, p);
+                    }
                 }
             }
         }
@@ -9104,6 +9108,29 @@ mod tests {
         m.layers[0].projected_extents = Default::default();
         assert_eq!(m.hits_at(b, 1.0, 1e6, |_| true, false, 10), vec![(id, 1)]);
         assert_eq!(m.hits_in(&Extent::from_points(a, b), 1e6), vec![(id, vec![0, 1])]);
+    }
+
+    /// A mask layer with non-finite projected vertices splits at them and closes each finite run,
+    /// matching the renderer; a streamed or windowed mask layer returns `None` rather than judging
+    /// from partial resident rows (#2530).
+    #[test]
+    fn mask_leaves_out_closes_finite_runs_and_skips_streamed_masks() {
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("Mask", GeometryType::Polygon, vec![]);
+        let ring = [(f64::NAN, f64::NAN), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0), (10.0, 0.0), (f64::NAN, f64::NAN)];
+        d.push(Some(Geometry::Polygon(vec![vec![ring.iter().map(|(x, y)| Coord::new(*x, *y)).collect()]])), vec![]);
+        m.add_dataset(d);
+        let inside = lonlat_to_merc(Coord::new(5.0, 5.0));
+        let outside = lonlat_to_merc(Coord::new(15.0, 5.0));
+        assert_eq!(m.mask_leaves_out("Mask", inside), Some(false));
+        assert_eq!(m.mask_leaves_out("Mask", outside), Some(true));
+        // A windowed (streamed) mask layer holds only partial resident rows: ask as before.
+        m.layers[0].dataset.windowed = true;
+        assert_eq!(m.mask_leaves_out("Mask", outside), None);
+        m.layers[0].dataset.windowed = false;
+        // Any source-backed mask (even non-chunk or unopened) returns None too.
+        m.layers[0].source = Some(source::SourceLayer::default());
+        assert_eq!(m.mask_leaves_out("Mask", outside), None);
     }
 
     /// A ring with a place the projection can't show has a gap, through which its inside runs on

@@ -780,24 +780,28 @@ fn at_point(s: &mut Session, p: &Value) -> CmdResult {
 const MAX_IDENTIFIED: usize = 100;
 
 fn identify_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    if ps(p, "mode").and_then(PopupMode::from_code).unwrap_or(s.map().popup_mode) == PopupMode::None {
+    let mode = ps(p, "mode").and_then(PopupMode::from_code).unwrap_or(s.map().popup_mode);
+    if mode == PopupMode::None {
         return Ok(super::Inputs::layers(std::iter::empty()));
     }
     let point = Coord::new(f(p, "lon").ok_or("lon is required")?, f(p, "lat").ok_or("lat is required")?);
     let map = s.map();
-    // And the polygon layers masking the tile layers drawn, read for whether the point is inside
-    // their masks, so a WMS layer outside its mask isn't asked (#2530).
-    let masks = map
-        .tiles
-        .iter()
-        .filter(|t| t.draws() && t.opacity > 0.0)
-        .filter_map(|t| map.mask_polygon_layer(t.mask.as_deref()?))
-        .filter_map(|i| map.layers.get(i));
     let mut read: Vec<&rustgis_map::Layer> =
         map.layers.iter().filter(|l| map.draws_at(l, s.scale()) && (!l.is_raster() || super::raster::covers_point(l, point))).collect();
-    for mask in masks {
-        if !read.iter().any(|l| l.id == mask.id) {
-            read.push(mask);
+    // And the polygon layers masking the askable WMS tile layers, read for whether the point is
+    // inside their masks, so a WMS layer outside its mask isn't asked (#2530).
+    if mode != PopupMode::Selectable {
+        let picked = mode == PopupMode::SelectedInContents;
+        let masks = map
+            .tiles
+            .iter()
+            .filter(|t| info::askable(t, picked))
+            .filter_map(|t| map.mask_polygon_layer(t.mask.as_deref()?))
+            .filter_map(|i| map.layers.get(i));
+        for mask in masks {
+            if !read.iter().any(|l| l.id == mask.id) {
+                read.push(mask);
+            }
         }
     }
     Ok(super::Inputs::layers(read.into_iter().map(|l| (map, l))))
