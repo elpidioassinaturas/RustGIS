@@ -3362,8 +3362,10 @@ pub struct GpForm {
     /// A tool running in the browser's GeoLibre runner: its run id, and where the result lands.
     pub web_run: Option<(u64, &'static str, crate::Slot<rustgis_engine::cmd::gp::ExternalOutput>)>,
     /// A GeoLibre run a plugin command left to the app (the browser's, #3890), running in the
-    /// browser's runner: what was left, and where its answer lands.
-    pub left_run: Option<(rustgis_engine::cmd::plugins::geolibre_runs::LeftRun, crate::Slot<rustgis_engine::cmd::gp::ExternalOutput>)>,
+    /// browser's runner: what is kept of it, where its answer lands, and whether it was cancelled
+    /// (its answer is then dropped; it holds the runner until it comes).
+    pub left_run:
+        Option<(rustgis_engine::cmd::plugins::geolibre_runs::Running, crate::Slot<rustgis_engine::cmd::gp::ExternalOutput>, bool)>,
     /// A plugin tool running on a thread of its own, so the window stays responsive.
     pub plugin_run: Option<PluginJob>,
     /// A built-in tool running on a thread of its own, likewise (the browser runs them at once).
@@ -3583,10 +3585,14 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     // A GeoLibre run a plugin command left to the app (#3890): its answer handed back, after which
     // the command runs again; then the next one started, one at a time and never beside the pane's.
-    if let Some((left, out)) = app.gp.left_run.as_ref().and_then(|(left, slot)| take(slot).map(|o| (left.clone(), o))) {
+    if let Some((running, out, cancelled)) = app.gp.left_run.as_ref().and_then(|(r, slot, c)| take(slot).map(|o| (r.clone(), o, *c))) {
         app.gp.left_run = None;
-        app.session.geolibre_run_landed(&left, out);
-        app.map.invalidate();
+        // A cancelled run's answer is dropped: its command was answered when it was cancelled.
+        if !cancelled {
+            // Landing mid-drag, as a Tools pane run does: the drag's preview is taken out first (#4604).
+            without_drag_previews(app, true, |app| app.session.geolibre_run_landed(&running, out));
+            app.map.invalidate();
+        }
     }
     if app.gp.left_run.is_none()
         && app.gp.web_run.is_none()
@@ -3594,9 +3600,10 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
         && let Some(left) = app.session.next_geolibre_run()
         && let Some(start) = &app.services.geolibre_run
     {
+        let (run, running) = left.start();
         let slot = crate::Slot::default();
-        start(left.run.clone(), slot.clone());
-        app.gp.left_run = Some((left, slot));
+        start(run, slot.clone());
+        app.gp.left_run = Some((running, slot, false));
     }
     if app.gp.web_load.is_some() || app.gp.web_run.is_some() || app.gp.left_run.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));

@@ -396,12 +396,13 @@ pub(crate) const MAX_ASYNC_RUNS: usize = 8;
 #[derive(Clone)]
 pub struct ExternalRun {
     continuation: crate::policy::Continuation,
-    /// Set by [`ExternalRun::cancel`], shared by its copies.
+    /// Its Cancel, shared by its copies ([`ExternalRun::still`] reads it).
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub id: u64,
     pub tool: String,
     pub argv: Vec<String>,
-    pub files: Vec<(String, Vec<u8>)>,
+    /// The staged input files, shared by its copies.
+    pub files: std::sync::Arc<Vec<(String, Vec<u8>)>>,
 }
 
 impl ExternalRun {
@@ -413,10 +414,10 @@ impl ExternalRun {
         let (c, cancelled) = (self.continuation.clone(), self.cancelled.clone());
         std::sync::Arc::new(move || !cancelled.load(std::sync::atomic::Ordering::Relaxed) && c.check().is_ok())
     }
-    /// Cancels the run: [`ExternalRun::still`] is false from now on, so a runner that hasn't
-    /// started it doesn't. One the runner has started finishes, and its answer is not taken.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    /// Its Cancel: once set, [`ExternalRun::still`] is false, so a runner that hasn't started it
+    /// doesn't. One the runner has started finishes.
+    pub(crate) fn cancel_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.cancelled.clone()
     }
 }
 
@@ -453,7 +454,7 @@ pub fn external_start(s: &mut Session, tool: &str, params: &Value) -> Result<Ext
             id,
             tool: job.tool.clone(),
             argv: job.argv("/work"),
-            files: job.files.clone(),
+            files: std::sync::Arc::new(job.files.clone()),
             continuation: continuation.clone(),
             cancelled: std::sync::Arc::default(),
         };

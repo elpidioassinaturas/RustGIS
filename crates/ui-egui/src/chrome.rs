@@ -856,20 +856,32 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 /// The GeoLibre run a plugin command left to the app in the web app (#3890), naming its tool and
 /// command, with Cancel: the command runs again once the run has landed, or says it was cancelled.
-/// The runner gives no count, so only the spinner shows it is running.
+/// A cancelled run the page started still holds the runner until it ends, so it stays, its Cancel
+/// off. The runner gives no count, so only the spinner shows it is running.
 fn geolibre_run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
-    let Some((left, _)) = &app.gp.left_run else { return };
-    let (name, command) = (left.name.clone(), left.command.clone());
+    let Some((running, _, cancelled)) = &app.gp.left_run else { return };
+    let (name, command, cancelled) = (running.name.clone(), running.command.clone(), *cancelled);
     let size = StripSize::of(app);
     sep(ui, t);
     ui.spinner();
-    let mut cancel = size.cancel_first(ui, true);
-    cancel |= size.cancel_last(ui, true);
+    let mut cancel = size.cancel_first(ui, !cancelled);
+    cancel |= size.cancel_last(ui, !cancelled);
     let title = crate::pluginstart::title(app, &command);
-    let running = crate::i18n::fmt("Running {tool} for {command}…", &[("tool", &name), ("command", &title)]);
-    ui.add(egui::Label::new(egui::RichText::new(running).size(size.text).color(t.text_dim)).truncate());
-    if cancel && let Some((left, _)) = app.gp.left_run.take() {
-        app.session.geolibre_run_cancelled(&left);
+    let text = if cancelled {
+        crate::i18n::fmt("Cancelling {tool}…", &[("tool", &name)])
+    } else {
+        crate::i18n::fmt("Running {tool} for {command}…", &[("tool", &name), ("command", &title)])
+    };
+    ui.add(egui::Label::new(egui::RichText::new(text).size(size.text).color(t.text_dim)).truncate());
+    let stop = match app.gp.left_run.as_mut() {
+        Some((running, _, cancelled)) if cancel && !*cancelled => {
+            *cancelled = true;
+            Some(running.clone())
+        }
+        _ => None,
+    };
+    if let Some(running) = stop {
+        app.session.geolibre_run_cancelled(&running);
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
 }

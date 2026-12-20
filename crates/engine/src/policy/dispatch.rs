@@ -1066,11 +1066,14 @@ impl Session {
             }
             return Err(why);
         }
-        // A plugin's GeoLibre run in the web app before the tools are loaded (#3890).
-        if let Some(why) = crate::cmd::plugins::geolibre_runs::unloaded(self, id, params) {
-            return Err(why);
-        }
-        let op = self.authorize_unchecked(id, params)?;
+        // A plugin's GeoLibre run in the web app before the tools are loaded names no tool: said
+        // so (#3890), rather than as a tool no one published.
+        let op = self.authorize_unchecked(id, params).map_err(|e| match rustgis_data::error::ErrorCode::from_message(&e) {
+            Some(rustgis_data::error::ErrorCode::UnknownTool) => {
+                crate::cmd::plugins::geolibre_runs::unloaded(self, id, params).unwrap_or(e)
+            }
+            _ => e,
+        })?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(check) = &self.journal_replay
             && journal_external(&op.node, check.inputs.is_some() && self.depth == 0 && id == "layer.addData")

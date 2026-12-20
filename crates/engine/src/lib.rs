@@ -3679,6 +3679,8 @@ impl Session {
             self.restore_url_request_checkpoint(requests);
             // The summaries it started stop: those before it are kept, and nothing waits for the others.
             let stopped = self.url_waits.stop_summaries_beside(&mut retry_state.1);
+            // So do the GeoLibre runs it left to the app: their staged files go.
+            self.drop_geolibre_runs_beside(&retry_state.1);
             (self.plugin_retries, self.url_waits) = retry_state;
             // Those asked for directly answered pending: their status rows go, and this says why.
             match stopped {

@@ -12,12 +12,16 @@
 //! Several in one call run one after another: the call's first run is left to the app, and a
 //! later one answers `{"pending": true}` without starting, to be left when the command runs again.
 //! The same call made again, in the same run or while its run is under way, is that run, not
-//! another. Cancel answers the command's run again with the cancelled error.
+//! another. Cancel answers the command's run again with the cancelled error; a run the runner has
+//! started still finishes, and its answer is dropped.
 //!
-//! Loading the runner stays the user's choice (it is code from a CDN): until the GeoLibre tools
-//! are loaded in the Tools pane, the call is refused and nothing is left to run. Only a plugin's
-//! command the app runs ([`Session::run_leaving_downloads`]) in the web app leaves its run: on the
-//! desktop `gp.run` runs the tool while the call waits, as before.
+//! Until the user has loaded the GeoLibre tools in the Tools pane no GeoLibre tool is listed, and
+//! the call is refused at once, saying to load them: the call never loads the tool list itself.
+//! Only a plugin's command the app runs ([`Session::run_leaving_downloads`]) in the web app leaves
+//! its run: on the desktop `gp.run` runs the tool while the call waits, as before.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
@@ -28,10 +32,14 @@ use crate::{CmdResult, Session};
 /// which no download's request has with no address.
 const RUN: &str = "geolibre";
 
+/// The suite the GeoLibre tools are published by.
+const SOURCE: &str = "geolibre";
+
 /// The prefix of the GeoLibre tools' ids.
 const PREFIX: &str = "geolibre:";
 
-/// A GeoLibre run a plugin command left to the app, for it to start on the browser's runner.
+/// A GeoLibre run a plugin command left to the app, queued for it. Its staged files are shared
+/// ([`ExternalRun::files`]), so copies of the queue hold no second copy of them.
 #[derive(Clone)]
 pub struct LeftRun {
     /// Its request's number.
@@ -42,6 +50,31 @@ pub struct LeftRun {
     pub name: String,
     /// The plugin command waiting for it.
     pub command: String,
+}
+
+impl LeftRun {
+    /// The run to hand to the runner, and what the app keeps of it while it runs.
+    pub fn start(self) -> (ExternalRun, Running) {
+        let running =
+            Running { request: self.request, id: self.run.id, name: self.name, command: self.command, cancelled: self.run.cancel_handle() };
+        (self.run, running)
+    }
+}
+
+/// A run from [`LeftRun::start`] under way on the runner: what the app keeps of it, to hand back
+/// its answer ([`Session::geolibre_run_landed`]) or cancel it ([`Session::geolibre_run_cancelled`]).
+#[derive(Clone)]
+pub struct Running {
+    /// Its request's number.
+    pub request: u64,
+    /// The run's id.
+    pub id: u64,
+    /// The tool's name.
+    pub name: String,
+    /// The plugin command waiting for it.
+    pub command: String,
+    /// The run's Cancel ([`ExternalRun::still`] reads it).
+    cancelled: Arc<AtomicBool>,
 }
 
 /// Whether a request asks for a GeoLibre run, rather than for a download (which has an address).
@@ -65,24 +98,37 @@ fn leaves_runs(s: &Session) -> bool {
     cfg!(target_arch = "wasm32")
 }
 
-/// Whether `gp.run` of `tool` leaves its run to the app: a GeoLibre tool's, in a plugin's call
+/// Whether a `gp.run` of a GeoLibre tool made now leaves its run to the app: in a plugin's call
 /// the app runs, where the runner answers on a later turn.
-fn leaves(s: &Session, tool: &str) -> bool {
-    leaves_runs(s) && s.leave_downloads && s.call_requests.is_some() && tool.starts_with(PREFIX)
+fn leaves(s: &Session) -> bool {
+    leaves_runs(s) && s.leave_downloads && s.call_requests.is_some()
+}
+
+/// The GeoLibre tool `tool` names, as `gp.run` resolves it (by id in any case, or by name): its id
+/// and name. `None` for another tool, or none.
+fn geolibre_tool(tool: &str) -> Option<(&'static str, &'static str)> {
+    let resolved = rustgis_analysis::resolve(tool)?;
+    let spec = resolved.spec();
+    (resolved.source() == Some(SOURCE)).then_some((spec.id, spec.name))
 }
 
 /// `gp.run` of `tool` with `params` when its run is left to the app: what the run gave, in the
 /// command's run again; else `{"pending": true}`. `None` when it runs here.
 pub(crate) fn left(s: &mut Session, tool: &str, params: &Value) -> Option<CmdResult> {
-    leaves(s, tool).then(|| s.left_geolibre_run(tool, params))
+    if !leaves(s) {
+        return None;
+    }
+    let (id, name) = geolibre_tool(tool)?;
+    Some(s.left_geolibre_run(tool, id, name, params))
 }
 
-/// Command `id` with `p` refused at once when it is a `gp.run` whose run would be left to the app
-/// before the user has loaded the GeoLibre tools: no tool is listed then, so it is said so, rather
-/// than as a tool no one published. Nothing is left to run, and the runner isn't loaded for it.
+/// Why command `id` with `p` names no tool, when it is a `gp.run` of a GeoLibre tool whose run
+/// would be left to the app and the user hasn't loaded the GeoLibre tools: none is listed then.
+/// Nothing is left to run, and the tools aren't loaded for it.
 pub(crate) fn unloaded(s: &Session, id: &str, p: &Value) -> Option<String> {
     let tool = p.get("tool").and_then(Value::as_str).filter(|_| id == "gp.run")?;
-    (leaves(s, tool) && geolibre_tools().is_empty())
+    let geolibre = tool.get(..PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(PREFIX));
+    (leaves(s) && geolibre && geolibre_tools().is_empty())
         .then(|| format!("{tool}: load the GeoLibre tools in the Tools pane first (about 25 MB), then run the command again"))
 }
 
@@ -108,12 +154,12 @@ fn started(s: &Session) -> usize {
 }
 
 impl Session {
-    fn left_geolibre_run(&mut self, tool: &str, params: &Value) -> CmdResult {
-        let asked = json!({RUN: tool, "params": params});
+    fn left_geolibre_run(&mut self, tool: &str, id: &str, name: &str, params: &Value) -> CmdResult {
+        // By the tool's id, however the call named it.
+        let asked = json!({RUN: id, "params": params});
         if let Some((answer, _)) = self.rerun_answer(&asked) {
             return answer;
         }
-        let name = geolibre_tools().iter().find(|t| t.id == tool).map_or_else(|| tool.to_string(), |t| t.name.to_string());
         // Asked for already in this call, or by a run before it for the same caller: that run, not
         // another (as a summary's read is, `left_summary`).
         let caller = self.continuation().ok();
@@ -141,7 +187,7 @@ impl Session {
                 let run = external_start(self, tool, params)?;
                 self.next_request += 1;
                 let n = self.next_request;
-                self.call_geolibre_runs.push((n, run, name));
+                self.call_geolibre_runs.push((n, run, name.to_string()));
                 n
             }
         };
@@ -165,6 +211,30 @@ impl Session {
         }
     }
 
+    /// Tests: leaves a run of `tool` with `params` to the app as plugin command `command`'s kept
+    /// call would.
+    #[cfg(test)]
+    pub(crate) fn leave_test_geolibre_run(&mut self, tool: &str, params: &Value, command: &str) -> Result<(), String> {
+        let (id, name) = geolibre_tool(tool).ok_or("not a GeoLibre tool")?;
+        let run = external_start(self, tool, params)?;
+        self.next_request += 1;
+        let n = self.next_request;
+        self.url_waits.wait(n, json!({RUN: id, "params": params}));
+        self.leave_geolibre_runs(vec![(n, run, name.to_string())], command);
+        Ok(())
+    }
+
+    /// Forgets the started runs of the GeoLibre runs queued now that `kept` (the waits a failed
+    /// command restores) doesn't have: nothing will take them, and they would count toward
+    /// [`MAX_ASYNC_RUNS`].
+    pub(crate) fn drop_geolibre_runs_beside(&mut self, kept: &super::fetch::UrlWaits) {
+        let lost: Vec<u64> =
+            self.url_waits.runs.iter().filter(|r| !kept.runs.iter().any(|k| k.request == r.request)).map(|r| r.run.id).collect();
+        for id in lost {
+            drop_started(self, id);
+        }
+    }
+
     /// Drops the GeoLibre run queued as request `n`, which the app hasn't taken: whether there was one.
     pub(super) fn drop_queued_geolibre_run(&mut self, n: u64) -> bool {
         let Some(i) = self.url_waits.runs.iter().position(|r| r.request == n) else { return false };
@@ -174,8 +244,8 @@ impl Session {
     }
 
     /// The next GeoLibre run plugin commands left to the app, for it to start on the browser's
-    /// runner as the Tools pane starts one, and hand its answer to
-    /// [`Session::geolibre_run_landed`] (or [`Session::geolibre_run_cancelled`]).
+    /// runner as the Tools pane starts one ([`LeftRun::start`]), and hand its answer to
+    /// [`Session::geolibre_run_landed`] (or cancel it with [`Session::geolibre_run_cancelled`]).
     pub fn next_geolibre_run(&mut self) -> Option<LeftRun> {
         while !self.url_waits.runs.is_empty() {
             let left = self.url_waits.runs.remove(0);
@@ -187,31 +257,35 @@ impl Session {
         None
     }
 
-    /// The runner's answer to `left` ([`Session::next_geolibre_run`]): applied as `gp.finish`
-    /// applies a Tools pane run (its layers added, with an undo step and a history entry), and what
-    /// that answered kept for its command, which then runs again. A run its command no longer
-    /// waits for is said and not applied.
-    pub fn geolibre_run_landed(&mut self, left: &LeftRun, out: ExternalOutput) {
-        if !self.url_waits.waits_for(left.request) {
-            drop_started(self, left.run.id);
-            self.url_waits.refused(left.request);
-            self.notify(format!("{}: it finished after its plugin command stopped waiting, so its result wasn't added", left.name), true);
+    /// The runner's answer to `running`: applied as `gp.finish` applies a Tools pane run (its
+    /// layers added, with an undo step and a history entry), and what that answered kept for its
+    /// command, which then runs again. A run its command no longer waits for is said and not
+    /// applied.
+    pub fn geolibre_run_landed(&mut self, running: &Running, out: ExternalOutput) {
+        if !self.url_waits.waits_for(running.request) {
+            drop_started(self, running.id);
+            self.url_waits.refused(running.request);
+            self.notify(
+                format!("{}: it finished after its plugin command stopped waiting, so its result wasn't added", running.name),
+                true,
+            );
             return;
         }
-        let answer = external_complete(self, left.run.id, out).and_then(|()| self.finish_gp(left.run.id));
+        let answer = external_complete(self, running.id, out).and_then(|()| self.finish_gp(running.id));
         let added = super::fetch::Added::of(self.map(), &answer);
-        self.url_waits.land(left.request, answer, added);
+        self.url_waits.land(running.request, answer, added);
     }
 
-    /// Cancels `left` ([`Session::next_geolibre_run`]): its command runs again with the cancelled
-    /// error as the answer, and nothing is applied (a runner that started it still finishes it,
-    /// and its answer is not taken).
-    pub fn geolibre_run_cancelled(&mut self, left: &LeftRun) {
-        left.run.cancel();
-        drop_started(self, left.run.id);
-        if self.url_waits.waits_for(left.request) {
-            let error = rustgis_data::error::ErrorCode::OperationCancelled.message(format!("{} was cancelled", left.name));
-            self.url_waits.land(left.request, Err(error), super::fetch::Added::default());
+    /// Cancels `running`: its command runs again with the cancelled error as the answer, and
+    /// nothing is applied. A runner that started it still finishes it; its answer is to be dropped.
+    pub fn geolibre_run_cancelled(&mut self, running: &Running) {
+        running.cancelled.store(true, Ordering::Relaxed);
+        drop_started(self, running.id);
+        if self.url_waits.waits_for(running.request) {
+            let error = rustgis_data::error::ErrorCode::OperationCancelled.message(format!("{} was cancelled", running.name));
+            self.url_waits.land(running.request, Err(error), super::fetch::Added::default());
+        } else {
+            self.url_waits.refused(running.request);
         }
     }
 }
