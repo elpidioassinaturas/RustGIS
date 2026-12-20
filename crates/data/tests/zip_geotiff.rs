@@ -86,14 +86,20 @@ fn an_aux_xml_in_the_zip_is_applied_as_a_sidecar_is() {
 fn an_ovr_in_the_zip_is_named_not_read_and_a_world_file_is_held_to_the_tags() {
     let bytes = zip(&[("d/m.tif", tiff(1.0)), ("d/m.tif.ovr", vec![1, 2, 3]), ("d/m.tfw", b"1\n0\n0\n-1\n0\n0\n".to_vec())]);
     let m = read_zip_geotiff("t.zip", &bytes, "d/m.tif").unwrap();
-    let said = |name: &str| m.raster.lost.iter().filter(|n| n.text.contains(name)).map(|n| n.text.clone()).collect::<Vec<_>>();
+    let said = |name: &str| {
+        m.raster
+            .lost
+            .iter()
+            .filter(|n| n.loss == Some(LossCode::DroppedArchivedSidecar) && n.text.contains(name))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
     // A GeoTIFF keeps its own tags, as one by itself does, and says the world file differs.
     assert_eq!(said("d/m.tfw"), ["the world file d/m.tfw places it differently from the GeoTIFF's own tags, which are used"]);
     assert_eq!((m.raster.transform.origin_x, m.raster.transform.pixel_width), (10.0, 0.5));
     // It doesn't read an external `.tif.ovr`: not offered as a way to use it.
     let ovr = said("d/m.tif.ovr");
     assert_eq!(ovr.len(), 1, "{ovr:?}");
-    assert!(m.raster.lost.iter().any(|n| n.loss == Some(LossCode::DroppedArchivedSidecar) && n.text == ovr[0]));
     assert!(ovr[0].contains("aren't read for a GeoTIFF added by itself either") && !ovr[0].contains("d/m.tfw"), "{}", ovr[0]);
     assert!(!ovr[0].contains("unzip it and add"), "{}", ovr[0]);
 }
@@ -134,41 +140,57 @@ fn a_world_file_and_prj_in_the_zip_place_an_untagged_tiff_as_unzipped() {
         session,
         ["d/M.TFW and d/m.prj: the place they give applies to this session only; the project keeps the GeoTIFF as it is in the zip"]
     );
-    // A stray empty `.tfw` doesn't hide a good `.wld`.
+    // A stray empty `.tfw` doesn't hide a good `.wld` (exact or mixed case).
     let stray = zip(&[("m.tif", picture.clone()), ("m.tfw", Vec::new()), ("m.wld", TFW.to_vec()), ("m.prj", WGS84_PRJ.to_vec())]);
     let m = read_zip_geotiff("t.zip", &stray, "m.tif").unwrap();
     assert_eq!(format!("{:?}", m.raster.transform), format!("{:?}", unzipped.transform));
-    // Without a `.prj` it isn't placed, and says so as one beside a file does; nothing is said of
+    let stray_mixed = zip(&[("m.tif", picture.clone()), ("m.tfw", Vec::new()), ("M.WLD", TFW.to_vec()), ("m.prj", WGS84_PRJ.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &stray_mixed, "m.tif").unwrap();
+    assert!(m.raster.georeferenced, "{:?}", m.raster.lost);
+    assert_eq!(format!("{:?}", m.raster.transform), format!("{:?}", unzipped.transform));
+    // Multiple mixed-case variants of the same world-file name are all tried in order.
+    let mixed_variants = zip(&[("m.tif", picture.clone()), ("M.Tfw", Vec::new()), ("m.TfW", TFW.to_vec()), ("m.prj", WGS84_PRJ.to_vec())]);
+    let m = read_zip_geotiff("t.zip", &mixed_variants, "m.tif").unwrap();
+    assert!(m.raster.georeferenced, "{:?}", m.raster.lost);
+    assert_eq!(format!("{:?}", m.raster.transform), format!("{:?}", unzipped.transform));
+    // Without a `.prj` it isn't placed, and says so with DroppedArchivedSidecar; nothing is said of
     // this session.
     let m = read_zip_geotiff("t.zip", &zip(&[("m.tif", picture.clone()), ("m.tfw", TFW.to_vec())]), "m.tif").unwrap();
     assert!(!m.raster.georeferenced);
-    let texts: Vec<&str> = m.raster.lost.iter().map(|n| n.text.as_str()).collect();
     assert!(
-        texts.contains(&"the world file m.tfw places it, but no .prj beside it says the coordinate system: it opens without coordinates; put a .prj named m.prj in the zip beside it and add it again"),
-        "{texts:?}"
+        m.raster.lost.iter().any(|n| {
+            n.loss == Some(LossCode::DroppedArchivedSidecar)
+                && n.text
+                    == "the world file m.tfw places it, but no .prj beside it says the coordinate system: it opens without coordinates; put a .prj named m.prj in the zip beside it and add it again"
+        }),
+        "{:?}",
+        m.raster.lost
     );
-    assert!(texts.iter().all(|t| !t.contains("session only")), "{texts:?}");
-    // A damaged `.prj` is said as the zip's reader says it.
+    assert!(m.raster.lost.iter().all(|n| !n.text.contains("session only")), "{:?}", m.raster.lost);
+    // A damaged `.prj` is said as the zip's reader says it, with DroppedArchivedSidecar.
     let mut damaged = zip(&[("m.tif", picture.clone()), ("m.tfw", TFW.to_vec()), ("m.prj", WGS84_PRJ.to_vec())]);
     let record = damaged.windows(5).rposition(|w| w == b"m.prj").unwrap() - 46;
     damaged[record + 16] ^= 0xFF;
     let m = read_zip_geotiff("t.zip", &damaged, "m.tif").unwrap();
     assert!(!m.raster.georeferenced);
-    let texts: Vec<&str> = m.raster.lost.iter().map(|n| n.text.as_str()).collect();
     assert!(
-        texts.contains(&"the world file m.tfw places it, but no .prj beside it says the coordinate system (the .prj file: m.prj is damaged (checksum mismatch)): it opens without coordinates; put a .prj named m.prj in the zip beside it and add it again"),
-        "{texts:?}"
+        m.raster.lost.iter().any(|n| {
+            n.loss == Some(LossCode::DroppedArchivedSidecar)
+                && n.text
+                    == "the world file m.tfw places it, but no .prj beside it says the coordinate system (the .prj file: m.prj is damaged (checksum mismatch)): it opens without coordinates; put a .prj named m.prj in the zip beside it and add it again"
+        }),
+        "{:?}",
+        m.raster.lost
     );
-    // One that can't be read is said, and the scan opens without coordinates.
+    // One that can't be read is said with DroppedArchivedSidecar, and the scan opens without coordinates.
     let m = read_zip_geotiff("t.zip", &zip(&[("m.tif", picture), ("m.tfw", b"1\n2\n".to_vec()), ("m.prj", WGS84_PRJ.to_vec())]), "m.tif")
         .unwrap();
     assert!(!m.raster.georeferenced);
     assert!(
-        m.raster
-            .lost
-            .iter()
-            .any(|n| n.text
-                == "the world file m.tfw can't be read (a world file holds six numbers, this one 2): it opens without coordinates"),
+        m.raster.lost.iter().any(|n| {
+            n.loss == Some(LossCode::DroppedArchivedSidecar)
+                && n.text == "the world file m.tfw can't be read (a world file holds six numbers, this one 2): it opens without coordinates"
+        }),
         "{:?}",
         m.raster.lost
     );

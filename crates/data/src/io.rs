@@ -7643,19 +7643,22 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
     let spelled =
         |paths: Vec<std::path::PathBuf>| -> Vec<String> { paths.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect() };
     let in_zip = |names: &[String]| -> Vec<String> {
-        let exact: Vec<String> = names.iter().filter(|w| files.contains(w)).cloned().collect();
-        if !exact.is_empty() {
-            return exact;
-        }
-        let mut any: Vec<String> = Vec::new();
+        // As written first, then every case-insensitive match in candidate order, without
+        // duplicates, so a damaged exact-case or earlier-case world file doesn't hide a good one.
+        let mut found: Vec<String> = Vec::new();
         for w in names {
-            if let Some(f) = files.iter().find(|f| f.eq_ignore_ascii_case(w))
-                && !any.contains(f)
-            {
-                any.push(f.clone());
+            if files.contains(w) && !found.contains(w) {
+                found.push(w.clone());
             }
         }
-        any
+        for w in names {
+            for f in files.iter().filter(|f| f.eq_ignore_ascii_case(w)) {
+                if !found.contains(f) {
+                    found.push(f.clone());
+                }
+            }
+        }
+        found
     };
     let world_most = usize::try_from(crate::raster::world::MAX_BYTES).unwrap_or(usize::MAX);
     let mut world: Option<(String, std::result::Result<crate::raster::world::WorldFile, String>)> = None;
@@ -7686,7 +7689,14 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
         };
         let prj_name = Path::new(&file_name).with_extension("prj").to_string_lossy().into_owned();
         let put_prj = format!("put a .prj named {} in the zip beside it", name_said(&prj_name));
-        raster = crate::raster::place_by_world_file(&name_said(&name), read, raster, prj_crs, &put_prj)?;
+        raster = crate::raster::place_by_world_file(
+            &name_said(&name),
+            read,
+            raster,
+            prj_crs,
+            &put_prj,
+            crate::loss::LossCode::DroppedArchivedSidecar,
+        )?;
         // A project keeps the member as the zip holds it and reads it again without them.
         if unplaced && raster.georeferenced {
             raster.lost.push(crate::loss::Note::loss(

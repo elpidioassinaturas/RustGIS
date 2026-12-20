@@ -2707,32 +2707,36 @@ pub fn apply_world_file(path: &Path, r: Raster) -> Result<Raster> {
         crate::open_guard::check(&found)?;
     }
     let name = found.file_name().map_or_else(|| found.display().to_string(), |n| n.to_string_lossy().into_owned());
-    place_by_world_file(&name, read, r, || sidecar_crs(path), "put a .prj next to it")
+    place_by_world_file(&name, read, r, || sidecar_crs(path), "put a .prj next to it", crate::loss::LossCode::DroppedPlacement)
 }
 
 /// `r` with the world file `name`, read as `read`, applied as [`apply_world_file`] applies one:
 /// in the coordinate system `crs` gives (the `.prj` beside it, and what it notes), or not, saying
-/// why; `put_prj` says where a `.prj` goes when there is none. A `.prj` the run's guard refuses
-/// is the error.
+/// why with `loss`; `put_prj` says where a `.prj` goes when there is none. A `.prj` the run's
+/// guard refuses is the error.
 pub(crate) fn place_by_world_file(
     name: &str,
     read: std::result::Result<world::WorldFile, String>,
     mut r: Raster,
     crs: impl FnOnce() -> Result<(Option<Crs>, Vec<crate::loss::Note>)>,
     put_prj: &str,
+    loss: crate::loss::LossCode,
 ) -> Result<Raster> {
     let unplaced = "it opens without coordinates";
     let wf = match read {
         Ok(wf) => wf,
         Err(e) => {
             let then = if r.georeferenced { "the GeoTIFF's own coordinates are used" } else { unplaced };
-            r.lost.push(format!("the world file {name} can't be read ({e}): {then}"));
+            r.lost.push(crate::loss::Note::loss(loss, format!("the world file {name} can't be read ({e}): {then}")));
             return Ok(r);
         }
     };
     if r.georeferenced {
         if !world_file_agrees(&r, &wf) {
-            r.lost.push(format!("the world file {name} places it differently from the GeoTIFF's own tags, which are used"));
+            r.lost.push(crate::loss::Note::loss(
+                loss,
+                format!("the world file {name} places it differently from the GeoTIFF's own tags, which are used"),
+            ));
         }
         return Ok(r);
     }
@@ -2741,14 +2745,17 @@ pub(crate) fn place_by_world_file(
         // A `.prj` the run's guard refuses stops the read too.
         Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
         Err(e) => {
-            r.lost.push(format!("the world file {name} isn't used ({e}): {unplaced}"));
+            r.lost.push(crate::loss::Note::loss(loss, format!("the world file {name} isn't used ({e}): {unplaced}")));
             return Ok(r);
         }
     };
     let Some(crs) = crs else {
         let why = note.first().map_or_else(String::new, |n| format!(" (the .prj file: {})", n.as_str()));
-        r.lost.push(format!(
-            "the world file {name} places it, but no .prj beside it says the coordinate system{why}: {unplaced}; {put_prj} and add it again"
+        r.lost.push(crate::loss::Note::loss(
+            loss,
+            format!(
+                "the world file {name} places it, but no .prj beside it says the coordinate system{why}: {unplaced}; {put_prj} and add it again"
+            ),
         ));
         return Ok(r);
     };
@@ -2760,7 +2767,7 @@ pub(crate) fn place_by_world_file(
         Err((r, why)) => {
             crate::progress::check()?;
             let mut r = *r;
-            r.lost.push(format!("the world file {name} isn't used ({why}): {unplaced}"));
+            r.lost.push(crate::loss::Note::loss(loss, format!("the world file {name} isn't used ({why}): {unplaced}")));
             Ok(r)
         }
     }
