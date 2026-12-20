@@ -4033,8 +4033,7 @@ mod native {
                     req.config().timeout_global(agent.config().timeouts().global).build()
                 };
                 crate::logins::check(url).map_err(str::to_string)?;
-                // A redirect host after a credentialed hop is server-chosen and may echo a secret, even after revocation.
-                let shown = if redirects > 0 && (carried_login || has_secret) && host(&at) != first_host { "" } else { &at };
+                let shown = unanswered_url(redirects, carried_login || has_secret, &first_host, &at);
                 let (resp, reached) = connected(|| req.call()).map_err(|e| unanswered(e, shown))?;
                 ceiling = ceiling.narrow(reached);
                 diagnostics.answered(resp.status().as_u16());
@@ -4128,7 +4127,7 @@ mod native {
             }
             super::check_current()?;
             crate::logins::check(url).map_err(str::to_string)?;
-            let (mut resp, reached) = connected(|| req.send(post.body.as_str())).map_err(|e| unanswered(e, target))?;
+            let (mut resp, reached) = connected(|| req.send(post.body.as_str())).map_err(|e| unanswered(e, Some(target)))?;
             let status = resp.status().as_u16();
             diagnostics.answered(status);
             if !(200..300).contains(&status) {
@@ -4192,7 +4191,7 @@ mod native {
             let (mut resp, sha256) = match body {
                 super::Body::Json(text) => {
                     let (resp, _) =
-                        connected(|| req.header("Content-Type", "application/json").send(text)).map_err(|e| unanswered(e, target))?;
+                        connected(|| req.header("Content-Type", "application/json").send(text)).map_err(|e| unanswered(e, Some(target)))?;
                     (resp, None)
                 }
                 super::Body::File { field, name, path } => {
@@ -4223,7 +4222,7 @@ mod native {
                     {
                         return Err(e.to_string().into());
                     }
-                    let (resp, _) = sent.map_err(|e| unanswered(e, target))?;
+                    let (resp, _) = sent.map_err(|e| unanswered(e, Some(target)))?;
                     (resp, Some(upload.digest()))
                 }
             };
@@ -4570,9 +4569,18 @@ mod native {
         }
     }
 
+    /// The URL `unanswered` may name in its message, or `None` when a credentialed request
+    /// redirected to a different host (which is server-chosen and may echo a secret, even after
+    /// revocation).
+    fn unanswered_url<'a>(redirects: usize, credentialed: bool, first_host: &str, at: &'a str) -> Option<&'a str> {
+        if redirects > 0 && credentialed && host(at) != first_host { None } else { Some(at) }
+    }
+
     /// A request to `url` that never got an answer: what kind of failure, for the user (#509), and a
-    /// handshake the server refused said as such, with its host (#3891).
-    pub(super) fn unanswered(e: ureq::Error, url: &str) -> Failure {
+    /// handshake the server refused said as such, with its host (#3891). When `url` is `None` (a
+    /// server-chosen cross-host redirect after a credentialed hop), both the host prefix and any
+    /// non-alert transport or resolver text are withheld so a redirected hostname cannot leak.
+    pub(super) fn unanswered(e: ureq::Error, url: Option<&str>) -> Failure {
         let reason = match &e {
             ureq::Error::Timeout(_) => Reason::Timeout,
             ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => Reason::Timeout,
@@ -4585,7 +4593,16 @@ mod native {
             | ureq::Error::Rustls(_) => Reason::Unreachable,
             _ => Reason::Other,
         };
-        Failure::without_answer("", rustgis_data::http::error_text(&e, &host(url)), reason)
+        let message = match url {
+            Some(url) => rustgis_data::http::error_text(&e, &host(url)),
+            None if rustgis_data::http::handshake_refused(&e) => rustgis_data::http::error_text(&e, ""),
+            None => match &e {
+                ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => "redirect destination is not allowed".into(),
+                _ if reason == Reason::Timeout => "redirect destination timed out".into(),
+                _ => "redirect destination could not be reached".into(),
+            },
+        };
+        Failure::without_answer("", message, reason)
     }
 
     /// An answer's `Retry-After` header, as sent.
@@ -5044,9 +5061,7 @@ mod native {
                 crate::logins::check(url).map_err(str::to_string)?;
                 let (mut resp, reached) = connected(|| req.call()).map_err(|e| {
                     dropped_now.set(matches!(&e, ureq::Error::Io(io) if dropped(io)));
-                    // A redirect host after a credentialed hop is server-chosen and may echo a secret, even after revocation.
-                    let shown = if redirects > 0 && (carried_login || !secrets.is_empty()) && host(&at) != first_host { "" } else { &at };
-                    unanswered(e, shown)
+                    unanswered(e, unanswered_url(redirects, carried_login || !secrets.is_empty(), &first_host, &at))
                 })?;
                 ceiling = ceiling.narrow(reached);
                 let status = resp.status().as_u16();
@@ -6165,7 +6180,7 @@ mod tests {
         assert_eq!(cause(&native::agent(), &format!("{base}/missing-4972")), None);
 
         // A time limit the OS reports as an I/O error is a time-out too, not an unreachable server.
-        let timed_out = native::unanswered(ureq::Error::Io(std::io::ErrorKind::TimedOut.into()), "https://example.com/");
+        let timed_out = native::unanswered(ureq::Error::Io(std::io::ErrorKind::TimedOut.into()), Some("https://example.com/"));
         assert_eq!(timed_out.reason.transport(), Some(Transport::Timeout));
         assert!(timed_out.coded_text().starts_with("[error.network-timeout] "), "{}", timed_out.coded_text());
     }
@@ -6217,6 +6232,25 @@ mod tests {
         assert_eq!(download_blocking(&format!("{base}/missing-4972.fgb")).unwrap_err(), "http status: 404");
     }
 
+    /// Accepts one TCP connection within 10 s so a test server never hangs if a client fails early.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn accept_within(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: a non-blocking accept, polled
+                }
+                Err(e) => panic!("no client connected: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        stream
+    }
+
     /// A local server that accepts one connection and answers the TLS ClientHello with a fatal
     /// `handshake_failure` alert record (#3891).
     #[cfg(not(target_arch = "wasm32"))]
@@ -6224,21 +6258,8 @@ mod tests {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
-        // The client's connection is awaited at most 10 s, so one that never comes fails the test.
-        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < until => {
-                        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: a non-blocking accept, polled
-                    }
-                    Err(e) => panic!("no client connected: {e}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut stream = accept_within(&listener);
             let mut hello = [0u8; 16 << 10];
             let _ = stream.read(&mut hello);
             // An alert record (TLS 1.2): fatal, handshake_failure.
@@ -6274,6 +6295,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_refused_handshake_after_credentialed_redirect_hides_the_redirect_host() {
+        use crate::failure::Reason;
         use crate::logins::{self, Method};
         use rustgis_data::diagnostics::{Capture, Filter, History};
         use std::io::Write;
@@ -6300,8 +6322,7 @@ mod tests {
         let tls_at = tls_listener.local_addr().unwrap();
         let tls_server = std::thread::spawn(move || {
             use std::io::Read;
-            let (mut stream, _) = tls_listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut stream = accept_within(&tls_listener);
             let mut hello = [0u8; 16 << 10];
             let _ = stream.read(&mut hello);
             received_tx.send(()).unwrap();
@@ -6336,6 +6357,25 @@ mod tests {
         let failure = native::get_detailed(&native::agent(), &format!("{anon_base}/public")).unwrap_err();
         tls_server.join().unwrap();
         assert!(failure.message.starts_with(&format!("{tls_at} refused the secure connection RustGIS offers.")), "{failure:?}");
+
+        // Non-alert errors on a hidden redirect hop (resolver refusal, certificate name mismatch,
+        // timeout) also withhold the redirected host while preserving their failure reason.
+        let resolver_err = || {
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "secret-hop.example resolves to this computer or the local network, which isn't fetched from here",
+            ))
+        };
+        let hidden_resolver = native::unanswered(resolver_err(), None);
+        assert_eq!((hidden_resolver.message.as_str(), hidden_resolver.reason), ("redirect destination is not allowed", Reason::Other));
+        assert!(native::unanswered(resolver_err(), Some("https://secret-hop.example/")).message.contains("secret-hop.example"));
+
+        let cert_err = ureq::Error::Io(std::io::Error::other("certificate not valid for name \"secret-hop.example\""));
+        let hidden_cert = native::unanswered(cert_err, None);
+        assert_eq!((hidden_cert.message.as_str(), hidden_cert.reason), ("redirect destination could not be reached", Reason::Unreachable));
+
+        let hidden_timeout = native::unanswered(ureq::Error::Io(std::io::ErrorKind::TimedOut.into()), None);
+        assert_eq!((hidden_timeout.message.as_str(), hidden_timeout.reason), ("redirect destination timed out", Reason::Timeout));
     }
 
     /// A local read (a PMTiles archive's part on disk) that fails is not network traffic: the
