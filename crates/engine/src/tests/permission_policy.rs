@@ -4217,7 +4217,7 @@ fn adding_tiles_after_a_map_rename_is_refused_only_with_a_mask() {
             assert!(!matches!(s.review(&scope, &after_rename(call)), Outcome::Refused(_)), "{id} {none}");
         }
     }
-    for call in [tiles(json!("Countries")), wms(json!("Countries"))] {
+    for call in [tiles(json!("Countries")), wms(json!("Countries")), tiles(json!(true)), wms(json!(true))] {
         let id = call.0;
         let Outcome::Refused(why) = s.review(&scope, &after_rename(call)) else { panic!("{id}: not refused") };
         let refusal = "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself";
