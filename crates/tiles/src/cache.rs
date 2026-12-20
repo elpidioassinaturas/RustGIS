@@ -6219,8 +6219,20 @@ mod tests {
         let _turn = turn();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
+        // The client's connection is awaited at most 10 s, so one that never comes fails the test.
+        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < until => {
+                        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: a non-blocking accept, polled
+                    }
+                    Err(e) => panic!("no client connected: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
             let mut hello = [0u8; 16 << 10];
             let _ = stream.read(&mut hello);
@@ -6232,10 +6244,10 @@ mod tests {
         let e = download_blocking(&format!("https://{at}/parcels-3891.fgb")).unwrap_err();
         server.join().unwrap();
         let expected = format!(
-            "[error.network-unreachable] {at} refused every secure connection RustGIS offers. It may accept only \
-             older TLS settings (RSA key exchange), which RustGIS's TLS doesn't support, so the desktop app and \
-             the command line can't reach it; the web app connects through the browser's TLS and may. \
-             Details: io: received fatal alert: HandshakeFailure"
+            "[error.network-unreachable] {at} refused the secure connection RustGIS offers. It may accept only older \
+             TLS settings, such as RSA key exchange, which RustGIS's TLS doesn't support, or it may require a client \
+             certificate; the web app, which connects through the browser's TLS, may reach it. Details: io: received \
+             fatal alert: HandshakeFailure"
         );
         assert_eq!(e, expected);
     }

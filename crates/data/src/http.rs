@@ -35,34 +35,47 @@ pub fn bundled_roots() -> bool {
     BUNDLED.load(Ordering::Relaxed)
 }
 
-/// Whether `e` is a server ending the TLS handshake with a fatal `handshake_failure` or
-/// `protocol_version` alert (#3891): it refused every version and cipher suite this client offers.
-/// Some servers accept only TLS 1.2 with RSA key exchange, which rustls doesn't implement.
-pub fn handshake_refused(e: &ureq::Error) -> bool {
+/// The fatal alert a server ended the TLS handshake with, when it refused every version or cipher
+/// suite this client offers (#3891): `handshake_failure` or `protocol_version`.
+fn refused_alert(e: &ureq::Error) -> Option<rustls::AlertDescription> {
     use rustls::AlertDescription::{HandshakeFailure, ProtocolVersion};
     // ureq gives rustls's handshake errors inside an I/O error (`complete_io`), others as its own.
-    let alert = match e {
+    let error = match e {
         ureq::Error::Rustls(r) => Some(r),
         ureq::Error::Io(io) => io.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()),
         _ => None,
     };
-    matches!(alert, Some(rustls::Error::AlertReceived(HandshakeFailure | ProtocolVersion)))
+    match error {
+        Some(rustls::Error::AlertReceived(alert @ (HandshakeFailure | ProtocolVersion))) => Some(*alert),
+        _ => None,
+    }
+}
+
+/// Whether `e` is a server ending the TLS handshake with a fatal `handshake_failure` or
+/// `protocol_version` alert (#3891). Some servers accept only TLS 1.2 with RSA key exchange, which
+/// rustls doesn't implement; others only TLS 1.1 or older.
+pub fn handshake_refused(e: &ureq::Error) -> bool {
+    refused_alert(e).is_some()
 }
 
 /// A native request's error `e` as the user reads it, `host` (`host[:port]`) being the server
-/// asked: a refused handshake ([`handshake_refused`]) says who refused, why it likely did and what
-/// still reaches the server, ending with ureq's own text; any other error is ureq's text as is.
+/// asked: a refused handshake ([`handshake_refused`]) says who refused and the likely reasons,
+/// ending with ureq's own text; any other error is ureq's text as is.
 pub fn error_text(e: &ureq::Error, host: &str) -> String {
     let detail = e.to_string();
-    if !handshake_refused(e) {
-        return detail;
-    }
     let host = if host.is_empty() { "The server" } else { host };
-    format!(
-        "{host} refused every secure connection RustGIS offers. It may accept only older TLS settings \
-         (RSA key exchange), which RustGIS's TLS doesn't support, so the desktop app and the command \
-         line can't reach it; the web app connects through the browser's TLS and may. Details: {detail}"
-    )
+    match refused_alert(e) {
+        // This client offers TLS 1.3 and 1.2, so the server speaks neither.
+        Some(rustls::AlertDescription::ProtocolVersion) => {
+            format!("{host} accepts only TLS 1.1 or older, which RustGIS and current web browsers refuse. Details: {detail}")
+        }
+        Some(_) => format!(
+            "{host} refused the secure connection RustGIS offers. It may accept only older TLS settings, such as RSA key \
+             exchange, which RustGIS's TLS doesn't support, or it may require a client certificate; the web app, which \
+             connects through the browser's TLS, may reach it. Details: {detail}"
+        ),
+        None => detail,
+    }
 }
 
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
@@ -117,20 +130,24 @@ mod tests {
         assert!(handshake_refused(&e));
         assert_eq!(
             error_text(&e, "geoserver.car.gov.br"),
-            "geoserver.car.gov.br refused every secure connection RustGIS offers. It may accept only older \
-             TLS settings (RSA key exchange), which RustGIS's TLS doesn't support, so the desktop app and \
-             the command line can't reach it; the web app connects through the browser's TLS and may. \
-             Details: io: received fatal alert: HandshakeFailure"
+            "geoserver.car.gov.br refused the secure connection RustGIS offers. It may accept only older TLS \
+             settings, such as RSA key exchange, which RustGIS's TLS doesn't support, or it may require a client \
+             certificate; the web app, which connects through the browser's TLS, may reach it. Details: io: \
+             received fatal alert: HandshakeFailure"
         );
-        // A server refusing every protocol version this client offers (TLS 1.3 and 1.2).
-        let version = error_text(&alerted(rustls::AlertDescription::ProtocolVersion), "old.example:8443");
-        assert!(version.starts_with("old.example:8443 refused every secure connection RustGIS offers."), "{version}");
-        assert!(version.ends_with("Details: io: received fatal alert: ProtocolVersion"), "{version}");
+        // A server speaking neither TLS 1.3 nor 1.2: browsers refuse it too, so the web app isn't offered.
+        let e = alerted(rustls::AlertDescription::ProtocolVersion);
+        assert!(handshake_refused(&e));
+        assert_eq!(
+            error_text(&e, "old.example:8443"),
+            "old.example:8443 accepts only TLS 1.1 or older, which RustGIS and current web browsers refuse. \
+             Details: io: received fatal alert: ProtocolVersion"
+        );
         // As ureq's own variant too, and with no host known.
         let own = ureq::Error::Rustls(rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure));
         let text = error_text(&own, "");
         assert!(
-            text.starts_with("The server refused every secure connection")
+            text.starts_with("The server refused the secure connection RustGIS offers.")
                 && text.ends_with("Details: rustls: received fatal alert: HandshakeFailure"),
             "{text}"
         );
