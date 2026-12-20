@@ -148,11 +148,45 @@ fn a_world_file_and_prj_in_the_zip_place_an_untagged_tiff_as_unzipped() {
     let m = read_zip_geotiff("t.zip", &stray_mixed, "m.tif").unwrap();
     assert!(m.raster.georeferenced, "{:?}", m.raster.lost);
     assert_eq!(format!("{:?}", m.raster.transform), format!("{:?}", unzipped.transform));
-    // Multiple mixed-case variants of the same world-file name are all tried in order.
+    // Multiple mixed-case variants of the same world-file name are all tried in order (up to the
+    // per-spelling cap; any past the cap are counted with DroppedArchivedSidecar when none parses).
     let mixed_variants = zip(&[("m.tif", picture.clone()), ("M.Tfw", Vec::new()), ("m.TfW", TFW.to_vec()), ("m.prj", WGS84_PRJ.to_vec())]);
     let m = read_zip_geotiff("t.zip", &mixed_variants, "m.tif").unwrap();
     assert!(m.raster.georeferenced, "{:?}", m.raster.lost);
     assert_eq!(format!("{:?}", m.raster.transform), format!("{:?}", unzipped.transform));
+    // Five mixed-case variants (none in exact-case world::names): the first four fail and the
+    // fifth is skipped with a coded notice.
+    let five_failed = zip(&[
+        ("m.tif", picture.clone()),
+        ("M.TFW", Vec::new()),
+        ("M.TFw", Vec::new()),
+        ("M.TfW", Vec::new()),
+        ("M.Tfw", Vec::new()),
+        ("m.TfW", TFW.to_vec()),
+        ("m.prj", WGS84_PRJ.to_vec()),
+    ]);
+    let m = read_zip_geotiff("t.zip", &five_failed, "m.tif").unwrap();
+    assert!(!m.raster.georeferenced);
+    assert!(
+        m.raster.lost.iter().any(|n| {
+            n.loss == Some(LossCode::DroppedArchivedSidecar) && n.text == "1 more world-file spelling beside m.tif in the zip was not tried"
+        }),
+        "{:?}",
+        m.raster.lost
+    );
+    // When an earlier variant parses, nothing past the cap is reported as skipped.
+    let five_first_ok = zip(&[
+        ("m.tif", picture.clone()),
+        ("M.TFW", TFW.to_vec()),
+        ("M.TFw", Vec::new()),
+        ("M.TfW", Vec::new()),
+        ("M.Tfw", Vec::new()),
+        ("m.TfW", Vec::new()),
+        ("m.prj", WGS84_PRJ.to_vec()),
+    ]);
+    let m = read_zip_geotiff("t.zip", &five_first_ok, "m.tif").unwrap();
+    assert!(m.raster.georeferenced, "{:?}", m.raster.lost);
+    assert!(m.raster.lost.iter().all(|n| !n.text.contains("were not tried") && !n.text.contains("was not tried")), "{:?}", m.raster.lost);
     // Without a `.prj` it isn't placed, and says so with DroppedArchivedSidecar; nothing is said of
     // this session.
     let m = read_zip_geotiff("t.zip", &zip(&[("m.tif", picture.clone()), ("m.tfw", TFW.to_vec())]), "m.tif").unwrap();
