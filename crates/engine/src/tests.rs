@@ -13778,6 +13778,72 @@ fn removing_a_tile_layers_mask_layer_takes_its_mask_off_and_says_so() {
     assert_eq!(s.map().tiles[0].mask.as_deref(), Some("Countries"));
 }
 
+/// A tile layer is added already masked (#2530): map.addTiles and service.add take map.setTiles's
+/// `mask`, with its checks and its refusals, before anything is added; null, "" and whitespace
+/// add none. The mask layer is bound as map.setTiles binds it, and undo takes the layer away.
+#[test]
+fn a_tile_layer_is_added_already_masked() {
+    const WMS: &str = r#"<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms" xmlns:xlink="http://www.w3.org/1999/xlink">
+<Service><Title>Test WMS</Title></Service>
+<Capability><Request><GetMap><Format>image/png</Format><DCPType><HTTP><Get><OnlineResource xlink:href="https://maps.example.com/wms?"/></Get></HTTP></DCPType></GetMap></Request>
+<Layer><Title>Root</Title><CRS>EPSG:3857</CRS><Layer><Name>roads</Name><Title>Roads</Title></Layer></Layer></Capability></WMS_Capabilities>"#;
+    const WFS: &str = r#"<WFS_Capabilities version="2.0.0"><OperationsMetadata><Operation name="GetFeature"><DCP><HTTP><Get href="https://maps.example.com/wfs?"/></HTTP></DCP></Operation></OperationsMetadata><FeatureTypeList><FeatureType><Name>roads</Name><Title>Roads</Title></FeatureType></FeatureTypeList></WFS_Capabilities>"#;
+    let mut s = world();
+    let layers = s.map().layers.len();
+    let tiles = |mask: Value| json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "name": "Drought", "overlay": true, "mask": mask});
+    let wms = |mask: Value| json!({"url": "https://maps.example.com/wms", "layer": "roads", "text": WMS, "mask": mask});
+    let wrong = "a tile layer's mask is a polygon layer's name, or null for none";
+    for (mask, refusal) in [
+        (json!("Cities"), "no polygon layer 'Cities'"),
+        (json!("Nowhere"), "no polygon layer 'Nowhere'"),
+        (json!({"raster": "Cities"}), wrong),
+        (json!(true), wrong),
+        (json!(["Countries"]), wrong),
+    ] {
+        for (id, params) in [("map.addTiles", tiles(mask.clone())), ("service.add", wms(mask.clone()))] {
+            assert_eq!(s.run(id, &params).unwrap_err().to_string(), refusal, "{id} {mask}");
+            assert!(s.map().tiles.is_empty(), "{id} {mask}: nothing added");
+        }
+    }
+    // A service layer that isn't added as map tiles is refused one, before it is read.
+    let wfs = json!({"url": "https://maps.example.com/wfs", "layer": "roads", "text": WFS, "mask": "Countries"});
+    let refused = s.run("service.add", &wfs).unwrap_err().to_string();
+    assert_eq!(refused, "mask is only supported for a layer added as map tiles (a WMS, WMTS or map service layer)");
+    assert_eq!(s.map().layers.len(), layers);
+    // No mask: null, "" and whitespace.
+    for none in [Value::Null, json!(""), json!("  ")] {
+        for (id, params) in [("map.addTiles", tiles(none.clone())), ("service.add", wms(none.clone()))] {
+            s.run(id, &params).unwrap();
+            assert_eq!(s.map().tiles.len(), 1, "{id} {none}");
+            assert_eq!(s.map().tiles[0].mask, None, "{id} {none}");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert!(s.map().tiles.is_empty(), "{id} {none}");
+        }
+    }
+    // Added masked, under the polygon layer's own name, listed, and taken away whole by undo.
+    for (id, params) in [("map.addTiles", tiles(json!("countries"))), ("service.add", wms(json!("countries")))] {
+        s.run(id, &params).unwrap();
+        assert_eq!(s.map().tiles[0].mask.as_deref(), Some("Countries"), "{id}");
+        assert_eq!(s.run("map.tiles", &json!({})).unwrap()[0]["mask"], "Countries", "{id}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(s.map().tiles.is_empty(), "{id}");
+    }
+    // Bound as map.setTiles binds it, besides the call's own targets.
+    let countries = (s.map().instance_id(), s.map().layer_by_name("Countries").unwrap().id);
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    for (id, params) in [("map.addTiles", tiles(json!("Countries"))), ("service.add", wms(json!("Countries")))] {
+        let spec = crate::cmd::all().into_iter().find(|c| c.id == id).unwrap();
+        let bound = spec.inputs.unwrap()(&ctx, &params).unwrap();
+        assert_eq!(bound.layers, vec![countries], "{id}");
+        assert!(bound.uses_default, "{id}");
+        let unmasked = spec.inputs.unwrap()(&ctx, &tiles(Value::Null)).unwrap();
+        assert!(unmasked.layers.is_empty() && unmasked.uses_default, "{id}");
+        assert_eq!(spec.inputs.unwrap()(&ctx, &tiles(json!("Cities"))).err().unwrap(), "no polygon layer 'Cities'", "{id}");
+    }
+    let spec = crate::cmd::all().into_iter().find(|c| c.id == "service.add").unwrap();
+    assert_eq!(spec.inputs.unwrap()(&ctx, &wms(Value::Null)).unwrap().state, json!({"dataset": "roads"}));
+}
+
 fn offline_field_session(layers: &[&str], empty: bool) -> Session {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
     use rustgis_geom::Coord;

@@ -281,6 +281,22 @@ fn tiles_added_on_an_engineering_map_go_to_a_map_of_their_own() {
     assert!(s.project.maps[drawing].tiles.is_empty());
 }
 
+/// A tile layer's mask (#2530) names a polygon layer of the map the tiles go to, which a drawing's
+/// map isn't: the call is refused, adding neither the tiles nor a map.
+#[test]
+fn tiles_added_on_an_engineering_map_take_no_mask_from_the_drawing() {
+    let mut s = Session::new(Project::default());
+    add(&mut s, "Section", SECTION);
+    let (drawing, maps) = (s.project.active_map, s.project.maps.len());
+    let masked = json!({"url": "https://tile.example/{z}/{x}/{y}.png", "name": "Streets", "mask": "Section"});
+    assert_eq!(
+        s.run("map.addTiles", &masked).unwrap_err().to_string(),
+        "no polygon layer 'Section' on the map the tile layer goes to: web tiles don't share a map with a local engineering drawing"
+    );
+    assert_eq!((s.project.active_map, s.project.maps.len()), (drawing, maps));
+    assert!(s.map().tiles.is_empty());
+}
+
 /// Profiles and Line Of Sight read the ground along lines of longitude/latitude, measured on the
 /// ellipsoid: refused on a raster drawing, as on the globe it has no place.
 #[test]
