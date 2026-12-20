@@ -4004,6 +4004,8 @@ mod native {
             }
             let mut at = prepared.url.clone();
             let first_origin = crate::logins::origin(&at);
+            let first_host = host(&at);
+            let mut has_secret = false;
             let mut same_origin = true;
             let mut ceiling = initial;
             for redirects in 0..=5 {
@@ -4012,6 +4014,7 @@ mod native {
                 // An anonymous request carries no login (only an explicitly bound one applies).
                 let login = if same_origin && !prepared.anonymous { crate::logins::apply(&bound)? } else { None };
                 carried_login |= login.is_some();
+                has_secret |= !address_secrets(&at).is_empty();
                 let sending = if ceiling == Reach::Public { public } else { agent };
                 let mut req = sending.head(login.as_ref().map_or(at.as_str(), |a| a.url.as_str()));
                 if let Some((name, value)) = login.as_ref().and_then(|a| a.header.as_ref()) {
@@ -4030,7 +4033,9 @@ mod native {
                     req.config().timeout_global(agent.config().timeouts().global).build()
                 };
                 crate::logins::check(url).map_err(str::to_string)?;
-                let (resp, reached) = connected(|| req.call()).map_err(|e| unanswered(e, &at))?;
+                // A redirect host after a credentialed hop is server-chosen and may echo a secret, even after revocation.
+                let shown = if redirects > 0 && (carried_login || has_secret) && host(&at) != first_host { "" } else { &at };
+                let (resp, reached) = connected(|| req.call()).map_err(|e| unanswered(e, shown))?;
                 ceiling = ceiling.narrow(reached);
                 diagnostics.answered(resp.status().as_u16());
                 let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok());
@@ -4987,6 +4992,7 @@ mod native {
             let mut at = prepared.url.clone();
             let mut ceiling = initial;
             let first_origin = crate::logins::origin(&at);
+            let first_host = host(&at);
             let mut same_origin = true;
             let mut redirects = 0;
             let mut resp = loop {
@@ -5038,7 +5044,9 @@ mod native {
                 crate::logins::check(url).map_err(str::to_string)?;
                 let (mut resp, reached) = connected(|| req.call()).map_err(|e| {
                     dropped_now.set(matches!(&e, ureq::Error::Io(io) if dropped(io)));
-                    unanswered(e, &at)
+                    // A redirect host after a credentialed hop is server-chosen and may echo a secret, even after revocation.
+                    let shown = if redirects > 0 && (carried_login || !secrets.is_empty()) && host(&at) != first_host { "" } else { &at };
+                    unanswered(e, shown)
                 })?;
                 ceiling = ceiling.narrow(reached);
                 let status = resp.status().as_u16();
@@ -6209,14 +6217,11 @@ mod tests {
         assert_eq!(download_blocking(&format!("{base}/missing-4972.fgb")).unwrap_err(), "http status: 404");
     }
 
-    /// A server that ends the TLS handshake with a fatal `handshake_failure` alert, as one that
-    /// accepts only RSA key exchange answers rustls (#3891): the download names its host and what
-    /// happened, keeps ureq's words after it and its network code before it.
+    /// A local server that accepts one connection and answers the TLS ClientHello with a fatal
+    /// `handshake_failure` alert record (#3891).
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_refused_handshake_names_the_host() {
+    fn spawn_handshake_refusal() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
-        let _turn = turn();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         // The client's connection is awaited at most 10 s, so one that never comes fails the test.
@@ -6241,6 +6246,17 @@ mod tests {
             // Read on until the client closes, so unread bytes don't reset the connection first.
             while matches!(stream.read(&mut hello), Ok(n) if n > 0) {}
         });
+        (at, server)
+    }
+
+    /// A server that ends the TLS handshake with a fatal `handshake_failure` alert, as one that
+    /// accepts only RSA key exchange answers rustls (#3891): the download names its host and what
+    /// happened, keeps ureq's words after it and its network code before it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_handshake_names_the_host() {
+        let _turn = turn();
+        let (at, server) = spawn_handshake_refusal();
         let e = download_blocking(&format!("https://{at}/parcels-3891.fgb")).unwrap_err();
         server.join().unwrap();
         let expected = format!(
@@ -6250,6 +6266,76 @@ mod tests {
              fatal alert: HandshakeFailure"
         );
         assert_eq!(e, expected);
+    }
+
+    /// A redirect to a different host after a credentialed hop (URL secret or revoked login) omits
+    /// the server-chosen redirect host from both the returned TLS refusal and network history,
+    /// while an anonymous redirect still names the refusing host (#3891).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_refused_handshake_after_credentialed_redirect_hides_the_redirect_host() {
+        use crate::logins::{self, Method};
+        use rustgis_data::diagnostics::{Capture, Filter, History};
+        use std::io::Write;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let _turn = turn();
+
+        // GET with a URL secret redirecting to a different host that refuses the handshake.
+        let (tls_at, tls_server) = spawn_handshake_refusal();
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: https://{tls_at}/hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let base = serve_bytes(vec![redirect.into_bytes()]);
+        let history = History::default();
+        let _scope = history.enter();
+        let failure = native::get_detailed(&native::agent(), &format!("{base}/start?api_key=secret-3891")).unwrap_err();
+        tls_server.join().unwrap();
+        let recorded = format!("{failure:?}\n{}", history.report(Filter::All));
+        assert!(failure.message.starts_with("The server refused the secure connection RustGIS offers."), "{failure:?}");
+        assert!(!recorded.contains(&tls_at.to_string()), "redirect host leaked into failure or diagnostics: {recorded}");
+
+        // HEAD with a login revoked while the redirected TLS handshake is in flight.
+        let (received_tx, received_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let tls_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_at = tls_listener.local_addr().unwrap();
+        let tls_server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = tls_listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut hello = [0u8; 16 << 10];
+            let _ = stream.read(&mut hello);
+            received_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]).unwrap();
+            while matches!(stream.read(&mut hello), Ok(n) if n > 0) {}
+        });
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: https://{tls_at}/hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let head_base = serve_bytes(vec![redirect.into_bytes()]);
+        let binding = logins::activate(&head_base, "head-tls-redirect", Method::Header("X-Key".into()), "secret-head-3891", true).unwrap();
+        let url = logins::bind(&binding, &format!("{head_base}/start")).unwrap();
+        let head_history = History::default();
+        let _head_scope = head_history.enter();
+        let capture = Capture::current();
+        let worker = std::thread::spawn(move || {
+            let _scope = capture.enter();
+            native::head_with(&native::agent(), &url)
+        });
+        received_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(logins::deactivate(&binding));
+        release_tx.send(()).unwrap();
+        let err = worker.join().unwrap().unwrap_err();
+        tls_server.join().unwrap();
+        let head_recorded = format!("{err}\n{}", head_history.report(Filter::All));
+        assert!(err.starts_with("The server refused the secure connection RustGIS offers."), "{err}");
+        assert!(!head_recorded.contains(&tls_at.to_string()), "redirect host leaked into HEAD failure or diagnostics: {head_recorded}");
+
+        // Anonymous GET redirecting to a different host still names the refusing redirect host.
+        let (tls_at, tls_server) = spawn_handshake_refusal();
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: https://{tls_at}/hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let anon_base = serve_bytes(vec![redirect.into_bytes()]);
+        let failure = native::get_detailed(&native::agent(), &format!("{anon_base}/public")).unwrap_err();
+        tls_server.join().unwrap();
+        assert!(failure.message.starts_with(&format!("{tls_at} refused the secure connection RustGIS offers.")), "{failure:?}");
     }
 
     /// A local read (a PMTiles archive's part on disk) that fails is not network traffic: the

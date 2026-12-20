@@ -69,12 +69,12 @@ pub fn error_text(e: &ureq::Error, host: &str) -> String {
         Some(rustls::AlertDescription::ProtocolVersion) => {
             format!("{host} accepts only TLS 1.1 or older, which RustGIS and current web browsers refuse. Details: {detail}")
         }
-        Some(_) => format!(
+        Some(rustls::AlertDescription::HandshakeFailure) => format!(
             "{host} refused the secure connection RustGIS offers. It may accept only older TLS settings, such as RSA key \
              exchange, which RustGIS's TLS doesn't support, or it may require a client certificate; the web app, which \
              connects through the browser's TLS, may reach it. Details: {detail}"
         ),
-        None => detail,
+        _ => detail,
     }
 }
 
@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn other_errors_keep_their_text() {
         use rustls::{AlertDescription, CertificateError, Error as Tls};
-        let io = |e: std::io::Error| ureq::Error::Io(e);
+        let io = ureq::Error::Io;
         let others = [
             io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
             io(std::io::Error::new(std::io::ErrorKind::InvalidData, Tls::InvalidCertificate(CertificateError::UnknownIssuer))),
