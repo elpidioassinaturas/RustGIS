@@ -13805,11 +13805,17 @@ fn a_tile_layer_is_added_already_masked() {
             assert!(s.map().tiles.is_empty(), "{id} {mask}: nothing added");
         }
     }
-    // A service layer that isn't added as map tiles is refused one, before it is read.
-    let wfs = json!({"url": "https://maps.example.com/wfs", "layer": "roads", "text": WFS, "mask": "Countries"});
-    let refused = s.run("service.add", &wfs).unwrap_err().to_string();
-    assert_eq!(refused, "mask is only supported for a layer added as map tiles (a WMS, WMTS or map service layer)");
-    assert_eq!(s.map().layers.len(), layers);
+    // A service layer that isn't added as map tiles is refused one, whether its type is given or
+    // found when its service is read.
+    for kind in [Value::Null, json!("wfs")] {
+        let wfs = json!({"url": "https://maps.example.com/wfs", "type": kind, "layer": "roads", "text": WFS, "mask": "Countries"});
+        assert_eq!(
+            s.run("service.add", &wfs).unwrap_err().to_string(),
+            "mask is only supported for a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer",
+            "{kind}"
+        );
+        assert_eq!(s.map().layers.len(), layers);
+    }
     // No mask: null, "" and whitespace.
     for none in [Value::Null, json!(""), json!("  ")] {
         for (id, params) in [("map.addTiles", tiles(none.clone())), ("service.add", wms(none.clone()))] {
@@ -13842,6 +13848,72 @@ fn a_tile_layer_is_added_already_masked() {
     }
     let spec = crate::cmd::all().into_iter().find(|c| c.id == "service.add").unwrap();
     assert_eq!(spec.inputs.unwrap()(&ctx, &wms(Value::Null)).unwrap().state, json!({"dataset": "roads"}));
+}
+
+/// Add Service Layer takes a mask (#2530) for a layer added as map tiles, a WMTS or an ArcGIS map
+/// service layer as a WMS one, and refuses it for a style or a coverage, adding nothing. Its
+/// read-ahead refuses a bad mask before any fetch, and downloads no features for a masked layer,
+/// which landing refuses.
+#[test]
+fn a_service_layer_takes_a_mask_only_as_map_tiles() {
+    use ogc_server::{Route, Server};
+    const NOT_TILES: &str =
+        "mask is only supported for a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer";
+    const WMTS: &str = r#"<Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1" version="1.0.0"><Contents>
+<Layer><ows:Title>True Color</ows:Title><ows:Identifier>TC</ows:Identifier>
+ <TileMatrixSetLink><TileMatrixSet>gm</TileMatrixSet></TileMatrixSetLink>
+ <ResourceURL resourceType="tile" format="image/jpeg" template="https://gibs.example.org/TC/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.jpeg"/></Layer>
+<TileMatrixSet><ows:Identifier>gm</ows:Identifier><ows:SupportedCRS>EPSG:3857</ows:SupportedCRS>
+ <TileMatrix><ows:Identifier>0</ows:Identifier><ScaleDenominator>559082264.0287178</ScaleDenominator><TopLeftCorner>-20037508.34278925 20037508.34278925</TopLeftCorner><TileWidth>256</TileWidth><TileHeight>256</TileHeight></TileMatrix>
+</TileMatrixSet></Contents></Capabilities>"#;
+    const MAP_SERVICE: &str = r#"{"currentVersion": 11, "mapName": "Roads", "capabilities": "Map,Query,Data", "singleFusedMapCache": true,
+        "tileInfo": {"rows": 256, "spatialReference": {"wkid": 102100}, "lods": [{"level": 0, "resolution": 156543.033928041}]},
+        "layers": [{"id": 0, "name": "Highways"}]}"#;
+    const STYLES: &str = r#"{"currentVersion": 11, "name": "Basemap", "defaultStyles": "resources/styles"}"#;
+    const WCS: &str = r#"<wcs:Capabilities version="2.0.1" xmlns:wcs="http://www.opengis.net/wcs/2.0" xmlns:ows="http://www.opengis.net/ows/2.0">
+        <ows:ServiceIdentification><ows:Title>Water</ows:Title></ows:ServiceIdentification>
+        <wcs:Contents><wcs:CoverageSummary><wcs:CoverageId>aeti</wcs:CoverageId><ows:Title>AETI</ows:Title>
+          <ows:WGS84BoundingBox><ows:LowerCorner>10 45</ows:LowerCorner><ows:UpperCorner>11 46</ows:UpperCorner></ows:WGS84BoundingBox>
+        </wcs:CoverageSummary></wcs:Contents></wcs:Capabilities>"#;
+    const DESCRIBE: &str = r#"<CoverageDescriptions><CoverageDescription><Envelope srsName="http://www.opengis.net/def/crs/EPSG/0/4326" axisLabels="Lat Long">
+        <lowerCorner>45 10</lowerCorner><upperCorner>46 11</upperCorner></Envelope></CoverageDescription></CoverageDescriptions>"#;
+    let mut s = world();
+    let layers = s.map().layers.len();
+    let first_tiles = |s: &mut Session, url: &str, text: &str| {
+        let listed = s.run("service.layers", &json!({"url": url, "text": text})).unwrap();
+        listed["layers"].as_array().unwrap().iter().find(|l| l["offer"]["type"] == "tiles").unwrap()["name"].clone()
+    };
+    // Map tiles: a WMTS layer and an ArcGIS map service's, added masked.
+    let wmts = "https://gibs.example.org/wmts/1.0.0/WMTSCapabilities.xml";
+    s.run("service.add", &json!({"url": wmts, "layer": "TC", "text": WMTS, "mask": "Countries"})).unwrap();
+    let map_service = "https://maps.example.org/server/rest/services/Roads/MapServer";
+    let roads = first_tiles(&mut s, map_service, MAP_SERVICE);
+    s.run("service.add", &json!({"url": map_service, "layer": roads, "text": MAP_SERVICE, "mask": "Countries"})).unwrap();
+    assert_eq!(s.map().tiles.len(), 2);
+    assert!(s.map().tiles.iter().all(|t| t.mask.as_deref() == Some("Countries")));
+    // A style and a coverage are refused it, adding nothing.
+    let styles = "https://x.example.org/arcgis/rest/services/B/VectorTileServer";
+    let style = s.run("service.layers", &json!({"url": styles, "text": STYLES})).unwrap()["layers"][0]["name"].clone();
+    let coverage = json!({"url": "https://maps.example.org/wcs", "layer": "aeti", "text": WCS, "describe": DESCRIBE, "bbox": "full", "mask": "Countries"});
+    for params in [json!({"url": styles, "layer": style, "text": STYLES, "mask": "Countries"}), coverage] {
+        assert_eq!(s.run("service.add", &params).unwrap_err().to_string(), NOT_TILES, "{params}");
+        assert_eq!((s.map().tiles.len(), s.map().layers.len()), (2, layers), "{params}");
+    }
+    // The read-ahead: a bad mask is refused before any fetch; a masked feature layer's features
+    // aren't downloaded, and landing refuses it.
+    let server = Server::new(Vec::<Route>::new());
+    let caps = format!(
+        r#"<WFS_Capabilities version="2.0.0"><OperationsMetadata><Operation name="GetFeature"><DCP><HTTP><Get href="{}/wfs?"/></HTTP></DCP></Operation></OperationsMetadata><FeatureTypeList><FeatureType><Name>roads</Name><Title>Roads</Title></FeatureType></FeatureTypeList></WFS_Capabilities>"#,
+        server.base
+    );
+    let wfs = |mask: &str| json!({"url": format!("{}/wfs", server.base), "layer": "roads", "text": caps, "mask": mask});
+    assert_eq!(crate::cmd::reads::read_ahead(&mut s, "service.add", &wfs("Nowhere")).err().unwrap(), "no polygon layer 'Nowhere'");
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "service.add", &wfs("Countries")).unwrap();
+    assert!(ahead.reads());
+    let done = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    assert_eq!(crate::cmd::reads::read_land(&mut s, done).unwrap_err().to_string(), NOT_TILES);
+    assert!(server.requests().is_empty(), "no features were asked for");
+    assert_eq!(s.map().layers.len(), layers);
 }
 
 fn offline_field_session(layers: &[&str], empty: bool) -> Session {

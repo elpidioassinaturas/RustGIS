@@ -51,7 +51,7 @@ pub fn commands() -> Vec<C> {
         C::new("service.add", "Add Service Layer", "Home › Add", add).inputs(add_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network))
             .read_ahead("Add Service Layer", true, prepare_add)
             .params(
-            r#"{"url": "as service.layers", "type"?, "layer": "the layer's name (service.layers lists them)", "name"?: text, "time"?: "a time-enabled WMS or WMTS layer: by default (or \"slider\", true) it follows the time slider, turned on with the layer's times when it is off; or one of its dates (2024-06-01), or \"default\" (false): its service's default", "text"?: "the capabilities document, when already fetched", "documents"?: "additional fetched documents, as service.layers", "source_url"?: "the listed layer's source_url", "describe"?: "a WCS coverage's DescribeCoverage document, when already fetched", "tiles"?: "an OGC API layer's tile template, when already read from its tileset (the app's)", "bbox"?: [west, south, east, north] | "view" | "full": a WCS coverage's area (the view by default); for a WFS, OGC API or ArcGIS feature layer, only the features that cross it (the whole layer, "full", by default), "where"?: "an ArcGIS feature layer's SQL where clause (1=1 when absent); combined with bbox and kept by every page; rejected clauses give an error", "connection"?: "the id of the saved web-service connection it comes from (connection.browse gives it): the layer records it, and is read with its login", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials), "scaled"?: bool (a raster answer, a GeoTIFF or a WCS coverage: its bands' scale and offset applied, so its values are in the units the file says they mean, true by default; false keeps the values as stored), "mask"?: "a polygon layer's name: a layer added as map tiles (a WMS, WMTS or map service layer) is added already masked, as map.setTiles's mask; refused for any other layer; null or \"\" for none"}"#,
+            r#"{"url": "as service.layers", "type"?, "layer": "the layer's name (service.layers lists them)", "name"?: text, "time"?: "a time-enabled WMS or WMTS layer: by default (or \"slider\", true) it follows the time slider, turned on with the layer's times when it is off; or one of its dates (2024-06-01), or \"default\" (false): its service's default", "text"?: "the capabilities document, when already fetched", "documents"?: "additional fetched documents, as service.layers", "source_url"?: "the listed layer's source_url", "describe"?: "a WCS coverage's DescribeCoverage document, when already fetched", "tiles"?: "an OGC API layer's tile template, when already read from its tileset (the app's)", "bbox"?: [west, south, east, north] | "view" | "full": a WCS coverage's area (the view by default); for a WFS, OGC API or ArcGIS feature layer, only the features that cross it (the whole layer, "full", by default), "where"?: "an ArcGIS feature layer's SQL where clause (1=1 when absent); combined with bbox and kept by every page; rejected clauses give an error", "connection"?: "the id of the saved web-service connection it comes from (connection.browse gives it): the layer records it, and is read with its login", "anonymous"?: bool (read without any saved login, S3 connection or implicit credentials), "scaled"?: bool (a raster answer, a GeoTIFF or a WCS coverage: its bands' scale and offset applied, so its values are in the units the file says they mean, true by default; false keeps the values as stored), "mask"?: "a polygon layer's name: a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer, is added already masked, as map.setTiles's mask; refused for any other layer; null or \"\" for none"}"#,
         ),
         C::new("service.coverage", "WCS Coverage Request", "Home › Add", coverage).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).view().params(
             r#"{"url": "a WCS address", "type"?: "wcs", "layer": "the coverage's name", "text"?: "the capabilities document, when already fetched", "documents"?: "additional fetched documents, as service.layers", "source_url"?: "the listed coverage's source_url", "describe"?: "its DescribeCoverage answer, when already fetched", "bbox"?: [west, south, east, north] | "view" (the default) | "full", "connection"?: "the saved web-service connection id whose login the request uses", "anonymous"?: boolean (never use a saved login for the coverage or its description)} → the GetCoverage address of a GeoTIFF (layer.addUrl adds it), its area in longitude/latitude, and "coverageCrs": the coverage's own system when it is asked in it (as layer.addUrl takes it, for an answer that doesn't say its system)"#,
@@ -1363,7 +1363,8 @@ fn find_discovered_layer<'a>(
 
 /// Prepares supplied or URL-only discovery and (for discovered feature layers) the feature payload
 /// download off the desktop UI thread under the initiating login. A call `add` would refuse for
-/// its address, missing layer, or invalid bbox is refused here, before any fetch.
+/// its address, missing layer, invalid bbox or mask is refused here, before any fetch; a feature
+/// layer given a mask, which `add` refuses once its service is read, isn't downloaded (#2530).
 /// Cancel is looked at between documents and pages: one HTTP download, up to
 /// [`BLOCKING_TIMEOUT`](crate::render::rustgis_tiles::cache::BLOCKING_TIMEOUT), is a long step
 /// without a check.
@@ -1372,6 +1373,7 @@ pub(crate) fn adding_ahead(s: &mut Session, p: &Value) -> Result<Option<super::r
     if !s.policy_user() {
         return Ok(None);
     }
+    let masked = service_mask(s, p)?;
     let owned = without_token(p)?;
     let p = owned.as_ref().unwrap_or(p);
     let p = crate::service_logins::request_params(s, p)?.into_owned();
@@ -1390,6 +1392,7 @@ pub(crate) fn adding_ahead(s: &mut Session, p: &Value) -> Result<Option<super::r
             let explicit_map = ps(&p, "tiles").filter(|_| want == "map").map(|t| (t, ps(&p, "source_url")));
             discovery = discover(tmp, &p, false, explicit_map);
             if !leaving
+                && !masked
                 && let Ok(found) = &discovery
                 && let Some((layer, source)) = find_discovered_layer(found, &p, &want)
                 && let Offer::Features { url: items } = &layer.offer
@@ -1581,6 +1584,21 @@ fn notify_withheld(s: &mut Session, count: u32) {
     s.notify_counted(None, rustgis_data::ogc::QUERY_WITHHELD_NOTICE, count);
 }
 
+/// Refuses a mask (#2530) given to a service layer that isn't added as map tiles.
+const MASK_NOT_TILES: &str =
+    "mask is only supported for a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer";
+
+/// Checks a service layer's `mask` (#2530) as map.setTiles checks it, before the service is read,
+/// and says whether one is given. A WFS or WCS layer is never added as map tiles: one asked for by
+/// that type is refused a mask here; one found to be so is refused when its service is read.
+fn service_mask(s: &Session, p: &Value) -> Result<bool, String> {
+    let masked = super::effects::tile_mask(s.map(), p)?.flatten().is_some();
+    if masked && ps(p, "type").map(str::trim).is_some_and(|t| t.eq_ignore_ascii_case("wfs") || t.eq_ignore_ascii_case("wcs")) {
+        return Err(MASK_NOT_TILES.into());
+    }
+    Ok(masked)
+}
+
 /// Binds Add Service Layer's call: its `layer` is the service's, kept with its address as any
 /// loader's dataset is, and its `mask`'s polygon layer is bound as map.addTiles binds it (#2530).
 fn add_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
@@ -1594,7 +1612,7 @@ fn add_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Input
 /// before this command selects and applies its layer; CLI and browser calls discover synchronously.
 pub(crate) fn add(s: &mut Session, p: &Value) -> CmdResult {
     // A refused mask (#2530) is refused before the service is read or anything added.
-    super::tiles::added_mask(s, p)?;
+    service_mask(s, p)?;
     let owned = without_token(p)?;
     let p = owned.as_ref().unwrap_or(p);
     let bound = crate::service_logins::request_params(s, p)?;
@@ -1705,9 +1723,13 @@ fn add_discovered(
         (None, Some(_)) => return Err(format!("{}: the layer has no time to pick (leave time out)", layer.title)),
         (None, None) => None,
     };
-    // A mask is a map tile layer's (#2530); a feature or raster layer takes one through layer.mask.
-    if super::tiles::added_mask(s, p)?.is_some() && !matches!(layer.offer, Offer::Tiles { .. }) {
-        return Err("mask is only supported for a layer added as map tiles (a WMS, WMTS or map service layer)".into());
+    // A mask is a map tile layer's (#2530): refused for another kind first, so that on a drawing's
+    // map a feature layer isn't told about tiles.
+    if service_mask(s, p)? {
+        if !matches!(layer.offer, Offer::Tiles { .. }) {
+            return Err(MASK_NOT_TILES.into());
+        }
+        super::tiles::added_mask(s, p)?;
     }
     // (A layer far down a document may have lost its times to the document's cap.)
     if let Some(t) = layer.time.as_ref().filter(|t| t.cut > 0) {

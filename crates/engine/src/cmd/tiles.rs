@@ -203,6 +203,12 @@ pub(crate) fn added_mask(s: &Session, p: &Value) -> Result<Option<String>, Strin
     Ok(mask)
 }
 
+/// Whether an Add Tile Layer or Add Service Layer call gives no mask (#2530), so its inputs name no
+/// layer: they are the active and selected layers, as the call's were before it took one.
+pub(crate) fn binds_no_name(id: &str, p: &Value) -> bool {
+    matches!(id, "map.addTiles" | "service.add") && ps(p, "mask").is_none_or(|m| m.trim().is_empty())
+}
+
 /// Binds the polygon layer a new tile layer's `mask` names (#2530), as map.setTiles binds it,
 /// besides the active and selected layers an Add Tile Layer call is bound to without one.
 pub(crate) fn add_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
