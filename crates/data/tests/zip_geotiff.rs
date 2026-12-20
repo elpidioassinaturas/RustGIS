@@ -144,10 +144,21 @@ fn a_world_file_and_prj_in_the_zip_place_an_untagged_tiff_as_unzipped() {
     assert!(!m.raster.georeferenced);
     let texts: Vec<&str> = m.raster.lost.iter().map(|n| n.text.as_str()).collect();
     assert!(
-        texts.contains(&"the world file m.tfw places it, but no .prj beside it says the coordinate system: it opens without coordinates; put a .prj next to it and add it again"),
+        texts.contains(&"the world file m.tfw places it, but no .prj beside it says the coordinate system: it opens without coordinates; put a .prj named m.prj in the zip beside it and add it again"),
         "{texts:?}"
     );
     assert!(texts.iter().all(|t| !t.contains("session only")), "{texts:?}");
+    // A damaged `.prj` is said as the zip's reader says it.
+    let mut damaged = zip(&[("m.tif", picture.clone()), ("m.tfw", TFW.to_vec()), ("m.prj", WGS84_PRJ.to_vec())]);
+    let record = damaged.windows(5).rposition(|w| w == b"m.prj").unwrap() - 46;
+    damaged[record + 16] ^= 0xFF;
+    let m = read_zip_geotiff("t.zip", &damaged, "m.tif").unwrap();
+    assert!(!m.raster.georeferenced);
+    let texts: Vec<&str> = m.raster.lost.iter().map(|n| n.text.as_str()).collect();
+    assert!(
+        texts.contains(&"the world file m.tfw places it, but no .prj beside it says the coordinate system (the .prj file: m.prj is damaged (checksum mismatch)): it opens without coordinates; put a .prj named m.prj in the zip beside it and add it again"),
+        "{texts:?}"
+    );
     // One that can't be read is said, and the scan opens without coordinates.
     let m = read_zip_geotiff("t.zip", &zip(&[("m.tif", picture), ("m.tfw", b"1\n2\n".to_vec()), ("m.prj", WGS84_PRJ.to_vec())]), "m.tif")
         .unwrap();

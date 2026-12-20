@@ -2707,17 +2707,19 @@ pub fn apply_world_file(path: &Path, r: Raster) -> Result<Raster> {
         crate::open_guard::check(&found)?;
     }
     let name = found.file_name().map_or_else(|| found.display().to_string(), |n| n.to_string_lossy().into_owned());
-    place_by_world_file(&name, read, r, || sidecar_crs(path))
+    place_by_world_file(&name, read, r, || sidecar_crs(path), "put a .prj next to it")
 }
 
 /// `r` with the world file `name`, read as `read`, applied as [`apply_world_file`] applies one:
 /// in the coordinate system `crs` gives (the `.prj` beside it, and what it notes), or not, saying
-/// why. A `.prj` the run's guard refuses is the error.
+/// why; `put_prj` says where a `.prj` goes when there is none. A `.prj` the run's guard refuses
+/// is the error.
 pub(crate) fn place_by_world_file(
     name: &str,
     read: std::result::Result<world::WorldFile, String>,
     mut r: Raster,
     crs: impl FnOnce() -> Result<(Option<Crs>, Vec<crate::loss::Note>)>,
+    put_prj: &str,
 ) -> Result<Raster> {
     let unplaced = "it opens without coordinates";
     let wf = match read {
@@ -2746,7 +2748,7 @@ pub(crate) fn place_by_world_file(
     let Some(crs) = crs else {
         let why = note.first().map_or_else(String::new, |n| format!(" (the .prj file: {})", n.as_str()));
         r.lost.push(format!(
-            "the world file {name} places it, but no .prj beside it says the coordinate system{why}: {unplaced}; put a .prj next to it and add it again"
+            "the world file {name} places it, but no .prj beside it says the coordinate system{why}: {unplaced}; {put_prj} and add it again"
         ));
         return Ok(r);
     };

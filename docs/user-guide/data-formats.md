@@ -184,10 +184,10 @@ A GeoTIFF inside a zip (research data often comes so) is not one of the zip's la
 (the member's path, or its file name when only one member has it) adds that member as a raster
 layer; `"crs"`, `"x"`, `"y"`, `"wkt"`, `"encoding"` and `"delimiter"` given with it are not applied, and a notice says so. Only that member and its
 `.aux.xml`, world file and `.prj` are inflated (the archive itself is read whole, and ZIP64 archives are refused; from a web
-address whose server answers byte ranges, only those members are fetched, from a ZIP64 archive too). The project keeps the GeoTIFF as it is in the zip. The `.aux.xml` in the zip
+address whose server answers byte ranges, only the member and the files beside it named after it (`x.*`, its `.ovr` among them) are fetched, from a ZIP64 archive too). The project keeps the GeoTIFF as it is in the zip. The `.aux.xml` in the zip
 (`x.tif.aux.xml`, else `x.aux.xml`: the first that reads is used, and a skipped one is named) applies as one beside a file does, its no-data
 value, band names and classes, or the coordinate system or place it gives, for this session only, and a notice says so: they aren't kept when the project is saved and opened again. A scale and
-offset apply as for a GeoTIFF by itself, and `"scaled": false` keeps the stored values. A world file in the zip (`x.tfw`, `x.tifw` or `x.wld`, in any case) places a GeoTIFF without coordinates of its own
+offset apply as for a GeoTIFF by itself, and `"scaled": false` keeps the stored values. A world file in the zip (`x.tfw`, `x.tifw` (`x.tiffw` for a `.tiff`) or `x.wld`, in any case) places a GeoTIFF without coordinates of its own
 in the system of the `x.prj` beside it, as one beside a file does, for this session only, and a notice says so; a GeoTIFF with
 its own coordinates keeps them, and a notice says when the world file places it differently. A `.ovr` in the zip is named in a
 notice and not read: an external `.tif.ovr` isn't read for a GeoTIFF by itself either. On the desktop, `layer.addData` of a zip's path reads the member in the background;

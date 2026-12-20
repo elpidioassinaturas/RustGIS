@@ -7677,10 +7677,16 @@ pub fn read_zip_geotiff(zip_name: &str, bytes: &[u8], want: &str) -> Result<ZipG
         let prj =
             in_zip(&spelled(vec![Path::new(&member).with_extension("prj"), Path::new(&member).with_extension("PRJ")])).into_iter().next();
         let unplaced = !raster.georeferenced;
-        let prj_text = |name: &str| one(name, left, 1 << 20).ok().and_then(|d| String::from_utf8(d).ok());
-        raster = crate::raster::place_by_world_file(&name_said(&name), read, raster, || {
-            crate::raster::prj_crs(prj.as_deref().and_then(prj_text).as_deref(), prj.is_some())
-        })?;
+        // The last member inflated: nothing after it takes from what is left.
+        let prj_crs = || match prj.as_deref().map(|p| one(p, left, 1 << 20)) {
+            None => crate::raster::prj_crs(None, false),
+            Some(Ok(d)) => crate::raster::prj_crs(String::from_utf8(d).ok().as_deref(), true),
+            // Damaged, or past what may be inflated: said as the zip's reader says it.
+            Some(Err(e)) => Ok((None, vec![crate::loss::Note::plain(error_said(&e))])),
+        };
+        let prj_name = Path::new(&file_name).with_extension("prj").to_string_lossy().into_owned();
+        let put_prj = format!("put a .prj named {} in the zip beside it", name_said(&prj_name));
+        raster = crate::raster::place_by_world_file(&name_said(&name), read, raster, prj_crs, &put_prj)?;
         // A project keeps the member as the zip holds it and reads it again without them.
         if unplaced && raster.georeferenced {
             raster.lost.push(crate::loss::Note::loss(
