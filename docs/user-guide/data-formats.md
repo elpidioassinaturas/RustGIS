@@ -774,7 +774,10 @@ side and 48 MiB a request: RustGIS counts each value at 8 bytes, the widest Eart
 reads a larger box in several requests, one after another, which it puts together. Each request
 counts against the project's quota, and the notice says how many were sent. A box is at most 64
 million values, all bands together, as a cloud-optimised GeoTIFF's window; a larger one is refused
-with its size. An answer that isn't the size or place asked for is refused, and Cancel stops between
+with its size. When Earth Engine's answer gives no no-data value, cells it masks may come as 0, and
+the notice says so: unmask the asset to another value in Earth Engine to tell them apart. Requests
+name your project (`X-Goog-User-Project`), whose quota they count against. An answer that isn't the
+size or place asked for is refused, and Cancel stops between
 requests, adding nothing. The project keeps the raster's cells (as a GeoTIFF in the project), never
 the sign-in, and reopening it doesn't ask Earth Engine.
 

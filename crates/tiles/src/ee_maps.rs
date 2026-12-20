@@ -158,9 +158,16 @@ pub fn map_tile_project(url: &str) -> Option<&str> {
 
 /// What an Earth Engine refusal says: its own message, when it gives one.
 pub fn refusal(status: u16, body: &[u8]) -> String {
+    refusal_without(status, body, "")
+}
+
+/// [`refusal`], `token` (when not empty) taken out of the message before it is cut to 300
+/// characters, so no part of it is left.
+pub(crate) fn refusal_without(status: u16, body: &[u8], token: &str) -> String {
     let message = serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_string))
+        .map(|m| if token.is_empty() { m } else { m.replace(token, "…") })
         .map(|m| m.chars().take(300).collect::<String>())
         .filter(|m| !m.trim().is_empty());
     match message {
@@ -266,11 +273,7 @@ mod native {
                     }
                 }
                 401 => return Err(super::REFUSED.into()),
-                _ => {
-                    let said = super::refusal(status, &answer);
-                    let token = auth.strip_prefix("Bearer ").unwrap_or(&auth);
-                    return Err(if token.is_empty() { said } else { said.replace(token, "…") });
-                }
+                _ => return Err(super::refusal_without(status, &answer, auth.strip_prefix("Bearer ").unwrap_or(&auth))),
             }
         }
     }

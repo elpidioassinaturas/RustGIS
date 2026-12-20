@@ -40,6 +40,20 @@ fn earth_engine_file(body: Vec<u8>) -> (String, std::sync::mpsc::Receiver<String
     (format!("http://{addr}"), received)
 }
 
+/// The notice says how a box was read, and how masked cells may come only when Earth Engine's
+/// answer gives no no-data value.
+#[test]
+fn a_box_s_notice_says_masked_cells_only_without_a_no_data_value() {
+    let read = "Relief: 2048 × 1536 cells of 0.00025° read from Earth Engine in 2 requests, counted against the project's quota. The project keeps these cells, never the sign-in: reopened, it doesn't ask Earth Engine again.";
+    assert_eq!(box_note("Relief", (2048, 1536, 0.00025), 2, false), read);
+    assert_eq!(
+        box_note("Relief", (2048, 1536, 0.00025), 2, true),
+        format!(
+            "{read} Earth Engine's answer gives no no-data value, so cells it masks may come as 0: unmask the asset to another value in Earth Engine to tell them apart."
+        )
+    );
+}
+
 /// Each parameter of a box is refused with what it takes, before any request.
 #[test]
 fn a_box_s_parameters_are_refused_with_what_they_take() {
@@ -106,6 +120,7 @@ fn a_box_is_read_as_a_raster_the_project_keeps() {
     let (head, body) = request.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("POST /v1/projects/earthengine-public/assets/USGS/SRTMGL1_003:getPixels HTTP/1.1"), "{head}");
     assert!(head.to_ascii_lowercase().contains("authorization: bearer ee-token"), "{head}");
+    assert!(head.to_ascii_lowercase().contains("x-goog-user-project: my-ee-project"), "{head}");
     let grid = ee_pixels::plan([10.0, 20.0, 10.3, 20.2], 0.1, vec!["elevation".into()]).unwrap();
     assert_eq!(serde_json::from_str::<Value>(body).unwrap(), ee_pixels::pixels_request(&grid, &grid.tiles[0]));
     let layer = s.map().layers.last().unwrap();
@@ -119,7 +134,7 @@ fn a_box_is_read_as_a_raster_the_project_keeps() {
     let r = shown.data.as_ref().unwrap();
     assert_eq!((r.width, r.height, r.bands[0].name.as_str()), (3, 2, "elevation"));
     assert_eq!(r.bands[0].data, [0.0, 10.0, 20.0, 1.0, 11.0, 21.0]);
-    let note = "Relief: 3 × 2 cells of 0.1° read from Earth Engine in 1 request, counted against the project's quota. The project keeps these cells, never the sign-in: reopened, it doesn't ask Earth Engine again.";
+    let note = "Relief: 3 × 2 cells of 0.1° read from Earth Engine in 1 request, counted against the project's quota. The project keeps these cells, never the sign-in: reopened, it doesn't ask Earth Engine again. Earth Engine's answer gives no no-data value, so cells it masks may come as 0: unmask the asset to another value in Earth Engine to tell them apart.";
     assert!(s.notices.iter().any(|n| n.text == note), "{:?}", s.notices);
 
     let saved = serde_json::to_string(&s.project).unwrap();
@@ -157,7 +172,10 @@ fn a_box_is_never_read_on_the_window_thread_and_cancel_adds_nothing() {
         work.run_here().unwrap()
     };
     let cancelled = super::super::super::reads::placing(&mut s, Some(ready), |s| s.run("ee.add", &boxed()));
-    let reached = asked.recv_timeout(std::time::Duration::from_millis(300)).is_ok();
+    // The mock answers its first connection: ours, unless Earth Engine was asked before it.
+    let mut probe = std::net::TcpStream::connect(base.trim_start_matches("http://")).unwrap();
+    std::io::Write::write_all(&mut probe, b"PROBE / HTTP/1.1\r\n\r\n").unwrap();
+    let reached = !asked.recv().unwrap().starts_with("PROBE ");
     // Signed out first: no request with its token goes to Google in between.
     let _ = ee_auth::sign_out();
     ee_maps::set_test_api(None);

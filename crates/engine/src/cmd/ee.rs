@@ -36,7 +36,7 @@ pub fn commands() -> Vec<C> {
             .effects(Effects::NONE.with(Effect::Network))
             .read_ahead("Add Earth Engine Layer", true, prepare_add)
             .params(
-            r##"{"asset": "an Earth Engine image's asset ID, such as USGS/SRTMGL1_003 or projects/…/assets/…", "bands"?: [band] | [red, green, blue] (band names; absent: as Earth Engine draws the image; with bbox, required: the bands read, one or more), "min"?: number, "max"?: number (the values drawn from the palette's first colour, or black, to its last, or full colour: both or neither; with bbox, the raster's stretch), "palette"?: [colour] (hex colours such as "0000ff" or "#0000ff", for one band; not with bbox), "bbox"?: [west, south, east, north] in degrees | "view" (a box of the asset read as a raster layer instead, with Earth Engine's getPixels, on a longitude/latitude grid of whole cells from the box's west and north edges; a box past one request's 32,768 cells a side or 48 MiB, counted at 8 bytes a value, is read in several requests, one after another, and put together; at most 64 million values, all bands together), "cellSize"?: number (with bbox, required: the cells' size in degrees, such as 0.00025, about 28 m), "name"?: text (the asset ID's last part)} → a tile layer of the asset drawn by Earth Engine for the project signed in with ee.signIn; every tile is a request to Earth Engine, counted against that project's quota. The project saves the layer's address, never the sign-in; Earth Engine keeps the map for a limited time: after that, its tiles say the map has expired, and the asset is added again (without a sign-in for its project, they say they are refused). With bbox, a raster layer whose cells the project keeps (never the sign-in), each request counted against the project's quota. Desktop and command line only"##,
+            r##"{"asset": "an Earth Engine image's asset ID, such as USGS/SRTMGL1_003 or projects/…/assets/…", "bands"?: [band] | [red, green, blue] (band names; absent: as Earth Engine draws the image; with bbox, required: the bands read, one or more), "min"?: number, "max"?: number (the values drawn from the palette's first colour, or black, to its last, or full colour: both or neither; with bbox, the raster's stretch), "palette"?: [colour] (hex colours such as "0000ff" or "#0000ff", for one band; not with bbox), "bbox"?: [west, south, east, north] in degrees | "view" (a box of the asset read as a raster layer instead, with Earth Engine's getPixels, on a longitude/latitude grid of whole cells from the box's west and north edges; a box past one request's 32,768 cells a side or 48 MiB, counted at 8 bytes a value, is read in several requests, one after another, and put together; at most 64 million values, all bands together; when Earth Engine's answer gives no no-data value, cells it masks may come as 0, as the notice says), "cellSize"?: number (with bbox, required: the cells' size in degrees, such as 0.00025, about 28 m), "name"?: text (the asset ID's last part)} → a tile layer of the asset drawn by Earth Engine for the project signed in with ee.signIn; every tile is a request to Earth Engine, counted against that project's quota. The project saves the layer's address, never the sign-in; Earth Engine keeps the map for a limited time: after that, its tiles say the map has expired, and the asset is added again (without a sign-in for its project, they say they are refused). With bbox, a raster layer whose cells the project keeps (never the sign-in), each request counted against the project's quota. Desktop and command line only"##,
         ),
     ]
 }
@@ -193,6 +193,8 @@ struct BoxRead {
     rows: u32,
     cell: f64,
     requests: usize,
+    /// Whether Earth Engine's answer gave no no-data value.
+    unmarked: bool,
 }
 
 /// The work of `ee.add` for `r`, planned here (the box, which may be the view, and its requests)
@@ -210,10 +212,11 @@ fn work(s: &Session, p: &Value, r: &Request) -> Result<Box<dyn FnOnce() -> Resul
     let name = r.name.clone();
     Ok(Box::new(move || {
         let raster = ee_pixels::read_box(&asset, &grid)?;
+        let unmarked = raster.nodata.is_none();
         let tif = rustgis_data::raster::geotiff::write_all(&raster).map_err(|e| e.to_string())?;
         let layer = rustgis_map::RasterLayer::from_written(raster, format!("{name}.tif"), tif);
         let (columns, rows, cell, requests) = (grid.columns, grid.rows, grid.cell, grid.tiles.len());
-        Ok(Made::Raster(Box::new(BoxRead { layer, columns, rows, cell, requests })))
+        Ok(Made::Raster(Box::new(BoxRead { layer, columns, rows, cell, requests, unmarked })))
     }))
 }
 
@@ -254,22 +257,28 @@ fn name_cut(s: &mut Session, r: &Request) {
 
 /// Adds a box read as a raster layer, with `min` and `max` as its stretch, and says what was read.
 fn add_box(s: &mut Session, r: &Request, read: BoxRead) -> CmdResult {
-    let BoxRead { layer, columns, rows, cell, requests } = read;
+    let BoxRead { layer, columns, rows, cell, requests, unmarked } = read;
     let mut added = super::raster::add_file_raster(s, &r.name, layer, None, None)?;
     if let Some((min, max)) = r.look.range {
         s.run_part("raster.stretch", &json!({"type": "custom", "min": min, "max": max}))?;
     }
     name_cut(s, r);
-    let sent = if requests == 1 { "1 request".to_string() } else { format!("{requests} requests") };
-    s.notify(
-        format!(
-            "{}: {columns} × {rows} cells of {cell}° read from Earth Engine in {sent}, counted against the project's quota. The project keeps these cells, never the sign-in: reopened, it doesn't ask Earth Engine again.",
-            r.name
-        ),
-        false,
-    );
+    s.notify(box_note(&r.name, (columns, rows, cell), requests, unmarked), false);
     added["read"] = json!({"columns": columns, "rows": rows, "cellSize": cell, "requests": requests});
     Ok(added)
+}
+
+/// What `ee.add` says of a box it read: `columns` × `rows` cells of `cell` degrees, in `requests`
+/// requests, and when the answer gave no no-data value (`unmarked`), how masked cells may come.
+fn box_note(name: &str, (columns, rows, cell): (u32, u32, f64), requests: usize, unmarked: bool) -> String {
+    let sent = if requests == 1 { "1 request".to_string() } else { format!("{requests} requests") };
+    let mut note = format!(
+        "{name}: {columns} × {rows} cells of {cell}° read from Earth Engine in {sent}, counted against the project's quota. The project keeps these cells, never the sign-in: reopened, it doesn't ask Earth Engine again."
+    );
+    if unmarked {
+        note.push_str(" Earth Engine's answer gives no no-data value, so cells it masks may come as 0: unmask the asset to another value in Earth Engine to tell them apart.");
+    }
+    note
 }
 
 /// What Earth Engine made before the command ran ([`prepare_add`]), or made here (the command

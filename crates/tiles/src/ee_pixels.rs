@@ -67,6 +67,10 @@ pub(crate) fn plan_within(bbox: [f64; 4], cell: f64, bands: Vec<String>, max_val
     let count = |side: f64| (side / cell - 1e-9).ceil().max(1.0);
     let (columns, rows) = (count(width), count(height));
     let values = columns * rows * bands.len() as f64;
+    // Past this, the counts would be written in dozens of digits, or not at all (infinite).
+    if !values.is_finite() || values >= 1e18 {
+        return Err("cellSize is too small to count the box's cells: take a larger cellSize".into());
+    }
     if values > max_values as f64 {
         return Err(format!(
             "the box is {columns} × {rows} cells of {} band(s), {values} values: more than the {max_values} one read takes; take a smaller box or a larger cellSize",
@@ -152,11 +156,14 @@ mod native {
         read_box_using(asset, grid, &mut post_file, &mut |url, body| crate::arcgis_auth::post_form_to("Google", url, body))
     }
 
-    /// The status and body of a JSON POST to `url` with `authorization`, its answer a file.
-    fn post_file(url: &str, authorization: &str, body: &str) -> Result<(u16, Vec<u8>), String> {
+    /// The status and body of a JSON POST to `url` for `project` with `authorization`, its answer
+    /// a file. A public asset's address names no project, so `X-Goog-User-Project` names the one
+    /// whose quota the request counts against.
+    fn post_file(url: &str, project: &str, authorization: &str, body: &str) -> Result<(u16, Vec<u8>), String> {
         let resp = agent()
             .post(url)
             .header("Authorization", authorization)
+            .header("X-Goog-User-Project", project)
             .header("Content-Type", "application/json")
             .send(body)
             .map_err(|e| format!("couldn't reach Earth Engine: {e}"))?;
@@ -181,13 +188,14 @@ mod native {
         })
     }
 
-    /// [`read_box`], its requests sent by `post` (Earth Engine's) and `renew` (the token
+    /// [`read_box`], its requests sent by `post` (Earth Engine's: address, project, authorization
+    /// and body) and `renew` (the token
     /// endpoint's). Counts the requests as progress and looks at Cancel before each and after each
     /// answer is placed; each blocking request itself has no check inside it.
     pub(crate) fn read_box_using(
         asset: &str,
         grid: &BoxGrid,
-        post: &mut dyn FnMut(&str, &str, &str) -> Result<(u16, Vec<u8>), String>,
+        post: &mut dyn FnMut(&str, &str, &str, &str) -> Result<(u16, Vec<u8>), String>,
         renew: &mut dyn FnMut(&str, &str) -> Result<Vec<u8>, String>,
     ) -> Result<Raster, String> {
         let stop = |e: rustgis_data::DataError| e.to_string();
@@ -201,7 +209,8 @@ mod native {
         let mut whole: Option<((Crs, Option<f64>, ColorHint, String), Vec<Vec<f32>>)> = None;
         for tile in &grid.tiles {
             let body = super::pixels_request(grid, tile).to_string();
-            let answer = crate::ee_maps::post_renewing(&project, &url, &body, &mut renewed, post, renew)?;
+            let send = &mut |url: &str, auth: &str, body: &str| post(url, &project, auth, body);
+            let answer = crate::ee_maps::post_renewing(&project, &url, &body, &mut renewed, send, renew)?;
             let mut part = answered(&answer, name, grid, tile)?;
             drop(answer);
             if grid.tiles.len() == 1 {

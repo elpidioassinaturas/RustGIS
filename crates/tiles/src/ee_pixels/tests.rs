@@ -58,6 +58,13 @@ fn a_box_past_the_cap_or_a_bad_cell_is_refused() {
         plan([0.0, 0.0, 1.0, 0.5], 1e20, one()).unwrap_err(),
         "cellSize (100000000000000000000°) is larger than the box (1° × 0.5°): give a smaller one"
     );
+    for tiny in [1e-300, 1e-12] {
+        assert_eq!(
+            plan([0.0, 0.0, 1.0, 1.0], tiny, one()).unwrap_err(),
+            "cellSize is too small to count the box's cells: take a larger cellSize",
+            "{tiny}"
+        );
+    }
     assert_eq!(
         plan([0.0, 0.0, 10.0, 10.0], 0.0001, one()).unwrap_err(),
         "the box is 100000 × 100000 cells of 1 band(s), 10000000000 values: more than the 64000000 one read takes; take a smaller box or a larger cellSize"
@@ -86,8 +93,8 @@ fn a_box_split_into_requests_is_put_together() {
     let read = read_box_using(
         "A/b",
         &grid,
-        &mut |url, auth, body| {
-            sent.push((url.to_string(), auth.to_string()));
+        &mut |url, project, auth, body| {
+            sent.push((url.to_string(), format!("{project} {auth}")));
             Ok((200, answer_for(body, &grid)))
         },
         &mut |_, _| panic!("no renewal"),
@@ -95,7 +102,7 @@ fn a_box_split_into_requests_is_put_together() {
     let _ = crate::ee_auth::sign_out();
     let r = read.unwrap();
     assert_eq!(sent.len(), 8);
-    assert!(sent.iter().all(|(url, auth)| url == &pixels_url("A/b") && auth == "Bearer t"), "{sent:?}");
+    assert!(sent.iter().all(|(url, auth)| url == &pixels_url("A/b") && auth == "my-ee-project Bearer t"), "{sent:?}");
     assert_eq!((r.width, r.height, r.bands.len(), r.bands[0].name.as_str()), (5, 4, 1, "b"));
     assert_eq!((r.transform.origin_x, r.transform.origin_y, r.transform.pixel_width, r.transform.pixel_height), (0.0, 0.4, 0.1, -0.1));
     let at = |c: usize, row: usize| r.bands[0].data[row * 5 + c];
@@ -116,7 +123,7 @@ fn an_answer_not_as_asked_is_refused() {
     sign_in("t");
     let grid = plan([10.0, 20.0, 10.3, 20.2], 0.1, vec!["b".into()]).unwrap();
     let refused = |answer: Vec<u8>| {
-        read_box_using("A/b", &grid, &mut |_, _, _| Ok((200, answer.clone())), &mut |_, _| panic!("no renewal")).unwrap_err()
+        read_box_using("A/b", &grid, &mut |_, _, _, _| Ok((200, answer.clone())), &mut |_, _| panic!("no renewal")).unwrap_err()
     };
     let moved = refused(tif(10.1, 20.2, 0.1, (3, 2), (0, 0)));
     let smaller = refused(tif(10.0, 20.2, 0.1, (2, 2), (0, 0)));
@@ -147,7 +154,7 @@ fn a_refusal_renews_once_and_google_s_message_is_said_without_the_token() {
     let read = read_box_using(
         "A/b",
         &grid,
-        &mut |_, auth, body| {
+        &mut |_, _, auth, body| {
             auths.push(auth.to_string());
             Ok(if auths.len() == 1 { (401, Vec::new()) } else { (200, answer_for(body, &grid)) })
         },
@@ -158,11 +165,17 @@ fn a_refusal_renews_once_and_google_s_message_is_said_without_the_token() {
 
     sign_in("ya29.secret");
     let said = br#"{"error":{"code":400,"message":"User memory limit exceeded for ya29.secret.","status":"INVALID_ARGUMENT"}}"#;
-    let refused = read_box_using("A/b", &grid, &mut |_, _, _| Ok((400, said.to_vec())), &mut |_, _| panic!("no renewal"));
+    let refused = read_box_using("A/b", &grid, &mut |_, _, _, _| Ok((400, said.to_vec())), &mut |_, _| panic!("no renewal"));
     let busy = br#"{"error":{"code":429,"message":"Too many concurrent aggregations."}}"#;
-    let throttled = read_box_using("A/b", &grid, &mut |_, _, _| Ok((429, busy.to_vec())), &mut |_, _| panic!("no renewal"));
+    let throttled = read_box_using("A/b", &grid, &mut |_, _, _, _| Ok((429, busy.to_vec())), &mut |_, _| panic!("no renewal"));
     let _ = crate::ee_auth::sign_out();
     assert_eq!(refused.unwrap_err(), "Earth Engine answered HTTP 400: User memory limit exceeded for ….");
+    // A token across the 300th character is taken out whole before the message is cut.
+    let long = json!({"error": {"message": format!("{}ya29.secret tail", "x".repeat(295))}}).to_string().into_bytes();
+    assert_eq!(
+        crate::ee_maps::refusal_without(400, &long, "ya29.secret"),
+        format!("Earth Engine answered HTTP 400: {}… tai", "x".repeat(295))
+    );
     assert_eq!(throttled.unwrap_err(), "Earth Engine answered HTTP 429: Too many concurrent aggregations.");
 }
 
@@ -182,7 +195,7 @@ fn cancel_between_requests_stops_the_read() {
     let read = read_box_using(
         "A/b",
         &grid,
-        &mut |_, _, _| {
+        &mut |_, _, _, _| {
             posts += 1;
             cancel.store(true, Ordering::Relaxed);
             Ok((200, first.clone()))
