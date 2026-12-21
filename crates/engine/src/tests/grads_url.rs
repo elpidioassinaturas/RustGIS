@@ -589,6 +589,7 @@ fn ctl_by_address_says_where_cell_size_and_service_options_ignored() {
     let all = unread("\"where\", \"cellSize\", \"bounds\", \"coverageCrs\"");
     let notices = s.notices_since(mark);
     assert_eq!(notices.iter().filter(|n| n.text.ends_with(&all)).count(), 1, "{notices:?}");
+    assert!(!notices.iter().any(|n| n.text.contains("ignores ")), "{notices:?}");
 
     let mark = s.notice_mark();
     let id = s.download_started();
@@ -599,6 +600,7 @@ fn ctl_by_address_says_where_cell_size_and_service_options_ignored() {
     assert_eq!(grid_of(&s, &r).value(0, 1, 0), Some(603.0));
     let notices = s.notices_since(mark);
     assert_eq!(notices.iter().filter(|n| n.text.ends_with(&unread("\"where\", \"cellSize\", \"format\""))).count(), 1, "{notices:?}");
+    assert!(!notices.iter().any(|n| n.text.contains("ignores ")), "{notices:?}");
 }
 
 /// `"ctl"` other than a descriptor's text (`null` is left out), or given where it doesn't apply, is refused before

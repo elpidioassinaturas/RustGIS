@@ -13290,6 +13290,7 @@ mod record_tests {
         let unread = "S1.bin: \"where\", \"cellSize\", \"start\" given aren't applied: a GrADS data file is read whole with the descriptor given (\"ctl\")";
         let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert_eq!(said.iter().filter(|t| t.ends_with(unread)).count(), 1, "{said:?}");
+        assert!(!said.iter().any(|t| t.contains("ignores ")), "{said:?}");
 
         // Direct ui.addUrl enforces the engine's ctl refusal rules before probing or downloading.
         for bad in [
