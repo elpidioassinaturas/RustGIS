@@ -572,6 +572,35 @@ fn the_apps_download_of_a_grads_data_file_is_read_with_the_descriptor_given() {
     assert!(crate::cmd::raster::download_page(&url, &json!({}), &bytes).is_none());
 }
 
+/// Read options a GrADS data file read with `"ctl"` has no use for reach the read by address and
+/// by the app's download, and are said ignored once, by name, instead of refused as a vector
+/// area's or a window's would be. (`layer.addUrl` refuses a "format" without "bytes" first.)
+#[test]
+fn ctl_by_address_says_where_cell_size_and_service_options_ignored() {
+    let (base, _) = serve_files(vec![("/d/S1.bin".into(), cells())]);
+    let url = format!("{base}/d/S1.bin");
+    let unread =
+        |keys: &str| format!("S1.bin: {keys} given aren't applied: a GrADS data file is read whole with the descriptor given (\"ctl\")");
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let extras = json!({"url": url, "ctl": RAIN, "where": "rr > 0", "cellSize": 2, "bounds": [0, 0, 1, 1], "coverageCrs": "EPSG:4326"});
+    let r = s.run("layer.addUrl", &extras).unwrap();
+    assert_eq!(grid_of(&s, &r).value(0, 1, 0), Some(603.0));
+    let all = unread("\"where\", \"cellSize\", \"bounds\", \"coverageCrs\"");
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.iter().filter(|n| n.text.ends_with(&all)).count(), 1, "{notices:?}");
+
+    let mark = s.notice_mark();
+    let id = s.download_started();
+    assert!(s.download_landed(id, cells()));
+    let r = s
+        .run("layer.addDownload", &json!({"id": id, "url": url, "ctl": RAIN, "where": "rr > 0", "cellSize": 2, "format": "grib"}))
+        .unwrap();
+    assert_eq!(grid_of(&s, &r).value(0, 1, 0), Some(603.0));
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.iter().filter(|n| n.text.ends_with(&unread("\"where\", \"cellSize\", \"format\""))).count(), 1, "{notices:?}");
+}
+
 /// `"ctl"` other than a descriptor's text (`null` is left out), or given where it doesn't apply, is refused before
 /// anything is fetched.
 #[test]
