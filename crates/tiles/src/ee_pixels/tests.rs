@@ -58,6 +58,14 @@ fn a_box_past_the_cap_or_a_bad_cell_is_refused() {
         plan([0.0, 0.0, 1.0, 0.5], 1e20, one()).unwrap_err(),
         "cellSize (100000000000000000000°) is larger than the box (1° × 0.5°): give a smaller one"
     );
+    // A cell the size of a side whose subtraction leaves a last digit off (10.1 − 10 is
+    // 0.09999999999999964) fits; one genuinely larger doesn't.
+    let fits = plan([10.0, 0.0, 10.1, 1.0], 0.1, one()).unwrap();
+    assert_eq!((fits.columns, fits.rows), (1, 10));
+    assert_eq!(
+        plan([0.0, 0.0, 0.1, 1.0], 0.1000001, one()).unwrap_err(),
+        "cellSize (0.1000001°) is larger than the box (0.1° × 1°): give a smaller one"
+    );
     for tiny in [1e-300, 1e-12] {
         assert_eq!(
             plan([0.0, 0.0, 1.0, 1.0], tiny, one()).unwrap_err(),
@@ -69,6 +77,18 @@ fn a_box_past_the_cap_or_a_bad_cell_is_refused() {
         plan([0.0, 0.0, 10.0, 10.0], 0.0001, one()).unwrap_err(),
         "the box is 100000 × 100000 cells of 1 band(s), 10000000000 values: more than the 64000000 one read takes; take a smaller box or a larger cellSize"
     );
+}
+
+/// The grid covers the box: what subtracting its coordinates leaves adds no cell, and a genuine
+/// remainder, however small, takes one more.
+#[test]
+fn the_grid_covers_the_box_in_whole_cells() {
+    let one = || vec!["b".to_string()];
+    let digits = plan([10.0, 20.0, 10.3, 20.2], 0.1, one()).unwrap();
+    assert_eq!((digits.columns, digits.rows), (3, 2));
+    let wider = plan([0.0, 0.0, 1.0000000005, 1.0], 1.0, one()).unwrap();
+    assert_eq!((wider.columns, wider.rows), (2, 1));
+    assert!(wider.west + f64::from(wider.columns) * wider.cell >= 1.0000000005);
 }
 
 /// Each request stays within Earth Engine's 32,768 pixels a side and 48 MiB, and the requests
@@ -100,8 +120,8 @@ fn a_box_split_into_requests_is_put_together() {
         &mut |_, _| panic!("no renewal"),
     );
     let _ = crate::ee_auth::sign_out();
-    let r = read.unwrap();
-    assert_eq!(sent.len(), 8);
+    let (r, requests) = read.unwrap();
+    assert_eq!((sent.len(), requests), (8, 8));
     assert!(sent.iter().all(|(url, auth)| url == &pixels_url("A/b") && auth == "my-ee-project Bearer t"), "{sent:?}");
     assert_eq!((r.width, r.height, r.bands.len(), r.bands[0].name.as_str()), (5, 4, 1, "b"));
     assert_eq!((r.transform.origin_x, r.transform.origin_y, r.transform.pixel_width, r.transform.pixel_height), (0.0, 0.4, 0.1, -0.1));
@@ -113,6 +133,38 @@ fn a_box_split_into_requests_is_put_together() {
             assert_eq!(at(c, row), (c * 10 + row) as f32, "{c}, {row}");
         }
     }
+}
+
+/// A GeoTIFF of one cell of 64-bit value `value` at (`x`, `y`), in EPSG:4326 cells of `cell`.
+fn float64_tif(x: f64, y: f64, cell: f64, value: f64) -> Vec<u8> {
+    use tiff::encoder::{TiffEncoder, colortype::Gray64Float};
+    use tiff::tags::Tag;
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut tif = TiffEncoder::new(&mut out).unwrap();
+    let mut image = tif.new_image::<Gray64Float>(1, 1).unwrap();
+    image.encoder().write_tag(Tag::Unknown(33550), &[cell, cell, 0.0][..]).unwrap();
+    image.encoder().write_tag(Tag::Unknown(33922), &[0.0, 0.0, 0.0, x, y, 0.0][..]).unwrap();
+    // Geographic, cells as areas, EPSG:4326.
+    let keys: [u16; 16] = [1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326];
+    image.encoder().write_tag(Tag::Unknown(34735), &keys[..]).unwrap();
+    image.write_data(&[value]).unwrap();
+    out.into_inner()
+}
+
+/// The values a box's answers had rounded to `f32` are counted on the whole, all its parts
+/// together, as they are on a box of one request.
+#[test]
+fn values_rounded_in_each_part_are_counted_on_the_whole() {
+    let _turn = crate::ee_auth::turn();
+    sign_in("t");
+    let grid = plan_within([0.0, 0.0, 0.2, 0.1], 0.1, vec!["b".into()], 1000, 8).unwrap();
+    assert_eq!(grid.tiles.len(), 2);
+    let mut answers = vec![float64_tif(0.1, 0.1, 0.1, 0.1), float64_tif(0.0, 0.1, 0.1, 0.1)];
+    let read = read_box_using("A/b", &grid, &mut |_, _, _, _| Ok((200, answers.pop().unwrap())), &mut |_, _| panic!("no renewal"));
+    let _ = crate::ee_auth::sign_out();
+    let (r, _) = read.unwrap();
+    assert_eq!(r.rounded, [2]);
+    assert_eq!(r.bands[0].data, [0.1f32, 0.1]);
 }
 
 /// An answer of another size or place than asked, or no GeoTIFF, is refused: nothing is put
@@ -160,7 +212,8 @@ fn a_refusal_renews_once_and_google_s_message_is_said_without_the_token() {
         },
         &mut |_, _| Ok(br#"{"access_token":"new","expires_in":3599}"#.to_vec()),
     );
-    assert!(read.is_ok(), "{read:?}");
+    // The request renewed is counted twice: both count against the project's quota.
+    assert_eq!(read.map(|(_, requests)| requests), Ok(2));
     assert_eq!(auths, ["Bearer old", "Bearer new"]);
 
     sign_in("ya29.secret");
@@ -203,6 +256,6 @@ fn cancel_between_requests_stops_the_read() {
         &mut |_, _| panic!("no renewal"),
     );
     let _ = crate::ee_auth::sign_out();
-    assert!(read.is_err(), "{:?}", read.map(|r| r.width));
+    assert!(read.is_err(), "{:?}", read.map(|(r, _)| r.width));
     assert_eq!(posts, 1);
 }

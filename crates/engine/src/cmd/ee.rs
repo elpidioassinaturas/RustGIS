@@ -211,11 +211,11 @@ fn work(s: &Session, p: &Value, r: &Request) -> Result<Box<dyn FnOnce() -> Resul
     let grid = ee_pixels::plan(bbox, cell, look.bands).map_err(invalid)?;
     let name = r.name.clone();
     Ok(Box::new(move || {
-        let raster = ee_pixels::read_box(&asset, &grid)?;
+        let (raster, requests) = ee_pixels::read_box(&asset, &grid)?;
         let unmarked = raster.nodata.is_none();
         let tif = rustgis_data::raster::geotiff::write_all(&raster).map_err(|e| e.to_string())?;
         let layer = rustgis_map::RasterLayer::from_written(raster, format!("{name}.tif"), tif);
-        let (columns, rows, cell, requests) = (grid.columns, grid.rows, grid.cell, grid.tiles.len());
+        let (columns, rows, cell) = (grid.columns, grid.rows, grid.cell);
         Ok(Made::Raster(Box::new(BoxRead { layer, columns, rows, cell, requests, unmarked })))
     }))
 }

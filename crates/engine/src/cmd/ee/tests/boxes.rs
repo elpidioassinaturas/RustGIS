@@ -111,7 +111,7 @@ fn a_box_is_read_as_a_raster_the_project_keeps() {
     signed_in(None);
     let mut s = Session::new(crate::Project::default());
     let added = s.run("ee.add", &boxed());
-    let request = asked.recv().unwrap();
+    let request = asked.recv_timeout(std::time::Duration::from_secs(10)).expect("the mock Earth Engine got a request");
     // Signed out first: no request with its token goes to Google in between.
     let _ = ee_auth::sign_out();
     ee_maps::set_test_api(None);
@@ -175,7 +175,8 @@ fn a_box_is_never_read_on_the_window_thread_and_cancel_adds_nothing() {
     // The mock answers its first connection: ours, unless Earth Engine was asked before it.
     let mut probe = std::net::TcpStream::connect(base.trim_start_matches("http://")).unwrap();
     std::io::Write::write_all(&mut probe, b"PROBE / HTTP/1.1\r\n\r\n").unwrap();
-    let reached = !asked.recv().unwrap().starts_with("PROBE ");
+    let reached =
+        !asked.recv_timeout(std::time::Duration::from_secs(10)).expect("the mock Earth Engine got a request").starts_with("PROBE ");
     // Signed out first: no request with its token goes to Google in between.
     let _ = ee_auth::sign_out();
     ee_maps::set_test_api(None);

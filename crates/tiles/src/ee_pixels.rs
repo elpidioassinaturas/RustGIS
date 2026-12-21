@@ -59,13 +59,22 @@ pub(crate) fn plan_within(bbox: [f64; 4], cell: f64, bands: Vec<String>, max_val
     if !(cell.is_finite() && cell > 0.0) {
         return Err("cellSize is a size in degrees above 0".into());
     }
-    if cell > width || cell > height {
+    // A few units in the last place of the box's coordinates: what subtracting them in binary
+    // leaves (10.3 − 10 is 0.3000000000000007), in degrees.
+    let slack = |low: f64, high: f64| 8.0 * f64::EPSILON * low.abs().max(high.abs()).max(1.0);
+    if cell > width + slack(west, east) || cell > height + slack(south, north) {
         // The box's sides as given, without the digits subtracting leaves (10.3 − 10 is 0.3000000000000007).
         let side = |d: f64| (d * 1e9).round() / 1e9;
         return Err(format!("cellSize ({cell}°) is larger than the box ({}° × {}°): give a smaller one", side(width), side(height)));
     }
-    let count = |side: f64| (side / cell - 1e-9).ceil().max(1.0);
-    let (columns, rows) = (count(width), count(height));
+    // Whole cells covering the box: a count within that slack of a whole number is that number,
+    // and any remainder past it takes one cell more.
+    let count = |low: f64, high: f64| {
+        let n = (high - low) / cell;
+        let whole = n.round();
+        (if (n - whole).abs() <= slack(low, high) / cell { whole } else { n.ceil() }).max(1.0)
+    };
+    let (columns, rows) = (count(west, east), count(south, north));
     let values = columns * rows * bands.len() as f64;
     // Past this, the counts would be written in dozens of digits, or not at all (infinite).
     if !values.is_finite() || values >= 1e18 {
@@ -150,9 +159,11 @@ mod native {
 
     /// Reads `grid` of `asset` in the session's project, one request after another, and puts it
     /// together in one raster whose bands take the names asked. Each answer is checked against
-    /// its request (size, bands, placement, coordinate system) and dropped once placed. Refused
-    /// with HTTP 401, the token is renewed once for the whole box.
-    pub fn read_box(asset: &str, grid: &BoxGrid) -> Result<Raster, String> {
+    /// its request (size, bands, placement, coordinate system) and dropped once placed; what
+    /// reading the answers rounded or left out is kept on the whole. Refused with HTTP 401, the
+    /// token is renewed once for the whole box. With the raster, the requests sent (a renewed one
+    /// twice).
+    pub fn read_box(asset: &str, grid: &BoxGrid) -> Result<(Raster, usize), String> {
         read_box_using(asset, grid, &mut post_file, &mut |url, body| crate::arcgis_auth::post_form_to("Google", url, body))
     }
 
@@ -197,19 +208,24 @@ mod native {
         grid: &BoxGrid,
         post: &mut dyn FnMut(&str, &str, &str, &str) -> Result<(u16, Vec<u8>), String>,
         renew: &mut dyn FnMut(&str, &str) -> Result<Vec<u8>, String>,
-    ) -> Result<Raster, String> {
+    ) -> Result<(Raster, usize), String> {
         let stop = |e: rustgis_data::DataError| e.to_string();
         rustgis_data::progress::check().map_err(stop)?;
         let project = crate::ee_auth::signed_in().ok_or(crate::ee_maps::NOT_SIGNED_IN)?.project;
         let url = super::pixels_url(asset);
         let name = asset.rsplit('/').next().unwrap_or(asset);
         rustgis_data::progress::begin(grid.tiles.len());
-        let mut renewed = false;
+        let (mut renewed, mut sent) = (false, 0);
+        // What reading the answers rounded (by band) and left out.
+        let (mut rounded, mut rounded_some, mut lost) = (Vec::<u64>::new(), Vec::<bool>::new(), rustgis_data::loss::Notes::new());
         // The first answer's coordinate system, no-data, colours and type, and the bands put together.
         let mut whole: Option<((Crs, Option<f64>, ColorHint, String), Vec<Vec<f32>>)> = None;
         for tile in &grid.tiles {
             let body = super::pixels_request(grid, tile).to_string();
-            let send = &mut |url: &str, auth: &str, body: &str| post(url, &project, auth, body);
+            let send = &mut |url: &str, auth: &str, body: &str| {
+                sent += 1;
+                post(url, &project, auth, body)
+            };
             let answer = crate::ee_maps::post_renewing(&project, &url, &body, &mut renewed, send, renew)?;
             let mut part = answered(&answer, name, grid, tile)?;
             drop(answer);
@@ -218,7 +234,20 @@ mod native {
                 for (band, asked) in part.bands.iter_mut().zip(&grid.bands) {
                     band.name.clone_from(asked);
                 }
-                return Ok(part);
+                return Ok((part, sent));
+            }
+            for (i, n) in part.rounded.iter().enumerate() {
+                rounded.resize(rounded.len().max(i + 1), 0);
+                rounded[i] += n;
+            }
+            for (i, some) in part.rounded_some.iter().enumerate() {
+                rounded_some.resize(rounded_some.len().max(i + 1), false);
+                rounded_some[i] |= some;
+            }
+            for note in std::mem::take(&mut part.lost) {
+                if !lost.contains(&note) {
+                    lost.push(note);
+                }
             }
             let ((_, nodata, _, _), bands) = whole.get_or_insert_with(|| {
                 let cells = grid.columns as usize * grid.rows as usize;
@@ -240,7 +269,8 @@ mod native {
         for (band, asked) in r.bands.iter_mut().zip(&grid.bands) {
             band.name.clone_from(asked);
         }
-        Ok(r)
+        (r.rounded, r.rounded_some, r.lost) = (rounded, rounded_some, lost);
+        Ok((r, sent))
     }
 
     /// The raster of `answer`, checked to be `tile` of `grid` as asked.
