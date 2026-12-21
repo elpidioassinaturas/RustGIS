@@ -578,7 +578,7 @@ const PARALLEL_VALUES: usize = 1 << 20;
 /// instruction for it (x86-64's baseline). From 2⁵² up every `f64` is whole; past `i64`'s range
 /// (a GrADS `UNDEF` of −1e30 kept as a value) one is taken as not, as a fraction is, so it never
 /// turns into another number as a class.
-fn is_whole(x: f64) -> bool {
+pub fn is_whole(x: f64) -> bool {
     (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x) && (x.abs() >= 4_503_599_627_370_496.0 || x == x as i64 as f64)
 }
 

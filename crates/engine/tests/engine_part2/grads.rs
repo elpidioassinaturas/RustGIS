@@ -111,6 +111,13 @@ fn undef_false_keeps_a_descriptors_undef_cells_as_values_and_reopens_so() {
     assert!(kept(&mut t).undef_kept, "kept as the read failed");
     std::fs::rename(dir.join("away.bin"), dir.join("rain.bin")).unwrap();
     std::fs::write(dir.join("S11166352.ctl"), RAIN.replace("UNDEF 0", "UNDEF NaN")).unwrap();
+    // Reopening the saved project against the changed descriptor drops the choice and requirement too.
+    let mut reopened = crate::common::new_session(Project::default());
+    reopened.run("project.openText", &json!({"text": saved.to_string()})).unwrap();
+    let reopened_layer = reopened.map().layer_by_name("S11166352").and_then(|l| l.raster.as_ref()).unwrap();
+    assert!(!reopened_layer.undef_kept, "reopened with nothing kept");
+    let resaved = serde_json::to_value(&reopened.project).unwrap();
+    assert!(!resaved["requires"].as_array().is_some_and(|r| r.contains(&json!("grads-undef-kept"))), "{resaved}");
     kept(&mut t).reload().unwrap();
     assert!(!kept(&mut t).undef_kept, "nothing kept");
     let saved = serde_json::to_value(&t.project).unwrap();

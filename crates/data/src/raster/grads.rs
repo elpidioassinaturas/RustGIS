@@ -593,7 +593,7 @@ const UNDEF_KEPT: &str = ", kept as values";
 /// number (there is none to take, and its cells are left as the read left them, as its notice
 /// says), nor when no cell equals `UNDEF` (nothing is hidden, so the grid is left as read).
 pub fn keep_undef(r: &mut Raster) -> bool {
-    let Some(undef) = r.nodata.map(|v| v as f32) else { return false };
+    let Some(undef) = r.nodata.map(|v| v as f32).filter(|v| v.is_finite()) else { return false };
     // The cells the no-data value hides, as the statistics leave them out (compared in `f32`).
     if !r.bands.iter().any(|b| b.data.contains(&undef)) {
         return false;
@@ -830,6 +830,12 @@ mod tests {
         assert!(keep_undef(&mut r));
         assert_eq!((r.nodata, r.bands[0].stats.count, r.bands[0].stats.no_value), (None, 1, 0));
         assert!(undef_kept_in(&r));
+        // An UNDEF that overflows f32 to infinity cannot keep a finite value, even if a cell is inf.
+        let inf = "DSET ^f.bin\nUNDEF 1e39\nXDEF 1 LINEAR 0 1\nYDEF 1 LINEAR 0 1\nZDEF 1 LINEAR 1 1\nTDEF 1 LINEAR 00Z01JAN2000 1hr\n\
+            VARS 1\nv 0 99 v\nENDVARS\n";
+        let mut r = read_bytes(inf, &f32::INFINITY.to_le_bytes()).unwrap();
+        assert!(!keep_undef(&mut r));
+        assert!(!undef_kept_in(&r));
     }
 
     #[test]
