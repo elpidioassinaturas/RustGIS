@@ -1683,7 +1683,7 @@ pub(crate) fn add_grads_given_path(s: &mut Session, p: &Value, path: &str, ctl: 
     let read =
         super::reads::take::<GradsGiven>(s, &grads_given_key(path, ctl, undef)).unwrap_or_else(|| read_grads_given_path(path, ctl, undef));
     let (r, tiff) = read?;
-    add_grads_written(s, p, r, tiff, b(p, "zoom"), GRADS_GIVEN_KEPT)
+    add_grads_written(s, p, r, tiff, None, GRADS_GIVEN_KEPT)
 }
 
 /// Adds the downloaded GrADS data file named `name` (`bytes`) read with the descriptor given as
