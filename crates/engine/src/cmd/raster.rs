@@ -1610,7 +1610,7 @@ const GRADS_CTL_NOT_WITH: &[&str] = &["as", "bbox", "bytes", "cog", "cube", "dat
 /// A GrADS descriptor given as text (`"ctl"`, #3888) for the data file named `name`, published
 /// without its `.ctl`: `None` when left out. Anything but text, empty text or text longer than a
 /// descriptor is read to is refused, and so is `"ctl"` for a `.ctl` (which names its own data file),
-/// for a file whose name says another format RustGIS reads, GDAL's rasters included where it runs
+/// for a file whose name says another format RustGIS reads, GDAL's rasters included on all targets
 /// (`.dat` and `.grd` stay GrADS's), and with a
 /// parameter that reads the file another way than whole ([`GRADS_CTL_NOT_WITH`]).
 pub(crate) fn grads_ctl<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
@@ -1627,11 +1627,8 @@ pub(crate) fn grads_ctl<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>,
     if raster::grads::is_descriptor_name(name) {
         return Err(format!("{GRADS_CTL_READS}, and this names a .ctl file, which names its own data file: leave out \"ctl\""));
     }
-    // A raster GDAL reads (where it runs) is another format too, but a `.grd` is GrADS's as often.
-    #[cfg(not(target_arch = "wasm32"))]
-    let gdal = ext != "grd" && raster::gdal::is_gdal_raster_name(name);
-    #[cfg(target_arch = "wasm32")]
-    let gdal = false;
+    // A raster GDAL reads is another format too on both desktop and browser, but a `.grd` is GrADS's as often.
+    let gdal = ext != "grd" && raster::is_gdal_raster_name(name);
     if gdal
         || rustgis_data::formats::esri_package(&ext).is_some()
         || (ext != "dat"
@@ -5741,5 +5738,19 @@ mod tests {
             got,
             [(format!("2 rasters (a, b): {two}"), Some(rustgis_data::loss::LossCode::ChangedCut)), (format!("c: {two}"), None)]
         );
+    }
+
+    /// `"ctl"` refuses GDAL raster extensions such as `.nc` and `.hdf` on every target (desktop
+    /// and wasm alike), while still accepting `.bin`, `.dat` and `.grd`.
+    #[test]
+    fn grads_ctl_refuses_gdal_raster_names_on_all_targets() {
+        let p = json!({"ctl": "XDEF 1 LINEAR 0 1\n"});
+        for name in ["rain.nc", "rain.nc4", "rain.hdf", "rain.h5", "scene.img", "tile.jp2"] {
+            let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap();
+            assert_eq!(grads_ctl(&p, name).unwrap_err(), format!("{GRADS_CTL_READS}, and this names a .{ext} file: leave out \"ctl\""));
+        }
+        for name in ["rain.bin", "rain.dat", "rain.grd"] {
+            assert_eq!(grads_ctl(&p, name).unwrap(), Some("XDEF 1 LINEAR 0 1\n"));
+        }
     }
 }
