@@ -1191,6 +1191,9 @@ pub struct Raster {
     /// By band, the scale and offset the file gives it ([`Raster::apply_pam`]) and where from,
     /// not yet applied: [`Raster::to_physical`] applies them. Empty when none is given.
     scales: Vec<Option<(pam::Scaling, String)>>,
+    /// Whether [`grads::keep_undef`] took this grid's no-data value away to keep cells equal to
+    /// `UNDEF` as values: what a reload or relink checks to keep or drop the layer's choice.
+    pub(crate) undef_kept: bool,
     /// The notices [`Raster::apply_pam`] left in `lost` that they aren't applied, which
     /// [`Raster::to_physical`] takes back.
     unscaled_said: Vec<String>,
@@ -1400,6 +1403,7 @@ impl Raster {
             in_physical_units: false,
             applied_scales: Vec::new(),
             scales: Vec::new(),
+            undef_kept: false,
             unscaled_said: Vec::new(),
             transformer,
             extent: Extent::EMPTY,
