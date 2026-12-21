@@ -227,6 +227,7 @@ jobs:
           if ($p.ExitCode) { throw "msiexec /x exited with $($p.ExitCode)" }
           Gone $dir 'Machine'
           if (Test-Path 'HKLM:\Software\Classes\RustGIS.Package') { throw 'the .msi left RustGIS.Package behind' }
+          if (Test-Path 'HKLM:\Software\Classes\.rgispkg') { throw 'the .msi left .rgispkg behind' }
 
           $setup = (Get-Item dist\*-setup.exe).FullName
           Start-Process $setup -ArgumentList '/S' -Wait
