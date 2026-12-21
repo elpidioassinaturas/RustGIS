@@ -281,9 +281,26 @@ fn a_grads_data_file_by_path_is_read_with_the_descriptor_given_and_reopens() {
         ("rain.nc", format!("{reads}, and this names a .nc file: leave out \"ctl\"")),
         ("pack.ppkx", format!("{reads}, and this names a .ppkx file: leave out \"ctl\"")),
         ("data.duckdb", format!("{reads}, and this names a .duckdb file: leave out \"ctl\"")),
+        ("rain/hdr.adf", format!("{reads}, and this names a .adf file: leave out \"ctl\"")),
     ] {
         let e = s.run("layer.addData", &json!({"path": dir.join(file), "ctl": RAIN})).unwrap_err().to_string();
         assert_eq!(e, want);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A QGIS style beside a GrADS data file read with the descriptor given (`"ctl"`) is applied to
+/// its grid as Add Data applies one beside any file, and nothing says the style was left out.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_qgis_style_beside_a_grads_data_file_read_with_ctl_is_applied() {
+    let dir = rain_folder("ctl-qml");
+    let qml = r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="1"/></pipe><layerOpacity>0.25</layerOpacity></qgis>"#;
+    std::fs::write(dir.join("rain.qml"), qml).unwrap();
+    let mut s = crate::common::new_session(Project::default());
+    let r = s.run("layer.addData", &json!({"path": dir.join("rain.bin"), "ctl": RAIN, "name": "styled"})).unwrap();
+    assert_eq!(r["qgisStyle"]["file"], dir.join("rain.qml").to_str().unwrap(), "{r}");
+    assert_eq!(s.map().layer_by_name("styled").unwrap().transparency, 75.0);
+    assert!(s.notices.iter().all(|n| !n.text.contains("qgisStyle")), "{:?}", s.notices);
     std::fs::remove_dir_all(dir).unwrap();
 }
