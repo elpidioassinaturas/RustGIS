@@ -788,9 +788,10 @@ pub(crate) fn forget_files(urls: &std::collections::HashSet<String>) {
     if urls.is_empty() {
         return;
     }
-    infos().lock().unwrap_or_else(|e| e.into_inner()).retain(|u, s| !urls.contains(u) || matches!(s, State::Loading(..)));
-    raster::forget_failed_where(|u| urls.contains(u));
-    forget_files_in(&mut tiles().lock().unwrap_or_else(|e| e.into_inner()), |u| urls.contains(u));
+    let matches_url = |u: &str| urls.contains(u) || split_member(u).is_some_and(|(archive, _)| urls.contains(archive));
+    infos().lock().unwrap_or_else(|e| e.into_inner()).retain(|u, s| !matches_url(u) || matches!(s, State::Loading(..)));
+    raster::forget_failed_where(matches_url);
+    forget_files_in(&mut tiles().lock().unwrap_or_else(|e| e.into_inner()), matches_url);
 }
 
 /// Forgets the cached header and tiles of a local GeoTIFF explicitly being reloaded.
@@ -1319,15 +1320,16 @@ struct Placed {
 /// What a read past a member's last octet says: the octets after it are another member's.
 const PAST_MEMBER: &str = "past the end of the GeoTIFF in the archive";
 
-/// Whether an answer is of the file the first one was: the ETag both give, else the Last-Modified
-/// both give, is the same. Where neither does, nothing tells it changed.
+/// Whether an answer is of the file the first one was: matches [`RemoteRevision::observe`]'s
+/// validator rule (when the first answer had an ETag, a later answer must match it; otherwise
+/// Last-Modified when present).
 fn same_file(first: &crate::cache::Validators, now: &crate::cache::Validators) -> bool {
-    if let (Some(a), Some(b)) = (&first.etag, &now.etag) {
-        return a == b;
-    }
-    match (&first.last_modified, &now.last_modified) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
+    if first.etag.is_some() {
+        first.etag == now.etag
+    } else if first.last_modified.is_some() {
+        first.last_modified == now.last_modified
+    } else {
+        true
     }
 }
 
@@ -6459,5 +6461,19 @@ mod tests {
         );
         let err = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
         assert!(err.contains("overflows"), "{err}");
+    }
+
+    #[test]
+    fn member_address_inherits_archive_public_ceiling_and_validator_rule() {
+        let _turn = crate::cache::turn();
+        let archive = "https://example.invalid/restricted-member-test.zip";
+        let member = member_address(archive, "folder/my scene.tif");
+        crate::cache::restrict_to_public(archive);
+        assert_eq!(crate::cache::ceiling_for(&member), crate::address::Reach::Public);
+
+        let with_etag = crate::cache::Validators { etag: Some("\"v1\"".into()), last_modified: None };
+        let empty = crate::cache::Validators::default();
+        assert!(!same_file(&with_etag, &empty));
+        assert!(same_file(&with_etag, &with_etag));
     }
 }
