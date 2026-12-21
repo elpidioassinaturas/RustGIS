@@ -10519,6 +10519,13 @@ fn window_shown(url: &str) -> &str {
     plain.split_once(crate::render::rustgis_tiles::cog::MEMBER).map_or(plain, |(archive, _)| archive)
 }
 
+/// Default layer name for a GeoTIFF member path in a zip: its leaf filename without its extension,
+/// preserving literal `?` and `#` characters that URL naming (`cog_name`) strips.
+fn member_name(member: &str) -> String {
+    let file = member.rsplit('/').next().filter(|f| !f.is_empty()).unwrap_or("GeoTIFF");
+    file.rsplit_once('.').map(|(stem, _)| stem).filter(|s| !s.is_empty()).unwrap_or(file).to_string()
+}
+
 /// Refuses what can't be a window of `url`, before anything is fetched.
 fn window_checks(p: &Value, url: &str, scan: bool) -> Result<(), String> {
     no_geolibre_state(p)?;
@@ -10646,7 +10653,7 @@ fn window_settled(s: &Session, p: &Value, url: &str, seen: Option<[f64; 4]>) -> 
     let fetch = crate::service_logins::fetch_url(anonymous, url);
     // A GeoTIFF in a zip: read at its own address, and named for itself unless a name is given.
     let (url, name) = match member_window(p, url) {
-        Some(member) => (crate::render::rustgis_tiles::cog::member_address(&fetch, member), name.or_else(|| Some(cog_name(member)))),
+        Some(member) => (crate::render::rustgis_tiles::cog::member_address(&fetch, member), name.or_else(|| Some(member_name(member)))),
         None => (fetch, name),
     };
     Ok(WindowAsked { url, bbox, cell, name, bands: None, auto_cell: false, rows: None, scaled: scaled(p) })

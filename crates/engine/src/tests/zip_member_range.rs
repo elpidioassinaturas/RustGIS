@@ -588,13 +588,17 @@ fn a_stored_geotiff_in_a_zip_gives_a_window_by_range() {
     for (x, y) in (0..i64::from(w.width)).flat_map(|x| (0..i64::from(w.height)).map(move |y| (x, y))) {
         assert_eq!(w.value(0, x, y), a.value(0, x, y), "({x}, {y})");
     }
-    // Every request a range: the tail, the member's local header, then what the GeoTIFF alone
-    // reads; no more octets than those over its own.
+    // Every request a range: the tail, the member's local header (including its name), then what
+    // the GeoTIFF alone reads; no more octets than those over its own.
+    let header_len = rustgis_data::zip_range::Stored::HEADER as usize + "d/scene.tif".len();
     let asked = zipped.ranges.lock().unwrap().clone();
     assert!(asked.iter().all(|r| !r.is_empty()), "{asked:?}");
-    assert_eq!(asked[..2], [format!("-{}", rustgis_data::zip_range::TAIL), format!("{0}-{1}", FILLER + 30 + 10, FILLER + 30 + 10 + 29)]);
+    assert_eq!(
+        asked[..2],
+        [format!("-{}", rustgis_data::zip_range::TAIL), format!("{0}-{1}", FILLER + 30 + 10, FILLER + 30 + 10 + header_len - 1)]
+    );
     let (sent, alone) = (zipped.sent.load(Ordering::SeqCst), plain.sent.load(Ordering::SeqCst));
-    assert!(sent <= alone + rustgis_data::zip_range::TAIL as usize + 30, "{sent} octets, {alone} for the GeoTIFF alone");
+    assert!(sent <= alone + rustgis_data::zip_range::TAIL as usize + header_len, "{sent} octets, {alone} for the GeoTIFF alone");
     assert!(sent * 4 < archive.len(), "{sent} of {}", archive.len());
 }
 
@@ -656,6 +660,7 @@ fn a_window_of_a_zip_stops_on_cancel() {
     let (archive, _) = zipped_cog(false);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
     let asked = Arc::new(AtomicUsize::new(0));
     let seen = asked.clone();
     std::thread::spawn(move || {
@@ -678,6 +683,7 @@ fn a_window_of_a_zip_stops_on_cancel() {
                 );
                 let _ = stream.write_all(part);
             } else {
+                let _ = tx.send(());
                 held.push(stream);
             }
         }
@@ -691,10 +697,7 @@ fn a_window_of_a_zip_stops_on_cancel() {
         std::thread::spawn(move || crate::cmd::layer::read_cog_window_until(&window, &stop).err())
     };
     // Cancel once the member's local header is asked for, and not answered.
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while asked.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < until {
-        std::thread::yield_now();
-    }
+    rx.recv_timeout(std::time::Duration::from_secs(30)).expect("local header requested");
     assert_eq!(asked.load(Ordering::SeqCst), 2);
     stop.store(true, Ordering::SeqCst);
     let e = reading.join().unwrap().expect("stopped");
@@ -754,6 +757,59 @@ fn a_window_of_a_replaced_zip_finds_its_member_again() {
     let (w, a) = (window_raster(&s, "scene"), window_raster(&s, "Alone"));
     assert_eq!((w.width, w.height, w.value(0, 10, 5)), (a.width, a.height, a.value(0, 10, 5)));
     let asked = zipped.ranges.lock().unwrap().clone();
-    let header = format!("{0}-{1}", FILLER + 4_096 + 40, FILLER + 4_096 + 40 + 29);
+    let header_len = rustgis_data::zip_range::Stored::HEADER as usize + "d/scene.tif".len();
+    let header = format!("{0}-{1}", FILLER + 4_096 + 40, FILLER + 4_096 + 40 + header_len - 1);
     assert!(asked.contains(&header), "the new archive's local header: {asked:?}");
+}
+
+/// A hostile ZIP64 archive whose member's local-header offset is near `u64::MAX` is refused without
+/// panicking or fetching a local header.
+#[test]
+fn a_window_of_a_zip_refuses_overflowing_zip64_offset() {
+    let (plain, _) = zipped_cog(false);
+    let mut wide = zip64(&plain);
+    let record = wide.len() - 22 - 20 - 56;
+    let central = u64::from_le_bytes(wide[record + 48..record + 56].try_into().unwrap()) as usize;
+    let second = central + 46 + "filler.bin".len() + 28;
+    assert_eq!(u32::from_le_bytes(wide[second..second + 4].try_into().unwrap()), 0x0201_4B50);
+    let block = second + 46 + "d/scene.tif".len();
+    wide[block + 20..block + 28].copy_from_slice(&(u64::MAX - 5).to_le_bytes());
+    let zipped = serve(wide, true);
+    let mut s = world();
+    let url = format!("{}/scenes.zip", zipped.base);
+    let e = s.run("layer.addUrl", &json!({"url": url, "layer": "d/scene.tif", "bbox": BOX})).unwrap_err();
+    assert!(e.contains("a damaged directory"), "{e}");
+    assert_eq!(*zipped.ranges.lock().unwrap(), [format!("-{}", rustgis_data::zip_range::TAIL)]);
+    assert!(s.map().layer_by_name("scene").is_none());
+}
+
+/// An archive replaced between the tail read and the local-header read fails as changed and an
+/// immediate retry reads the replacement without waiting out the failure cache.
+#[test]
+fn a_window_of_a_zip_retries_after_change_during_placement() {
+    let cog = rustgis_data::raster::cog::example(1024, 256);
+    let old = zip(&[("filler.bin", &noise(FILLER), false), ("d/scene.tif", &cog, false)]);
+    let new = zip(&[("filler.bin", &noise(FILLER + 4_096), false), ("d/scene.tif", &cog, false)]);
+    // The archive's last octets from the old one; the local header and everything after from the new.
+    let zipped = serve_versions(old, Some((new, 1)), true, Some(1));
+    let mut s = world();
+    let url = format!("{}/scenes.zip", zipped.base);
+    let e = s.run("layer.addUrl", &json!({"url": url, "layer": "d/scene.tif", "bbox": BOX})).unwrap_err();
+    assert!(e.ends_with("the archive changed while the GeoTIFF in it was read: read it again"), "{e}");
+    s.run("layer.addUrl", &json!({"url": url, "layer": "d/scene.tif", "bbox": BOX})).unwrap();
+    assert_eq!(window_raster(&s, "scene").width, 256);
+}
+
+/// A zip member whose name contains spaces or `#` is accepted (member name whitespace does not
+/// trip URL validation) and keeps those characters in its default layer name.
+#[test]
+fn a_window_of_a_zip_member_with_space_and_hash_in_name() {
+    let cog = rustgis_data::raster::cog::example(1024, 256);
+    let member = "folder/my scene#1.tif";
+    let archive = zip(&[("filler.bin", &noise(FILLER), false), (member, &cog, false)]);
+    let zipped = serve(archive, true);
+    let mut s = world();
+    let url = format!("{}/scenes.zip", zipped.base);
+    s.run("layer.addUrl", &json!({"url": url, "layer": member, "bbox": BOX})).unwrap();
+    assert_eq!(window_raster(&s, "my scene#1").width, 256);
 }

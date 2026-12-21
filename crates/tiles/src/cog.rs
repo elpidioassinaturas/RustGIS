@@ -278,7 +278,7 @@ pub fn local_revision_changed(error: &str) -> bool {
 }
 
 fn revision_changed(error: &str) -> bool {
-    error.ends_with(REMOTE_CHANGED) || local_revision_changed(error)
+    error.ends_with(REMOTE_CHANGED) || error.ends_with(MEMBER_CHANGED) || local_revision_changed(error)
 }
 
 fn refused(error: &str) -> bool {
@@ -1362,9 +1362,11 @@ fn place_member(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnc
                     Ok(stored) => stored,
                     Err(e) => return done(Err(e)),
                 };
-                let last = stored.local + zip_range::Stored::HEADER - 1;
+                let Some((first_byte, last)) = stored.header_range() else {
+                    return done(Err("a damaged local header".into()));
+                };
                 crate::cache::fetch_counted_fetched(
-                    format!("{archive}{RANGE}{}-{last}", stored.local),
+                    format!("{archive}{RANGE}{first_byte}-{last}"),
                     ceiling,
                     Box::new(move |r| {
                         let start = r
@@ -1382,19 +1384,21 @@ fn place_member(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnc
             drop(tail.bytes);
             match after {
                 AfterTail::Directory(directory) => found(directory, done),
-                AfterTail::Fetch { first: at, last, entries } if last - at < MAX_BYTES as u64 => crate::cache::fetch_counted_fetched(
-                    format!("{get_archive}{RANGE}{at}-{last}"),
-                    ceiling,
-                    Box::new(move |r| {
-                        let directory = r
-                            .and_then(|f| if same_file(&same, &f.validators) { Ok(f.bytes) } else { Err(MEMBER_CHANGED.to_string()) })
-                            .and_then(|bytes| Directory::parse(bytes, at, entries).map_err(String::from));
-                        match directory {
-                            Ok(directory) => found(directory, done),
-                            Err(e) => done(Err(e)),
-                        }
-                    }),
-                ),
+                AfterTail::Fetch { first: at, last, entries } if last.checked_sub(at).is_some_and(|span| span < MAX_BYTES as u64) => {
+                    crate::cache::fetch_counted_fetched(
+                        format!("{get_archive}{RANGE}{at}-{last}"),
+                        ceiling,
+                        Box::new(move |r| {
+                            let directory = r
+                                .and_then(|f| if same_file(&same, &f.validators) { Ok(f.bytes) } else { Err(MEMBER_CHANGED.to_string()) })
+                                .and_then(|bytes| Directory::parse(bytes, at, entries).map_err(String::from));
+                            match directory {
+                                Ok(directory) => found(directory, done),
+                                Err(e) => done(Err(e)),
+                            }
+                        }),
+                    );
+                }
                 AfterTail::Fetch { .. } => done(Err(format!("its directory is too large to read by range: {WHOLE_MEMBER}"))),
                 AfterTail::Unsupported(why) => done(Err(format!("the archive can't be read by range ({why}): {WHOLE_MEMBER}"))),
                 AfterTail::Whole => done(Err(format!("the archive can't be read by range (no end record): {WHOLE_MEMBER}"))),
@@ -1531,7 +1535,9 @@ fn load(url: String, ceiling: crate::address::Reach, source: HeaderSource, done:
         }
         return read_header(url, HEAD, ceiling, source, done);
     }
-    if let Err(e) = crate::address::check_reach(&url, ceiling) {
+    let reach_target = split_member(&url).map_or(url.as_str(), |(archive, _)| archive);
+    let ceiling = ceiling.narrow(crate::cache::ceiling_for(reach_target));
+    if let Err(e) = crate::address::check_reach(reach_target, ceiling) {
         done(Err(e));
         return;
     }
@@ -1667,7 +1673,12 @@ fn read_header(
                         }),
                     );
                 }
-                step(u, Sparse::default().with(0, b), 0, ceiling, remote, None, done);
+                let have = Sparse::default().with(0, b);
+                let have = match remote.member.get() {
+                    Some(placed) => have.with_len(placed.size),
+                    None => have,
+                };
+                step(u, have, 0, ceiling, remote, None, done);
             }
             Ok(_) => done(Err(message_with_address(&u, "not a GeoTIFF"))),
             Err(e) => done(Err(message_with_address(&u, &e))),
