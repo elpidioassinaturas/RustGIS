@@ -10187,6 +10187,24 @@ pub fn read_vector_url_extent(
     );
 }
 
+/// The GeoTIFF in a zip a window reads (#5084): `"layer"` naming one, of an address of a `.zip`
+/// (not one of its byte ranges, nor with `"whole": true`). Its octets are read from the archive's
+/// when it is stored as it is ([`cog::member_address`]).
+///
+/// [`cog::member_address`]: crate::render::rustgis_tiles::cog::member_address
+fn member_window<'a>(p: &'a Value, url: &str) -> Option<&'a str> {
+    super::zip_range::wanted(url, ps(p, "layer"), b(p, "whole") == Some(true)).filter(|l| rustgis_data::io::is_zip_geotiff_layer(l))
+}
+
+/// The address a window's messages quote: without its anonymous mark, and for a GeoTIFF in a zip
+/// ([`cog::MEMBER`]) its archive's, the address the command was given.
+///
+/// [`cog::MEMBER`]: crate::render::rustgis_tiles::cog::MEMBER
+fn window_shown(url: &str) -> &str {
+    let plain = crate::render::rustgis_tiles::s3::split_anonymous(url).0;
+    plain.split_once(crate::render::rustgis_tiles::cog::MEMBER).map_or(plain, |(archive, _)| archive)
+}
+
 /// Refuses what can't be a window of `url`, before anything is fetched.
 fn window_checks(p: &Value, url: &str, scan: bool) -> Result<(), String> {
     no_geolibre_state(p)?;
@@ -10196,8 +10214,11 @@ fn window_checks(p: &Value, url: &str, scan: bool) -> Result<(), String> {
         ));
     }
     // An address naming another kind of file is refused before anything is fetched (one
-    // with no extension, or a GeoTIFF's, is read; `"cog": true` says it is one).
+    // with no extension, or a GeoTIFF's, is read; `"cog": true` says it is one), but for a zip
+    // whose GeoTIFF `"layer"` names.
+    let member = member_window(p, url);
     if b(p, "cog") != Some(true)
+        && member.is_none()
         && let Some(ext) =
             address_extension(rustgis_data::s3_address::inner(url)).filter(|e| !matches!(e.as_str(), "tif" | "tiff" | "geotiff"))
     {
@@ -10209,7 +10230,12 @@ fn window_checks(p: &Value, url: &str, scan: bool) -> Result<(), String> {
     // A data cube's file is a tile layer that follows the time slider, and a window is a raster:
     // `"cube": false` asks for nothing.
     let cube = (b(p, "cube") == Some(true)).then_some("cube");
-    let unread: Vec<&str> = WINDOW_UNREAD.iter().copied().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).chain(cube).collect();
+    let unread: Vec<&str> = WINDOW_UNREAD
+        .iter()
+        .copied()
+        .filter(|k| p.get(*k).is_some_and(|v| !v.is_null()) && !(*k == "layer" && member.is_some()))
+        .chain(cube)
+        .collect();
     if !unread.is_empty() {
         return Err(format!("{url}: a window (\"bbox\") doesn't read {}: leave it out", unread.join(", ")));
     }
@@ -10303,7 +10329,12 @@ fn window_settled(s: &Session, p: &Value, url: &str, seen: Option<[f64; 4]>) -> 
     // reads off the frame (a plugin's, queued with `"anonymous": true`) is as anonymous as one read
     // while the command runs.
     let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
-    let url = crate::service_logins::fetch_url(anonymous, url);
+    let fetch = crate::service_logins::fetch_url(anonymous, url);
+    // A GeoTIFF in a zip: read at its own address, and named for itself unless a name is given.
+    let (url, name) = match member_window(p, url) {
+        Some(member) => (crate::render::rustgis_tiles::cog::member_address(&fetch, member), name.or_else(|| Some(cog_name(member)))),
+        None => (fetch, name),
+    };
     Ok(WindowAsked { url, bbox, cell, name, bands: None, auto_cell: false, rows: None, scaled: scaled(p) })
 }
 
@@ -10394,7 +10425,7 @@ pub(crate) fn plan_window(
 ) -> Result<WindowPlan, String> {
     use rustgis_data::raster::cog::Level;
     let fetch = asked.url.as_str();
-    let url = crate::render::rustgis_tiles::s3::split_anonymous(fetch).0;
+    let url = window_shown(fetch);
     let named = |e: String| crate::sources::message_with_address(url, &e);
     let [west, south, east, north] = asked.bbox;
     let cell = asked.cell;
@@ -10598,7 +10629,7 @@ pub(crate) fn finish_window(
     rounded: Vec<u64>,
     overflowed: u64,
 ) -> Result<WindowRaster, String> {
-    let url = crate::render::rustgis_tiles::s3::split_anonymous(&asked.url).0;
+    let url = window_shown(&asked.url);
     let named = |e: String| crate::sources::message_with_address(url, &e);
     let WindowPlan {
         info,
@@ -10708,7 +10739,7 @@ pub(crate) fn read_window_raster_admitted(
     use crate::render::rustgis_tiles::cog;
     // The address fetched (wrapped when read anonymously, [`window_settled`]) and the one said.
     let fetch = asked.url.as_str();
-    let url = crate::render::rustgis_tiles::s3::split_anonymous(fetch).0;
+    let url = window_shown(fetch);
     let named = |e: String| crate::sources::message_with_address(url, &e);
     // The five minutes count from the header's read.
     let started = std::time::Instant::now();
@@ -10759,7 +10790,7 @@ pub fn read_cog_window_until(asked: &WindowAsked, stop: &std::sync::atomic::Atom
 /// window (a cloud-optimised one, or plain when it can't be), with what to say of it. Waits for
 /// nothing.
 pub(crate) fn window_layer(asked: &WindowAsked, read: WindowRaster) -> Result<CogWindow, String> {
-    let shown = crate::render::rustgis_tiles::s3::split_anonymous(&asked.url).0;
+    let shown = window_shown(&asked.url);
     let named = |e: String| crate::sources::message_with_address(shown, &e);
     let WindowRaster { raster: r, read, finer, edges, columns, rows, level, cell_size } = read;
     let name = asked.name.clone().unwrap_or_else(|| cog_name(shown));
@@ -10826,7 +10857,7 @@ pub fn read_cog_window_async(
     done: WindowDone,
 ) {
     use crate::render::rustgis_tiles::{cache, cog};
-    let shown = crate::render::rustgis_tiles::s3::split_anonymous(&asked.url).0.to_string();
+    let shown = window_shown(&asked.url).to_string();
     if asked.rows.is_some() {
         return done(Err(crate::sources::message_with_address(
             &shown,
