@@ -868,6 +868,10 @@ fn read_download(
     // A GrADS descriptor's `UNDEF` cells kept as values when `"undef"` is false (#3888).
     let undef = raster::grads_undef(p)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // A GrADS data file with its descriptor given as text (`"ctl"`, #3888).
+        if let Some(read) = raster::read_download_given(name, bytes, p) {
+            return read;
+        }
         if raster::reads_rows(name) {
             return raster::read_download_rows(name, bytes.clone(), p);
         }

@@ -220,3 +220,52 @@ fn undef_of_another_type_is_refused_and_said_ignored_for_other_files() {
     assert_eq!(s.notices.iter().filter(|n| n.text == ignored).count(), 1, "{:?}", s.notices);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A data file on this computer with its descriptor given as text (`"ctl"`): read as its `.ctl`
+/// reads it, its `DSET` set aside and said, and kept as a GeoTIFF, so the project reopens with the
+/// file gone. `"ctl"` for the `.ctl` itself, or for a file of another format, is refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_grads_data_file_by_path_is_read_with_the_descriptor_given_and_reopens() {
+    let dir = rain_folder("ctl-text");
+    let mut s = crate::common::new_session(Project::default());
+    let own = s.run("layer.addData", &json!({"path": dir.join("S11166352.ctl")})).unwrap();
+    let given = s.run("layer.addData", &json!({"path": dir.join("rain.bin"), "ctl": RAIN, "name": "given"})).unwrap();
+    let grid =
+        |s: &Session, r: &Value| s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    let bits = |r: &rustgis_data::raster::Raster| r.bands[0].data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let (a, b) = (grid(&s, &own), grid(&s, &given));
+    assert_eq!((b.width, b.height, b.nodata, b.transform, bits(&b)), (a.width, a.height, a.nodata, a.transform, bits(&a)));
+    assert_eq!(
+        ending(&s, "the GrADS descriptor given (\"ctl\") is read with this data file, its DSET ^rain.bin set aside"),
+        1,
+        "{:?}",
+        s.notices
+    );
+    assert_eq!(
+        ending(
+            &s,
+            "the grid read is kept in the project as a GeoTIFF; the data file and the descriptor given (\"ctl\") aren't kept, so they aren't read again"
+        ),
+        1,
+        "{:?}",
+        s.notices
+    );
+
+    let saved = serde_json::to_string(&s.project).unwrap();
+    std::fs::remove_file(dir.join("rain.bin")).unwrap();
+    let mut t = crate::common::new_session(Project::default());
+    t.run("project.openText", &json!({"text": saved})).unwrap();
+    let again = t.map().layer_by_name("given").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).unwrap();
+    assert_eq!(bits(&again), bits(&a));
+
+    let reads = "\"ctl\" reads a GrADS data file (.bin, .dat, .grd…) whole with the descriptor given";
+    for (file, want) in [
+        ("S11166352.ctl", format!("{reads}, and this names a .ctl file, which names its own data file: leave out \"ctl\"")),
+        ("grid.asc", format!("{reads}, and this names a .asc file: leave out \"ctl\"")),
+    ] {
+        let e = s.run("layer.addData", &json!({"path": dir.join(file), "ctl": RAIN})).unwrap_err().to_string();
+        assert_eq!(e, want);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
