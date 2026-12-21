@@ -184,6 +184,9 @@ pub(super) const REACH_CHANGED: &str = "the file's network reach changed while i
 #[derive(Default)]
 struct RemoteRevision {
     first: OnceLock<crate::cache::Validators>,
+    /// A GeoTIFF in a zip: where its octets lie in the archive ([`place_member`]), kept with its
+    /// header for as long as the header is.
+    member: OnceLock<Placed>,
     // Same-version headers share retirement, but retain their own reach and probe state.
     version: OnceLock<Arc<OnceLock<String>>>,
     validation: Mutex<Validation>,
@@ -232,6 +235,8 @@ impl LocalRevision {
 struct HeaderSource {
     #[cfg(not(target_arch = "wasm32"))]
     local: Option<LocalRevision>,
+    /// A GeoTIFF in a zip: where it was found in the archive ([`place_member`]).
+    member: Option<Placed>,
 }
 
 impl HeaderSource {
@@ -242,7 +247,7 @@ impl HeaderSource {
         } else {
             None
         };
-        Ok(Self { local })
+        Ok(Self { local, member: None })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1311,19 +1316,8 @@ struct Placed {
     validators: crate::cache::Validators,
 }
 
-/// How many members' places are kept, the newest: a member's read asks again past them.
-const PLACED_KEPT: usize = 64;
-
-/// The members found ([`place_member`]), by their [`member_address`], newest last.
-fn placed() -> std::sync::MutexGuard<'static, Vec<(String, Placed)>> {
-    static PLACED: OnceLock<Mutex<Vec<(String, Placed)>>> = OnceLock::new();
-    PLACED.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Where the member a [`member_address`] names was found, if it was.
-fn placed_at(url: &str) -> Option<Placed> {
-    placed().iter().rev().find(|(u, _)| u == url).map(|(_, p)| p.clone())
-}
+/// What a read past a member's last octet says: the octets after it are another member's.
+const PAST_MEMBER: &str = "past the end of the GeoTIFF in the archive";
 
 /// Whether an answer is of the file the first one was: the ETag both give, else the Last-Modified
 /// both give, is the same. Where neither does, nothing tells it changed.
@@ -1338,10 +1332,11 @@ fn same_file(first: &crate::cache::Validators, now: &crate::cache::Validators) -
 }
 
 /// Finds where the GeoTIFF a [`member_address`] names lies in its zip, by range: the archive's
-/// last octets, its directory when they don't hold it, then the member's local header. Only one
+/// last octets, its directory when they don't hold it, then the member's local header; its header
+/// keeps the place ([`RemoteRevision`]). Only one
 /// stored as it is can be read so ([`rustgis_data::zip_range::Directory::stored_geotiff`]): any
 /// other is refused, saying why, before any of its octets is fetched.
-fn place_member(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
+fn place_member(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnce(Result<Placed, String>) + Send>) {
     use rustgis_data::zip_range::{self, AfterTail, Directory};
     let Some((archive, want)) = split_member(&url).map(|(a, w)| (a.to_string(), w.to_string())) else {
         return done(Err("not a GeoTIFF in a zip".into()));
@@ -1354,13 +1349,15 @@ fn place_member(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnc
         Box::new(move |r| {
             let tail = match r {
                 Ok(f) => f,
+                // Without ranges no window of a member can be read: the archive isn't downloaded.
+                Err(e) if e.ends_with(crate::cache::NO_RANGES) => return done(Err(format!("{e}: {WHOLE_MEMBER}"))),
                 Err(e) => return done(Err(e)),
             };
             let first = tail.validators;
             let same = first.clone();
             let get_archive = archive.clone();
             // The member's local header, which says where its octets start.
-            let found = move |directory: Directory, done: Box<dyn FnOnce(Result<(), String>) + Send>| {
+            let found = move |directory: Directory, done: Box<dyn FnOnce(Result<Placed, String>) + Send>| {
                 let stored = match directory.stored_geotiff(&want) {
                     Ok(stored) => stored,
                     Err(e) => return done(Err(e)),
@@ -1373,19 +1370,7 @@ fn place_member(url: String, ceiling: crate::address::Reach, done: Box<dyn FnOnc
                         let start = r
                             .and_then(|f| if same_file(&first, &f.validators) { Ok(f.bytes) } else { Err(MEMBER_CHANGED.to_string()) })
                             .and_then(|header| stored.data_start(&header).map_err(String::from));
-                        match start {
-                            Ok(at) => {
-                                let mut kept = placed();
-                                kept.retain(|(u, _)| *u != url);
-                                kept.push((url, Placed { archive, at, size: stored.size, validators: first }));
-                                if kept.len() > PLACED_KEPT {
-                                    kept.remove(0);
-                                }
-                                drop(kept);
-                                done(Ok(()));
-                            }
-                            Err(e) => done(Err(e)),
-                        }
+                        done(start.map(|at| Placed { archive, at, size: stored.size, validators: first }));
                     }),
                 );
             };
@@ -1434,16 +1419,16 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Ar
     }
     // A GeoTIFF stored in a zip: its octets are read from the archive's that hold them, never past
     // its last ([`place_member`]).
-    let (source, at, len, member) = match placed_at(url) {
+    let (source, at, len, archive) = match remote.member.get() {
         Some(p) => {
             let Some(left) = p.size.checked_sub(at).filter(|&left| left > 0) else {
-                done(Err("past the end of the GeoTIFF in the archive".into()));
+                done(Err(PAST_MEMBER.into()));
                 return;
             };
-            (p.archive, p.at + at, len.min(left), Some(p.validators))
+            (p.archive.clone(), p.at + at, len.min(left), Some(p.archive.clone()))
         }
         None if split_member(url).is_some() => {
-            done(Err("the GeoTIFF's place in the archive is no longer known: read it again".into()));
+            done(Err("the GeoTIFF wasn't found in the archive: add it again".into()));
             return;
         }
         None => (url.to_string(), at, len, None),
@@ -1472,10 +1457,8 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Ar
         format!("{source}{RANGE}{at}-{end}"),
         ceiling,
         Box::new(move |r| {
-            let r = r.and_then(|f| match &member {
-                Some(placed) if !same_file(placed, &f.validators) => Err(MEMBER_CHANGED.to_string()),
-                _ => remote.observe(f.validators).map(|()| f.bytes),
-            });
+            let unchanged = remote.check().is_ok();
+            let r = r.and_then(|f| remote.observe(f.validators).map(|()| f.bytes));
             if let Err(error) = &r
                 && refused(error)
             {
@@ -1498,6 +1481,11 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Ar
                         retired.is_some_and(|i| i.remote.shares_version(&remote))
                     }
                 });
+                // A GeoTIFF in a zip: what was kept of the archive goes too, once, when its change
+                // is found, so the member is found again in the archive as it is now.
+                if unchanged && let Some(archive) = &archive {
+                    crate::cache::retire_cog(archive, || true);
+                }
             }
             done(r);
         }),
@@ -1554,7 +1542,7 @@ fn load(url: String, ceiling: crate::address::Reach, source: HeaderSource, done:
             url,
             ceiling,
             Box::new(move |r| match r {
-                Ok(()) => read_header(u, HEAD, ceiling, source, done),
+                Ok(placed) => read_header(u, HEAD, ceiling, HeaderSource { member: Some(placed), ..source }, done),
                 Err(e) => done(Err(e)),
             }),
         );
@@ -1606,7 +1594,7 @@ fn read_header(
     len: u64,
     ceiling: crate::address::Reach,
     #[cfg(not(target_arch = "wasm32"))] source: HeaderSource,
-    #[cfg(target_arch = "wasm32")] _: HeaderSource,
+    #[cfg(target_arch = "wasm32")] source: HeaderSource,
     done: Box<dyn FnOnce(Result<Info, String>) + Send>,
 ) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1629,6 +1617,12 @@ fn read_header(
     };
     let u = url.clone();
     let remote = Arc::new(RemoteRevision::default());
+    // A GeoTIFF in a zip: its place, and the archive's answer it was found in, which every later
+    // one must match.
+    if let Some(placed) = &source.member {
+        let _ = remote.first.set(placed.validators.clone());
+        let _ = remote.member.set(placed.clone());
+    }
     let revision = remote.clone();
     read(
         &url,

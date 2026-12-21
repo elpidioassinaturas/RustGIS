@@ -314,8 +314,8 @@ impl Directory {
 
     /// Where the GeoTIFF `want` (Add Data's `"layer"`) lies in the archive, for a window of it read
     /// by range (#5084): one member named so, stored as it is (not compressed, not encrypted),
-    /// with nothing beside it that its whole read would take ([`choose`]). Otherwise why a window of
-    /// it can't be read so.
+    /// with no world file, `.aux.xml`, overviews or mask beside it, which its whole read would take
+    /// and a window doesn't. Otherwise why a window of it can't be read so.
     pub fn stored_geotiff(&self, want: &str) -> Result<Stored, String> {
         let want = want.trim();
         let leaf = |n: &str| n.rsplit('/').next().unwrap_or(n).to_ascii_lowercase();
@@ -327,6 +327,21 @@ impl Directory {
             return Err(format!("{} members are named {want}: give \"layer\" with the folder of the one to read", tiffs.len()));
         };
         let e = &self.entries[entry];
+        // What its whole read takes beside it, in its own folder: a world file (as
+        // `raster::world::names` names them), an `.aux.xml`, overviews or a mask. Other files
+        // named after it change nothing a window reads.
+        let folder = |n: &str| n.rsplit_once('/').map(|(f, _)| f.to_ascii_lowercase());
+        let leaf_of = leaf(&e.name);
+        let (stem, ext) = leaf_of.rsplit_once('.').unwrap_or((leaf_of.as_str(), ""));
+        let short = format!("{}{}w", ext.chars().next().unwrap_or('t'), ext.chars().last().unwrap_or('f'));
+        let mut taken: Vec<String> = [short.as_str(), &format!("{ext}w"), "wld"].iter().map(|w| format!("{stem}.{w}")).collect();
+        for kept in ["aux.xml", "aux", "ovr", "msk"] {
+            taken.extend([format!("{leaf_of}.{kept}"), format!("{stem}.{kept}")]);
+        }
+        let beside: Vec<usize> = beside
+            .into_iter()
+            .filter(|&i| folder(&self.entries[i].name) == folder(&e.name) && taken.contains(&leaf(&self.entries[i].name)))
+            .collect();
         if !beside.is_empty() {
             let names: Vec<&str> = beside.iter().map(|&i| self.entries[i].name.as_str()).collect();
             return Err(format!(
@@ -997,11 +1012,22 @@ mod tests {
             assert_eq!(&archive[at..at + tiff.len()], &tiff[..]);
             assert_eq!(stored.data_start(&header[..20]), Err("a damaged local header"));
         }
-        let beside = build(&[filler(), member("d/scene.tif", tiff.clone()), member("d/scene.tfw", b"1\n0\n0\n-1\n0\n0\n".to_vec())]);
-        assert_eq!(
-            directory_of(&beside).stored_geotiff("d/scene.tif").unwrap_err(),
-            "d/scene.tif: a window reads the GeoTIFF alone, and the archive holds d/scene.tfw beside it: leave out \"bbox\" to read the whole member with them"
-        );
+        for taken in
+            ["d/scene.tfw", "d/SCENE.TIFW", "d/scene.wld", "d/scene.tif.aux.xml", "d/scene.aux", "d/scene.tif.ovr", "d/scene.tif.msk"]
+        {
+            let beside = build(&[filler(), member("d/scene.tif", tiff.clone()), member(taken, b"1".to_vec())]);
+            assert_eq!(
+                directory_of(&beside).stored_geotiff("d/scene.tif").unwrap_err(),
+                format!(
+                    "d/scene.tif: a window reads the GeoTIFF alone, and the archive holds {taken} beside it: leave out \"bbox\" to read the whole member with them"
+                )
+            );
+        }
+        // Files named after it that its whole read doesn't take, or in another folder, don't count.
+        let others = ["scene.txt", "scene.png", "scene.tif.md5", "other/scene.tfw"].map(|n| member(n, b"1".to_vec()));
+        let [a, b, c, d] = others;
+        let beside = build(&[filler(), member("scene.tif", tiff.clone()), a, b, c, d]);
+        assert_eq!(directory_of(&beside).stored_geotiff("scene.tif").map(|s| s.name), Ok("scene.tif".to_string()));
         let twice = build(&[filler(), member("a/scene.tif", tiff.clone()), member("b/scene.tif", tiff)]);
         let directory = directory_of(&twice);
         assert_eq!(
