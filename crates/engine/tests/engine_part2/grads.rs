@@ -257,7 +257,7 @@ fn a_grads_data_file_by_path_is_read_with_the_descriptor_given_and_reopens() {
     // Nothing was said ignored so far; what the read has no use for is said once, by name.
     let unapplied = "given aren't applied: a GrADS data file is read whole with the descriptor given (\"ctl\")";
     assert_eq!(s.notices.iter().filter(|n| n.text.contains(unapplied)).count(), 0, "{:?}", s.notices);
-    let extras = json!({"path": dir.join("rain.grd"), "ctl": RAIN, "layer": "rr", "crs": "EPSG:3857", "x": "lon", "y": "lat", "wkt": " ", "qgisStyle": false});
+    let extras = json!({"path": dir.join("rain.grd"), "ctl": RAIN, "layer": "rr", "crs": "EPSG:3857", "x": "lon", "y": "lat", "wkt": " "});
     let grd = s.run("layer.addData", &extras).unwrap();
     assert_eq!(bits(&grid(&s, &grd)), bits(&a));
     assert_eq!(ending(&s, &format!("{}: \"x\", \"y\" {unapplied}", dir.join("rain.grd").display())), 1, "{:?}", s.notices);
@@ -313,10 +313,16 @@ fn a_qgis_style_beside_a_grads_data_file_read_with_ctl_is_applied() {
     let dir = rain_folder("ctl-qml");
     let qml = r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="1"/></pipe><layerOpacity>0.25</layerOpacity></qgis>"#;
     std::fs::write(dir.join("rain.qml"), qml).unwrap();
-    let mut s = crate::common::new_session(Project::default());
-    let r = s.run("layer.addData", &json!({"path": dir.join("rain.bin"), "ctl": RAIN, "name": "styled"})).unwrap();
-    assert_eq!(r["qgisStyle"]["file"], dir.join("rain.qml").to_str().unwrap(), "{r}");
-    assert_eq!(s.map().layer_by_name("styled").unwrap().transparency, 75.0);
-    assert!(s.notices.iter().all(|n| !n.text.contains("qgisStyle")), "{:?}", s.notices);
+    // Left out (the default) or asked for, the style is applied and isn't said ignored.
+    for p in [
+        json!({"path": dir.join("rain.bin"), "ctl": RAIN, "name": "styled"}),
+        json!({"path": dir.join("rain.bin"), "ctl": RAIN, "name": "styled", "qgisStyle": true}),
+    ] {
+        let mut s = crate::common::new_session(Project::default());
+        let r = s.run("layer.addData", &p).unwrap();
+        assert_eq!(r["qgisStyle"]["file"], dir.join("rain.qml").to_str().unwrap(), "{r}");
+        assert_eq!(s.map().layer_by_name("styled").unwrap().transparency, 75.0);
+        assert!(s.notices.iter().all(|n| !n.text.contains("qgisStyle")), "{:?}", s.notices);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

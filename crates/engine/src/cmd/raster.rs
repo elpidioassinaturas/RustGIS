@@ -1609,22 +1609,8 @@ const GRADS_CTL_READS: &str = "\"ctl\" reads a GrADS data file (.bin, .dat, .grd
 
 /// The read options `"ctl"` leaves unread: a GrADS data file has no columns, layers, pages, box or
 /// dates to choose, so any given is said ignored ([`grads_given_ignored`]).
-const GRADS_CTL_IGNORES: &[&str] = &[
-    "x",
-    "y",
-    "wkt",
-    "delimiter",
-    "where",
-    "cellSize",
-    "paperSpace",
-    "blocks",
-    "pdfLayers",
-    "qgisStyle",
-    "start",
-    "end",
-    "unit",
-    "interval",
-];
+const GRADS_CTL_IGNORES: &[&str] =
+    &["x", "y", "wkt", "delimiter", "where", "cellSize", "paperSpace", "blocks", "pdfLayers", "start", "end", "unit", "interval"];
 
 /// Says, once, the read options given with `"ctl"` for the data file `name` that it doesn't read
 /// ([`GRADS_CTL_IGNORES`]): any but `null`, `false` or blank text.
