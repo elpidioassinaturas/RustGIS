@@ -370,11 +370,6 @@ the same legends, styling and attribute tables as file imports. A collection alr
 shows **On the map** in the listing; its layer is removed or refreshed from the group in the
 Layers pane. Other offerings have individual **Add** buttons (`service.layers` and `service.add`
 from scripts, the command line and MCP).
-**Mask**, shown when the service lists a layer added as map tiles (a WMS, WMTS, OGC API map tiles
-or map service layer), picks one of the map's polygon layers: such a layer is then added drawn only
-inside its shapes (`service.add` with `"mask"`), and another layer (features, a coverage, a style
-or vector tiles) is refused until **No mask** is picked again, as is **Import All**. Another
-service starts with **No mask**.
 A layer already on the active map shows **Remove** instead: the row removes it with
 `layer.remove` (`map.removeTiles` for a tile layer), so the removal is undone like any other edit.
 A layer is known by the address it was added from (a tile layer's template), never by its title,
@@ -385,6 +380,12 @@ A layer saved by an older version, which kept the file name it was downloaded un
 the service's address, shows **Add**; RustGIS won't guess by name. A service's downloaded layers
 are grouped under the service's host in the Layers pane's **Data Source** view, and **Copy Path**
 gives that address without its keys or tokens.
+
+**Mask**, shown when the service lists a layer added as map tiles (a WMS, WMTS, OGC API map tiles
+or map service layer), picks one of the map's polygon layers: such a layer is then added drawn only
+inside its shapes (`service.add` with `"mask"`), and another layer (features, a coverage, a style
+or vector tiles) is refused until **No mask** is picked again, as is **Import All**. Another
+service starts with **No mask**.
 
 Adding a layer or importing a group leaves the view where it is: only the first content added to an
 empty map (beyond its basemap) is framed. A map holds content once it has a layer (hidden or not), a

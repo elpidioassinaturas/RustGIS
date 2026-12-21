@@ -1334,6 +1334,7 @@ mod tests {
             *slot.lock().unwrap() = Some(Err("unreachable".to_string()));
             let params = json!({"url": api, "layer": "relief (map tiles)", "text": tiled, "name": "Relief"});
             let resolve = crate::TilesResolve {
+                owner: None,
                 params,
                 list: "l".into(),
                 doc: "l".into(),

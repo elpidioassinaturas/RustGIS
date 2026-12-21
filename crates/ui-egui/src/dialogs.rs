@@ -2328,8 +2328,10 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                     .on_hover_text(tl!("Feature layers: ask the service only for the features that cross the map's view"));
             }
             // Map tile layers can be added masked by one of the map's polygon layers (#2530).
-            if browse.mask.is_some() || layers.iter().any(crate::serviceui::takes_mask) {
-                let polygons = crate::serviceui::mask_layers(app.session.map());
+            // (In the listing, or found by the search shown, as the rows below are.)
+            let found =
+                searched(conn, &browse.filter).and_then(|v| v.get("layers")).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            if let Some(polygons) = crate::serviceui::mask_offer(app.session.map(), &mut browse.mask, layers, found) {
                 let enabled = !polygons.is_empty() || browse.mask.is_some();
                 ui.add_enabled_ui(enabled, |ui| {
                     ui.horizontal(|ui| {

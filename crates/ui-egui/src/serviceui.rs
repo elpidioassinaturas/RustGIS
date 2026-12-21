@@ -162,6 +162,22 @@ pub(crate) fn mask_refused(mask: Option<&str>, l: Option<&Value>) -> Result<(), 
     }
 }
 
+/// What Add From Service's Mask offers (#2530): the map's polygon layers, when the service lists a
+/// layer added as map tiles (`listed`, or `found` by the search shown) or a mask is picked; `None`
+/// when it isn't shown. A pick whose layer has left the map is dropped, so the Mask shows No mask.
+pub(crate) fn mask_offer(
+    map: &rustgis_engine::map::Map,
+    mask: &mut Option<String>,
+    listed: &[Value],
+    found: &[Value],
+) -> Option<Vec<String>> {
+    let polygons = mask_layers(map);
+    if mask.as_ref().is_some_and(|m| !polygons.contains(m)) {
+        *mask = None;
+    }
+    (mask.is_some() || listed.iter().chain(found).any(takes_mask)).then_some(polygons)
+}
+
 /// The names of the map's polygon layers, which a tile layer can be masked by (#2530), as the
 /// Layers pane's Masking menu lists them.
 pub(crate) fn mask_layers(map: &rustgis_engine::map::Map) -> Vec<String> {
@@ -297,6 +313,7 @@ pub(crate) fn add_layer_from(
                 vector,
                 fallback,
                 slot,
+                owner: mask.is_some().then(|| crate::dialogs::MapOwner::of(&app.session)),
             };
             app.ui.service_steps.push(crate::ServiceStep::Tiles { resolve, dialog, origin, opened: app.session.opened });
             Ok(reading_tileset(&title))
@@ -1440,5 +1457,59 @@ mod tests {
         app.ui.service_browse.mask = Some("Area".into());
         app.run("ui.addService", json!({"url": "http://127.0.0.1:9/wfs", "type": "wfs"})).unwrap();
         assert_eq!(app.ui.service_browse.mask, None);
+    }
+
+    /// The Mask shows for map tiles in the listing or found by a search, and while a mask is
+    /// picked; a pick whose layer has left the map is dropped (#2530).
+    #[test]
+    fn the_mask_follows_the_search_and_the_map() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.run("layer.template", json!({"template": "polygons", "name": "Area"})).unwrap();
+        let features = [json!({"offer": {"type": "features"}})];
+        let tiles = [json!({"offer": {"type": "tiles"}})];
+        let map = app.session.map();
+        let mut mask = None;
+        assert_eq!(mask_offer(map, &mut mask, &features, &[]), None);
+        assert_eq!(mask_offer(map, &mut mask, &features, &tiles), Some(vec!["Area".to_string()]));
+        mask = Some("Area".into());
+        assert_eq!(mask_offer(map, &mut mask, &features, &[]), Some(vec!["Area".to_string()]));
+        mask = Some("Gone".into());
+        assert_eq!(mask_offer(map, &mut mask, &features, &[]), None);
+        assert_eq!(mask, None);
+    }
+
+    /// A masked OGC API layer whose tileset lands after another map came into view isn't added
+    /// there, where a polygon layer of the same name would clip it, and that is said (#2530).
+    #[test]
+    fn a_masked_tileset_read_is_given_up_for_another_map() {
+        use rustgis_engine::render::rustgis_tiles::cache;
+        let _turn = crate::fetching::turn();
+        cache::set_fetcher(|_, done| done(Err("held".into())));
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.run("layer.template", json!({"template": "polygons", "name": "Area"})).unwrap();
+        let url = "https://masked-tileset.invalid/collections";
+        let text = json!({"collections":[{"id":"relief","links":[{"rel":"tilesets-map","href":"https://masked-tileset.invalid/list"}]}]})
+            .to_string();
+        let src = ServiceSource { url: url.into(), kind: "ogcapi", text, documents: vec![] };
+        let listed = app.session.run("service.layers", &json!({"url": url, "type": "ogcapi", "text": src.text})).unwrap();
+        add_layer_from(&mut app, &src, &listed["layers"][0], "", None, false, None, None, Some("Area")).unwrap();
+        let first = app.session.map().name.clone();
+        app.run("map.new", json!({"name": "Second"})).unwrap();
+        app.run("layer.template", json!({"template": "polygons", "name": "Area"})).unwrap();
+        let crate::ServiceStep::Tiles { resolve, .. } = &app.ui.service_steps[0] else { panic!("a tileset read") };
+        let doc =
+            br#"{"links":[{"rel":"item","type":"image/png","href":"https://masked-tileset.invalid/{tileMatrix}/{tileRow}/{tileCol}"}]}"#;
+        *resolve.slot.lock().unwrap() = Some(Ok((doc.to_vec(), Reach::Local)));
+        let mark = app.session.notice_mark();
+        app.poll_service_steps();
+        assert!(app.ui.service_steps.is_empty());
+        assert!(app.session.map().tiles.is_empty());
+        let said: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(
+            said,
+            ["relief (map tiles): the map in view changed while its tileset was read, so it wasn't added with that map's mask"]
+        );
+        app.run("map.activate", json!({"name": first})).unwrap();
+        assert!(app.session.map().tiles.is_empty());
     }
 }
