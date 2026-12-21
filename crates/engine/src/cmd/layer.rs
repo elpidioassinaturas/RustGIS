@@ -11602,6 +11602,21 @@ fn cog_name(url: &str) -> String {
     if out.is_empty() { parts.next().filter(|d| !d.is_empty() && !d.contains(':')).unwrap_or("GeoTIFF").to_string() } else { out }
 }
 
+/// Keys declared on `layer.addDownload` only so the app can forward GrADS `"ctl"` options
+/// without raising an unknown-key warning. Without `"ctl"`, nothing on `add_download` applies them.
+const DOWNLOAD_CTL_ONLY: &[&str] = &["cellSize", "start", "end", "unit", "interval", "format"];
+
+/// Says, once, any [`DOWNLOAD_CTL_ONLY`] keys given on a non-`"ctl"` `layer.addDownload` call.
+fn download_ctl_only_ignored(s: &mut Session, p: &Value, url: &str) {
+    let unread: Vec<String> =
+        DOWNLOAD_CTL_ONLY.iter().filter(|k| p.get(**k).is_some_and(|v| !v.is_null())).map(|k| format!("\"{k}\"")).collect();
+    if !unread.is_empty() {
+        let shown = crate::sources::address_in_message(url);
+        let isnt = if unread.len() == 1 { "isn't" } else { "aren't" };
+        s.notify(format!("{shown}: {} given {isnt} applied to this download", unread.join(", ")), false);
+    }
+}
+
 /// Adds a download the app finished (its bytes handed to the session, not passed as text).
 fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     // The address may become the layer's source: a login wrapper another session owns is refused,
@@ -11627,7 +11642,16 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     }
     let encoding = dbf_encoding(p)?;
     let given = grads_given(p, &url)?;
-    super::raster::grads_undef_for(s, p, is_grads_address(&url) || given.is_some())?;
+    let has_ctl = given.is_some();
+    let result = add_download_ready(s, p, id, &url, encoding.as_deref(), given);
+    if result.is_ok() && !has_ctl {
+        download_ctl_only_ignored(s, p, &url);
+    }
+    result
+}
+
+fn add_download_ready(s: &mut Session, p: &Value, id: u64, url: &str, encoding: Option<&str>, given: Option<(String, &str)>) -> CmdResult {
+    super::raster::grads_undef_for(s, p, is_grads_address(url) || given.is_some())?;
     // Read before the download is taken, so a bad one leaves it to be added again.
     let service = super::b(p, "service").unwrap_or(false);
     let coverage = super::b(p, "coverage").unwrap_or(false);
@@ -11636,19 +11660,19 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A window the app read off the frame (#1330), in the browser too (#3881).
     if let Some(i) = s.landed_windows.iter().position(|(d, _)| *d == id) {
-        dbf_encoding_ignored(s, encoding.as_deref());
+        dbf_encoding_ignored(s, encoding);
         let (_, read) = s.landed_windows.remove(i);
         let r = add_window(s, p, read)?;
-        return added_download(s, p, r, false, &url);
+        return added_download(s, p, r, false, url);
     }
     // No window landed for it: a whole file isn't added in a window's place.
     if p.get("window").is_some_and(Value::is_object) {
-        let shown = crate::sources::address_in_message(&url);
+        let shown = crate::sources::address_in_message(url);
         return Err(format!("{shown}: \"window\" is for a window the app read off the frame: use layer.addUrl with \"bbox\""));
     }
     // A decoded vector area supplies bbox and where as provenance for Recent and task replay.
     // A GrADS read with "ctl" has no area (its "bbox" is refused above): what it doesn't read is said ignored.
-    let area = if given.is_some() { None } else { vector_url_extent(p, &url)? };
+    let area = if given.is_some() { None } else { vector_url_extent(p, url)? };
     // The app already decoded these rows off the frame, whether for a vector area or a service
     // that delivered feature pages. Add them without reading the web file again.
     if let Some(i) = s.landed_reads.iter().position(|(d, _)| *d == id) {
@@ -11659,11 +11683,11 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         // Refused, the rows aren't kept for a download that won't land.
         let (_, read) = s.landed_reads.remove(i);
         if columns {
-            return Err(format!("{}: {ONLY_GEOPARQUET_COLUMNS}", crate::sources::address_in_message(&url)));
+            return Err(format!("{}: {ONLY_GEOPARQUET_COLUMNS}", crate::sources::address_in_message(url)));
         }
-        dbf_encoding_ignored(s, encoding.as_deref());
+        dbf_encoding_ignored(s, encoding);
         let r = add_read(s, p, *read, b(p, "zoom"))?;
-        return added_download(s, p, r, service || coverage, &url);
+        return added_download(s, p, r, service || coverage, url);
     }
     if area.is_some() {
         return Err("no decoded vector area for this download; start its read with layer.addUrl and \"bbox\"".into());
@@ -11675,7 +11699,7 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let prepared = s.landed_pages.iter().position(|(d, _)| *d == id).map(|i| s.landed_pages.remove(i).1);
     let read_at = s.downloaded_reach.iter().position(|(d, _)| *d == id).map(|i| s.downloaded_reach.remove(i).1);
     if p.get("geolibreProject").and_then(Value::as_bool) == Some(true) {
-        dbf_encoding_ignored(s, encoding.as_deref());
+        dbf_encoding_ignored(s, encoding);
         if bytes.len() > rustgis_map::geolibre::MAX_TEXT {
             return Err("GeoLibre project exceeds 64 MiB".into());
         }
@@ -11684,69 +11708,69 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         // The app says where its download connected ([`Session::download_read_at`]; the browser's
         // fetch, by its address's name); one that doesn't say reaches only the internet.
         use crate::render::rustgis_tiles::{address::Reach, cache};
-        let reach = read_at.unwrap_or(Reach::Public).narrow(cache::ceiling_for(&url));
+        let reach = read_at.unwrap_or(Reach::Public).narrow(cache::ceiling_for(url));
         let was = s.receiving(Some(reach));
         let r = s.run_part("project.importGeolibre", &json!({"text":text}));
         s.receiving(was);
         return r;
     }
     if p.get("geolibreLayer").is_some() {
-        dbf_encoding_ignored(s, encoding.as_deref());
-        let name = if b(p, "geolibreZarr") == Some(true) { "zarr.tif".into() } else { url_file_name(&url, &bytes)? };
+        dbf_encoding_ignored(s, encoding);
+        let name = if b(p, "geolibreZarr") == Some(true) { "zarr.tif".into() } else { url_file_name(url, &bytes)? };
         return super::geolibre::finish_layer(s, p, name, std::sync::Arc::unwrap_or_clone(bytes));
     }
     // A service's features (Add From Service): its answer's axes (against its layer's bounds) and
     // paging.
     let bytes = if service {
-        let label = ps(p, "name").map(str::to_string).unwrap_or_else(|| crate::sources::address_in_message(&url));
+        let label = ps(p, "name").map(str::to_string).unwrap_or_else(|| crate::sources::address_in_message(url));
         // A WFS type asked in its own system answered with an exception report (which may refuse
         // that system): said as `service.add` says it, with how to ask in degrees instead (the app
         // downloaded this answer, so it isn't asked again here).
         if super::service::is_exception_report(&bytes)
-            && let Some(lonlat) = rustgis_data::ogc::wfs_lonlat_fallback(&url)
+            && let Some(lonlat) = rustgis_data::ogc::wfs_lonlat_fallback(url)
         {
-            let asked = rustgis_data::ogc::asked_system(&url).map(|c| c.label()).unwrap_or_default();
+            let asked = rustgis_data::ogc::asked_system(url).map(|c| c.label()).unwrap_or_default();
             return Err(format!(
                 "{label}: asked in its own system ({asked}), the server answered with an exception report, which may refuse that system; to ask for its features in EPSG:4326 instead, add the same address, its other parameters kept, with SRSNAME=EPSG:4326 ({})",
                 crate::sources::address_in_message(&lonlat)
             ));
         }
-        std::sync::Arc::new(super::service::features_answer(s, &label, &url, std::sync::Arc::unwrap_or_clone(bytes), bounds))
+        std::sync::Arc::new(super::service::features_answer(s, &label, url, std::sync::Arc::unwrap_or_clone(bytes), bounds))
     } else {
         bytes
     };
     // A WCS coverage (Add From Service): a GeoTIFF, or the service's error said as such.
     let name = if coverage {
-        let label = ps(p, "name").map(str::to_string).unwrap_or_else(|| crate::sources::address_in_message(&url));
+        let label = ps(p, "name").map(str::to_string).unwrap_or_else(|| crate::sources::address_in_message(url));
         super::service::coverage_check(&label, &bytes)?;
         "coverage.tif".to_string()
     } else if let Some((name, _)) = &given {
         name.clone()
     } else {
-        url_file_name(&url, &bytes).map_err(|e| crate::sources::message_with_address(&url, &e))?
+        url_file_name(url, &bytes).map_err(|e| crate::sources::message_with_address(url, &e))?
     };
-    let left_out = parts_left_out(&url, &bytes, p);
+    let left_out = parts_left_out(url, &bytes, p);
     // A coverage is named coverage.tif; a service's features are named from the address too.
-    let cut = if coverage { None } else { url_name_cut("Add Downloaded Data", &url, p, &bytes) };
+    let cut = if coverage { None } else { url_name_cut("Add Downloaded Data", url, p, &bytes) };
     // Reuse the worker's read only when it matches this add.
     #[cfg(not(target_arch = "wasm32"))]
     let drawn = prepared.and_then(|read| read.for_request(&name, p));
     #[cfg(target_arch = "wasm32")]
     let drawn = None;
-    let asked = if coverage { super::raster::coverage_system(s, p, &url) } else { None };
+    let asked = if coverage { super::raster::coverage_system(s, p, url) } else { None };
     // A service's answer said so already ([`features_answer`](super::service::features_answer)).
-    let unread = if service || coverage { None } else { unread_pages_note(p, &url, &bytes) };
+    let unread = if service || coverage { None } else { unread_pages_note(p, url, &bytes) };
     let r = super::raster::add_named_bytes_read(
         s,
         p,
         name,
         bytes,
         b(p, "zoom"),
-        super::raster::ByteRead { drawn, asked, encoding: encoding.as_deref(), fetched: is_grads_address(&url), given: given.map(|g| g.1) },
+        super::raster::ByteRead { drawn, asked, encoding, fetched: is_grads_address(url), given: given.map(|g| g.1) },
     )?;
     // The members of a zip the app's read by range left out (#5084), said once it is added: an add
     // that failed leaves them to the next.
-    let unfetched = super::zip_range::take_left_out(&url, ps(p, "layer"));
+    let unfetched = super::zip_range::take_left_out(url, ps(p, "layer"));
     super::zip_range::say_left_out(s, unfetched);
     for note in [left_out, cut].into_iter().flatten() {
         s.notify(note, false);
@@ -11754,7 +11778,7 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(note) = unread {
         s.say(note);
     }
-    added_download(s, p, r, service || coverage, &url)
+    added_download(s, p, r, service || coverage, url)
 }
 
 /// A download added (`r`, the add's result): a service's features or coverage marked as read from
