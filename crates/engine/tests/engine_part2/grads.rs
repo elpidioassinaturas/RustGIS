@@ -254,8 +254,24 @@ fn a_grads_data_file_by_path_is_read_with_the_descriptor_given_and_reopens() {
 
     // A `.grd` is GrADS's as often as a grid GDAL reads: read with the text.
     std::fs::copy(dir.join("rain.bin"), dir.join("rain.grd")).unwrap();
-    let grd = s.run("layer.addData", &json!({"path": dir.join("rain.grd"), "ctl": RAIN})).unwrap();
+    // Nothing was said ignored so far; what the read has no use for is said once, by name.
+    let unapplied = "given aren't applied: a GrADS data file is read whole with the descriptor given (\"ctl\")";
+    assert_eq!(s.notices.iter().filter(|n| n.text.contains(unapplied)).count(), 0, "{:?}", s.notices);
+    let extras = json!({"path": dir.join("rain.grd"), "ctl": RAIN, "layer": "rr", "crs": "EPSG:3857", "x": "lon", "y": "lat", "wkt": " ", "qgisStyle": false});
+    let grd = s.run("layer.addData", &extras).unwrap();
     assert_eq!(bits(&grid(&s, &grd)), bits(&a));
+    assert_eq!(ending(&s, &format!("{}: \"x\", \"y\" {unapplied}", dir.join("rain.grd").display())), 1, "{:?}", s.notices);
+    assert_eq!(
+        ending(
+            &s,
+            "the \"layer\" and \"crs\" given are ignored: a GrADS descriptor is read at its first variable, level and time, and a GrADS grid is read as WGS 84 longitude/latitude"
+        ),
+        1,
+        "{:?}",
+        s.notices
+    );
+    // A null "ctl" is none: the .ctl is read as itself.
+    s.run("layer.addData", &json!({"path": dir.join("S11166352.ctl"), "ctl": null})).unwrap();
     // "undef": false keeps the UNDEF cells as values in the GeoTIFF kept: no no-data value, and no
     // choice for the layer to keep, so the project needs no reader that knows one.
     let kept = s.run("layer.addData", &json!({"path": dir.join("rain.bin"), "ctl": RAIN, "undef": false, "name": "kept"})).unwrap();
