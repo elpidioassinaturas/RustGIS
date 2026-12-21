@@ -508,15 +508,22 @@ impl Descriptor {
         if text.len() as u64 > MAX_DESCRIPTOR_BYTES {
             return Err(bad(format!("it is more than the {MAX_DESCRIPTOR_BYTES} bytes read")));
         }
-        let mut aside = Vec::new();
+        // What is set aside, each kind said once: the DSET lines (counted, the first named) and
+        // OPTIONS template.
+        let (mut dsets, mut first, mut template) = (0usize, String::new(), false);
         let mut kept = String::with_capacity(text.len() + 12);
         kept.push_str("DSET ^given\n");
         for line in text.trim_start_matches('\u{feff}').lines() {
             let mut words = line.split_whitespace();
             match words.next().map(str::to_ascii_uppercase).as_deref() {
-                Some("DSET") => aside.push(format!("DSET {}", name_said(words.next().unwrap_or_default()))),
+                Some("DSET") => {
+                    if dsets == 0 {
+                        first = name_said(words.next().unwrap_or_default());
+                    }
+                    dsets += 1;
+                }
                 Some("OPTIONS") if line.split_whitespace().any(|o| o.eq_ignore_ascii_case("template")) => {
-                    aside.push("OPTIONS template".to_string());
+                    template = true;
                     kept.push_str("OPTIONS");
                     for o in words.filter(|o| !o.eq_ignore_ascii_case("template")) {
                         kept.push(' ');
@@ -532,6 +539,12 @@ impl Descriptor {
         }
         let mut d = Descriptor::parse(&kept)?;
         d.data_file = data_name.to_string();
+        let dset = match dsets {
+            0 => None,
+            1 => Some(format!("DSET {first}")),
+            n => Some(format!("{n} DSET lines (the first DSET {first})")),
+        };
+        let aside: Vec<String> = dset.into_iter().chain(template.then(|| "OPTIONS template".to_string())).collect();
         let note = (!aside.is_empty())
             .then(|| format!("the GrADS descriptor given (\"ctl\") is read with this data file, its {} set aside", aside.join(" and ")));
         Ok((d, note))
@@ -869,6 +882,14 @@ mod tests {
         assert_eq!(
             texts(&given)[3..],
             ["the GrADS descriptor given (\"ctl\") is read with this data file, its DSET ^S%y4%m2%d2.bin and OPTIONS template set aside"]
+        );
+        // Each kind is said once, however often it is given.
+        let twice = format!("DSET ^a.bin\nOPTIONS template\n{templated}");
+        assert_eq!(
+            texts(&read_given(&twice, &data, "S1.bin", 1 << 20).unwrap())[3..],
+            [
+                "the GrADS descriptor given (\"ctl\") is read with this data file, its 2 DSET lines (the first DSET ^a.bin) and OPTIONS template set aside"
+            ]
         );
         let bare = RAIN.replace("DSET ^S11166352_202612060120.bin\n", "");
         assert_eq!(texts(&read_given(&bare, &data, "S1.bin", 1 << 20).unwrap()), texts(&own));

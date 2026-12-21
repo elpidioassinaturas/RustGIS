@@ -1609,7 +1609,8 @@ const GRADS_CTL_NOT_WITH: &[&str] = &["as", "bbox", "bytes", "cog", "cube", "dat
 /// A GrADS descriptor given as text (`"ctl"`, #3888) for the data file named `name`, published
 /// without its `.ctl`: `None` when left out. Anything but text, empty text or text longer than a
 /// descriptor is read to is refused, and so is `"ctl"` for a `.ctl` (which names its own data file),
-/// for a file whose name says another format RustGIS reads (`.dat` stays GrADS's), and with a
+/// for a file whose name says another format RustGIS reads, GDAL's rasters included where it runs
+/// (`.dat` and `.grd` stay GrADS's), and with a
 /// parameter that reads the file another way than whole ([`GRADS_CTL_NOT_WITH`]).
 pub(crate) fn grads_ctl<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
     let Some(v) = p.get("ctl") else { return Ok(None) };
@@ -1625,7 +1626,12 @@ pub(crate) fn grads_ctl<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>,
     if raster::grads::is_descriptor_name(name) {
         return Err(format!("{GRADS_CTL_READS}, and this names a .ctl file, which names its own data file: leave out \"ctl\""));
     }
-    if ext != "dat" && super::layer::url_names_format(name, &ext) {
+    // A raster GDAL reads (where it runs) is another format too, but a `.grd` is GrADS's as often.
+    #[cfg(not(target_arch = "wasm32"))]
+    let gdal = ext != "grd" && raster::gdal::is_gdal_raster_name(name);
+    #[cfg(target_arch = "wasm32")]
+    let gdal = false;
+    if gdal || (ext != "dat" && super::layer::url_names_format(name, &ext)) {
         return Err(format!("{GRADS_CTL_READS}, and this names a .{ext} file: leave out \"ctl\""));
     }
     if let Some(k) = GRADS_CTL_NOT_WITH.iter().find(|k| p.get(**k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))) {
