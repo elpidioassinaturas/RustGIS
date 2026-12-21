@@ -127,6 +127,34 @@ fn undef_false_keeps_a_descriptors_undef_cells_as_values_and_reopens_so() {
 
 /// `"undef"` left out, `true` or `null` reads the cells equal to UNDEF as no data, as before, and
 /// saves nothing more.
+/// The saved project of `schema/fixtures/grads_undef_kept.rgis` (a layer saved with `undef_kept`)
+/// opened against its descriptor: one with UNDEF cells keeps them as values and the choice; one
+/// with none since keeps its no-data value, drops the choice, and saved again no longer requires a
+/// reader that knows it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_undef_kept_fixture_reopens_kept_or_drops_the_choice_with_nothing_to_keep() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/fixtures/grads_undef_kept.rgis");
+    let fixture = std::fs::read_to_string(fixture).unwrap();
+    let dir = rain_folder("fixture");
+    std::fs::write(dir.join("S1.ctl"), RAIN).unwrap();
+    std::fs::write(dir.join("dry.ctl"), RAIN.replace("^rain.bin", "^dry.bin")).unwrap();
+    std::fs::write(dir.join("dry.bin"), [5u16; 12].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    for (ctl, kept, nodata) in [("S1.ctl", true, None), ("dry.ctl", false, Some(0.0))] {
+        let path = dir.join(ctl).display().to_string();
+        let text = fixture.replace("\"path\":\"S1.ctl\"", &format!("\"path\":{}", json!(path)));
+        assert_ne!(text, fixture, "the fixture names S1.ctl");
+        let mut t = crate::common::new_session(Project::default());
+        t.run("project.openText", &json!({"text": text})).unwrap();
+        let layer = t.map().layer_by_name("S1").and_then(|l| l.raster.as_ref()).unwrap();
+        assert_eq!((layer.undef_kept, layer.data.as_ref().unwrap().nodata), (kept, nodata), "{ctl}");
+        let saved = serde_json::to_value(&t.project).unwrap();
+        let requires = saved["requires"].as_array().is_some_and(|r| r.contains(&json!("grads-undef-kept")));
+        assert_eq!(requires, kept, "{ctl}: {saved}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn undef_true_null_or_left_out_reads_undef_cells_as_no_data() {

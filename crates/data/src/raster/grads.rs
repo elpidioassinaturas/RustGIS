@@ -835,6 +835,7 @@ mod tests {
             VARS 1\nv 0 99 v\nENDVARS\n";
         let mut r = read_bytes(inf, &f32::INFINITY.to_le_bytes()).unwrap();
         assert!(!keep_undef(&mut r));
+        assert_eq!(r.nodata, Some(1e39), "its no-data value is left as read");
         assert!(!undef_kept_in(&r));
     }
 
