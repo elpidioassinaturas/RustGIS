@@ -661,6 +661,7 @@ impl Session {
             _ => Outcome::Refused(e),
         })
     }
+
     /// Starts the assistant's `gp.run` of a GeoLibre tool in the web app (#3890), whose runner
     /// answers on a later turn: admitted as the call would run, with its one-use approval, and its
     /// parameters checked and input files staged as the Tools pane's are

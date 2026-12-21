@@ -20,6 +20,9 @@ fn session(listed: bool) -> Session {
             {"name": "output", "data_kind": "raster", "io_role": "output"}
         ]}]);
         external_load_manifests(&slope.to_string()).unwrap();
+    } else {
+        // An empty list, deterministically, even where a native runner is installed.
+        external_load_manifests("[]").unwrap();
     }
     let gt = GeoTransform { origin_x: 497_000.0, origin_y: 4_651_000.0, pixel_width: 500.0, pixel_height: -500.0 };
     let band = (0..48).map(|i| (i * 5 % 256) as f32).collect();
@@ -127,6 +130,29 @@ fn a_cancelled_or_stopped_geolibre_run_adds_nothing() {
     assert_eq!(a.finish_geolibre_run(a.generation(), &old_running, Some(ran(&old)), &mut s), Step::Done);
     assert_eq!(s.map().layers.len(), 1, "the old conversation's run isn't the new call's");
     assert!(a.waits_for_geolibre_run(new.run.id) && !a.waits_for_geolibre_run(old.id));
+}
+
+/// With 8 GeoLibre runs waiting already, the call is refused at once, saying so, and nothing is
+/// left to run.
+#[test]
+fn a_ninth_waiting_geolibre_run_is_refused() {
+    if isolated("tests::geolibre_web::a_ninth_waiting_geolibre_run_is_refused") {
+        return;
+    }
+    let mut s = session(true);
+    let waiting: Vec<_> = (0..8)
+        .map(|_| {
+            let (mut a, step) = ask(&mut s);
+            assert_eq!(step, Step::Read);
+            a.take_geolibre_run().unwrap()
+        })
+        .collect();
+    let (mut a, step) = ask(&mut s);
+    assert!(matches!(step, Step::Send(_)), "refused at once: {step:?}");
+    let error = "Slope: 8 GeoLibre runs are waiting already; run the command again once they have finished";
+    assert_eq!(last_result(&a), (json!({"error": error}), true));
+    assert!(a.take_geolibre_run().is_none());
+    assert_eq!((waiting.len(), s.map().layers.len()), (8, 1));
 }
 
 /// Before the user has loaded the GeoLibre tools, the call is refused at once, saying to load
