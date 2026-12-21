@@ -62,6 +62,9 @@ pub struct AssistantState {
     /// The request out: its generation and where its response lands.
     pub(crate) inflight: Option<(u64, Reply)>,
     point_read: Option<PointRead>,
+    /// The GeoLibre run a call left to the web app's runner (#3890), with its generation, until the
+    /// runner is free to start it ([`crate::panes::poll_geolibre`]).
+    geolibre_left: Option<(u64, rustgis_engine::cmd::plugins::geolibre_runs::LeftRun)>,
     /// The pieces of the request out's reply, as they stream in (desktop).
     pub(crate) chunks: Option<(u64, Chunks)>,
     /// The settings form is open.
@@ -1057,6 +1060,12 @@ pub(crate) fn follow(app: &mut RustGisApp, step: Step, ctx: &egui::Context) {
         };
         let generation = agent.generation();
         let Some(ahead) = agent.take_read() else {
+            // A GeoLibre run in the web app waits for the browser's runner instead, which
+            // `panes::poll_geolibre` starts once it is free (#3890).
+            if let Some(left) = agent.take_geolibre_run() {
+                app.assistant.geolibre_left = Some((generation, left));
+            }
+            ctx.request_repaint();
             return;
         };
         let control = rustgis_engine::analysis::control::Control::stoppable();
@@ -1116,6 +1125,51 @@ fn with_agent<T>(app: &mut RustGisApp, f: impl FnOnce(&mut Agent, &mut rustgis_e
         app.assistant.agent = Some(agent);
         Some(step)
     })
+}
+
+/// The GeoLibre run the assistant's call waits for in the web app (#3890), taken once with the
+/// assistant's generation, for the browser's runner to start ([`crate::panes::poll_geolibre`]).
+/// One no call waits for any more is dropped instead.
+pub(crate) fn take_geolibre_run(app: &mut RustGisApp) -> Option<(u64, rustgis_engine::cmd::plugins::geolibre_runs::LeftRun)> {
+    let (generation, left) = app.assistant.geolibre_left.take()?;
+    if waits_for_geolibre_run(app, left.run.id) {
+        return Some((generation, left));
+    }
+    app.session.drop_geolibre_call(&left.start().1);
+    None
+}
+
+/// Whether the assistant's call waits for GeoLibre run `id`.
+pub(crate) fn waits_for_geolibre_run(app: &RustGisApp, id: u64) -> bool {
+    app.assistant.agent.as_ref().is_some_and(|agent| agent.waits_for_geolibre_run(id))
+}
+
+/// Drops the assistant's GeoLibre runs, waiting or under way: nothing waits for them now.
+fn drop_geolibre_runs(app: &mut RustGisApp) {
+    if let Some((_, left)) = app.assistant.geolibre_left.take() {
+        app.session.drop_geolibre_call(&left.start().1);
+    }
+    if let Some((_, running, _, cancelled)) = app.gp.assistant_run.as_mut()
+        && !*cancelled
+    {
+        *cancelled = true;
+        app.session.drop_geolibre_call(running);
+    }
+}
+
+/// Hands the runner's answer to `running` (`None` at its Cancel) to the assistant's call waiting
+/// for it, which then goes on. A run nothing waits for any more is dropped.
+pub(crate) fn geolibre_landed(
+    app: &mut RustGisApp,
+    generation: u64,
+    running: &rustgis_engine::cmd::plugins::geolibre_runs::Running,
+    out: Option<rustgis_engine::cmd::gp::ExternalOutput>,
+    ctx: &egui::Context,
+) {
+    match with_agent(app, |agent, s| agent.finish_geolibre_run(generation, running, out, s)) {
+        Some(step) => follow(app, step, ctx),
+        None => app.session.drop_geolibre_call(running),
+    }
 }
 
 /// A turn's project edits, attached to its latest visible reply or tool result.
@@ -1333,6 +1387,7 @@ pub(crate) fn turned_off(app: &mut RustGisApp) {
     if let Some(agent) = app.assistant.agent.as_mut() {
         agent.suspend();
     }
+    drop_geolibre_runs(app);
     drop_request(&mut app.assistant);
     app.assistant.always = false;
     end_threads(app);
@@ -1870,6 +1925,7 @@ pub fn stop(app: &mut RustGisApp) {
     if let Some(a) = app.assistant.agent.as_mut() {
         a.stop();
     }
+    drop_geolibre_runs(app);
     app.assistant.always = false;
     drop_request(&mut app.assistant);
     app.assistant.hold();
@@ -1924,6 +1980,7 @@ pub fn new_conversation(app: &mut RustGisApp) {
     if let Some(a) = app.assistant.agent.as_mut() {
         a.clear();
     }
+    drop_geolibre_runs(app);
     app.assistant.reply_undos.clear();
     app.assistant.always = false;
     app.assistant.hold();
