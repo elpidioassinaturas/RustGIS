@@ -592,6 +592,7 @@ fn a_bad_ctl_is_refused_before_anything_is_fetched() {
             format!("{reads}, and this names a .ctl file, which names its own data file: leave out \"ctl\""),
         ),
         (json!({"url": format!("{base}/r/S1.tif"), "ctl": RAIN}), format!("{reads}, and this names a .tif file: leave out \"ctl\"")),
+        (json!({"url": format!("{base}/r/S1.duckdb"), "ctl": RAIN}), format!("{reads}, and this names a .duckdb file: leave out \"ctl\"")),
         (json!({"url": bin, "ctl": RAIN, "bbox": [0, 0, 1, 1]}), format!("{reads}: leave out \"bbox\"")),
     ];
     let mut s = Session::new(Project::default());
@@ -602,4 +603,32 @@ fn a_bad_ctl_is_refused_before_anything_is_fetched() {
     }
     assert!(asked.lock().unwrap().is_empty());
     assert!(s.map().layers.is_empty());
+}
+
+/// `layer.addDownload` with `"ctl"` still validates `"fields"` and `"columns"`, `add_data_ahead`
+/// skips scheduling a read when `"ctl"` fails validation, and an extensionless URL with `"ctl"`
+/// downloads whole instead of probing for a COG.
+#[test]
+fn ctl_validates_columns_skips_bad_read_ahead_and_skips_unnamed_cog_probe() {
+    let (base, asked) = serve_files(vec![("/d/rain_endpoint".into(), cells())]);
+    let url = format!("{base}/d/rain_endpoint");
+    let mut s = Session::new(Project::default());
+    let added = s.run("layer.addUrl", &json!({"url": url, "ctl": RAIN, "name": "unnamed"})).unwrap();
+    assert_eq!(grid_of(&s, &added).value(0, 1, 0), Some(603.0));
+    assert_eq!(*asked.lock().unwrap(), ["/d/rain_endpoint"]);
+
+    // layer.addDownload refuses fields and columns rather than ignoring them in the ctl branch.
+    for extra in [json!({"fields": ["x"]}), json!({"columns": ["a.b"]})] {
+        let id = s.download_started();
+        assert!(s.download_landed(id, cells()));
+        let mut p = json!({"id": id, "url": format!("{base}/d/S1.bin"), "ctl": RAIN});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        assert!(s.run("layer.addDownload", &p).is_err(), "{p}");
+    }
+
+    // add_data_ahead does not fall through to schedule read_raster when ctl validation fails.
+    assert!(crate::cmd::layer::add_data_ahead(&json!({"path": "grid.asc", "ctl": RAIN}), false).is_none());
+    assert!(crate::cmd::raster::download_page("https://example.org/grid.asc", &json!({"ctl": RAIN}), b"ncols 1\n").is_none());
 }

@@ -509,13 +509,27 @@ impl Descriptor {
             return Err(bad(format!("it is more than the {MAX_DESCRIPTOR_BYTES} bytes read")));
         }
         // What is set aside, each kind said once: the DSET lines (counted, the first named) and
-        // OPTIONS template.
-        let (mut dsets, mut first, mut template) = (0usize, String::new(), false);
+        // OPTIONS template. Lines inside VARS ... ENDVARS are variable definitions and stay as given.
+        let (mut dsets, mut first, mut template, mut in_vars) = (0usize, String::new(), false, false);
         let mut kept = String::with_capacity(text.len() + 12);
         kept.push_str("DSET ^given\n");
         for line in text.trim_start_matches('\u{feff}').lines() {
             let mut words = line.split_whitespace();
-            match words.next().map(str::to_ascii_uppercase).as_deref() {
+            let head = words.next().map(str::to_ascii_uppercase);
+            if in_vars {
+                if head.as_deref() == Some("ENDVARS") {
+                    in_vars = false;
+                }
+                kept.push_str(line);
+                kept.push('\n');
+                continue;
+            }
+            match head.as_deref() {
+                Some("VARS") => {
+                    in_vars = true;
+                    kept.push_str(line);
+                    kept.push('\n');
+                }
                 Some("DSET") => {
                     if dsets == 0 {
                         first = name_said(words.next().unwrap_or_default());
@@ -893,6 +907,10 @@ mod tests {
         );
         let bare = RAIN.replace("DSET ^S11166352_202612060120.bin\n", "");
         assert_eq!(texts(&read_given(&bare, &data, "S1.bin", 1 << 20).unwrap()), texts(&own));
+        // A variable inside VARS named `dset` or `options` is preserved, not treated as a directive.
+        let dset_var = RAIN.replace("rr    0 -1,40,2,1", "dset  0 -1,40,2,1");
+        let with_dset_var = read_given(&dset_var, &data, "S1.bin", 1 << 20).unwrap();
+        assert_eq!(bits(&with_dset_var), bits(&own));
         let long = format!("{RAIN}{}", "*".repeat(1 << 20));
         let e = read_given(&long, &data, "S1.bin", 1 << 20).unwrap_err().to_string();
         assert!(e.ends_with("GrADS descriptor: it is more than the 1048576 bytes read"), "{e}");

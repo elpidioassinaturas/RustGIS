@@ -279,6 +279,8 @@ fn a_grads_data_file_by_path_is_read_with_the_descriptor_given_and_reopens() {
         ("S11166352.ctl", format!("{reads}, and this names a .ctl file, which names its own data file: leave out \"ctl\"")),
         ("grid.asc", format!("{reads}, and this names a .asc file: leave out \"ctl\"")),
         ("rain.nc", format!("{reads}, and this names a .nc file: leave out \"ctl\"")),
+        ("pack.ppkx", format!("{reads}, and this names a .ppkx file: leave out \"ctl\"")),
+        ("data.duckdb", format!("{reads}, and this names a .duckdb file: leave out \"ctl\"")),
     ] {
         let e = s.run("layer.addData", &json!({"path": dir.join(file), "ctl": RAIN})).unwrap_err().to_string();
         assert_eq!(e, want);

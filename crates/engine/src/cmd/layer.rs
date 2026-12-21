@@ -4492,8 +4492,14 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
     use super::reads::ahead;
     const NAME: &str = "Add Data";
     // A GrADS data file with its descriptor given as text (#3888), read as `add_data` reads it.
-    if let Ok(Some(ctl)) = super::raster::grads_ctl(p, ps(p, "path")?) {
-        let (path, ctl, undef) = (ps(p, "path")?.to_string(), ctl.to_string(), super::raster::grads_undef(p).ok()?);
+    // A failing `"ctl"` returns `None` immediately instead of scheduling an unused read.
+    let raw_path = ps(p, "path")?;
+    if let Some(ctl) = super::raster::grads_ctl(p, raw_path).ok()? {
+        let _ = dbf_encoding(p).ok()?;
+        if fields_given(p).is_some() || columns_heard(p, raw_path).is_err() {
+            return None;
+        }
+        let (path, ctl, undef) = (raw_path.to_string(), ctl.to_string(), super::raster::grads_undef(p).ok()?);
         let key = super::raster::grads_given_key(&path, &ctl, undef);
         return Some(ahead(NAME, key, move || super::raster::read_grads_given_path(&path, &ctl, undef)));
     }
@@ -9122,8 +9128,9 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         }
         let fetch_url = crate::service_logins::fetch_url(anonymous, url);
         // An address without a file name may be a GeoTIFF too: its first bytes are read to see,
-        // and anything that doesn't answer as one is downloaded whole, as before.
-        let unnamed = !tiff && is_unnamed_url(url);
+        // and anything that doesn't answer as one is downloaded whole, as before. When `"ctl"` is
+        // given, the address is always downloaded whole and read with the descriptor instead.
+        let unnamed = given.is_none() && !tiff && is_unnamed_url(url);
         if (tiff || unnamed) && !scan && !super::b(p, "whole").unwrap_or(false) {
             // A data cube's file is asked for as one: a GeoTIFF in strips is drawn in place then
             // (#2592), where a single one is downloaded whole.
@@ -9729,7 +9736,7 @@ fn download_shapefile_blocking_with(url: &str, public: bool, anonymous: bool) ->
 /// The GrADS data file at `url` and the descriptor given for it as text (`"ctl"`, #3888): its name
 /// in the address, and the text ([`super::raster::grads_ctl`]); `None` when no `"ctl"` is given.
 /// The address is downloaded whole, as any file is, and read with the text.
-pub(crate) fn grads_given<'a>(p: &'a Value, url: &str) -> Result<Option<(String, &'a str)>, String> {
+pub fn grads_given<'a>(p: &'a Value, url: &str) -> Result<Option<(String, &'a str)>, String> {
     let name = url_file_name_parts(url).0;
     Ok(super::raster::grads_ctl(p, &name)?.map(|ctl| (name, ctl)))
 }

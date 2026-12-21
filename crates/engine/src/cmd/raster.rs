@@ -1436,7 +1436,8 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
         return None;
     }
     // A GrADS data file with its descriptor given as text (#3888), read by [`read_download_given`].
-    if let Ok(Some((name, _))) = super::layer::grads_given(p, url) {
+    // A failing `"ctl"` returns `None` instead of scheduling an unused off-frame decode.
+    if let Some((name, _)) = super::layer::grads_given(p, url).ok()? {
         return Some((name, None, true, false));
     }
     let name = super::layer::url_file_name(url, bytes).ok().filter(|n| {
@@ -1631,7 +1632,11 @@ pub(crate) fn grads_ctl<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>,
     let gdal = ext != "grd" && raster::gdal::is_gdal_raster_name(name);
     #[cfg(target_arch = "wasm32")]
     let gdal = false;
-    if gdal || (ext != "dat" && super::layer::url_names_format(name, &ext)) {
+    if gdal
+        || rustgis_data::formats::esri_package(&ext).is_some()
+        || (ext != "dat"
+            && (super::layer::url_names_format(name, &ext) || (ext != "json" && rustgis_data::formats::by_extension(&ext).is_some())))
+    {
         return Err(format!("{GRADS_CTL_READS}, and this names a .{ext} file: leave out \"ctl\""));
     }
     if let Some(k) = GRADS_CTL_NOT_WITH.iter().find(|k| p.get(**k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))) {
@@ -2532,6 +2537,7 @@ pub(crate) fn add_named_bytes_read(
     ByteRead { drawn, asked, encoding, fetched, given }: ByteRead<'_>,
 ) -> CmdResult {
     let bytes = bytes.into();
+    bytes_source_options(p, &name)?;
     // A GrADS data file with its descriptor given as text (#3888): the grid read, kept as a GeoTIFF.
     if let Some(ctl) = given {
         super::layer::dbf_encoding_ignored(s, encoding);
@@ -2540,7 +2546,6 @@ pub(crate) fn add_named_bytes_read(
     if !super::layer::takes_dbf_encoding(&name) {
         super::layer::dbf_encoding_ignored(s, encoding);
     }
-    bytes_source_options(p, &name)?;
     // A JPEG with no GPS position is a picture to place, as an untagged PNG is (#4857).
     let scan = wants_scan(p, &name)? || (rustgis_data::photo::is_photo_name(&name) && rustgis_data::photo::jpeg_lacks_position(&bytes));
     // A GrADS descriptor with its data file, fetched by address (#3888): the grid read, kept as a GeoTIFF.

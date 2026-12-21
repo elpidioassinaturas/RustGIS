@@ -9031,6 +9031,11 @@ impl RustGisApp {
             // "fields" (#3539), checked as the command checks it, so one it would refuse is
             // refused before anything is probed or fetched.
             rustgis_engine::cmd::layer::url_fields_heard(p, url)?;
+            // A GrADS data file with its descriptor given as text (#3888), checked as the command
+            // checks it so invalid or conflicting options are refused before anything is probed or
+            // fetched, and an extensionless address isn't probed as a COG.
+            let given =
+                rustgis_engine::cmd::layer::grads_given(p, url).map_err(|e| rustgis_engine::sources::message_with_address(url, &e))?;
             // A window of a cloud-optimised GeoTIFF is read off the frame (below), with no
             // probe: it is refused unless it is one. In the browser the command refuses it.
             // With a range, the rows of the box of a GRIB record are read off the frame the same
@@ -9062,7 +9067,8 @@ impl RustGisApp {
             // A scan (`"as"`, a plugin's or a script's) keeps only the pixels: downloaded
             // whole.
             let scan = p.get("as").and_then(Value::as_str) == Some("scan");
-            let unnamed = !remote
+            let unnamed = given.is_none()
+                && !remote
                 && !tiff
                 && rustgis_engine::cmd::layer::is_unnamed_url(url)
                 && ["service", "coverage"].iter().all(|k| p.get(*k).and_then(Value::as_bool) != Some(true));
@@ -13265,6 +13271,17 @@ mod record_tests {
         }
         let grid = app.session.map().layer_by_name("given").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).unwrap();
         assert_eq!((grid.width, grid.height, grid.value(0, 1, 0)), (4, 3, Some(603.0)));
+
+        // Direct ui.addUrl enforces the engine's ctl refusal rules before probing or downloading.
+        for bad in [
+            json!({"url": format!("{}/S1.bin", server.origin), "ctl": ctl, "cube": true, "whole": true}),
+            json!({"url": format!("{}/S1.bin", server.origin), "ctl": ctl, "layers": ["a"]}),
+            json!({"url": format!("{}/S1.ctl", server.origin), "ctl": null}),
+        ] {
+            assert!(app.add_url(&bad, None, None).is_err(), "{bad}");
+        }
+        assert!(app.ui.downloads.is_empty());
+        assert!(app.ui.cog_probes.is_empty());
     }
 
     /// An area read asked anonymously in text (`"true"`, as the engine reads it) stays anonymous
