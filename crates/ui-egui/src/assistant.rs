@@ -1062,8 +1062,10 @@ pub(crate) fn follow(app: &mut RustGisApp, step: Step, ctx: &egui::Context) {
         let Some(ahead) = agent.take_read() else {
             // A GeoLibre run in the web app waits for the browser's runner instead, which
             // `panes::poll_geolibre` starts once it is free (#3890).
-            if let Some(left) = agent.take_geolibre_run() {
-                app.assistant.geolibre_left = Some((generation, left));
+            if let Some(left) = agent.take_geolibre_run()
+                && let Some((_, prev)) = app.assistant.geolibre_left.replace((generation, left))
+            {
+                app.session.drop_geolibre_call(&prev.discard());
             }
             ctx.request_repaint();
             return;
@@ -1127,27 +1129,41 @@ fn with_agent<T>(app: &mut RustGisApp, f: impl FnOnce(&mut Agent, &mut rustgis_e
     })
 }
 
+/// Retires a queued GeoLibre run whose call no longer waits for it on the current project and
+/// active map, releasing its staged input files even while another browser run holds the runner.
+pub(crate) fn retire_stale_geolibre_run(app: &mut RustGisApp, ctx: &egui::Context) {
+    let stale =
+        app.assistant.geolibre_left.as_ref().is_some_and(|(generation, left)| !waits_for_geolibre_run(app, *generation, left.run.id));
+    if stale && let Some((generation, left)) = app.assistant.geolibre_left.take() {
+        geolibre_landed(app, generation, &left.discard(), None, ctx);
+    }
+}
+
 /// The GeoLibre run the assistant's call waits for in the web app (#3890), taken once with the
 /// assistant's generation, for the browser's runner to start ([`crate::panes::poll_geolibre`]).
-/// One no call waits for any more is dropped instead.
-pub(crate) fn take_geolibre_run(app: &mut RustGisApp) -> Option<(u64, rustgis_engine::cmd::plugins::geolibre_runs::LeftRun)> {
+/// One no call waits for any more (including after a project or map change) is retired instead.
+pub(crate) fn take_geolibre_run(
+    app: &mut RustGisApp,
+    ctx: &egui::Context,
+) -> Option<(u64, rustgis_engine::cmd::plugins::geolibre_runs::LeftRun)> {
     let (generation, left) = app.assistant.geolibre_left.take()?;
-    if waits_for_geolibre_run(app, left.run.id) {
+    if waits_for_geolibre_run(app, generation, left.run.id) {
         return Some((generation, left));
     }
-    app.session.drop_geolibre_call(&left.start().1);
+    geolibre_landed(app, generation, &left.discard(), None, ctx);
     None
 }
 
-/// Whether the assistant's call waits for GeoLibre run `id`.
-pub(crate) fn waits_for_geolibre_run(app: &RustGisApp, id: u64) -> bool {
-    app.assistant.agent.as_ref().is_some_and(|agent| agent.waits_for_geolibre_run(id))
+/// Whether the assistant's call (same generation, project and active map) waits for GeoLibre run
+/// `id`.
+pub(crate) fn waits_for_geolibre_run(app: &RustGisApp, generation: u64, id: u64) -> bool {
+    app.assistant.agent.as_ref().is_some_and(|agent| agent.generation() == generation && agent.waits_for_geolibre_run_in(id, &app.session))
 }
 
 /// Drops the assistant's GeoLibre runs, waiting or under way: nothing waits for them now.
 fn drop_geolibre_runs(app: &mut RustGisApp) {
     if let Some((_, left)) = app.assistant.geolibre_left.take() {
-        app.session.drop_geolibre_call(&left.start().1);
+        app.session.drop_geolibre_call(&left.discard());
     }
     if let Some((_, running, _, cancelled)) = app.gp.assistant_run.as_mut()
         && !*cancelled
@@ -2233,6 +2249,7 @@ pub(crate) fn peer_replaced(app: &mut RustGisApp) {
     if let Some(agent) = &mut app.assistant.agent {
         agent.project_replaced();
     }
+    drop_geolibre_runs(app);
     app.assistant.inflight = None;
     app.assistant.chunks = None;
     // Not sent into the peer's project: it stays in the box.

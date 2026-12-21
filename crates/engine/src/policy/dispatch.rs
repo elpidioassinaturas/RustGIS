@@ -654,8 +654,8 @@ impl Session {
         })();
         // The assistant's GeoLibre run in the web app before the tools are loaded names no tool:
         // said so, as a plugin's is (#3890).
-        result.unwrap_or_else(|e| match (&call.kind, rustgis_data::error::ErrorCode::from_message(&e)) {
-            (CallKind::Command { id, params }, Some(rustgis_data::error::ErrorCode::UnknownTool)) => {
+        result.unwrap_or_else(|e| match (&scope.kind, &call.kind, rustgis_data::error::ErrorCode::from_message(&e)) {
+            (Kind::Assistant(_), CallKind::Command { id, params }, Some(rustgis_data::error::ErrorCode::UnknownTool)) => {
                 Outcome::Refused(crate::cmd::plugins::geolibre_runs::unloaded_in_app(self, id, params).unwrap_or(e))
             }
             _ => Outcome::Refused(e),

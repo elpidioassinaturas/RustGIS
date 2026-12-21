@@ -83,6 +83,12 @@ impl LeftRun {
             Running { request: self.request, id: self.run.id, name: self.name, command: self.command, cancelled: self.run.cancel_handle() };
         (self.run, running)
     }
+
+    /// Drops the unstarted run (and its handle to the staged input files), returning its
+    /// [`Running`] record so the session can forget or cancel the call.
+    pub fn discard(self) -> Running {
+        self.start().1
+    }
 }
 
 /// A run from [`LeftRun::start`] under way on the runner: what the app keeps of it, to hand back

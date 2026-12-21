@@ -169,3 +169,30 @@ fn the_assistant_is_told_to_load_the_geolibre_tools_first() {
     assert_eq!(last_result(&a), (json!(error), true), "refused before it runs, as said");
     assert!(a.take_geolibre_run().is_none());
 }
+
+/// Opening another project or switching the active map invalidates ownership of a waiting GeoLibre
+/// run before it starts or lands: `waits_for_geolibre_run_in` turns false, and finishing with
+/// `None` drops the run and interrupts the waiting call instead of leaving it stuck.
+#[test]
+fn opening_another_project_invalidates_a_waiting_geolibre_run() {
+    if isolated("tests::geolibre_web::opening_another_project_invalidates_a_waiting_geolibre_run") {
+        return;
+    }
+    let mut s = session(true);
+    let (mut a, step) = ask(&mut s);
+    assert_eq!(step, Step::Read);
+    let left = a.take_geolibre_run().unwrap();
+    let id = left.run.id;
+    let still = left.run.still();
+    assert!(a.waits_for_geolibre_run_in(id, &s));
+
+    s.run("project.new", &json!({})).unwrap();
+    assert!(!a.waits_for_geolibre_run_in(id, &s), "the new project does not own the waiting run");
+
+    let running = left.discard();
+    assert_eq!(a.finish_geolibre_run(a.generation(), &running, None, &mut s), Step::Done);
+    assert!(!still(), "discarded run is marked cancelled");
+    assert!(!a.busy(), "the waiting call batch was interrupted cleanly");
+    assert!(!a.waits_for_geolibre_run(id));
+    assert_eq!(s.map().layers.len(), 0);
+}

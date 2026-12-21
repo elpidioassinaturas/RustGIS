@@ -1291,6 +1291,12 @@ impl Agent {
         }
     }
 
+    /// Whether this run's call (a delegated child's included) waits for GeoLibre run `id` on
+    /// `s`'s current project and active map.
+    pub fn waits_for_geolibre_run_in(&self, id: u64, s: &Session) -> bool {
+        self.waits_for_geolibre_run(id) && self.read_owner().is_some_and(|(opened, map)| opened == s.opened && map == s.map().instance_id())
+    }
+
     /// Completes this run's call waiting for GeoLibre run `running` with the runner's answer, or
     /// with the cancelled error at its Cancel (`None`), then resumes its batch, as
     /// [`Agent::finish_read`] does. A run nothing waits for any more is dropped, nothing applied.

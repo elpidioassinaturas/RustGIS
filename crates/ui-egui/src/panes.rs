@@ -3676,17 +3676,21 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
             app.map.invalidate();
         }
     }
+    // Retire a queued assistant run whose call stopped waiting or whose project or map changed,
+    // even while another browser run holds the runner, so its staged input files are freed at once.
+    crate::assistant::retire_stale_geolibre_run(app, ctx);
     // The assistant's run likewise, its call then going on; a cancelled one was answered already.
-    // One its call stopped waiting for (the run ended or the project changed) shows as cancelled.
-    if let Some((_, running, _, cancelled)) = &app.gp.assistant_run
+    // One its call stopped waiting for (the run ended or the project or map changed) shows as
+    // cancelled and interrupts its waiting call.
+    if let Some((generation, running, _, cancelled)) = &app.gp.assistant_run
         && !*cancelled
-        && !crate::assistant::waits_for_geolibre_run(app, running.id)
+        && !crate::assistant::waits_for_geolibre_run(app, *generation, running.id)
     {
-        let running = running.clone();
-        app.session.drop_geolibre_call(&running);
+        let (generation, running) = (*generation, running.clone());
         if let Some((.., cancelled)) = app.gp.assistant_run.as_mut() {
             *cancelled = true;
         }
+        crate::assistant::geolibre_landed(app, generation, &running, None, ctx);
     }
     if let Some((generation, running, out, cancelled)) =
         app.gp.assistant_run.as_ref().and_then(|(g, r, slot, c)| take(slot).map(|o| (*g, r.clone(), o, *c)))
@@ -3699,7 +3703,7 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     if app.gp.left_run.is_none() && app.gp.assistant_run.is_none() && app.gp.web_run.is_none() && app.services.geolibre_run.is_some() {
         // The assistant's call waiting goes first: its reply waits for it.
-        if let Some((generation, left)) = crate::assistant::take_geolibre_run(app)
+        if let Some((generation, left)) = crate::assistant::take_geolibre_run(app, ctx)
             && let Some(start) = &app.services.geolibre_run
         {
             let (run, running) = left.start();
