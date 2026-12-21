@@ -631,4 +631,20 @@ fn ctl_validates_columns_skips_bad_read_ahead_and_skips_unnamed_cog_probe() {
     // add_data_ahead does not fall through to schedule read_raster when ctl validation fails.
     assert!(crate::cmd::layer::add_data_ahead(&json!({"path": "grid.asc", "ctl": RAIN}), false).is_none());
     assert!(crate::cmd::raster::download_page("https://example.org/grid.asc", &json!({"ctl": RAIN}), b"ncols 1\n").is_none());
+
+    // An HTML error page answering a supplied-descriptor download is refused instead of decoded as cells.
+    let html = b"<!DOCTYPE html><html><body>503 Service Unavailable - padding to exceed 24 bytes</body></html>".to_vec();
+    let (html_base, _) = serve_files(vec![("/d/S1.bin".into(), html.clone())]);
+    let html_url = format!("{html_base}/d/S1.bin");
+    let err = s.run("layer.addUrl", &json!({"url": html_url, "ctl": RAIN})).unwrap_err().to_string();
+    assert!(err.contains("a web page answered, not a data file"), "{err}");
+    assert!(crate::cmd::raster::download_page(&html_url, &json!({"ctl": RAIN}), &html).is_none());
+    let Err(prepared_err) = crate::cmd::raster::read_download_given("S1.bin", &html, &json!({"ctl": RAIN})).unwrap() else {
+        panic!("expected HTML refusal");
+    };
+    assert!(prepared_err.contains("a web page answered, not a data file"), "{prepared_err}");
+    let id = s.download_started();
+    assert!(s.download_landed(id, html));
+    let dl_err = s.run("layer.addDownload", &json!({"id": id, "url": html_url, "ctl": RAIN})).unwrap_err().to_string();
+    assert!(dl_err.contains("a web page answered, not a data file"), "{dl_err}");
 }

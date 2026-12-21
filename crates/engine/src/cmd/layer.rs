@@ -9783,7 +9783,7 @@ fn grads_data_file(url: &str, ctl: &[u8], public: bool, room: usize) -> Result<(
 /// Whether a data file's bytes are a web page (an error page answered with a 200), not a grid:
 /// one that starts, past blanks, with an HTML document's opening. A grid's first byte may be `<`,
 /// so only a page's own tags count.
-fn is_html_page(b: &[u8]) -> bool {
+pub(crate) fn is_html_page(b: &[u8]) -> bool {
     let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(b);
     let start = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(b.len());
     let head: Vec<u8> = b[start..].iter().take(14).map(u8::to_ascii_lowercase).collect();

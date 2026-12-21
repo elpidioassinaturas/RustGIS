@@ -1436,8 +1436,11 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
         return None;
     }
     // A GrADS data file with its descriptor given as text (#3888), read by [`read_download_given`].
-    // A failing `"ctl"` returns `None` instead of scheduling an unused off-frame decode.
+    // A failing `"ctl"` or an HTML error page returns `None` instead of scheduling an unused read.
     if let Some((name, _)) = super::layer::grads_given(p, url).ok()? {
+        if super::layer::is_html_page(bytes) {
+            return None;
+        }
         return Some((name, None, true, false));
     }
     let name = super::layer::url_file_name(url, bytes).ok().filter(|n| {
@@ -1631,8 +1634,7 @@ pub(crate) fn grads_ctl<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>,
     let gdal = ext != "grd" && raster::is_gdal_raster_name(name);
     if gdal
         || rustgis_data::formats::esri_package(&ext).is_some()
-        || (ext != "dat"
-            && (super::layer::url_names_format(name, &ext) || (ext != "json" && rustgis_data::formats::by_extension(&ext).is_some())))
+        || (ext != "dat" && (super::layer::url_names_format(name, &ext) || rustgis_data::formats::by_extension(&ext).is_some()))
     {
         return Err(format!("{GRADS_CTL_READS}, and this names a .{ext} file: leave out \"ctl\""));
     }
@@ -1695,6 +1697,9 @@ fn add_grads_given(
     zoom: Option<bool>,
     drawn: Option<DownloadRead>,
 ) -> CmdResult {
+    if super::layer::is_html_page(&bytes) {
+        return Err(format!("{name}: a web page answered, not a data file"));
+    }
     if p.get("scaled").is_some_and(|v| !v.is_null()) {
         s.notify(GRADS_SCALED_IGNORED, false);
     }
@@ -1720,6 +1725,9 @@ pub fn read_download_given(name: &str, bytes: &[u8], p: &Value) -> Option<Result
         Ok(ctl) => ctl?,
         Err(e) => return Some(Err(e)),
     };
+    if super::layer::is_html_page(bytes) {
+        return Some(Err(format!("{name}: a web page answered, not a data file")));
+    }
     let read = |undef| grads_given_written(name, raster::grads::read_given(ctl, bytes, name, raster::max_samples()), undef);
     Some(grads_undef(p).and_then(read).map(|(r, tiff)| DownloadRead::Written(r, tiff)))
 }
@@ -5745,7 +5753,7 @@ mod tests {
     #[test]
     fn grads_ctl_refuses_gdal_raster_names_on_all_targets() {
         let p = json!({"ctl": "XDEF 1 LINEAR 0 1\n"});
-        for name in ["rain.nc", "rain.nc4", "rain.hdf", "rain.h5", "scene.img", "tile.jp2"] {
+        for name in ["rain.nc", "rain.nc4", "rain.hdf", "rain.h5", "scene.img", "tile.jp2", "rain.json", "model.city.json"] {
             let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap();
             assert_eq!(grads_ctl(&p, name).unwrap_err(), format!("{GRADS_CTL_READS}, and this names a .{ext} file: leave out \"ctl\""));
         }
