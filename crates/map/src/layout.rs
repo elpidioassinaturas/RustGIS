@@ -955,6 +955,8 @@ impl Layout {
             }
             let mut cut = e.name.chars().nth(200).is_some();
             e.name = e.name.chars().take(200).collect();
+            // As it is drawn: a range with nothing to draw a row between is drawn as bars (#5314).
+            let range = e.kind.chart_form() == Some(ChartForm::Range);
             match &mut e.kind {
                 ElementKind::MapFrame {
                     center,
@@ -1197,8 +1199,8 @@ impl Layout {
                 // range's scale (#5314) ends at any number, kept too for bars with a second field,
                 // which may be a range again; the names of its ends are cut at the most characters a
                 // command gives them.
-                ElementKind::Chart { max, bar_outline, form, field2, end_names, .. } => {
-                    if *form != ChartForm::Range && field2.is_none() {
+                ElementKind::Chart { max, bar_outline, field2, end_names, .. } => {
+                    if !range && field2.is_none() {
                         *max = chart_max(*max);
                     }
                     for name in end_names.iter_mut().flatten() {

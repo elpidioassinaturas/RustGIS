@@ -3016,12 +3016,17 @@ fn a_ranges_names_and_limits_are_its_own() {
     let long = "é".repeat(MAX_END_NAME_CHARS + 1);
     let a = l.add("a", (0.0, 0.0, 50.0, 50.0), with(serde_json::json!({"max": -1.0, "end_names": [long, "b"]})));
     let b = l.add("b", (0.0, 0.0, 50.0, 50.0), chart(serde_json::json!({"field": "mar", "max": -1.0})));
+    // Grouped, a range needs no second field; with neither (a hand-edited file) it draws bars.
+    let grouped =
+        l.add("c", (0.0, 0.0, 50.0, 50.0), chart(serde_json::json!({"field": "mar", "group": "region", "form": "range", "max": -1.0})));
+    let neither = l.add("d", (0.0, 0.0, 50.0, 50.0), chart(serde_json::json!({"field": "mar", "form": "range", "max": -1.0})));
     l.clamp();
     let kept = |id: u32| match &l.element(id).unwrap().kind {
         ElementKind::Chart { max, end_names, .. } => (*max, end_names.as_ref().map(|n| n[0].chars().count())),
         k => panic!("{k:?}"),
     };
     assert_eq!((kept(a), kept(b)), ((Some(-1.0), Some(MAX_END_NAME_CHARS)), (None, None)));
+    assert_eq!((kept(grouped), kept(neither)), ((Some(-1.0), None), (None, None)));
 }
 
 /// A treemap always takes its largest values first, so its limit keeps the largest whatever its

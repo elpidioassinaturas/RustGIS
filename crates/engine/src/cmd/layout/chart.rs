@@ -625,7 +625,9 @@ pub(in crate::cmd::layout) fn chart_update(
         let mut o = chart_look_options(p, look)?;
         // What it doesn't read is said for the form it is drawn in: bars, its field2 gone (#5314).
         let ds = frame_dataset(s, l, *frame, layer);
-        o.field2_gone = o.form == ChartForm::Range && o.field2.as_deref().is_some_and(|f| ds.is_some_and(|ds| ds.field_index(f).is_none()));
+        // A blank one (from a hand-edited file) is as none.
+        let second = o.field2.as_deref().filter(|f| !f.trim().is_empty());
+        o.field2_gone = o.form == ChartForm::Range && second.is_some_and(|f| ds.is_some_and(|ds| ds.field_index(f).is_none()));
         let mut said: Vec<String> = form_or_refuse(p, &mut o, drawn)?.into_iter().collect();
         said.extend(max_or_let_go(&mut o));
         // A chart counting a field of texts made a range of its least and greatest (#5314) needs numbers.
@@ -964,7 +966,7 @@ pub(in crate::cmd::layout) fn chart_losses(
     // (#5314); grouped, a feature with no number in one field is left out of that field's
     // statistic alone, the other field's still reading it.
     let grouped_by = match kind {
-        ElementKind::Chart { group: Some(_), .. } if range && field2.is_empty() => Some("minimum and maximum".to_string()),
+        ElementKind::Chart { group: Some(_), .. } if range && field2.trim().is_empty() => Some("minimum and maximum".to_string()),
         ElementKind::Chart { group: Some(_), statistic, .. } if range => Some(statistic.label().to_lowercase()),
         _ => None,
     };

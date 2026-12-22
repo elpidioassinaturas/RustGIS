@@ -4847,6 +4847,22 @@ fn a_range_is_set_in_the_format_pane() {
     assert!(h.query_by_label("Statistic").is_some());
     pick(&mut h, "Second field", "None");
     assert!(matches!(kind(&h), ElementKind::Chart { field2: None, form: ChartForm::Range, .. }));
+    // Counting, its bars chart a text; its least and greatest value are of numbers alone.
+    for (form, offered) in [("range", false), ("bars", true)] {
+        h.state_mut().run("layout.update", json!({"layout": li, "element": id, "statistic": "count", "form": form})).unwrap();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::ComboBox, "Field").click();
+        h.run_steps(2);
+        assert_eq!(h.query_all_by_role_and_label(Role::Button, "region_un").next().is_some(), offered, "{form}");
+        h.get_all_by_role_and_label(Role::Button, "pop_est").next().unwrap().click();
+        h.run_steps(3);
+    }
+    // A minimum kept from the range, past the maximum given to its bars since, doesn't refuse it.
+    h.state_mut().run("layout.update", json!({"layout": li, "element": id, "min": 10, "max": 5})).unwrap();
+    h.run_steps(2);
+    pick(&mut h, "Form", "Range");
+    let look = kind(&h).chart_look().unwrap();
+    assert_eq!((look.form, look.min, look.max), (ChartForm::Range, None, Some(5.0)));
 }
 
 /// The first number of `layer` but `field`.

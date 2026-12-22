@@ -778,6 +778,16 @@ fn a_range_of_one_grouped_field_says_what_it_reads() {
     let t = said(&mut s, "layout.update", json!({"element": id, "statistic": "count"}));
     let unread = "a range with no field2 draws each group's least and greatest value: its statistic is kept for when it has one";
     assert!(t.iter().any(|t| t == unread), "{t:?}");
+    // A blank field2, from a hand-edited file, is as none.
+    let set = |s: &mut Session, to: Option<&str>| {
+        if let ElementKind::Chart { field2, .. } = &mut s.project.layouts[0].elements.last_mut().unwrap().kind {
+            *field2 = to.map(String::from);
+        }
+    };
+    set(&mut s, Some(" "));
+    let t = said(&mut s, "layout.update", json!({"element": id, "endNames": ["Least", ""], "max": 5}));
+    assert_eq!(t, ["1 feature of Biomes with no number in mar left out of the minimum and maximum of mar"]);
+    set(&mut s, None);
     // A field2 can't come while it counts; with a mean it draws the means of both, and without it
     // again the groups' own least and greatest values.
     let counting = s.run("layout.update", &json!({"element": id, "field2": "sep", "form": "range"})).unwrap_err();

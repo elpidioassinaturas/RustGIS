@@ -41,6 +41,8 @@ pub(super) fn chart_rows(
         form,
         percent,
         field2,
+        min,
+        max,
         ..
     } = &e.kind
     else {
@@ -74,10 +76,16 @@ pub(super) fn chart_rows(
         update(app, json!({"layer": v}));
     }
     ui.end_row();
+    // A second field its layer has (#5314), a number: one deleted since is as none.
+    let is_number = |f: &str| fields.iter().any(|(n, number)| *number && n.eq_ignore_ascii_case(f));
+    let second = field2.as_deref().filter(|f| is_number(f));
+    // A range of its groups' least and greatest value, which reads no statistic.
+    let spans = chart_spans_groups(drawn, group.as_deref(), second);
     // A count reads no number, so it charts any field.
-    let counts = group.is_some() && *statistic == StatKind::Count;
+    let counting = group.is_some() && *statistic == StatKind::Count;
     let input_label = ui.label(tl!("Field"));
-    let items: Vec<_> = fields.iter().filter(|(_, num)| counts || *num).map(|(n, _)| (n.clone(), n == field, json!(n))).collect();
+    let items: Vec<_> =
+        fields.iter().filter(|(_, num)| counting && !spans || *num).map(|(n, _)| (n.clone(), n == field, json!(n))).collect();
     if let Some(v) = choice(ui, ("chart_field", id), input_label.id, field, &items) {
         update(app, json!({"field": v}));
     }
@@ -87,12 +95,8 @@ pub(super) fn chart_rows(
         update(app, json!({"group": v}));
     }
     ui.end_row();
-    // A second field its layer has (#5314), a number: one deleted since is as none.
-    let is_number = |f: &str| fields.iter().any(|(n, number)| *number && n.eq_ignore_ascii_case(f));
-    let second = field2.as_deref().filter(|f| is_number(f));
     // Grouped, a bar is labelled with its value and measures a statistic, but for a range of its
     // group's least and greatest value; otherwise it is a feature's, labelled by a field.
-    let spans = chart_spans_groups(drawn, group.as_deref(), second);
     if group.is_some() && !spans {
         let input_label = ui.label(tl!("Statistic"));
         let items: Vec<_> = [StatKind::Sum, StatKind::Count, StatKind::Mean, StatKind::Min, StatKind::Max]
@@ -113,7 +117,6 @@ pub(super) fn chart_rows(
     // The shape it draws its values as (#2860): a form whose shapes add up to a whole is offered
     // only where they do, and a range (#5314) where it has two values to draw a row between. The rows
     // below that only bars read are hidden in another form.
-    let counting = group.is_some() && *statistic == StatKind::Count;
     let seconds: Vec<&String> = fields.iter().filter(|(n, number)| *number && n != field).map(|(n, _)| n).collect();
     let pick = |f: ChartForm| {
         let takes = |second: Option<&str>| chart_form_refusal(f, group.as_deref(), *statistic, second).is_none();
@@ -126,8 +129,14 @@ pub(super) fn chart_rows(
             Some(_) => second.filter(|_| !counting),
             None => second.or(seconds.first().map(|s| s.as_str())),
         };
-        let patch =
-            if given == field2.as_deref() { json!({"form": f.code()}) } else { json!({"form": f.code(), "field2": given.unwrap_or("")}) };
+        let mut patch = json!({"form": f.code()});
+        if given != field2.as_deref() {
+            patch["field2"] = json!(given.unwrap_or(""));
+        }
+        // A minimum kept from a range, past the maximum its bars were given since, is let go.
+        if min.zip(*max).is_some_and(|(min, max)| min >= max) {
+            patch["min"] = json!("auto");
+        }
         (takes(given) && is_number(field)).then_some(patch)
     };
     let input_label = ui.label(tl!("Form"));
@@ -508,6 +517,7 @@ mod tests {
         assert_eq!(range_limit((12.0, 20.0), Some(30.0), None, false), Some(38.0));
         assert_eq!(range_limit((12.0, 20.0), None, Some(2.0), true), Some(-6.0));
         assert_eq!(range_limit((f64::INFINITY, f64::NEG_INFINITY), None, None, true), None);
-        assert_eq!(range_limit((1e308, 1e308), None, None, false).filter(|v| !v.is_finite()), None);
+        // Clear of a minimum past them by their span, itself past a number's range.
+        assert_eq!(range_limit((-1.5e308, 1.5e308), Some(1.6e308), None, false), None);
     }
 }

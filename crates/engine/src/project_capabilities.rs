@@ -8303,6 +8303,13 @@ mod tests {
         // An order by difference is a range's; the others are any chart's.
         assert!(command_uses_chart_range("layout.update", &json!({"element": 2, "order": "difference"})));
         assert!(!command_uses_chart_range("layout.update", &json!({"element": 2, "order": "layer"})));
+        for (order, required) in [("difference", true), ("layer", false)] {
+            let mut layout = base["layouts"][0].clone();
+            layout["elements"][1]["kind"]["Chart"]["order"] = json!(order);
+            for id in ["layout.import", "report.existingTemplate"] {
+                assert_eq!(command_uses_chart_range(id, &json!({"text": layout.to_string()})), required, "{id} {order}");
+            }
+        }
     }
 
     /// A chart writing its values as shares (#2860 part 2) requires `layout-chart-percent`, in a
