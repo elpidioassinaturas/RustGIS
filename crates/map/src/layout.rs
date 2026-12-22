@@ -1194,10 +1194,11 @@ impl Layout {
                 // A maximum the chart can't draw to (only a hand-edited file has one) gives it its
                 // bars' own scale back, counted with the values out of range (#2487 part 4); a bar
                 // outline's width past 5 points is held to them, and one below 0 let go (part 4b). A
-                // range's scale (#5314) ends at any number, kept with its second field; the names of
-                // its ends are cut at the most characters a command gives them.
-                ElementKind::Chart { max, bar_outline, field2, end_names, .. } => {
-                    if field2.is_none() {
+                // range's scale (#5314) ends at any number, kept too for bars with a second field,
+                // which may be a range again; the names of its ends are cut at the most characters a
+                // command gives them.
+                ElementKind::Chart { max, bar_outline, form, field2, end_names, .. } => {
+                    if *form != ChartForm::Range && field2.is_none() {
                         *max = chart_max(*max);
                     }
                     for name in end_names.iter_mut().flatten() {
