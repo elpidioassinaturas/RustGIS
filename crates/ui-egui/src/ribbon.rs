@@ -6402,7 +6402,9 @@ fn raster_style_groups(app: &mut RustGisApp, ui: &mut Ui) {
             small_form_menu(ui, app, "contrast", "Tone", "Grey, lighten or change the contrast of this layer alone.", move |ui, app| {
                 if let Some(mut p) = tone_rows(ui, ("ribbon", u64::from(id)), tone) {
                     p["layer"] = json!(id);
-                    let _ = app.run("layer.tone", p);
+                    if let Err(e) = app.run("layer.tone", p) {
+                        app.session.notify(e, true);
+                    }
                 }
             });
         });
@@ -9424,6 +9426,30 @@ mod tests {
             let r = Raster::new(name, 2, 2, vec![vec![0.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
             app.session.map_mut().add_raster(name, rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
         }
+    }
+
+    /// The Style tab's Tone menu (#5200) sets the selected raster's tone alone, and Reset takes it
+    /// off.
+    #[test]
+    fn the_style_tabs_tone_menu_sets_the_selected_rasters_tone() {
+        use egui::accesskit::Role;
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        add_two_rasters(&mut app);
+        app.run("layer.select", json!({"layer": "DEM A"})).unwrap();
+        let mut h = tab_harness(app, raster_style_groups);
+        h.get_by_label("Tone").click();
+        h.run_steps(3);
+        let track = h.get_by_role_and_label(Role::Slider, "Contrast").rect();
+        tap_at(&mut h, track.right_center() - egui::vec2(1.0, 0.0), true, false);
+        let tone = |h: &egui_kittest::Harness<'_, RustGisApp>, name: &str| h.state().session.map().layer_by_name(name).unwrap().tone;
+        let set = tone(&h, "DEM A").expect("the track click sets a tone");
+        assert!(set.contrast > 80.0 && set.saturation == 0.0 && set.brightness == 0.0, "{set:?}");
+        assert_eq!(tone(&h, "DEM B"), None);
+        // The group beside has a Reset of its own; the menu's is under it.
+        let resets = h.query_all_by_role_and_label(Role::Button, "Reset");
+        resets.max_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
+        h.run_steps(2);
+        assert_eq!(tone(&h, "DEM A"), None);
     }
 
     /// Edit's Elevation menu marks None, Constant, or the particular raster surface currently in
