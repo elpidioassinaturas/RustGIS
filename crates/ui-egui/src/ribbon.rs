@@ -6402,9 +6402,7 @@ fn raster_style_groups(app: &mut RustGisApp, ui: &mut Ui) {
             small_form_menu(ui, app, "contrast", "Tone", "Grey, lighten or change the contrast of this layer alone.", move |ui, app| {
                 if let Some(mut p) = tone_rows(ui, ("ribbon", u64::from(id)), tone) {
                     p["layer"] = json!(id);
-                    if let Err(e) = app.run("layer.tone", p) {
-                        app.session.notify(e, true);
-                    }
+                    let _ = app.run("layer.tone", p);
                 }
             });
         });
