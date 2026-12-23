@@ -184,7 +184,8 @@ fn layer_tone_is_masked_by_a_polygon_layer() {
     let mark = s.notice_mark();
     s.run("layer.tone", &json!({"layer": dem, "saturation": 0, "brightness": 0})).unwrap();
     assert_eq!(s.map().layer(dem).unwrap().tone, None);
-    assert!(s.notices_since(mark).iter().any(|n| n.text == "dem: the tone is taken off, and its mask with it"));
+    let off = "dem: the tone is taken off, and its mask with it";
+    assert!(s.notices_since(mark).iter().any(|n| n.loss == Some(LossCode::DroppedMask) && n.text == off));
     // By its id, only the layer its name finds.
     let twin = s.map().layer(countries).unwrap().clone();
     s.map_mut().add_layer(twin);
@@ -204,11 +205,15 @@ fn a_tones_mask_follows_its_polygon_layers_rename_and_removal() {
     s.run("layer.rename", &json!({"layer": "Countries", "name": "Study area"})).unwrap();
     let both = [mask("Study area", false, 0.0), mask("Study area", false, 0.0)];
     assert_eq!(masks(&s), both);
+    // The tile layer is masked by it too: one notice says both.
+    s.map_mut().tiles[0].mask = Some("Study area".into());
     let mark = s.notice_mark();
     s.run("layer.remove", &json!({"layer": "Study area"})).unwrap();
     assert_eq!(masks(&s), [None, None]);
     let text = "2 layer(s) had their tone masked by the removed layer 'Study area': the mask is taken off, so the tone covers them whole";
-    assert!(s.notices_since(mark).iter().any(|n| n.loss == Some(LossCode::DroppedMask) && n.text == text));
+    let said: Vec<String> =
+        s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::DroppedMask)).map(|n| n.text.clone()).collect();
+    assert!(said.len() == 1 && said[0].ends_with(&format!("; {text}")), "{said:?}");
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(masks(&s), both);
 }
@@ -287,12 +292,12 @@ fn a_mobile_package_keeps_the_hidden_layer_a_mask_names() {
     assert_eq!(packed(&|s, dem| s.map_mut().layer_mut(dem).unwrap().tone = toned.clone()), with);
     assert_eq!(packed(&|s, dem| s.map_mut().layer_mut(dem).unwrap().mask = Some("Countries".into())), with);
     assert_eq!(packed(&|s, _| s.map_mut().tiles[0].tone = toned.clone()), with);
-    // A hidden tile layer draws nothing to mask.
+    // A hidden tile layer is packed too, and may be shown there.
     let hidden = |s: &mut Session, _| {
         s.map_mut().tiles[0].tone = toned.clone();
         s.map_mut().tiles[0].visible = false;
     };
-    assert_eq!(packed(&hidden), alone);
+    assert_eq!(packed(&hidden), with);
 }
 
 /// Hosted imagery refuses a masked tone, as Raster To PMTiles does, and a web map draws a masked

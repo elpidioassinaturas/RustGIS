@@ -1242,7 +1242,7 @@ fn mobile_map(mut m: Map) -> Map {
     let shown = |l: &rustgis_map::Layer| l.visible || (l.is_raster() && dem.as_deref().is_some_and(|d| l.name.eq_ignore_ascii_case(d)));
     // And a hidden layer still masks what is kept, or its tone (#5200).
     let names = m.layers.iter().filter(|l| shown(l)).flat_map(rustgis_map::Layer::mask_names);
-    let masks = m.masks_named(names.chain(m.tiles.iter().filter(|t| t.visible).flat_map(rustgis_map::tiles::TileLayer::mask_names)));
+    let masks = m.masks_named(names.chain(m.tiles.iter().flat_map(rustgis_map::tiles::TileLayer::mask_names)));
     let kept = |l: &rustgis_map::Layer| shown(l) || masks.contains(&l.id);
     let hidden: Vec<u32> = m.layers.iter().filter(|l| !kept(l)).map(|l| l.id).collect();
     m.release_tiles(&hidden);

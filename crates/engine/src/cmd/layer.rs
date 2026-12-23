@@ -13583,19 +13583,9 @@ fn masks_before_removal(map: &rustgis_map::Map, ids: &[u32]) -> RemovedMasks {
 /// publishes one `DroppedMask` notice covering all affected layers; Undo restores the removed
 /// layers and masks together.
 fn masks_follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMasks) {
-    let layer_notice = layers_follow_removal(s, names, removed_masks);
-    let tile_notice = tiles_follow_removal(s, names);
-    let notice = match (layer_notice, tile_notice) {
-        (Some(layers), Some(tiles)) => {
-            Some(crate::notice_text::NoticeText::format("{layers}; {tiles}", [("layers", layers), ("tiles", tiles)]))
-        }
-        (Some(notice), None) | (None, Some(notice)) => Some(notice),
-        (None, None) => None,
-    };
-    if let Some(notice) = notice {
-        s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, notice);
-    }
-    if let Some(notice) = tones_follow_removal(s, names) {
+    let notices = [layers_follow_removal(s, names, removed_masks), tiles_follow_removal(s, names), tones_follow_removal(s, names)];
+    let joined = |a, b| crate::notice_text::NoticeText::format("{layers}; {tiles}", [("layers", a), ("tiles", b)]);
+    if let Some(notice) = notices.into_iter().flatten().reduce(joined) {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, notice);
     }
 }

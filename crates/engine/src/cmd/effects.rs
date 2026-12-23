@@ -556,7 +556,8 @@ fn set_tone(s: &mut Session, p: &Value) -> CmdResult {
         if given.contains(&"mask") {
             return Err("a mask says where a tone applies: give saturation, brightness or contrast with it, one of them not 0".into());
         }
-        s.notify(format!("{name}: the tone is taken off, and its mask with it"), false);
+        let text = format!("{name}: the tone is taken off, and its mask with it");
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, text.into());
     }
     let tone = Some(tone).filter(Tone::shows);
     let answer = json!({"layer": name, "tone": tone.as_ref().map(tone_json)});
