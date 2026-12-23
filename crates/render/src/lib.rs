@@ -429,6 +429,7 @@ use rustgis_data::capped::Limit;
 use rustgis_data::query::Env;
 use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
+use rustgis_map::effects::{Tone, ToneMask};
 use rustgis_map::globe::{V3, densify};
 use rustgis_map::label_by::{LabelRank, Rank};
 use rustgis_map::layout::TextAlign;
@@ -2474,17 +2475,19 @@ fn grown_box(
     Some((grown_lonlat, Some(grown_own)))
 }
 
-/// The view grown in projected map units for `layer`'s drop shadow and outer glow (#4613),
-/// returning `None` when the layer has no visible effect or its pad does not fit in memory.
+/// The view grown in projected map units for `layer`'s drop shadow and outer glow (#4613), and by
+/// `fade` ([`tone_fades`]), returning `None` when nothing of the layer reaches past the view or its
+/// pad does not fit in memory.
 fn grown_for_shadow(
     flat: &rustgis_map::projection::Flat,
     base_own: Option<Extent>,
     view: &View,
     scale: f64,
     layer: &rustgis_map::Layer,
+    fade: f64,
 ) -> Option<(Extent, Option<Extent>)> {
     let pad = shadow_pad_for(layer, view, scale);
-    if pad.is_none() {
+    if pad.is_none() && fade <= 0.0 {
         return None;
     }
     let map_per_px = view.camera.res / view.pixels_per_point;
@@ -2495,24 +2498,39 @@ fn grown_for_shadow(
         grown_box(
             flat,
             base_own,
-            f64::from(pad.left) * map_per_px,
-            f64::from(pad.bottom) * map_per_px,
-            f64::from(pad.right) * map_per_px,
-            f64::from(pad.top) * map_per_px,
+            (f64::from(pad.left) * map_per_px).max(fade),
+            (f64::from(pad.bottom) * map_per_px).max(fade),
+            (f64::from(pad.right) * map_per_px).max(fade),
+            (f64::from(pad.top) * map_per_px).max(fade),
         )
     } else {
-        let reach = f64::from(pad.left.max(pad.top).max(pad.right).max(pad.bottom)) * map_per_px;
+        let reach = (f64::from(pad.left.max(pad.top).max(pad.right).max(pad.bottom)) * map_per_px).max(fade);
         grown_box(flat, base_own, reach, reach, reach, reach)
     }
 }
 
+/// The layers that mask the tones drawn at `scale` (#5200), by id, and how far past a view at `res`
+/// map units to a point their shapes' faded edges reach it from, in map units.
+fn tone_fades(map: &Map, scale: f64, res: f64) -> Vec<(u32, f64)> {
+    let of = |m: ToneMask| Some((map.layers.get(map.mask_polygon_layer(&m.layer)?)?.id, feather_pt(&m) * res));
+    drawn_tone_masks(map, scale).into_iter().filter_map(of).collect()
+}
+
+/// The widest of `fades` for `layer`; 0 for one that masks no tone.
+fn fade_of(fades: &[(u32, f64)], layer: &rustgis_map::Layer) -> f64 {
+    fades.iter().filter(|(id, _)| *id == layer.id).map(|(_, fade)| *fade).fold(0.0, f64::max)
+}
+
 /// Syncs streamed sources for a flat or globe `view`, growing each shadowed layer's view in
-/// projected map units (#4613).
+/// projected map units (#4613), and that of a layer whose shapes a tone fades out from.
 fn sync_view_sources(map: &mut Map, view: &View, scale: f64, block: bool, env: &Env) -> bool {
     let lonlat = view_lonlat(map, view);
     let own = view_own(map, view);
     let flat = map.flat();
-    map.sync_sources_reaching(&lonlat, own.as_ref(), scale, block, env, |layer| grown_for_shadow(&flat, own, view, scale, layer))
+    let fades = tone_fades(map, scale, view.camera.res);
+    map.sync_sources_reaching(&lonlat, own.as_ref(), scale, block, env, |layer| {
+        grown_for_shadow(&flat, own, view, scale, layer, fade_of(&fades, layer))
+    })
 }
 
 /// What a view shows in map units, for streamed layers in the map's own system to read by
@@ -5638,6 +5656,7 @@ fn sync_tilted(map: &mut Map, view: &View, bands: &[rustgis_map::camera::Band], 
     let flat = map.flat();
     let band_views: Vec<(View, f64)> =
         bands.iter().map(|b| (band_view(view, b), map.ground_res_at(&b.camera) / rustgis_geom::PIXEL_M)).collect();
+    let fades: Vec<(u32, f64)> = band_views.iter().flat_map(|(_, scale)| tone_fades(map, *scale, view.camera.res)).collect();
     let mut pending = false;
     for &(_, scale) in &band_views {
         pending |= map.sync_sources_reaching(&lonlat, own.as_ref(), scale, block, env, |layer| {
@@ -5650,7 +5669,7 @@ fn sync_tilted(map: &mut Map, view: &View, bands: &[rustgis_map::camera::Band], 
                     let mpp = bv.camera.res / bv.pixels_per_point;
                     if px > 0.0 && mpp.is_finite() && mpp > 0.0 { px * mpp } else { 0.0 }
                 })
-                .fold(0.0_f64, f64::max);
+                .fold(fade_of(&fades, layer), f64::max);
             grown_box(&flat, own, reach, reach, reach, reach)
         });
     }
@@ -6575,8 +6594,9 @@ fn render_frame_attempt(
     // Tones applied only inside or outside a polygon layer's (#5200): first, as they read the
     // shapes furthest past the picture.
     let tone_masks = tone_masks(map, &ctx, w, h, &flat, &key, scale, &mut mask_paths, failed_source)?;
-    let tone_share = |of: Toned| {
-        let mask = tone_masks.iter().find(|(t, _)| *t == of).map(|(_, m)| m);
+    let tone_share = |tone: Option<&Tone>| {
+        let by = tone.and_then(|t| t.drawn().mask);
+        let mask = by.and_then(|by| tone_masks.iter().find(|(m, _)| *m == by)).map(|(_, m)| m);
         move |i: usize| mask.map_or(255, |m| m.data().get(i).copied().unwrap_or(0))
     };
     let tile_masks = tile_masks(map, &ctx, w, h, &flat, &key, &mut mask_paths, failed_source)?;
@@ -6650,7 +6670,7 @@ fn render_frame_attempt(
                         };
                         let mut drawn = tiles::draw(&mut own, map, one, view, tile_place, tile_labels, None);
                         if let Some(t) = tone {
-                            let share = tone_share(Toned::Tiles(*i));
+                            let share = tone_share(map.tiles.get(*i).and_then(|t| t.tone.as_ref()));
                             t.pixels(&mut own, &share);
                             // A label by the tone at its anchor, one off the picture at the nearest edge.
                             let px = |v: f32, n: u32| (f64::from(v) * view.pixels_per_point).clamp(0.0, f64::from(n - 1)) as usize;
@@ -7232,7 +7252,7 @@ fn render_frame_attempt(
                     let mut target = Pixmap::new(w, h)?;
                     draw_it(&mut target, 1.0);
                     if let Some(t) = tone {
-                        t.pixels(&mut target, tone_share(Toned::Layer(layer.id)));
+                        t.pixels(&mut target, tone_share(layer.tone.as_ref()));
                     }
                     let target = std::sync::Arc::new(target);
                     if gpu_own {
@@ -11086,16 +11106,27 @@ fn polygon_mask(
     Some(())
 }
 
-/// A layer or tile layer whose tone has a mask: by its id, or its place among the tile layers.
-#[derive(Clone, Copy, PartialEq)]
-enum Toned {
-    Layer(u32),
-    Tiles(usize),
+/// The masks (#5200) of the tones of the raster and tile layers drawn at `scale`, as they are drawn
+/// ([`Tone::drawn`]), each once: none that names no polygon layer of the map, whose tone covers its
+/// layer whole.
+fn drawn_tone_masks(map: &Map, scale: f64) -> Vec<ToneMask> {
+    let layers = map.layers.iter().filter(|l| l.is_raster() && map.draws_at(l, scale)).filter_map(|l| l.tone.as_ref());
+    let tiles = map.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0).filter_map(|t| t.tone.as_ref());
+    let mut masks = Vec::new();
+    for tone in layers.chain(tiles).filter(|t| t.mask_layer().is_some_and(|n| map.mask_polygon_layer(n).is_some())) {
+        masks.extend(tone.drawn().mask.filter(|m| !masks.contains(m)));
+    }
+    masks
 }
 
-/// How much of its tone (#5200) each pixel takes, of 255, for every drawn raster and tile layer
-/// whose tone is masked by a polygon layer of the map: none for one whose mask names no such
-/// layer, which is toned whole. `None` when a mask can't be allocated or its read failed, as
+/// A tone mask's feather in points.
+fn feather_pt(m: &ToneMask) -> f64 {
+    m.feather * rustgis_map::layout::PT_PER_MM
+}
+
+/// How much of a tone with each of [`drawn_tone_masks`] every pixel takes, of 255. A feather spans
+/// the same ground in every band of a tilted view ([`raster::ScaleView::stretch`]). `None` when a
+/// mask can't be allocated, its grid is past what memory allows or its read failed, as
 /// [`tile_masks`]: the layer would be toned whole.
 fn tone_masks(
     map: &mut Map,
@@ -11107,27 +11138,23 @@ fn tone_masks(
     scale: f64,
     paths: &mut MaskPaths,
     failed_source: &mut Option<u64>,
-) -> Option<Vec<(Toned, tiny_skia::Mask)>> {
-    let mask = |t: Option<&rustgis_map::effects::Tone>| {
-        let t = t.filter(|t| t.mask_layer().is_some_and(|n| map.mask_polygon_layer(n).is_some()))?;
-        t.drawn().mask
-    };
-    let layers = map.layers.iter().filter(|l| l.is_raster() && map.draws_at(l, scale));
-    let tiles = map.tiles.iter().enumerate().filter(|(_, t)| t.draws() && t.opacity > 0.0);
-    let wanted: Vec<_> = layers
-        .filter_map(|l| Some((Toned::Layer(l.id), mask(l.tone.as_ref())?)))
-        .chain(tiles.filter_map(|(i, t)| Some((Toned::Tiles(i), mask(t.tone.as_ref())?))))
-        .collect();
-    let feather_px = |m: &rustgis_map::effects::ToneMask| (m.feather * rustgis_map::layout::PT_PER_MM) as f32 * ctx.ppp;
-    let widest = wanted.iter().map(|(_, m)| feather_px(m)).fold(0.0, f32::max);
+) -> Option<Vec<(ToneMask, tiny_skia::Mask)>> {
+    let wanted = drawn_tone_masks(map, scale);
+    let stretch = raster::ScaleView::stretch(ctx.view);
+    let feather_px = |m: &ToneMask| (feather_pt(m) * stretch) as f32 * ctx.ppp;
+    let widest = wanted.iter().map(feather_px).fold(0.0, f32::max);
     // The shapes past the picture whose edge fades onto it are read too.
     let ctx = Ctx { past: ctx.past + f64::from(widest), sprites: Default::default(), bursts: Default::default(), ..*ctx };
     let mut out = Vec::with_capacity(wanted.len());
-    for (of, by) in wanted {
+    for by in wanted {
         let feather = feather_px(&by);
         let pad = if feather > 0.0 { feather.ceil() as u32 + 1 } else { 0 };
         let grown = |n: u32| n.checked_add(pad.checked_mul(2)?);
-        let mut m = tiny_skia::Mask::new(grown(w)?, grown(h)?)?;
+        let (gw, gh) = (grown(w)?, grown(h)?);
+        if pad > 0 && (gw as usize).saturating_mul(gh as usize) > shadow::grid_limit() {
+            return None;
+        }
+        let mut m = shadow::try_mask(gw, gh)?;
         polygon_mask(map, &ctx, flat, key, Some(&by.layer), paths, failed_source, &mut m, pad)?;
         if pad > 0 {
             m = feathered(&m, feather, pad as usize)?;
@@ -11135,7 +11162,7 @@ fn tone_masks(
         if !by.inside {
             m.invert();
         }
-        out.push((of, m));
+        out.push((by, m));
     }
     Some(out)
 }
@@ -11156,7 +11183,7 @@ fn feathered(m: &tiny_skia::Mask, feather: f32, pad: usize) -> Option<tiny_skia:
         return None;
     }
     let (w, h) = (gw.checked_sub(2 * pad)?, gh.checked_sub(2 * pad)?);
-    let mut out = tiny_skia::Mask::new(w as u32, h as u32)?;
+    let mut out = shadow::try_mask(w as u32, h as u32)?;
     let rows = d.chunks_exact(gw).zip(m.data().chunks_exact(gw)).skip(pad);
     for (row, (d, was)) in out.data_mut().chunks_exact_mut(w).zip(rows) {
         for (o, (d2, was)) in row.iter_mut().zip(d.iter().zip(was).skip(pad)) {

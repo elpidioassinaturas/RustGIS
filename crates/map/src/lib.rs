@@ -5426,8 +5426,8 @@ impl Map {
     }
 
     /// Keeps streamed layers up with a view (longitude/latitude; see [`Layer::sync_source`]) at a
-    /// scale denominator. Only layers drawn there read: visible and in their zoom range. Returns
-    /// whether a read is still running.
+    /// scale denominator. Only layers drawn there read, visible and in their zoom range, and those
+    /// that mask them. Returns whether a read is still running.
     pub fn sync_sources(&mut self, view: &Extent, scale: f64, block: bool) -> bool {
         self.sync_sources_with(view, scale, block, &rustgis_data::query::Env::default())
     }
@@ -5518,7 +5518,13 @@ impl Map {
         // The view in map units with the map's system, for each layer to take once its source is
         // open and says its own system ([`Layer::sync_source_with`]).
         let own_sys = Self::own_system_of(&flat, &self.projection);
-        for l in self.layers.iter_mut().filter(|l| l.is_streamed() && l.visible && l.in_scale_range(scale) && !held.contains(&l.id)) {
+        // A layer that masks one drawn, or its tone, is read as if drawn: hidden, it still masks.
+        let drawn = |l: &Layer| l.visible && l.in_scale_range(scale) && !held.contains(&l.id);
+        let tiles = self.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0);
+        let masks = self.masks_named(
+            self.layers.iter().filter(|l| drawn(l)).flat_map(Layer::mask_names).chain(tiles.flat_map(tiles::TileLayer::mask_names)),
+        );
+        for l in self.layers.iter_mut().filter(|l| l.is_streamed() && (drawn(l) || masks.contains(&l.id))) {
             let grown = reach_view(l);
             let l_view = grown.as_ref().map_or(view, |(v, _)| v);
             let l_own_ext = grown.as_ref().map_or(own.copied(), |(_, o)| *o);
@@ -5875,6 +5881,19 @@ impl Map {
     /// is none, so the mask leaves nothing out.
     pub fn mask_polygon_layer(&self, name: &str) -> Option<usize> {
         self.layers.iter().position(|l| l.name.eq_ignore_ascii_case(name) && l.geometry_type() == GeometryType::Polygon)
+    }
+
+    /// The ids of the layers the masks `names` ([`Layer::mask_names`]) name, hidden or not.
+    pub fn masks_named<'a>(&self, names: impl Iterator<Item = &'a str>) -> std::collections::HashSet<u32> {
+        names.filter_map(|n| self.layers.get(self.mask_polygon_layer(n)?)).map(|l| l.id).collect()
+    }
+
+    /// `l` and the layers that mask it, hidden: the layers of a map that draws `l` alone.
+    pub fn alone(&self, l: Layer) -> Vec<Layer> {
+        let masks = self.masks_named(l.mask_names());
+        let masks = self.layers.iter().filter(|m| m.id != l.id && masks.contains(&m.id)).cloned();
+        let masks: Vec<Layer> = masks.map(|m| Layer { visible: false, ..m }).collect();
+        std::iter::once(l).chain(masks).collect()
     }
 
     /// Whether the mask `by` names ([`Map::mask_polygon_layer`]) leaves out a point in the camera's

@@ -117,7 +117,7 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     // Said, as a paste from the Browser can go to a map out of view.
     s.notify(format!("Pasted {} into {}", pasted_what(placed.layers.len(), placed.groups.len()), placed.map), false);
     placed.say(s, "Paste Layers");
-    Ok(json!({"map": placed.map, "layers": placed.layers, "groups": placed.groups, "unmasked": placed.unmasked}))
+    Ok(json!({"map": placed.map, "layers": placed.layers, "groups": placed.groups, "unmasked": placed.cleared()}))
 }
 
 /// What [`place`] added: to which map, the layers' ids in drawing order, the groups' ids
@@ -130,9 +130,17 @@ pub(crate) struct Placed {
     names_cut: usize,
     /// How many of `unmasked`, at its end, lost a raster mask (#3147) rather than a polygon one.
     raster_unmasked: usize,
+    /// The layers whose tone (#5200) lost its mask.
+    tones_unmasked: Vec<String>,
 }
 
 impl Placed {
+    /// The layers whose masks, their own or their tone's, were cleared.
+    pub(crate) fn cleared(&self) -> Vec<&String> {
+        let tones = self.tones_unmasked.iter().filter(|l| !self.unmasked.contains(l));
+        self.unmasked.iter().chain(tones).collect()
+    }
+
     /// Says the names cut and the masks lost, after the notice of what was added (`what`: the
     /// command).
     pub(crate) fn say(&self, s: &mut Session, what: &str) {
@@ -146,6 +154,14 @@ impl Placed {
         }
         let (polygons, rasters) = self.unmasked.split_at(self.unmasked.len().saturating_sub(self.raster_unmasked));
         // One notice for the kind, polygon and raster masks together.
+        let tones = match self.tones_unmasked.as_slice() {
+            [] => None,
+            [one] => Some(format!("{one}'s tone lost its mask and covers the whole layer: {map} has no polygon layer by that name")),
+            many => Some(format!(
+                "the tones of {} lost their masks and cover the whole layers: {map} has no polygon layers by those names",
+                many.join(", ")
+            )),
+        };
         let lost: Vec<String> = [("polygon", polygons), ("raster", rasters)]
             .into_iter()
             .filter_map(|(kind, layers)| match layers {
@@ -153,6 +169,7 @@ impl Placed {
                 [one] => Some(format!("{one} lost its mask: {map} has no {kind} layer by that name")),
                 many => Some(format!("{} lost their masks: {map} has no {kind} layers by those names", many.join(", "))),
             })
+            .chain(tones)
             .collect();
         if !lost.is_empty() {
             s.notify_loss(LossCode::DroppedMask, lost.join("; ").into());
@@ -269,13 +286,14 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
         }
     }
     // A tone's mask (#5200) as a layer's own.
+    let mut tones_unmasked = Vec::new();
     for id in &pasted {
         let Some(mask) = m.layer(*id).and_then(tone_mask_name).cloned() else { continue };
         let pasted_layers = copied.iter().filter_map(|(name, id)| m.layer(*id).map(|l| (name.as_str(), l)));
         let target = mask_target(&mask, false, pasted_layers, m, &pasted).map(|l| l.name.clone());
         let Some(l) = m.layer_mut(*id) else { continue };
-        if target.is_none() && !unmasked.contains(&l.name) {
-            unmasked.push(l.name.clone());
+        if target.is_none() {
+            tones_unmasked.push(l.name.clone());
         }
         if let Some(tone) = &mut l.tone {
             tone.mask = tone.mask.take().zip(target).map(|(mask, layer)| rustgis_map::effects::ToneMask { layer, ..mask });
@@ -343,7 +361,7 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
     }
     let rasters = raster_unmasked.len();
     unmasked.extend(raster_unmasked);
-    Ok(Placed { map, layers: pasted, groups: group_ids, unmasked, names_cut, raster_unmasked: rasters })
+    Ok(Placed { map, layers: pasted, groups: group_ids, unmasked, names_cut, raster_unmasked: rasters, tones_unmasked })
 }
 
 /// Resolves explicit layer lists and expanded groups with copy's precise active-layer fallback.

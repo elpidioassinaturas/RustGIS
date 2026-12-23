@@ -242,11 +242,75 @@ fn a_tones_mask_goes_where_its_polygon_layer_does() {
     assert_eq!(
         said,
         [
-            "dem lost its mask: Second has no polygon layer by that name",
+            "dem's tone lost its mask and covers the whole layer: Second has no polygon layer by that name",
             "Paste Symbology: this map has no polygon layer 'Countries', which its tone is masked by, so the tone covers the whole layer",
             "dem (2): this map has no polygon layer 'Countries', which its tone is masked by, so the tone covers the whole layer",
         ]
     );
+}
+
+/// A layer that loses its own mask and its tone's hears of both, and is returned once.
+#[test]
+fn a_paste_says_apart_which_mask_was_lost() {
+    let (mut s, dem) = with_layers();
+    s.run("layer.tone", &json!({"layer": dem, "saturation": -100, "mask": {"layer": "Countries"}})).unwrap();
+    s.map_mut().layer_mut(dem).unwrap().mask = Some("Countries".into());
+    s.run("layer.copy", &json!({"layer": dem})).unwrap();
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    let mark = s.notice_mark();
+    assert_eq!(s.run("layer.paste", &Value::Null).unwrap()["unmasked"], json!(["dem"]));
+    let said = s.notices_since(mark).iter().find(|n| n.loss == Some(LossCode::DroppedMask)).unwrap().text.to_string();
+    assert_eq!(
+        said,
+        "dem lost its mask: Second has no polygon layer by that name; dem's tone lost its mask and covers the whole layer: Second has no polygon layer by that name"
+    );
+}
+
+/// A mobile package keeps a hidden polygon layer, still hidden, for what it masks: a tone, a layer
+/// or a tile layer. The other hidden layers stay out.
+#[test]
+fn a_mobile_package_keeps_the_hidden_layer_a_mask_names() {
+    let packed = |mask_it: &dyn Fn(&mut Session, u32)| {
+        let (mut s, dem) = with_layers();
+        s.map_mut().layers.iter_mut().filter(|l| !l.is_raster()).for_each(|l| l.visible = false);
+        mask_it(&mut s, dem);
+        let (_, bytes) = crate::cmd::items::item_bytes(&mut s, "mobilePackage", &json!({})).unwrap();
+        let map = rustgis_data::zip::read_matching(&bytes, |n| n.ends_with(".rgismap")).unwrap().remove(0).1;
+        let map: Value = serde_json::from_slice(&map).unwrap();
+        let layers = map["layers"].as_array().unwrap();
+        layers.iter().map(|l| (l["name"].as_str().unwrap().to_string(), l["visible"] != json!(false))).collect::<Vec<_>>()
+    };
+    let toned = Some(Tone { mask: mask("countries", false, 2.0), ..tone(-100.0, 0.0, 0.0).unwrap() });
+    let alone = [("dem".to_string(), true)];
+    let with = [alone[0].clone(), ("Countries".to_string(), false)];
+    assert_eq!(packed(&|_, _| ()), alone);
+    assert_eq!(packed(&|s, dem| s.map_mut().layer_mut(dem).unwrap().tone = toned.clone()), with);
+    assert_eq!(packed(&|s, dem| s.map_mut().layer_mut(dem).unwrap().mask = Some("Countries".into())), with);
+    assert_eq!(packed(&|s, _| s.map_mut().tiles[0].tone = toned.clone()), with);
+}
+
+/// The pictures of one raster that a web map and hosted imagery hold are toned where the map tones
+/// it: the layer that masks the tone is drawn with it.
+#[test]
+fn a_raster_shared_alone_is_toned_as_on_the_map() {
+    let (mut s, dem) = with_layers();
+    let mut far = rustgis_data::Dataset::new("Far", rustgis_data::GeometryType::Polygon, vec![]);
+    let ring = [(-60.0, -10.0), (-50.0, -10.0), (-50.0, 0.0), (-60.0, -10.0)].map(|(x, y)| rustgis_data::Coord::new(x, y));
+    far.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![]);
+    let far = s.map_mut().add_dataset(far);
+    s.map_mut().layer_mut(far).unwrap().visible = false;
+    let mut shared = |t: Option<Tone>| {
+        s.map_mut().layer_mut(dem).unwrap().tone = t;
+        let tiles = crate::cmd::deeplearning::hosted_bytes(&mut s, &json!({"layer": "dem", "maxZoom": 10})).unwrap().0;
+        (tiles, crate::cmd::sharing::share_bytes(&mut s, "webMap", &json!({})).unwrap().1)
+    };
+    let plain = shared(None);
+    let bright = |inside| Some(Tone { mask: mask("Far", inside, 0.0), ..tone(0.0, 60.0, 0.0).unwrap() });
+    // The raster is all outside the shapes.
+    let none = shared(bright(true));
+    assert!(none.0 == plain.0 && none.1 == plain.1, "nothing toned: {} {}", none.0 == plain.0, none.1 == plain.1);
+    let whole = shared(bright(false));
+    assert!(whole.0 != plain.0 && whole.1 != plain.1, "toned whole");
 }
 
 /// The fixture opens with its tone's mask and saves as it was; a feather edited by hand out of

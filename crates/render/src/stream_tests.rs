@@ -3193,7 +3193,7 @@ fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
     layer.shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 10.0, color: Rgba::new(0, 0, 0, 0), opacity: 0.8 });
     layer.glow = Some(OuterGlow { spread: 10.0, blur: 10.0, color: Rgba::new(255, 255, 255, 0), opacity: 0.9 });
     assert!(shadow_pad_for(&layer, &base_view, scale).is_none());
-    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer).is_none());
+    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer, 0.0).is_none());
 
     // Small blur (blur=1 at ppp=1): renderer pads 5 px (blur_reach=4 + 1), glow (spread=1, blur=1) pads 7 px.
     layer.glow = None;
@@ -3209,7 +3209,7 @@ fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
     // Directional anisotropic reach on a 16:9 view: dx=-40 grows only max_x by 41 * map_per_px.
     layer.glow = None;
     layer.shadow = Some(DropShadow { dx: -40.0, dy: 0.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 });
-    let (_, grown_own) = grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer).expect("grown box");
+    let (_, grown_own) = grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer, 0.0).expect("grown box");
     let grown_own = grown_own.expect("projected box");
     assert_eq!(grown_own.min_x, base_own.min_x);
     assert_eq!(grown_own.min_y, base_own.min_y);
@@ -3223,7 +3223,7 @@ fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
         View { pixels_per_point: 0.0, ..base_view },
         View { camera: Camera::new(Coord::new(0.0, 0.0), f64::NAN), ..base_view },
     ] {
-        assert!(grown_for_shadow(&flat, Some(base_own), &bad, scale, &layer).is_none());
+        assert!(grown_for_shadow(&flat, Some(base_own), &bad, scale, &layer, 0.0).is_none());
     }
 
     // A pad exceeding the memory limit (such as a large reference-scale shadow) is skipped,
@@ -3236,7 +3236,7 @@ fn shadow_reach_matches_renderer_pad_visibility_and_memory() {
     }
     let _guard = RestorePadLimit(shadow::PAD_LIMIT.with(|c| c.replace(Some(1_000))));
     assert!(shadow_pad_for(&layer, &base_view, scale).is_none());
-    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer).is_none());
+    assert!(grown_for_shadow(&flat, Some(base_own), &base_view, scale, &layer, 0.0).is_none());
 }
 
 /// Recording windowed source in EPSG:4326 for shadow-reach sync tests (#4613).
@@ -3269,7 +3269,7 @@ impl FeatureSource for RecordingWindow {
 }
 
 /// Builds a map with one streamed EPSG:4326 point layer backed by [`RecordingWindow`].
-fn recording_stream_map(
+pub(super) fn recording_stream_map(
     points: &[(f64, f64)],
     shadow: Option<rustgis_map::effects::DropShadow>,
 ) -> (Map, std::sync::Arc<std::sync::Mutex<Vec<Option<Extent>>>>, std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>) {

@@ -495,7 +495,7 @@ const GRID_FLOOR: usize = 1 << 24;
 
 /// The cells a shadow's grid may hold, each an `f32` and a pixel of its picture (8 bytes), as the
 /// memory left allows ([`rustgis_data::memory::planned`]).
-fn grid_limit() -> usize {
+pub(crate) fn grid_limit() -> usize {
     #[cfg(test)]
     if let Some(n) = GRID_LIMIT.with(std::cell::Cell::get) {
         return n;

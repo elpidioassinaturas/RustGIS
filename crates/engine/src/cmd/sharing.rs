@@ -1645,7 +1645,7 @@ const L=["#,
             let mut only = Map::new("raster");
             only.basemap = rustgis_map::Basemap::Blank;
             only.graticule = false;
-            only.layers = vec![l.clone()];
+            only.layers = m.alone(l.clone());
             let (a, b) = (
                 rustgis_geom::lonlat_to_merc(Coord::new(e.min_x, e.min_y.max(-85.0))),
                 rustgis_geom::lonlat_to_merc(Coord::new(e.max_x, e.max_y.min(85.0))),
