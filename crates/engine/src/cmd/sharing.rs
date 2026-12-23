@@ -431,7 +431,10 @@ fn share_bytes_inner(
             let html = out.file(|w| write_web_map(w, &m, &m.name, &mut unplaced, &mut limited, feature_limit, &mut renames))?;
             unplaced.say(s, "The web map");
             // Each raster is a picture drawn without the layers that mask it, or its tone (#5200).
-            let masked = |l: &&Layer| l.visible && l.is_raster() && !m.masks_named(l.mask_names()).is_empty();
+            let masked = |l: &&Layer| {
+                let by = super::effects::raster_masked_by(&m, l).is_some() || !m.masks_named(l.mask_names()).is_empty();
+                by && l.visible && l.is_raster()
+            };
             let names: Vec<&str> = m.layers.iter().filter(masked).map(|l| l.name.as_str()).collect();
             if !names.is_empty() {
                 let text = format!("{}: drawn or toned whole in the web map, which takes no masks", names.join(", "));

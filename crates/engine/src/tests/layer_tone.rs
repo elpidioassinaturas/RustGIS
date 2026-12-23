@@ -325,6 +325,29 @@ fn a_raster_shared_alone_says_its_mask_is_lost() {
     assert_eq!(shared(&|l| l.mask = Some("Countries".into())).2, said);
 }
 
+/// Web tiles are refused for a raster that shapes or another raster's values mask, by Hosted Imagery
+/// and by Raster To PMTiles; a mask that names no layer of the map hides nothing.
+#[test]
+fn web_tiles_are_refused_for_a_masked_raster() {
+    let tiled = |by: &str, mask: Value| {
+        let (mut s, dem) = with_layers();
+        let mut slope = s.map().layer(dem).unwrap().clone();
+        slope.name = "slope".into();
+        s.map_mut().add_layer(slope);
+        s.run("layer.mask", &json!({"layer": dem, "mask": mask})).unwrap();
+        let hosted = |s: &mut Session| crate::cmd::deeplearning::hosted_bytes(s, &json!({"layer": "dem", "maxZoom": 10})).map(drop);
+        let want = format!("'dem' is masked by '{by}', which web tiles can't take");
+        assert!(hosted(&mut s).unwrap_err().contains(&want), "{by}");
+        s.queue_gp_files = true;
+        let tool = json!({"tool": "rasterToPmtiles", "params": {"input": "dem", "minZoom": 0, "maxZoom": 0}});
+        assert!(s.run("gp.run", &tool).unwrap_err().contains(&want), "{by}");
+        s.map_mut().layers.retain(|l| l.name != by);
+        hosted(&mut s).unwrap();
+    };
+    tiled("Countries", json!("Countries"));
+    tiled("slope", json!({"raster": "slope", "min": 0}));
+}
+
 /// The fixture opens with its tone's mask and saves as it was; a feather edited by hand out of
 /// range is held to it.
 #[test]

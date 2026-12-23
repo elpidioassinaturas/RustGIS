@@ -465,6 +465,23 @@ fn tone_mask_layer<'a>(map: &'a rustgis_map::Map, mask: &Value) -> Result<&'a ru
         _ => Err("a tone's mask names its polygon layer: {\"layer\": name or id, \"inside\"?, \"feather\"?}".into()),
     }
 }
+/// The layer of `map` whose shapes or values say where the raster `l` is drawn (Masking), if any: an
+/// export that draws the raster alone would show what the map hides.
+pub(super) fn raster_masked_by<'a>(map: &rustgis_map::Map, l: &'a rustgis_map::Layer) -> Option<&'a str> {
+    let shapes = l.mask.as_deref().filter(|name| map.mask_polygon_layer(name).is_some());
+    let values = || l.raster_mask.as_ref().map(|m| m.raster.as_str()).filter(|name| map.layer_by_name(name).is_some());
+    shapes.or_else(values)
+}
+
+/// Refuses for web tiles a raster the map masks ([`raster_masked_by`]), as one whose tone is.
+pub(super) fn whole_for_tiles(map: &rustgis_map::Map, l: &rustgis_map::Layer) -> Result<(), String> {
+    raster_masked_by(map, l).map_or(Ok(()), |by| {
+        Err(format!(
+            "'{}' is masked by '{by}', which web tiles can't take: take the mask off (layer.mask with \"mask\": null) before exporting tiles",
+            l.name
+        ))
+    })
+}
 
 /// Takes off a tone's mask when the map in view has no polygon layer of the name it gives, and says
 /// so of `what`, which brought the tone.
