@@ -543,6 +543,14 @@ layer as it treats the other layer of that name.
 **What to do:** Rename the layer to a name no other layer has, then set the label, class labels or
 hidden classes on the legend again.
 
+### `dropped.legend-detail` { #dropped.legend-detail }
+
+A legend left out a code, title or text it gives a class (`classDetails`): sizes drawn one inside another have room for their labels alone, and a code or a text a file gives a class is kept but not drawn.
+
+**Where you see it:** exporting or drawing a layout whose legend gives such classes a title, code or text, or opening one with a code or a text. The notice counts the classes, or the legends on opening.
+
+**What to do:** List the sizes one under another (`sizes`: `rows`); put the code or the text in the class's title.
+
 ### `dropped.label-move` { #dropped.label-move }
 
 A layer's saved label moves were dropped because the label class they belong to isn't in the labels

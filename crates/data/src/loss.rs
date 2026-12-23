@@ -377,6 +377,12 @@ loss_codes! {
         "A legend dropped what it held for a layer, such as its label, its class labels or the classes it leaves out, because the layer was renamed to a name another layer already has, and a legend holds them by layer name.",
         "Rename the layer to a name no other layer has, then set the label, class labels or hidden classes on the legend again.",
     ),
+    DroppedLegendDetail => (
+        "dropped.legend-detail",
+        Dropped,
+        "A legend left out a code, title or text it gives a class (classDetails): sizes drawn one inside another have room for their labels alone, and a code or a text a file gives a class is kept but not drawn.",
+        "List the sizes one under another (`sizes`: `rows`); put the code or the text in the class's title.",
+    ),
     DroppedLabelMove => (
         "dropped.label-move",
         Dropped,

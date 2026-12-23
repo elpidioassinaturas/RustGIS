@@ -169,6 +169,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-class-labels",
     "layout-legend-hidden-classes",
     "layout-legend-headings",
+    "layout-legend-class-titles",
     "layout-legend-patches",
     "layout-legend-counts",
     "layout-legend-subtitle",
@@ -4229,6 +4230,10 @@ pub(crate) fn shared_files_lost<'a>(maps: impl Iterator<Item = &'a mut Map>) -> 
 /// The loss said for legends whose levels a read left unset (#3676), counted.
 pub(crate) const STYLES_UNREAD: &str =
     "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
+
+/// The loss said for legends a read found with a class's code or text (#5196), counted.
+pub(crate) const CLASS_TEXTS_UNDRAWN: &str =
+    "{n} legend(s) give classes a code or a text (classDetails), which are kept but not drawn: a legend draws their titles alone";
 
 /// The loss said for layout elements whose halo a read couldn't take in full (#3722): how many,
 /// and in which of `layouts`, each given with its count. `None` when there are none.
