@@ -380,8 +380,8 @@ loss_codes! {
     DroppedLegendDetail => (
         "dropped.legend-detail",
         Dropped,
-        "A legend left out a code, title or text it gives a class (classDetails): sizes drawn one inside another have room for their labels alone, and a code or a text a file gives a class is kept but not drawn.",
-        "List the sizes one under another (`sizes`: `rows`); put the code or the text in the class's title.",
+        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code or a text a file gives a class is kept but not drawn, and a title takes the classLabels text's place.",
+        "List the sizes one under another (`sizes`: `rows`); clear the class's details (`null` or `{}`) before putting a code or shortened text (at most 200 characters) in its title; take off either the classLabels text or the title.",
     ),
     DroppedLabelMove => (
         "dropped.label-move",

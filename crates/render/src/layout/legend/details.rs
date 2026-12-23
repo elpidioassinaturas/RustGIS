@@ -9,6 +9,8 @@ use rustgis_map::layout::ClassDetail;
 pub(in crate::layout) struct Own<'a> {
     pub(in crate::layout) patch: Option<LegendPatch>,
     pub(in crate::layout) detail: Option<&'a ClassDetail>,
+    /// Whether this class also has a `classLabels` text left out because its title took its place.
+    pub(in crate::layout) eclipsed_label: bool,
 }
 
 impl Own<'_> {
@@ -25,27 +27,30 @@ pub(super) enum Unwritten {
     Texts,
     /// All of it: a size drawn nested with others.
     Nested,
+    /// Its `classLabels` text, left out because it also has a title.
+    Label,
 }
 
 /// How many classes of a legend had each [`Unwritten`], said once for the legend.
 #[derive(Default)]
-pub(in crate::layout) struct Undrawn([usize; 2]);
+pub(in crate::layout) struct Undrawn([usize; 3]);
 
 impl Undrawn {
     pub(super) fn count(&mut self, how: impl IntoIterator<Item = Unwritten>) {
-        let [texts, nested] = &mut self.0;
+        let [texts, nested, labels] = &mut self.0;
         for how in how {
             *match how {
                 Unwritten::Texts => &mut *texts,
                 Unwritten::Nested => &mut *nested,
+                Unwritten::Label => &mut *labels,
             } += 1;
         }
     }
 
     pub(super) fn say(self) {
-        let [texts, nested] = self.0;
-        if texts + nested > 0 {
-            crate::approximations::legend_details_left_out(texts, nested);
+        let [texts, nested, labels] = self.0;
+        if texts + nested + labels > 0 {
+            crate::approximations::legend_details_left_out(texts, nested, labels);
         }
     }
 }

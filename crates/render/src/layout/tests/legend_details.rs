@@ -107,3 +107,19 @@ fn a_code_and_a_text_are_not_drawn_and_said() {
     let want = "the code or text of 2 class(es) isn't drawn, only their titles".to_string();
     assert_eq!(said, [(Some(LossCode::DroppedLegendDetail), want)]);
 }
+
+/// When a file gives a class both a title and a `classLabels` text, the title is drawn and the
+/// skipped `classLabels` text is said with the classes counted; a class with only a code or text
+/// still draws its `classLabels` text.
+#[test]
+fn a_class_with_both_a_title_and_a_class_label_draws_the_title_and_says_so() {
+    let map = classed(GeometryType::Polygon, &[NAVY, SAND]);
+    let given = details("shapes", &[("a", ["", "Quartz", ""]), ("b", ["S", "", ""])]);
+    let mut labels = rustgis_map::layout::ClassLabels::default();
+    labels.by_layer.insert("shapes".into(), [("a".into(), "Label A".into()), ("b".into(), "Label B".into())].into());
+    let o = LegendOptions { class_labels: &labels, ..own(opts(false)) };
+    let (_, (lines, said)) = drawn(&map, Some(&given), o, (300.0, 200.0, 1), WHITE);
+    assert_eq!(lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Quartz", "Label B"]);
+    let want = "the code or text of 1 class(es) isn't drawn, only their titles; the classLabels text of 1 class(es) isn't drawn, as each has a title in classDetails".to_string();
+    assert_eq!(said, [(Some(LossCode::DroppedLegendDetail), want)]);
+}

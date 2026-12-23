@@ -693,6 +693,10 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
+    /// Legends a read found with a class's code or text ([`CLASS_TEXTS_UNDRAWN`]), consumed by
+    /// the session with `read_notices` and never saved.
+    #[serde(skip)]
+    pub(crate) class_texts_undrawn: usize,
     /// Raster layers a read couldn't read, said with the read's notices ([`Project::take_read_notices`])
     /// unless the open takes them first to count them with its own reads; never saved.
     #[serde(skip)]
@@ -1760,6 +1764,7 @@ impl Project {
             removed_shared_keys: Vec::new(),
             read_notices: Vec::new(),
             styles_unread: 0,
+            class_texts_undrawn: 0,
             unread_rasters: Tally::default(),
             halos_unread: Vec::new(),
             turns_dropped: Vec::new(),
@@ -2076,6 +2081,8 @@ impl Project {
         for l in &mut self.layouts {
             let r = l.clamp();
             self.styles_unread = self.styles_unread.saturating_add(r.styles_unread);
+            let class_texts = l.elements.iter().filter(|e| e.kind.legend_has_class_texts()).count();
+            self.class_texts_undrawn = self.class_texts_undrawn.saturating_add(class_texts);
             if r.halos_unread > 0 {
                 self.halos_unread.push((l.name.clone(), r.halos_unread));
             }
@@ -4372,6 +4379,7 @@ impl Durable for Project {
             removed_shared_keys: _,
             read_notices: _,
             styles_unread: _,
+            class_texts_undrawn: _,
             unread_rasters: _,
             halos_unread: _,
             turns_dropped: _,

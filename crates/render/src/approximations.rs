@@ -834,8 +834,9 @@ pub(crate) fn legend_swatch_left_out(name: &str) {
 }
 
 /// A legend left out what it gives some classes (#5196): the code and text a file gave `texts` of
-/// them, and the title of `nested`, sizes drawn one inside another.
-pub(crate) fn legend_details_left_out(texts: usize, nested: usize) {
+/// them, the details of `nested` sizes drawn one inside another, and the `classLabels` text of
+/// `labels` that also have a title.
+pub(crate) fn legend_details_left_out(texts: usize, nested: usize, labels: usize) {
     let legend = ELEMENT.with_borrow(Clone::clone).map_or_else(String::new, |e| format!("{e}: "));
     let mut left = Vec::new();
     if texts > 0 {
@@ -843,6 +844,9 @@ pub(crate) fn legend_details_left_out(texts: usize, nested: usize) {
     }
     if nested > 0 {
         left.push(format!("the classDetails of {nested} class(es) aren't drawn, as their sizes are drawn one inside another"));
+    }
+    if labels > 0 {
+        left.push(format!("the classLabels text of {labels} class(es) isn't drawn, as each has a title in classDetails"));
     }
     note_loss(format!("\0legend details left out\0{legend}"), LossCode::DroppedLegendDetail, format!("{legend}{}", left.join("; ")));
 }

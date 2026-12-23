@@ -4447,6 +4447,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         removed_shared_keys: _,
         read_notices: _,
         styles_unread: _,
+        class_texts_undrawn: _,
         unread_rasters: _,
         halos_unread: _,
         turns_dropped: _,

@@ -1733,14 +1733,16 @@ pub(super) fn legend_rows_headed<'a>(
             // Nested sizes keep their labels, which is said.
             let detail = details.and_then(|d| d.get(&en.label));
             let title = detail.map(|d| &d.title).filter(|t| !t.is_empty() && !(nested && en.sized));
-            if let Some(text) = title.or_else(|| own.and_then(|o| o.get(&en.label))) {
+            let class_label = own.and_then(|o| o.get(&en.label));
+            let eclipsed_label = title.is_some() && class_label.is_some();
+            if let Some(text) = title.or(class_label) {
                 en.label.clone_from(text);
             }
             // After the text the row shows, whoever's it is.
             if let Some(n) = en.count {
                 en.label = format!("{} ({n})", en.label);
             }
-            (en, details::Own { patch, detail })
+            (en, details::Own { patch, detail, eclipsed_label })
         });
         if nested {
             // Its sizes make one block, where the first of them would be listed.
@@ -2242,7 +2244,14 @@ pub(super) fn legend_column(
                         // Its room: its indent and what lies left of the column, and the gap before its label.
                         (ppp, across, (lead + swatch_in, label_in - swatch_in)),
                     );
-                    undrawn.count(given.detail.filter(|d| d.has_texts()).map(|_| details::Unwritten::Texts));
+                    undrawn.count(
+                        given
+                            .detail
+                            .filter(|d| d.has_texts())
+                            .map(|_| details::Unwritten::Texts)
+                            .into_iter()
+                            .chain(given.eclipsed_label.then_some(details::Unwritten::Label)),
+                    );
                 }
                 let at = (r.x() + sw + label_in, top + own / 2.0);
                 let pt = LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp;

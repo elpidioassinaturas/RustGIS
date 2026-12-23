@@ -176,8 +176,22 @@ fn a_files_code_and_text_are_kept_and_said_not_to_be_drawn() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(told(&s), 1, "{:?}", s.notices);
     assert_eq!(details(&s, legend), of_file);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let recovered = crate::cmd::project::recovery_base(&saved.to_string(), false).unwrap();
+        assert_eq!(told(&recovered), 1, "{:?}", recovered.notices);
+    }
     give(&mut s, legend, json!({"Countries": {"Africa": {"title": "South"}, "Asia": null}}));
     assert_eq!(details(&s, legend), json!({"Countries": {"Africa": {"code": "Af", "title": "South", "text": "t"}}}));
+    // A blank or null title clears only the title, keeping the file's code and text.
+    give(&mut s, legend, json!({"Countries": {"Africa": {"title": " "}}}));
+    assert_eq!(details(&s, legend), json!({"Countries": {"Africa": {"code": "Af", "text": "t"}}}));
+    give(&mut s, legend, json!({"Countries": {"Africa": {"title": "South"}}}));
+    give(&mut s, legend, json!({"Countries": {"Africa": {"title": null}}}));
+    assert_eq!(details(&s, legend), json!({"Countries": {"Africa": {"code": "Af", "text": "t"}}}));
+    // `{}` takes off all the class holds, including the file's code and text.
+    give(&mut s, legend, json!({"Countries": {"Africa": {}}}));
+    assert_eq!(details(&s, legend), Value::Null);
 }
 
 /// A legend with titles needs a reader that knows them, in a project, a saved command or a layout

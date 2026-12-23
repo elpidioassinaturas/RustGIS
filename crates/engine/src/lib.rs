@@ -5182,8 +5182,8 @@ impl Session {
         self.say_halos_unread(&layouts);
         let layouts = std::mem::take(&mut self.project.turns_dropped);
         self.say_turns_dropped(&layouts);
-        let elements = self.project.layouts.iter().flat_map(|l| &l.elements);
-        self.say_class_texts_undrawn(elements.filter(|e| e.kind.legend_has_class_texts()).count());
+        let legends = std::mem::take(&mut self.project.class_texts_undrawn);
+        self.say_class_texts_undrawn(legends);
     }
 
     /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter
