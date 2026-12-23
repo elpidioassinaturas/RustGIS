@@ -268,6 +268,19 @@ pub(crate) fn place(s: &mut Session, mi: usize, clip: LayerClip, p: &Value) -> R
             }
         }
     }
+    // A tone's mask (#5200) as a layer's own.
+    for id in &pasted {
+        let Some(mask) = m.layer(*id).and_then(tone_mask_name).cloned() else { continue };
+        let pasted_layers = copied.iter().filter_map(|(name, id)| m.layer(*id).map(|l| (name.as_str(), l)));
+        let target = mask_target(&mask, false, pasted_layers, m, &pasted).map(|l| l.name.clone());
+        let Some(l) = m.layer_mut(*id) else { continue };
+        if target.is_none() && !unmasked.contains(&l.name) {
+            unmasked.push(l.name.clone());
+        }
+        if let Some(tone) = &mut l.tone {
+            tone.mask = tone.mask.take().zip(target).map(|(mask, layer)| rustgis_map::effects::ToneMask { layer, ..mask });
+        }
+    }
     let mut group_ids = Vec::new();
     // Outermost first, so each subgroup's parent is pasted before it.
     let mut groups = groups;
@@ -400,19 +413,25 @@ fn paste_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     let clip = s.layer_clipboard.as_ref().ok_or("no layers have been copied")?;
     let map = s.project.maps.get(super::navigate::map_at(input, p)?).ok_or("no map")?;
     let group = p.get("group").filter(|v| !v.is_null()).map(|_| super::group::group_id(map, p)).transpose()?;
-    let masks = clip.layers.iter().filter_map(mask_name).filter_map(|(name, raster)| {
+    let tones = clip.layers.iter().filter_map(tone_mask_name).map(|name| (name, false));
+    let masks = clip.layers.iter().filter_map(mask_name).chain(tones).filter_map(|(name, raster)| {
         let found = mask_target(name, raster, clip.layers.iter().map(|l| (l.name.as_str(), l)), map, &[])?;
         map.layers.iter().find(|l| std::ptr::eq(*l, found))
     });
     let mut inputs = super::Inputs::layers(masks.map(|l| (map, l)));
     inputs.maps.push(map.instance_id());
-    inputs.state = json!({"group":group,"clipboard":clip.layers.iter().map(|l|(l.instance_id(),&l.name,&l.mask,&l.raster_mask,crate::policy::input_source(l))).collect::<Vec<_>>(),"groups":clip.groups.iter().map(|g|(g.id,g.parent,&g.children,g.before)).collect::<Vec<_>>()});
+    inputs.state = json!({"group":group,"clipboard":clip.layers.iter().map(|l|(l.instance_id(),&l.name,&l.mask,&l.raster_mask,&l.tone,crate::policy::input_source(l))).collect::<Vec<_>>(),"groups":clip.groups.iter().map(|g|(g.id,g.parent,&g.children,g.before)).collect::<Vec<_>>()});
     Ok(inputs)
 }
 
 /// The layer a pasted layer is masked by, and whether it is a raster (#3147).
 fn mask_name(l: &Layer) -> Option<(&String, bool)> {
     l.mask.as_ref().map(|n| (n, false)).or_else(|| l.raster_mask.as_ref().map(|r| (&r.raster, true)))
+}
+
+/// The polygon layer a pasted layer's tone (#5200) is masked by.
+fn tone_mask_name(l: &Layer) -> Option<&String> {
+    l.tone.as_ref()?.mask.as_ref().map(|m| &m.layer)
 }
 
 /// Copied polygons (or with `raster`, rasters) win over the destination's first matching one,

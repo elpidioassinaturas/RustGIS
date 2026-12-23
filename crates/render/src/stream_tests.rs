@@ -1599,6 +1599,15 @@ fn layout_failure_policy_only_requires_active_complete_sources_and_masks() {
     assert!(layout::frame_requires_complete(&map, &view), "a needed hidden complete mask is authoritative");
     map.layer_mut(plain).unwrap().visible = false;
     assert!(!layout::frame_requires_complete(&map, &view));
+    // A tone's mask (#5200) as a layer's own, of a tone that shows.
+    let mut tiles = rustgis_map::TileLayer::new("tiles", rustgis_map::TileKind::Raster, "https://tiles.test/{z}/{x}/{y}.png");
+    let by = rustgis_map::effects::ToneMask { layer: "mask".into(), inside: false, feather: 0.0 };
+    tiles.tone = Some(rustgis_map::effects::Tone { mask: Some(by), ..Default::default() });
+    map.tiles.push(tiles);
+    assert!(!layout::frame_requires_complete(&map, &view));
+    map.tiles[0].tone.as_mut().unwrap().saturation = -100.0;
+    assert!(layout::frame_requires_complete(&map, &view));
+    map.tiles.clear();
     map.layer_mut(mask).unwrap().visible = true;
     assert!(layout::frame_requires_complete(&map, &view));
     let mut group = rustgis_map::LayerGroup::new("hidden group");

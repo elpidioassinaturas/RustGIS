@@ -3988,7 +3988,8 @@ impl Inputs for MapInputs<'_> {
         // Drawn from its file as the map draws it, under the open guard the layer kept (#4005).
         self.file_within(file_name, |limit| {
             raster.open_guard.with(|| {
-                crate::render::raster_export::export_within(raster, layer.anonymous, layer.tone, min_zoom, max_zoom, opacity, limit)
+                let tone = layer.tone.as_ref();
+                crate::render::raster_export::export_within(raster, layer.anonymous, tone, min_zoom, max_zoom, opacity, limit)
             })
         })
     }

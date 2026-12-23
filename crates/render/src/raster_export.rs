@@ -36,7 +36,7 @@ pub fn export(layer: &RasterLayer, min_zoom: u8, max_zoom: u8, opacity: f32) -> 
 pub fn export_within(
     layer: &RasterLayer,
     anonymous: bool,
-    tone: Option<rustgis_map::effects::Tone>,
+    tone: Option<&rustgis_map::effects::Tone>,
     min_zoom: u8,
     max_zoom: u8,
     opacity: f32,
@@ -66,6 +66,13 @@ pub fn export_within(
     }
     if layer.style.dra || layer.style.rotation.rem_euclid(360.0) != 0.0 {
         return Err("turn off dynamic range adjustment and raster rotation before exporting tiles".into());
+    }
+    // A mask's edge fades over millimetres of the page, which a web tile hasn't: toned whole, the
+    // archive would show what the map doesn't.
+    if let Some(mask) = tone.and_then(rustgis_map::effects::Tone::mask_layer) {
+        return Err(format!(
+            "the layer's tone is masked by the polygons of '{mask}', which web tiles can't take: take the mask off (layer.tone with \"mask\": null), or the tone (\"reset\": true), before exporting tiles"
+        ));
     }
     let e = r.extent();
     if e.is_empty()
@@ -187,7 +194,7 @@ pub fn export_within(
             None => raster::draw(&mut image, r, &layer.style, stats, &view, opacity, true, place, light),
         }
         if let Some(t) = tone {
-            t.pixels(&mut image);
+            t.pixels(&mut image, |_| 255);
         }
         if image.data().as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
             continue;

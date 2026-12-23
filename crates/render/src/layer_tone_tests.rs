@@ -2,9 +2,9 @@
 
 use super::*;
 use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
-use rustgis_map::effects::{Blend, Tone};
+use rustgis_map::effects::{Blend, Tone, ToneMask};
 
-const GREY: Tone = Tone { saturation: -100.0, brightness: 0.0, contrast: 0.0 };
+const GREY: Tone = Tone { saturation: -100.0, brightness: 0.0, contrast: 0.0, mask: None };
 
 /// A colour raster of 4 x 2 pixels, 10 degrees each, from (`west`, 10): columns red, green, blue
 /// and one of no colour (transparent).
@@ -60,11 +60,11 @@ fn a_greyed_raster_is_grey_and_the_others_keep_their_pixels() {
     assert_eq!(toned[3..], before[3..], "the transparent column shows what is beneath, and the other photo is as it was");
     // One that changes nothing draws as none, pixel for pixel; so does a tone taken off.
     for none in [Some(Tone::default()), None] {
-        m.layer_mut(a).unwrap().tone = none;
+        m.layer_mut(a).unwrap().tone = none.clone();
         assert!(render(&mut m, &view()).unwrap().pixmap.data() == plain.data(), "{none:?}");
     }
     // One out of range (edited by hand) is held to it, and junk is 0.
-    m.layer_mut(a).unwrap().tone = Some(Tone { saturation: -900.0, brightness: f64::NAN, contrast: 0.0 });
+    m.layer_mut(a).unwrap().tone = Some(Tone { saturation: -900.0, brightness: f64::NAN, ..Tone::default() });
     assert_eq!(drawn(&mut m), toned);
 }
 
@@ -72,9 +72,9 @@ fn a_greyed_raster_is_grey_and_the_others_keep_their_pixels() {
 #[test]
 fn a_tone_is_the_views_postprocessing_for_one_layer() {
     let (mut m, a, b) = photos();
-    let t = Tone { saturation: -40.0, brightness: 15.0, contrast: 30.0 };
+    let t = Tone { saturation: -40.0, brightness: 15.0, contrast: 30.0, mask: None };
     for id in [a, b] {
-        m.layer_mut(id).unwrap().tone = Some(t);
+        m.layer_mut(id).unwrap().tone = Some(t.clone());
     }
     let layers = drawn(&mut m);
     let (mut m, ..) = photos();
@@ -140,14 +140,91 @@ fn a_large_picture_is_toned_alike_on_every_thread() {
         let c = tiny_skia::ColorU8::from_rgba((i % 251) as u8, (i % 83) as u8, (i % 7 * 30) as u8, (i % 256) as u8);
         *p = c.premultiply();
     }
-    let tone = post::Adjust::of(Some(Tone { saturation: -60.0, brightness: 20.0, contrast: -10.0 })).unwrap();
+    let tone = post::Adjust::of(Some(&Tone { saturation: -60.0, brightness: 20.0, contrast: -10.0, mask: None })).unwrap();
     let mut whole = pm.clone();
-    tone.pixels(&mut whole);
+    tone.pixels(&mut whole, |_| 255);
     let row = Pixmap::new(400, 1).unwrap();
     for (y, line) in pm.data().as_chunks::<1600>().0.iter().enumerate() {
         let mut one = row.clone();
         one.data_mut().copy_from_slice(line.as_slice());
-        tone.pixels(&mut one);
+        tone.pixels(&mut one, |_| 255);
         assert!(one.data() == &whole.data()[y * 1600..(y + 1) * 1600], "row {y}");
+    }
+}
+
+/// A hidden polygon layer over the longitudes `west` to `east`.
+fn area(m: &mut Map, west: f64, east: f64) -> u32 {
+    let mut d = Dataset::new("Area", GeometryType::Polygon, vec![]);
+    d.push(Some(square(west, east)), vec![]);
+    let id = m.add_dataset(d);
+    m.layer_mut(id).unwrap().visible = false;
+    id
+}
+
+fn square(west: f64, east: f64) -> Geometry {
+    let ring = [(west, -20.0), (east, -20.0), (east, 20.0), (west, 20.0), (west, -20.0)];
+    Geometry::Polygon(vec![vec![ring.map(|(x, y)| Coord::new(x, y)).to_vec()]])
+}
+
+fn masked(inside: bool, feather: f64) -> Option<Tone> {
+    Some(Tone { mask: Some(ToneMask { layer: "area".into(), inside, feather }), ..GREY })
+}
+
+/// Only inside, or only outside, a polygon layer's shapes; an edit of the shapes is drawn, a
+/// polygon layer that is gone leaves the tone over the whole layer.
+#[test]
+fn a_masked_tone_greys_one_side_of_the_polygons() {
+    let (mut m, a, _) = photos();
+    let plain = drawn(&mut m);
+    // Over the first photo's western two columns.
+    let mask = area(&mut m, -40.0, -20.0);
+    let greyed = |m: &mut Map, tone| {
+        m.layer_mut(a).unwrap().tone = tone;
+        let now = drawn(m);
+        assert_eq!(now[3..], plain[3..]);
+        [0, 1, 2].map(|i| {
+            assert!(now[i] == plain[i] || is_grey(&now[i]) && now[i][3] == 255, "column {i}: {:?}", now[i]);
+            is_grey(&now[i])
+        })
+    };
+    assert_eq!(greyed(&mut m, masked(true, 0.0)), [true, true, false]);
+    assert_eq!(greyed(&mut m, masked(false, 0.0)), [false, false, true]);
+    // The layer's table edited, with a frame kept from before.
+    let l = m.layer_mut(mask).unwrap();
+    l.dataset.features.set_geometry(0, Some(square(-40.0, -30.0))).unwrap();
+    l.touch_geometry();
+    assert_eq!(greyed(&mut m, masked(false, 0.0)), [false, true, true]);
+    m.layer_mut(mask).unwrap().name = "Other".into();
+    assert_eq!(greyed(&mut m, masked(false, 0.0)), [true, true, true]);
+}
+
+/// The edge fades evenly over the feather's millimetres past the shapes, at any pixel density,
+/// also from shapes just past the picture.
+#[test]
+fn a_masked_tones_feather_fades_over_its_millimetres() {
+    let (mut m, id, _) = photos();
+    // The shapes end between the first photo's first two columns, 50 points across the view.
+    area(&mut m, -60.0, -30.0);
+    // 10 mm at 96 points to the inch.
+    let feather = 10.0 * rustgis_map::layout::PT_PER_MM;
+    // The last: moved east, so the shapes end 10 points past the view's western edge.
+    for (ppp, inside, east) in [(1.0, true, 0.0), (2.0, true, 0.0), (1.0, false, 0.0), (1.0, true, 60.0)] {
+        let mut view = View { pixels_per_point: ppp, ..view() };
+        view.camera.center.x += east * view.camera.res;
+        let [plain, grey, now] = [None, Some(GREY), masked(inside, 10.0)].map(|tone| {
+            m.layer_mut(id).unwrap().tone = tone;
+            render(&mut m, &view).unwrap().pixmap
+        });
+        let edge = 50.0 - east;
+        for past in (1..80).map(f64::from).filter(|past| edge + past >= 0.0) {
+            let x = ((edge + past) * ppp) as u32;
+            let at = |pm: &Pixmap| pm.pixel(x, (30.0 * ppp) as u32).map(|p| [p.red(), p.green(), p.blue()].map(f64::from)).unwrap();
+            let (was, all, now) = (at(&plain), at(&grey), at(&now));
+            // From the edge to the pixel's middle.
+            let inner = (1.0 - ((f64::from(x) + 0.5) / ppp - edge) / feather).max(0.0);
+            let share = if inside { inner } else { 1.0 - inner };
+            let near = (0..3).all(|c| (now[c] - (was[c] + (all[c] - was[c]) * share)).abs() <= 2.0);
+            assert!(near, "{ppp} {inside} {east}, {past}: {now:?}, {share} from {was:?} to {all:?}");
+        }
     }
 }

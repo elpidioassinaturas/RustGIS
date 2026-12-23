@@ -2760,24 +2760,13 @@ fn render_pass(
     // sources in every view so an open failure cannot become a successful incomplete export.
     let complete_layers: std::collections::HashSet<u32> = {
         let scales = drawn_scales(map, view);
+        let polygons = |name: &str| map.mask_polygon_layer(name).and_then(|i| map.layers.get(i)).map(|m| m.id);
         map.layers
             .iter()
             .filter(|l| scales.iter().any(|scale| map.draws_at(l, *scale)))
-            .flat_map(|l| {
-                let mask = l
-                    .mask
-                    .as_ref()
-                    .and_then(|name| {
-                        map.layers.iter().find(|m| m.name.eq_ignore_ascii_case(name) && m.geometry_type() == GeometryType::Polygon)
-                    })
-                    .map(|m| m.id);
-                std::iter::once(l.id).chain(mask)
-            })
-            // A drawn tile layer's mask layer too (#2530).
-            .chain(map.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0).filter_map(|t| {
-                let name = t.mask.as_deref()?;
-                map.layers.iter().find(|m| m.name.eq_ignore_ascii_case(name) && m.geometry_type() == GeometryType::Polygon).map(|m| m.id)
-            }))
+            .flat_map(|l| std::iter::once(l.id).chain(l.mask_names().filter_map(polygons)))
+            // A drawn tile layer's mask layers too (#2530).
+            .chain(map.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0).flat_map(|t| t.mask_names().filter_map(polygons)))
             .collect()
     };
     if !complete_layers.is_empty() {
@@ -3695,14 +3684,9 @@ fn render_tilted(
             let complete = sources_ready
                 || map.layers.iter().filter(|l| map.draws_at(l, scale)).any(|l| {
                     l.source.as_ref().and_then(|s| s.chunk_source()).is_some()
-                        || l.mask
-                            .as_deref()
-                            .and_then(|name| {
-                                map.layers.iter().find(|m| m.name.eq_ignore_ascii_case(name) && m.geometry_type() == GeometryType::Polygon)
-                            })
-                            .and_then(|m| m.source.as_ref())
-                            .and_then(|s| s.chunk_source())
-                            .is_some()
+                        || l.mask_names()
+                            .filter_map(|name| map.layers.get(map.mask_polygon_layer(name)?)?.source.as_ref())
+                            .any(|s| s.chunk_source().is_some())
                 });
             if failed_source.is_some() || complete {
                 map.label_lock = lock;
@@ -6047,19 +6031,20 @@ fn holds_picture(cmds: &[gpu_scene::DrawCmd]) -> bool {
 }
 
 /// Whether a frame of `map` for `view` can start from a kept picture and keep its own
-/// ([`frame_cache`]): flat and north-up, with no layer drawing from another (a mask, a tile layer's too, the swipe,
-/// labels turned square to another layer's lines or curved along a guide layer, terrain water).
+/// ([`frame_cache`]): flat and north-up, with no layer drawing from another (a mask, a tile layer's
+/// or a tone's too, the swipe, labels turned square to another layer's lines or curved along a guide layer, terrain water).
 fn keeps_pictures(map: &Map, view: &View) -> bool {
     view.camera.bearing == 0.0
         && view.camera.pitch == 0.0
         && !map.projection.is_globe()
         && map.swipe.is_none()
         && map.view.terrain.as_ref().is_none_or(|t| t.water.is_none())
-        && map
-            .layers
-            .iter()
-            .all(|l| l.mask.is_none() && l.raster_mask.is_none() && l.labels.in_order().all(|c| c.square_to.is_none() && c.guide.is_none()))
-        && map.tiles.iter().all(|t| t.mask.is_none())
+        && map.layers.iter().all(|l| {
+            l.mask_names().next().is_none()
+                && l.raster_mask.is_none()
+                && l.labels.in_order().all(|c| c.square_to.is_none() && c.guide.is_none())
+        })
+        && map.tiles.iter().all(|t| t.mask_names().next().is_none())
 }
 
 #[derive(PartialEq, Eq)]
@@ -6587,6 +6572,13 @@ fn render_frame_attempt(
     let tile_slots = map.tile_slots();
     // Tile layers shown only inside a polygon layer's shapes (#2530).
     let mut mask_paths = MaskPaths::new();
+    // Tones applied only inside or outside a polygon layer's (#5200): first, as they read the
+    // shapes furthest past the picture.
+    let tone_masks = tone_masks(map, &ctx, w, h, &flat, &key, scale, &mut mask_paths, failed_source)?;
+    let tone_share = |of: Toned| {
+        let mask = tone_masks.iter().find(|(t, _)| *t == of).map(|(_, m)| m);
+        move |i: usize| mask.map_or(255, |m| m.data().get(i).copied().unwrap_or(0))
+    };
     let tile_masks = tile_masks(map, &ctx, w, h, &flat, &key, &mut mask_paths, failed_source)?;
     macro_rules! draw_tiles {
         ($over:expr) => {{
@@ -6611,7 +6603,7 @@ fn render_frame_attempt(
                 let mask_of = |i: &usize| tile_masks.iter().find(|(t, _)| t == i).map(|(_, m)| m);
                 // A layer's own tone (#5200), for one that shows.
                 let tone_of =
-                    |i: &usize| map.tiles.get(*i).filter(drawn).filter(|t| t.opacity > 0.0).and_then(|t| post::Adjust::of(t.tone));
+                    |i: &usize| map.tiles.get(*i).filter(drawn).filter(|t| t.opacity > 0.0).and_then(|t| post::Adjust::of(t.tone.as_ref()));
                 let recording = pm.is_recording();
                 // The lowest of them masked or toned.
                 let lowest = which.iter().rev().find(|i| mask_of(i).is_some() || tone_of(i).is_some());
@@ -6658,8 +6650,11 @@ fn render_frame_attempt(
                         };
                         let mut drawn = tiles::draw(&mut own, map, one, view, tile_place, tile_labels, None);
                         if let Some(t) = tone {
-                            t.pixels(&mut own);
-                            drawn.tone(t);
+                            let share = tone_share(Toned::Tiles(*i));
+                            t.pixels(&mut own, &share);
+                            // A label by the tone at its anchor, one off the picture at the nearest edge.
+                            let px = |v: f32, n: u32| (f64::from(v) * view.pixels_per_point).clamp(0.0, f64::from(n - 1)) as usize;
+                            drawn.tone(t, |l| share(px(l.y, h) * w as usize + px(l.x, w)));
                         }
                         if let Some(m) = mask {
                             own.apply_mask(m);
@@ -7050,7 +7045,7 @@ fn render_frame_attempt(
         // shows nothing, so neither is drawn on a canvas of its own for it.
         let mut drop_shadow = if layer.raster.is_none() && opacity > 0.0 { shadow::Beneath::of(layer.shadow, layer.glow) } else { None };
         // A raster's own tone (#5200), given to its pixels before they are composited.
-        let tone = if layer.raster.is_some() { post::Adjust::of(layer.tone) } else { None };
+        let tone = if layer.raster.is_some() { post::Adjust::of(layer.tone.as_ref()) } else { None };
         // Drawn on its own and composited when it is see-through, masked, blended, toned or casts
         // a shadow.
         let mut offscreen = opacity < 0.999
@@ -7237,7 +7232,7 @@ fn render_frame_attempt(
                     let mut target = Pixmap::new(w, h)?;
                     draw_it(&mut target, 1.0);
                     if let Some(t) = tone {
-                        t.pixels(&mut target);
+                        t.pixels(&mut target, tone_share(Toned::Layer(layer.id)));
                     }
                     let target = std::sync::Arc::new(target);
                     if gpu_own {
@@ -10990,7 +10985,8 @@ type MaskPaths = std::collections::HashMap<usize, Option<tiny_skia::Path>>;
 /// polygon layer of that name, as `layer.mask` finds it), the whole picture when there is none:
 /// a layer's mask or a tile layer's (#2530). The shapes' path is kept in `paths`, by the mask
 /// layer's place, for the frame's other masks by it. `None` when its read failed, its source
-/// layer's identity returned through `failed_source`.
+/// layer's identity returned through `failed_source`. `m` reaches `pad` pixels past the picture on
+/// every side.
 fn polygon_mask(
     map: &mut Map,
     ctx: &Ctx,
@@ -11000,6 +10996,7 @@ fn polygon_mask(
     paths: &mut MaskPaths,
     failed_source: &mut Option<u64>,
     m: &mut tiny_skia::Mask,
+    pad: u32,
 ) -> Option<()> {
     let found = by.and_then(|n| map.mask_polygon_layer(n));
     // No (or no usable) mask layer: everything shows.
@@ -11084,9 +11081,89 @@ fn polygon_mask(
         entry.insert(pb.finish());
     }
     if let Some(p) = paths.get(&mi).and_then(Option::as_ref) {
-        m.fill_path(p, FillRule::EvenOdd, true, Transform::identity());
+        m.fill_path(p, FillRule::EvenOdd, true, Transform::from_translate(pad as f32, pad as f32));
     }
     Some(())
+}
+
+/// A layer or tile layer whose tone has a mask: by its id, or its place among the tile layers.
+#[derive(Clone, Copy, PartialEq)]
+enum Toned {
+    Layer(u32),
+    Tiles(usize),
+}
+
+/// How much of its tone (#5200) each pixel takes, of 255, for every drawn raster and tile layer
+/// whose tone is masked by a polygon layer of the map: none for one whose mask names no such
+/// layer, which is toned whole. `None` when a mask can't be allocated or its read failed, as
+/// [`tile_masks`]: the layer would be toned whole.
+fn tone_masks(
+    map: &mut Map,
+    ctx: &Ctx,
+    w: u32,
+    h: u32,
+    flat: &rustgis_map::projection::Flat,
+    key: &str,
+    scale: f64,
+    paths: &mut MaskPaths,
+    failed_source: &mut Option<u64>,
+) -> Option<Vec<(Toned, tiny_skia::Mask)>> {
+    let mask = |t: Option<&rustgis_map::effects::Tone>| {
+        let t = t.filter(|t| t.mask_layer().is_some_and(|n| map.mask_polygon_layer(n).is_some()))?;
+        t.drawn().mask
+    };
+    let layers = map.layers.iter().filter(|l| l.is_raster() && map.draws_at(l, scale));
+    let tiles = map.tiles.iter().enumerate().filter(|(_, t)| t.draws() && t.opacity > 0.0);
+    let wanted: Vec<_> = layers
+        .filter_map(|l| Some((Toned::Layer(l.id), mask(l.tone.as_ref())?)))
+        .chain(tiles.filter_map(|(i, t)| Some((Toned::Tiles(i), mask(t.tone.as_ref())?))))
+        .collect();
+    let feather_px = |m: &rustgis_map::effects::ToneMask| (m.feather * rustgis_map::layout::PT_PER_MM) as f32 * ctx.ppp;
+    let widest = wanted.iter().map(|(_, m)| feather_px(m)).fold(0.0, f32::max);
+    // The shapes past the picture whose edge fades onto it are read too.
+    let ctx = Ctx { past: ctx.past + f64::from(widest), sprites: Default::default(), bursts: Default::default(), ..*ctx };
+    let mut out = Vec::with_capacity(wanted.len());
+    for (of, by) in wanted {
+        let feather = feather_px(&by);
+        let pad = if feather > 0.0 { feather.ceil() as u32 + 1 } else { 0 };
+        let grown = |n: u32| n.checked_add(pad.checked_mul(2)?);
+        let mut m = tiny_skia::Mask::new(grown(w)?, grown(h)?)?;
+        polygon_mask(map, &ctx, flat, key, Some(&by.layer), paths, failed_source, &mut m, pad)?;
+        if pad > 0 {
+            m = feathered(&m, feather, pad as usize)?;
+        }
+        if !by.inside {
+            m.invert();
+        }
+        out.push((of, m));
+    }
+    Some(out)
+}
+
+/// `m`, which reaches `pad` pixels past the picture on every side, cut to it, with its shapes
+/// fading out over `feather` pixels past their edge, evenly, as [`rustgis_map::effects::ValueMask::share`]
+/// fades past a range's ends. Its distance grid is four times `m`'s bytes. `None` when that can't
+/// be reserved, or the frame was stopped.
+fn feathered(m: &tiny_skia::Mask, feather: f32, pad: usize) -> Option<tiny_skia::Mask> {
+    let (gw, gh) = (m.width() as usize, m.height() as usize);
+    let mut d: Vec<f32> = Vec::new();
+    d.try_reserve_exact(m.data().len()).ok()?;
+    // From the pixels at least half inside, whose middles are half a pixel from the edge.
+    d.extend(m.data().iter().map(|a| if *a >= 128 { 0.0 } else { f32::INFINITY }));
+    // Wholly inside or outside, there is no edge to measure from.
+    let edge = d.contains(&0.0) && d.contains(&f32::INFINITY);
+    if edge && shadow::distances(&mut d, gw, gh) != shadow::Widened::Done {
+        return None;
+    }
+    let (w, h) = (gw.checked_sub(2 * pad)?, gh.checked_sub(2 * pad)?);
+    let mut out = tiny_skia::Mask::new(w as u32, h as u32)?;
+    let rows = d.chunks_exact(gw).zip(m.data().chunks_exact(gw)).skip(pad);
+    for (row, (d, was)) in out.data_mut().chunks_exact_mut(w).zip(rows) {
+        for (o, (d2, was)) in row.iter_mut().zip(d.iter().zip(was).skip(pad)) {
+            *o = (((1.0 - (d2.sqrt() - 0.5).max(0.0) / feather).max(0.0) * 255.0).round() as u8).max(*was);
+        }
+    }
+    Some(out)
 }
 
 /// The mask of every drawn tile layer masked by a polygon layer (#2530), by its place among the
@@ -11114,7 +11191,7 @@ fn tile_masks(
     let mut out = Vec::with_capacity(wanted.len());
     for (i, by) in wanted {
         let mut m = tiny_skia::Mask::new(w, h)?;
-        polygon_mask(map, ctx, flat, key, Some(&by), paths, failed_source, &mut m)?;
+        polygon_mask(map, ctx, flat, key, Some(&by), paths, failed_source, &mut m, 0)?;
         out.push((i, m));
     }
     Some(out)
@@ -11173,7 +11250,7 @@ fn layer_masks_in(
     for (id, by, values, swipe) in wanted {
         // A mask that can't be allocated fails the frame: drawn unmasked, its layer would be whole.
         let mut m = tiny_skia::Mask::new(w, h)?;
-        polygon_mask(map, ctx, flat, key, by.as_deref(), paths, failed_source, &mut m)?;
+        polygon_mask(map, ctx, flat, key, by.as_deref(), paths, failed_source, &mut m, 0)?;
         if let Some(x) = swipe
             && let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, (w as f64 * (grown + x) / (1.0 + 2.0 * grown)) as f32, h as f32)
         {

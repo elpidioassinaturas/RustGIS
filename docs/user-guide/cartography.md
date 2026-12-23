@@ -1644,6 +1644,14 @@ their symbols have colours of their own.
 `layer.tone` sets it (`saturation`, `brightness`, `contrast`, each -100 to 100; `"reset": true`
 takes it off), on a raster by `"layer"` and on a tile layer by its name in `"layer"` or its
 `"index"`: `{"layer": "OpenStreetMap", "saturation": -100, "brightness": 25}`.
+Its `"mask"` applies the tone only inside the shapes of a polygon layer, or with `"inside": false`
+only outside them, so one layer can show the study area in natural colour and everything round it
+greyed and lightened: `{"layer": "OpenStreetMap", "saturation": -100, "brightness": 25, "mask":
+{"layer": "Study area", "inside": false, "feather": 3}}`. `"feather"` is how many millimetres on the
+page (0 to 50) the edge fades over, outward from the shapes. The polygon layer may be hidden. Moving
+a slider keeps the mask, `"mask": null` applies the tone to the whole layer again, and removing the
+polygon layer takes the mask off and says so. **Raster to PMTiles** refuses a layer with a masked
+tone, as web tiles have no page to measure the edge on.
 
 **Masking** can also show a layer only where a raster's values are in a range, such as a rock
 texture on slopes above 25° or a shading on the plains below 300 m. Pick the **Raster** (a slope

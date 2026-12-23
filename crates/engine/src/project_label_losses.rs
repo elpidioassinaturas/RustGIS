@@ -1010,7 +1010,7 @@ pub(crate) fn effect_notices<'a>(
             Some(g) if g.check().is_err() => glow_held.push(&l.name),
             _ => {}
         }
-        match l.tone {
+        match &l.tone {
             Some(_) if !l.is_raster() => tone_features.push(&l.name),
             Some(t) if t.check().is_err() => tone_held.push(&l.name),
             _ => {}
@@ -1067,7 +1067,7 @@ pub(crate) fn effect_notices<'a>(
     }
     if !tone_held.is_empty() {
         notices.push(say(
-            "{n} layer(s) ({names}): the tone's saturation, brightness or contrast is out of range, so it is drawn held to its range (the next change to the tone keeps that)",
+            "{n} layer(s) ({names}): the tone's saturation, brightness, contrast or mask feather is out of range, so it is drawn held to its range (the next change to the tone keeps that)",
             &tone_held,
         ));
     }

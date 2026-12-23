@@ -1999,6 +1999,13 @@ impl Layer {
         self.raster.is_some()
     }
 
+    /// The polygon layers, by name, whose shapes say where it is drawn, or where its tone (#5200)
+    /// applies.
+    pub fn mask_names(&self) -> impl Iterator<Item = &str> {
+        let tone = self.tone.as_ref().filter(|_| self.is_raster());
+        self.mask.as_deref().into_iter().chain(tone.and_then(effects::Tone::mask_layer))
+    }
+
     pub fn geometry_type(&self) -> GeometryType {
         self.dataset.geometry_type
     }
