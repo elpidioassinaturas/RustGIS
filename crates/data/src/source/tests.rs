@@ -6,6 +6,36 @@ use rustgis_geom::{Coord, lonlat_to_merc};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn other_srid_losses_are_counted_and_clean_columns_are_silent() {
+    assert!(other_srid_note(4326, 0).is_none());
+    let one = other_srid_note(4326, 1).unwrap();
+    assert_eq!(one.loss, Some(crate::loss::LossCode::DroppedFeature));
+    assert_eq!(one.text, "the column doesn't fix a coordinate system: 1 row was left out because its SRID isn't EPSG:4326");
+    let several = other_srid_note(3857, 7).unwrap();
+    assert_eq!(several.loss, Some(crate::loss::LossCode::DroppedFeature));
+    assert!(several.text.contains("7 rows were left out") && several.text.ends_with("EPSG:3857"), "{}", several.text);
+
+    assert!(other_srid_note(0, 0).is_none());
+    let zero = other_srid_note(0, 2).unwrap();
+    assert_eq!(zero.loss, Some(crate::loss::LossCode::DroppedFeature));
+    assert!(
+        zero.text.contains("2 rows were left out") && zero.text.ends_with("0 (unspecified)") && !zero.text.contains("EPSG:0"),
+        "{}",
+        zero.text
+    );
+
+    let timed_out = other_srid_unchecked_note(26910, OtherSridUnchecked::TimedOut(10));
+    assert!(timed_out.contains("couldn't be checked within 10 s") && timed_out.contains("EPSG:26910"), "{timed_out}");
+    let failed = other_srid_unchecked_note(26910, OtherSridUnchecked::Error("permission denied"));
+    assert!(failed.contains("permission denied") && !failed.contains("within") && failed.contains("EPSG:26910"), "{failed}");
+    let large = other_srid_unchecked_note(4326, OtherSridUnchecked::LargeTable);
+    assert!(large.contains("large tables aren't scanned") && large.contains("EPSG:4326"), "{large}");
+    let no_count = other_srid_unchecked_note(0, OtherSridUnchecked::NoCount);
+    assert!(no_count.contains("couldn't be checked") && no_count.contains("0 (unspecified)") && !no_count.contains("EPSG:0"), "{no_count}");
+}
+
 /// Builds a minimal synthetic X.509 v3 CA certificate in DER and PEM for offline CA-loader tests.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn synthetic_ca_cert() -> (Vec<u8>, String) {
@@ -7981,5 +8011,37 @@ fn an_area_read_in_pieces_emits_fieldless_points_and_holds_progress_through_last
             "{name}: progress must reach 100% after final visit"
         );
         assert!(seen_during_visit.last().is_some_and(|&(d, t)| d < t), "{name}: {seen_during_visit:?}");
+    }
+}
+
+/// A source that says, or doesn't, that its polygons lie on the left of their rings (#1354).
+struct Sided(Box<dyn FeatureSource>, bool);
+impl FeatureSource for Sided {
+    fn info(&self) -> &SourceInfo {
+        self.0.info()
+    }
+    fn read(&self, req: &Request) -> Result<Batch> {
+        self.0.read(req)
+    }
+    fn polygon_on_left(&self) -> bool {
+        self.1
+    }
+}
+
+/// An area filter measures a loop around a pole by the side its source says is inside: a westward
+/// loop along 80° N is everything south of it where the source says its polygons lie on the left
+/// of their rings, and the Arctic cap otherwise (#1354).
+#[test]
+fn an_area_filter_reads_a_loop_by_the_side_its_source_says() {
+    let mut ds = Dataset::new("caps", GeometryType::Polygon, vec![]);
+    let ring: Vec<Coord> = (0..12).map(|i| Coord::new(-30.0 * f64::from(i), 80.0)).chain([Coord::new(0.0, 80.0)]).collect();
+    ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+    let bytes = fgb::write(&ds).unwrap();
+    for (left, kept) in [(true, true), (false, false)] {
+        let src = Sided(open_bytes("caps.fgb", bytes.clone(), None).unwrap(), left);
+        let feature = src.read(&Request::all()).unwrap().features.remove(0);
+        let filter = AreaQuery::compile(&src, "$area > 1e14").unwrap();
+        assert_eq!(filter.matches(&feature), kept, "polygon_on_left: {left}");
+        assert_eq!(filter.refusal(), None);
     }
 }

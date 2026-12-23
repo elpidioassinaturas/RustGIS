@@ -333,7 +333,7 @@ loss_codes! {
         "dropped.reference",
         Dropped,
         "Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.",
-        "Correct the file so it holds the item referred to, or add what was left out again.",
+        "Correct the file so it holds the item referred to, or add what was left out again. After deleting a relationship's key field, Undo brings the relationship back; otherwise define it again.",
     ),
     DroppedSymbolLayers => (
         "dropped.symbol-layers",
@@ -790,6 +790,12 @@ loss_codes! {
         Dropped,
         "An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt), an ArcGIS style (.stylx, .style), or a style beside a dataset or a text file (.qml, .sld), none of which is used when the package is added, so it was left out.",
         "Use the toolbox or the ArcGIS style in ArcGIS; the package's data is added without them. A QGIS style (.qml) beside a file, with exactly its name, is applied when that file is added by itself, from the folder the package was unpacked to; apply one beside a geodatabase to its layers with Import QGIS Style. RustGIS does not read a .sld style."
+    ),
+    DroppedColorKey => (
+        "dropped.color-key",
+        Dropped,
+        "A layout's colorbar or bivariate key was drawn as an empty placeholder, as its layer is no longer drawn in a way it can show.",
+        "Draw the layer again in a way the element shows, which its notice says, or pick another layer for it. For a bivariate key whose order no longer names the classes, give the order again, or null for the usual one."
     ),
     DroppedElement => (
         "dropped.element",

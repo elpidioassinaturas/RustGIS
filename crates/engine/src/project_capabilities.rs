@@ -908,6 +908,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
     ("layout-profile", command_uses_profile),
+    ("layout-bivariate", command_uses_bivariate),
     ("layout-text-size", command_uses_text_size),
     ("layout-legend-fit", command_uses_legend_fit),
     ("layout-legend-class-labels", command_uses_legend_class_labels),
@@ -968,6 +969,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("tile-mask", command_masks_tiles),
     ("raster-scaled", command_scales_tiles),
     ("scan-exif", command_imports_jpeg),
+    ("scan-fit", command_keeps_scan_fit),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
     ("layout-day-first-date", command_dates_day_first),
@@ -1399,6 +1401,16 @@ fn command_casts_shadow(id: &str, params: &Value) -> bool {
     match id {
         "layer.shadow" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_shadow)),
+        _ => false,
+    }
+}
+
+/// A saved `raster.georeference` that keeps its scan's fit (`keepSource`): an older reader has no
+/// such parameter, so the step would warp the scan for good where it runs.
+fn command_keeps_scan_fit(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.georeference" => params.get("keepSource").and_then(Value::as_bool) == Some(true),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_keeps_scan_fit)),
         _ => false,
     }
 }
@@ -2242,6 +2254,24 @@ fn command_uses_profile(id: &str, params: &Value) -> bool {
         // A layout file, read as each of these commands reads its own (`imported_layout_text`).
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Profile\""], |e| e.kind.is_profile()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_profile)),
+        _ => false,
+    }
+}
+
+/// Whether an element is the key of a layer drawn by two variables (#5197).
+fn is_bivariate(e: &rustgis_map::layout::Element) -> bool {
+    matches!(e.kind, rustgis_map::layout::ElementKind::Bivariate(_))
+}
+
+/// A layout command that adds, changes or brings in a bivariate key (#5197): an older reader
+/// refuses the kind `bivariate` of `layout.addElement`, ignores the keys of `layout.update` only
+/// such a key reads, and refuses the kind `Bivariate` of a layout file.
+fn command_uses_bivariate(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => params.get("kind").and_then(Value::as_str) == Some("bivariate"),
+        "layout.update" => crate::cmd::layout::BIVARIATE_ONLY_KEYS.iter().any(|k| params.get(*k).is_some()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Bivariate\""], is_bivariate),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_bivariate)),
         _ => false,
     }
 }
@@ -3765,6 +3795,13 @@ fn raster_scaled(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.scaled && r.data.as_ref().is_none_or(|d| d.in_physical_units))
 }
 
+/// Whether a scan keeps the control points it was fitted to (`raster.georeference` with
+/// `keepSource`): an older reader would read its file as laid over the view and save it so,
+/// dropping the fit.
+fn scan_fit(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.georef.is_some())
+}
+
 /// An older reader would draw the stored JPEG pixels in a box chosen for the turned ones.
 fn scan_exif(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.scan_exif.is_some())
@@ -4066,6 +4103,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (!layer.exclusions.is_empty(), super::ATTENTION_EXCLUSIONS),
         (raster_scaled(layer), "raster-scaled"),
         (scan_exif(layer), "scan-exif"),
+        (scan_fit(layer), "scan-fit"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
         (layer.renderer.has_off(), super::CLASSES_OFF),
         (layer.keeps_fill_levels(), super::FILL_LEVELS),
@@ -4123,6 +4161,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
     let mut oriented = false;
+    let mut fitted = false;
     let mut exclusions = false;
     let mut snap_modes = false;
     let mut classes_off = false;
@@ -4267,6 +4306,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         oriented |= map.layers.iter().any(scan_exif);
+        fitted |= map.layers.iter().any(scan_fit);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
         classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
@@ -4322,6 +4362,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
         (oriented, "scan-exif"),
+        (fitted, "scan-fit"),
         (class_order, UNIQUE_KEEP_ORDER),
         (classes_off, super::CLASSES_OFF),
         (fill_levels, super::FILL_LEVELS),
@@ -4577,6 +4618,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
+        (elements().any(is_bivariate), "layout-bivariate"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
         (elements().any(|e| e.anchor.is_some()), "layout-element-anchor"),
         (elements().any(|e| e.shadow.is_some()), "layout-element-shadow"),
@@ -6112,6 +6154,8 @@ mod tests {
             (&["scan-exif"], "layer.addUrl", json!({"url": "https://x.org/overlay.kmz "})),
             (&["scan-exif"], "layer.addUrl", json!({"url": "https://x.org/photo.PNG?v=3"})),
             (&["scan-exif"], "layer.addDownload", json!({"url": "https://x.org/photo.png", "id": 1})),
+            (&["scan-fit"], "raster.georeference", json!({"layer": "plate", "transform": "affine", "points": [], "keepSource": true})),
+            (&[], "raster.georeference", json!({"layer": "plate", "transform": "affine", "points": []})),
             (&[], "layer.addData", json!({"path": "roads.kml", "layer": "roads"})),
             (&[], "layer.addDataText", json!({"fileName": "points.kml", "text": "<kml><Placemark/></kml>"})),
             (&["slope-percent"], "raster.function", json!({"function": "slope", "units": "percent"})),
@@ -6149,6 +6193,8 @@ mod tests {
             (&["layout-section"], "layout.update", json!({"element": 1, "section": {"name": "A", "y": 0}})),
             (&["layout-profile"], "layout.import", json!({"text": profile_layout})),
             (&["layout-profile"], "layout.addElement", json!({"kind": "profile"})),
+            (&["layout-bivariate"], "layout.addElement", json!({"kind": "bivariate", "layer": "Towns"})),
+            (&["layout-bivariate"], "layout.update", json!({"element": 2, "xClasses": null})),
             (&["layout-profile"], "layout.update", json!({"element": 2, "thickness": 20})),
             (&["layout-text-size"], "layout.update", json!({"element": 1, "textSize": 12})),
             (&["layout-legend-fit"], "layout.update", json!({"element": 1, "fit": "adjustSize"})),

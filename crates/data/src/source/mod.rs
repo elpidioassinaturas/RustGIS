@@ -289,6 +289,9 @@ pub struct Batch {
     /// ([`FeatureSource::text_encoding`]), so hold U+FFFD in place of those bytes, counted for each
     /// field by its position. Said by [`not_utf8_note`].
     pub not_utf8: Vec<usize>,
+    /// Whether `features`, a `complete` read of an extent, are every row of the source, asked in
+    /// the snapshot that gave them. `None` from a source that didn't ask.
+    pub every_row: Option<bool>,
 }
 
 /// What a read says of the `features` that kept only some of their parts
@@ -303,6 +306,66 @@ pub fn part_kept_note(features: usize) -> Option<crate::loss::Note> {
         crate::loss::LossCode::DroppedGeometry,
         format!("{what}: only the parts and holes that can be read, of the first part's type (points, lines or polygons), are kept"),
     ))
+}
+
+/// How what opening a table says of a column with no fixed SRID begins.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const ANY_SRID: &str = "the column doesn't fix a coordinate system";
+
+/// Why an unconstrained database spatial column's other-SRID probe did not return a count.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum OtherSridUnchecked<'a> {
+    /// The table is at or above the exact-count threshold, so opening does not scan it.
+    LargeTable,
+    /// The bounded probe exceeded its timeout in seconds.
+    TimedOut(u64),
+    /// The probe returned a non-timeout error.
+    Error(&'a str),
+    /// The probe returned no readable count.
+    NoCount,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn other_srid_target(srid: i64) -> String {
+    if srid == 0 { "0 (unspecified)".to_string() } else { format!("EPSG:{srid}") }
+}
+
+/// A database row whose geometry carries another SRID than the one inferred for an
+/// unconstrained spatial column. Nothing is said when the check found none.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn other_srid_note(srid: i64, rows: u64) -> Option<crate::loss::Note> {
+    let (what, whose) = match rows {
+        0 => return None,
+        1 => ("1 row was".to_string(), "its"),
+        n => (format!("{n} rows were"), "their"),
+    };
+    let target = other_srid_target(srid);
+    Some(crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedFeature,
+        format!("{ANY_SRID}: {what} left out because {whose} SRID isn't {target}"),
+    ))
+}
+
+/// What an unconstrained database spatial column says when its other-SRID check did not run or did
+/// not finish. This is a plain notice ("may"), not a coded loss: an unverified table may have all
+/// rows in one SRID, so failing `--strict` on it would reject clean tables.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn other_srid_unchecked_note(srid: i64, reason: OtherSridUnchecked<'_>) -> String {
+    let target = other_srid_target(srid);
+    match reason {
+        OtherSridUnchecked::LargeTable => {
+            format!("{ANY_SRID}: large tables aren't scanned for rows whose SRID isn't {target}; any such rows are left out")
+        }
+        OtherSridUnchecked::TimedOut(seconds) => {
+            format!("{ANY_SRID}: it couldn't be checked within {seconds} s for rows whose SRID isn't {target}; any such rows are left out")
+        }
+        OtherSridUnchecked::Error(err) => {
+            format!("{ANY_SRID}: it couldn't be checked for rows whose SRID isn't {target} ({err}); any such rows are left out")
+        }
+        OtherSridUnchecked::NoCount => {
+            format!("{ANY_SRID}: it couldn't be checked for rows whose SRID isn't {target}; any such rows are left out")
+        }
+    }
 }
 
 /// A vector area read leaves out features whose geometry has no location: counted by its tally,
@@ -1005,6 +1068,7 @@ pub trait FeatureSource: Send + Sync {
             }
             memory::halve(&mut batch.features);
             batch.complete = false;
+            batch.every_row = None;
         }
         Ok(batch)
     }
@@ -1238,6 +1302,8 @@ impl AreaQuery {
         let mut schema = Dataset::new(info.name.clone(), info.geometry_type, info.fields.clone());
         schema.crs = info.coordinate_system();
         schema.held_in = src.coord_crs();
+        // `$area` reads a loop around a pole by the side its source says is inside (#1354).
+        schema.polygon_on_left = src.polygon_on_left();
         let expression = crate::query::parse(text, &schema).map_err(DataError::Format)?;
         let ambiguous = crate::query::uses_area(&expression).then(|| std::sync::Mutex::new(crate::AreaAmbiguity::for_dataset(&schema)));
         Ok(Self { schema, expression, ambiguous })
