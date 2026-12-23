@@ -454,6 +454,7 @@ pub(super) fn hosted_within(s: &mut Session, p: &Value, out: super::exports::Out
     let r = raster(s, p)?;
     let lname = super::imagery::raster_name(s.map(), p)?.to_string();
     let mut layer = s.map().layer_by_name(&lname).cloned().ok_or("no such layer")?;
+    rustgis_render::raster_export::whole_tone(layer.tone.as_ref())?;
     // Tiled even when hidden on the map.
     layer.visible = true;
     // The raster's extent in longitude/latitude, from its corners and edges.
@@ -501,11 +502,11 @@ pub(super) fn hosted_within(s: &mut Session, p: &Value, out: super::exports::Out
             }
         }
     }
-    // A map holding only this raster (and what masks it), on a blank basemap, draws each tile.
+    // A map holding only this raster, on a blank basemap, draws each tile.
     let mut map = rustgis_map::Map::new("tiles");
     map.basemap = rustgis_map::Basemap::Blank;
     map.graticule = false;
-    map.layers = s.map().alone(layer);
+    map.layers = vec![layer];
     let mut parts = out.parts();
     let (mut held, mut n) = (0usize, 0usize);
     for (z, x, y) in &jobs {

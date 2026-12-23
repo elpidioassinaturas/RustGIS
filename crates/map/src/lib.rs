@@ -5994,14 +5994,6 @@ impl Map {
         names.filter_map(|n| self.layers.get(self.mask_polygon_layer(n)?)).map(|l| l.id).collect()
     }
 
-    /// `l` and the layers that mask it, hidden: the layers of a map that draws `l` alone.
-    pub fn alone(&self, l: Layer) -> Vec<Layer> {
-        let masks = self.masks_named(l.mask_names());
-        let masks = self.layers.iter().filter(|m| m.id != l.id && masks.contains(&m.id)).cloned();
-        let masks: Vec<Layer> = masks.map(|m| Layer { visible: false, ..m }).collect();
-        std::iter::once(l).chain(masks).collect()
-    }
-
     /// Whether the mask `by` names ([`Map::mask_polygon_layer`]) leaves out a point in the camera's
     /// coordinates, as a frame fills it: outside its polygons, which are filled even-odd, all
     /// rings together, so where two of them overlap is outside too. Every feature counts, as for

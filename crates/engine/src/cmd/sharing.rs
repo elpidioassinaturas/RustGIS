@@ -430,6 +430,13 @@ fn share_bytes_inner(
             let mut renames = rustgis_data::io::FieldRenames::default();
             let html = out.file(|w| write_web_map(w, &m, &m.name, &mut unplaced, &mut limited, feature_limit, &mut renames))?;
             unplaced.say(s, "The web map");
+            // Each raster is a picture drawn without the layers that mask it, or its tone (#5200).
+            let masked = |l: &&Layer| l.visible && l.is_raster() && !m.masks_named(l.mask_names()).is_empty();
+            let names: Vec<&str> = m.layers.iter().filter(masked).map(|l| l.name.as_str()).collect();
+            if !names.is_empty() {
+                let text = format!("{}: drawn or toned whole in the web map, which takes no masks", names.join(", "));
+                s.notify_loss(LossCode::DroppedMask, text.into());
+            }
             if let Some(note) = renames.geojson_note("The web map") {
                 s.say(note);
             }
@@ -1645,7 +1652,7 @@ const L=["#,
             let mut only = Map::new("raster");
             only.basemap = rustgis_map::Basemap::Blank;
             only.graticule = false;
-            only.layers = m.alone(l.clone());
+            only.layers = vec![l.clone()];
             let (a, b) = (
                 rustgis_geom::lonlat_to_merc(Coord::new(e.min_x, e.min_y.max(-85.0))),
                 rustgis_geom::lonlat_to_merc(Coord::new(e.max_x, e.max_y.min(85.0))),

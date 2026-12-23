@@ -3688,7 +3688,9 @@ fn render_tilted(
             render_frame(map, &v, full_res_rasters, Backend::Cpu, Labels::Tilted(view, &mut gathered), false, failed_source, env)
         else {
             let scale = map.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+            // One tone's mask that can't be held or read fails the frame, as in a flat view (#5200).
             let complete = sources_ready
+                || !drawn_tone_masks(map, scale).is_empty()
                 || map.layers.iter().filter(|l| map.draws_at(l, scale)).any(|l| {
                     l.source.as_ref().and_then(|s| s.chunk_source()).is_some()
                         || l.mask_names()

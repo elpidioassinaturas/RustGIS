@@ -329,9 +329,14 @@ fn a_tones_mask_is_made_once_and_within_the_memory_allowed() {
     // The picture's pixels: less than the grid, which the feather widens.
     shadow::GRID_LIMIT.with(|n| n.set(Some(400 * 80)));
     assert!(render(&mut m, &view()).is_none());
+    // Tilted, no band is left out of the picture in its place.
+    let mut tilted = view();
+    tilted.camera.pitch = 60.0;
+    assert!(render(&mut m, &tilted).is_none());
     for id in [a, b] {
         m.layer_mut(id).unwrap().tone = masked(true, 0.0);
     }
+    assert!(render(&mut m, &tilted).is_some());
     assert!(render(&mut m, &view()).is_some());
 }
 

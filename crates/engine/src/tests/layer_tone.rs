@@ -287,30 +287,37 @@ fn a_mobile_package_keeps_the_hidden_layer_a_mask_names() {
     assert_eq!(packed(&|s, dem| s.map_mut().layer_mut(dem).unwrap().tone = toned.clone()), with);
     assert_eq!(packed(&|s, dem| s.map_mut().layer_mut(dem).unwrap().mask = Some("Countries".into())), with);
     assert_eq!(packed(&|s, _| s.map_mut().tiles[0].tone = toned.clone()), with);
+    // A hidden tile layer draws nothing to mask.
+    let hidden = |s: &mut Session, _| {
+        s.map_mut().tiles[0].tone = toned.clone();
+        s.map_mut().tiles[0].visible = false;
+    };
+    assert_eq!(packed(&hidden), alone);
 }
 
-/// The pictures of one raster that a web map and hosted imagery hold are toned where the map tones
-/// it: the layer that masks the tone is drawn with it.
+/// Hosted imagery refuses a masked tone, as Raster To PMTiles does, and a web map draws a masked
+/// raster, or its tone, whole and says so.
 #[test]
-fn a_raster_shared_alone_is_toned_as_on_the_map() {
-    let (mut s, dem) = with_layers();
-    let mut far = rustgis_data::Dataset::new("Far", rustgis_data::GeometryType::Polygon, vec![]);
-    let ring = [(-60.0, -10.0), (-50.0, -10.0), (-50.0, 0.0), (-60.0, -10.0)].map(|(x, y)| rustgis_data::Coord::new(x, y));
-    far.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring.to_vec()]])), vec![]);
-    let far = s.map_mut().add_dataset(far);
-    s.map_mut().layer_mut(far).unwrap().visible = false;
-    let mut shared = |t: Option<Tone>| {
-        s.map_mut().layer_mut(dem).unwrap().tone = t;
-        let tiles = crate::cmd::deeplearning::hosted_bytes(&mut s, &json!({"layer": "dem", "maxZoom": 10})).unwrap().0;
-        (tiles, crate::cmd::sharing::share_bytes(&mut s, "webMap", &json!({})).unwrap().1)
+fn a_raster_shared_alone_says_its_mask_is_lost() {
+    let shared = |mask_it: &dyn Fn(&mut rustgis_map::Layer)| {
+        let (mut s, dem) = with_layers();
+        mask_it(s.map_mut().layer_mut(dem).unwrap());
+        let tiles = crate::cmd::deeplearning::hosted_bytes(&mut s, &json!({"layer": "dem", "maxZoom": 10}));
+        let mark = s.notice_mark();
+        let page = crate::cmd::sharing::share_bytes(&mut s, "webMap", &json!({})).unwrap().1;
+        let lost: Vec<String> =
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedMask)).map(|n| n.text.clone()).collect();
+        (tiles.map(drop), page, lost)
     };
-    let plain = shared(None);
-    let bright = |inside| Some(Tone { mask: mask("Far", inside, 0.0), ..tone(0.0, 60.0, 0.0).unwrap() });
-    // The raster is all outside the shapes.
-    let none = shared(bright(true));
-    assert!(none.0 == plain.0 && none.1 == plain.1, "nothing toned: {} {}", none.0 == plain.0, none.1 == plain.1);
-    let whole = shared(bright(false));
-    assert!(whole.0 != plain.0 && whole.1 != plain.1, "toned whole");
+    let bright = |mask| Some(Tone { mask, ..tone(0.0, 60.0, 0.0).unwrap() });
+    let whole = shared(&|l| l.tone = bright(None));
+    assert_eq!((whole.0, whole.2), (Ok(()), vec![]));
+    let said = ["dem: drawn or toned whole in the web map, which takes no masks"];
+    let toned = shared(&|l| l.tone = bright(mask("Countries", true, 0.0)));
+    assert!(toned.0.unwrap_err().contains("the layer's tone is masked by the polygons of 'Countries'"));
+    assert_eq!(toned.2, said);
+    assert!(toned.1 == whole.1, "toned whole");
+    assert_eq!(shared(&|l| l.mask = Some("Countries".into())).2, said);
 }
 
 /// The fixture opens with its tone's mask and saves as it was; a feather edited by hand out of
@@ -326,6 +333,36 @@ fn a_saved_tone_mask_opens_as_saved() {
     let far = text.to_string().replace("3.0", "900.0");
     let p = Project::from_json(&far).unwrap();
     assert_eq!(p.maps[0].tiles[0].tone.as_ref().unwrap().mask, mask("Study area", false, 50.0));
+}
+
+/// A project or a map file whose tone is masked by no polygon layer of its map opens with the mask
+/// kept, and the tone covering the whole layer is said.
+#[test]
+fn a_tone_saved_with_a_mask_its_map_lacks_is_said() {
+    let text = include_str!("../../../../schema/fixtures/layer_tone_mask.rgis");
+    let lost = |p: &mut Project| -> Vec<String> {
+        let read = p.take_read_notices(&crate::project::ALL_PARTS).into_iter();
+        read.filter(|n| n.loss == Some(LossCode::DroppedMask)).map(|n| n.text.english()).collect()
+    };
+    let mut whole = Project::from_json(text).unwrap();
+    whole.maps[0].add_dataset(rustgis_data::Dataset::new("Study area", rustgis_data::GeometryType::Polygon, vec![]));
+    assert_eq!(lost(&mut Project::from_json(&serde_json::to_string(&whole).unwrap()).unwrap()), [""; 0]);
+    let mut text: Value = serde_json::from_str(text).unwrap();
+    text["maps"][0]["tiles"][0]["tone"]["mask"]["layer"] = json!("Gone");
+    let mut p = Project::from_json(&text.to_string()).unwrap();
+    let name = p.maps[0].tiles[0].name.clone();
+    let want = format!("1 layer(s) ('{name}'): the tone is masked by 'Gone', not a polygon layer of the map, so it covers the whole layer");
+    assert_eq!(lost(&mut p), [want.as_str()]);
+    assert_eq!(p.maps[0].tiles[0].tone.as_ref().unwrap().mask, mask("Gone", false, 3.0));
+
+    let path = std::env::temp_dir().join(format!("rustgis-5200-mask-{}.rgismap", std::process::id()));
+    let mut s = Session::new(p);
+    s.run("map.save", &json!({"path": path})).unwrap();
+    let file = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mark = s.notice_mark();
+    s.run("map.import", &json!({"text": file})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedMask) && n.text == want));
 }
 
 /// Copy Symbology takes the tone with a raster's blend, and a copy of the layer keeps it.

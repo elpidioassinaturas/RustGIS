@@ -797,15 +797,21 @@ fn copy_streams(
     Ok(copied)
 }
 
-/// What is said of the layers and tile layers masked, or whose tone is (#5200), by a layer of
-/// `left_out`: without it they are drawn whole.
-fn masked_by(map: &rustgis_map::Map, left_out: &[u32]) -> Option<rustgis_data::loss::Note> {
-    let lost = |names: &mut dyn Iterator<Item = &str>| map.masks_named(names).iter().any(|id| left_out.contains(id));
-    let layers = map.layers.iter().filter(|l| !left_out.contains(&l.id) && lost(&mut l.mask_names())).map(|l| l.name.as_str());
-    let tiles = map.tiles.iter().filter(|t| lost(&mut t.mask_names())).map(|t| t.name.as_str());
+/// Takes off the masks of the tones (#5200) masked by a layer of `left_out`, and gives what is said
+/// of them and of the layers and tile layers one masked: without it they are drawn or toned whole.
+fn masked_by(map: &mut rustgis_map::Map, left_out: &[u32]) -> Option<rustgis_data::loss::Note> {
+    let gone = |map: &rustgis_map::Map, name: &str| map.masks_named(std::iter::once(name)).iter().any(|id| left_out.contains(id));
+    let layers = map.layers.iter().filter(|l| !left_out.contains(&l.id) && l.mask_names().any(|n| gone(map, n))).map(|l| l.name.as_str());
+    let tiles = map.tiles.iter().filter(|t| t.mask_names().any(|n| gone(map, n))).map(|t| t.name.as_str());
     let names: Vec<&str> = layers.chain(tiles).collect();
     let text = format!("{}: drawn or toned whole in the field package, as the layer that masks it was left out", names.join(", "));
-    (!names.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedMask, text))
+    let note = (!names.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedMask, text));
+    let tones = map.layers.iter().map(|l| &l.tone).chain(map.tiles.iter().map(|t| &t.tone)).flatten();
+    let lost: Vec<String> = tones.filter_map(|t| t.mask.as_ref()).filter(|m| gone(map, &m.layer)).map(|m| m.layer.clone()).collect();
+    for tone in map.layers.iter_mut().map(|l| &mut l.tone).chain(map.tiles.iter_mut().map(|t| &mut t.tone)).flatten() {
+        tone.mask.take_if(|m| lost.contains(&m.layer));
+    }
+    note
 }
 
 /// Counts every in-area row even when the layer is too large, dropping the retained rows as
@@ -2457,6 +2463,8 @@ mod tests {
         let said: Vec<&str> =
             losses.iter().filter(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedMask)).map(|n| n.text.as_str()).collect();
         assert_eq!(said, ["Cities, Toned: drawn or toned whole in the field package, as the layer that masks it was left out"]);
+        // The tone stays, without a mask that a layer added later could take up.
+        assert_eq!(map.tiles[0].tone, Some(rustgis_map::effects::Tone { saturation: -100.0, ..Default::default() }));
     }
 
     #[test]
