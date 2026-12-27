@@ -454,7 +454,7 @@ impl Before {
             record.shape = Some(Shape::of(&s.project));
             if let Ok(bytes) = encode(&record) {
                 // A later checkpoint keeps imported data even if its input file goes away.
-                let checkpoint = !record.inputs.is_empty() || matches!(id, "edit.undo" | "edit.redo");
+                let checkpoint = !record.inputs.is_empty() || matches!(id, "edit.undo" | "edit.redo" | "project.restore");
                 return Recorded::Entry { bytes, checkpoint, before: self.state };
             }
             record.stop = Some(Stop::Size);
@@ -685,6 +685,9 @@ impl Replay {
             }
         } else if !spec.changes_project() || !spec.mutates {
             return Err(refuse("it can't be repeated safely"));
+        }
+        if id == "project.restore" {
+            return Err(refuse("it went back to a checkpoint, which isn't kept after RustGIS closes"));
         }
         let previous_context = context.apply(s).map_err(refuse)?;
         let previous_basemap = s.new_map_basemap;

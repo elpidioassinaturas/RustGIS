@@ -1,5 +1,9 @@
 //! Budget for Undo/Redo snapshots and data retained by them, the live project and queued readers.
-use crate::{Project, Step, notice_text::NoticeText};
+use crate::{
+    Project, Step,
+    checkpoints::{Checkpoint, MAX_CHECKPOINTS},
+    notice_text::NoticeText,
+};
 use rustgis_data::{Features, Piece};
 use std::{
     collections::{HashMap, HashSet},
@@ -530,6 +534,11 @@ pub(crate) struct Budget {
     estimates: HashMap<usize, (Key, usize)>,
     readers: Readers,
     live_parameters: Option<(u64, usize)>,
+    /// The project's named checkpoints (#4884), oldest first: kept here to be counted with what
+    /// the session holds.
+    pub(crate) checkpoints: Vec<Checkpoint>,
+    /// Those dropped since the session last said so.
+    pub(crate) dropped_checkpoints: Vec<String>,
 }
 
 impl Default for Budget {
@@ -548,6 +557,8 @@ impl Default for Budget {
             estimates: HashMap::new(),
             readers: Readers::default(),
             live_parameters: None,
+            checkpoints: Vec::new(),
+            dropped_checkpoints: Vec::new(),
         }
     }
 }
@@ -637,8 +648,65 @@ impl Budget {
             bytes = bytes.saturating_add(step_bytes(step)).saturating_add(self.private_bytes(&step.8.rows, &mut seen));
         }
         bytes = bytes.saturating_add(self.private_bytes(&self.readers.allocations(), &mut seen));
-        let projects = std::iter::once(live).chain(undo.iter().chain(redo).map(|step| &step.0));
-        (bytes as u64).saturating_add(raster_bytes(projects, &mut HashSet::new()))
+        let kept = std::mem::take(&mut self.checkpoints);
+        for checkpoint in &kept {
+            bytes = bytes.saturating_add(self.checkpoint_bytes(checkpoint, &mut seen));
+        }
+        let projects = std::iter::once(live).chain(undo.iter().chain(redo).map(|step| &step.0)).chain(kept.iter().map(|c| &c.project));
+        let total = (bytes as u64).saturating_add(raster_bytes(projects, &mut HashSet::new()));
+        self.checkpoints = kept;
+        total
+    }
+
+    /// A checkpoint's record and the rows not yet `seen`, rasters apart.
+    fn checkpoint_bytes(&mut self, checkpoint: &Checkpoint, seen: &mut HashSet<usize>) -> usize {
+        size_of::<Checkpoint>()
+            .saturating_add(key_buffer_bytes(&checkpoint.memory.rows))
+            .saturating_add(checkpoint.memory.owned_bytes)
+            .saturating_add(self.private_bytes(&checkpoint.memory.rows, seen))
+    }
+
+    /// What each checkpoint holds that the open project doesn't, in their order. Data two of them
+    /// share is charged to the newer one.
+    pub(crate) fn checkpoint_sizes(&mut self, live: &Project) -> Vec<u64> {
+        let mut seen: HashSet<_> = rows(live).flat_map(Features::pieces).map(|piece| piece.id()).collect();
+        let mut rasters = HashSet::new();
+        raster_bytes(std::iter::once(live), &mut rasters);
+        let kept = std::mem::take(&mut self.checkpoints);
+        let mut sizes: Vec<u64> = kept
+            .iter()
+            .rev()
+            .map(|c| {
+                let bytes = self.checkpoint_bytes(c, &mut seen) as u64;
+                bytes.saturating_add(raster_bytes(std::iter::once(&c.project), &mut rasters))
+            })
+            .collect();
+        sizes.reverse();
+        self.checkpoints = kept;
+        sizes
+    }
+
+    /// Drops the oldest checkpoints past [`MAX_CHECKPOINTS`] or the Undo budget, which they have
+    /// to themselves. The newest is always kept, as the newest Undo step is.
+    pub(crate) fn trim_checkpoints(&mut self, live: &Project) {
+        if self.checkpoints.is_empty() {
+            return;
+        }
+        let over = self.checkpoints.len().saturating_sub(MAX_CHECKPOINTS);
+        self.dropped_checkpoints.extend(self.checkpoints.drain(..over).map(|c| c.name));
+        let sizes = self.checkpoint_sizes(live);
+        let mut used = 0u64;
+        let keep = sizes
+            .iter()
+            .rev()
+            .enumerate()
+            .take_while(|(newer, bytes)| {
+                used = used.saturating_add(**bytes);
+                *newer == 0 || used <= self.limit as u64
+            })
+            .count();
+        let drop = self.checkpoints.len() - keep;
+        self.dropped_checkpoints.extend(self.checkpoints.drain(..drop).map(|c| c.name));
     }
 
     fn live_buffer_bytes(&mut self, live: &Project, state: u64) -> usize {
@@ -736,10 +804,20 @@ impl Budget {
         {
             return Ok((None, bytes.saturating_add(snapshot)));
         }
-        let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
+        let mut open = self.held_with_live_buffers(live, &[], &[], live_buffers);
         if !fits(open, copy) {
-            let free = if planned(open, copy) { free } else { None };
-            return Err(RoomError::NoRoom { held: open.saturating_add(running), usable, free });
+            // Checkpoints go before an edit is refused, but only where that makes room for it.
+            let kept = std::mem::take(&mut self.checkpoints);
+            let without = self.held_with_live_buffers(live, &[], &[], live_buffers);
+            self.checkpoints = kept;
+            if !fits(without, copy) {
+                let free = if planned(without, copy) { free } else { None };
+                return Err(RoomError::NoRoom { held: without.saturating_add(running), usable, free });
+            }
+            while !fits(open, copy) && !self.checkpoints.is_empty() {
+                self.dropped_checkpoints.push(self.checkpoints.remove(0).name);
+                open = self.held_with_live_buffers(live, &[], &[], live_buffers);
+            }
         }
         let mut aside = Aside { room, ..Aside::default() };
         while !fits(self.held_with_live_buffers(live, undo, redo, live_buffers), copy) {
@@ -773,7 +851,10 @@ impl Budget {
         if fits(before, copy) {
             return Ok(());
         }
+        // Checkpoints would be dropped for it ([`Self::make_room`]).
+        let kept = std::mem::take(&mut self.checkpoints);
         let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
+        self.checkpoints = kept;
         if !fits(open, copy) {
             let free = if planned(open, copy) { free } else { None };
             return Err(RoomError::NoRoom { held: open.saturating_add(running), usable, free });

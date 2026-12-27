@@ -1,0 +1,151 @@
+//! Named checkpoints of the open project, kept in memory until it closes (#4884): an Undo step
+//! the user or an agent names, so it outlives the Undo limit and can be gone back to.
+use crate::{CmdResult, Project, Session, construction, notice_text::NoticeText, policy, undo_memory};
+use rustgis_data::loss::LossCode;
+use serde_json::{Value, json};
+
+/// How many checkpoints a project keeps.
+pub(crate) const MAX_CHECKPOINTS: usize = 10;
+
+pub(crate) struct Checkpoint {
+    pub(crate) name: String,
+    /// When it was taken, in milliseconds since 1970 (UTC).
+    time: u64,
+    pub(crate) project: Project,
+    layout: Option<usize>,
+    trust: (policy::Trust, policy::Trust, policy::Trust),
+    constructions: construction::Cache,
+    pub(crate) memory: undo_memory::SnapshotMemory,
+    /// [`Session::user_steps`] when it was taken.
+    user_steps: u64,
+    /// [`Session::files_written`] when it was taken.
+    files_written: u64,
+}
+
+impl Checkpoint {
+    /// After its project changed in place.
+    pub(crate) fn remeasure(&mut self) {
+        self.memory = undo_memory::SnapshotMemory::of(&self.project);
+    }
+}
+
+fn name_of(p: &Value) -> Result<String, String> {
+    let name = crate::cmd::ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or("name is required")?;
+    crate::cmd::within("name", "a checkpoint's name", name, 200)
+}
+
+pub(crate) fn take(s: &mut Session, p: &Value) -> CmdResult {
+    let name = name_of(p)?;
+    let mut project = s.project.clone();
+    // As an Undo step does: a layer read in place keeps its source, not the rows of the view.
+    crate::strip_windows(&mut project);
+    let checkpoint = Checkpoint {
+        name: name.clone(),
+        time: web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64),
+        layout: s.active_layout,
+        trust: (s.trusted_tasks.clone(), s.trusted_models.clone(), s.trusted_notebooks.clone()),
+        constructions: s.constructions.clone(),
+        memory: undo_memory::SnapshotMemory::of(&project),
+        user_steps: s.user_steps,
+        files_written: s.files_written,
+        project,
+    };
+    let list = &mut s.undo_memory.checkpoints;
+    let before = list.len();
+    list.retain(|c| c.name != name);
+    let replaced = list.len() != before;
+    list.push(checkpoint);
+    if replaced {
+        s.notify_text(NoticeText::format("Checkpoint \"{name}\" was replaced.", [("name", name.clone().into())]), false);
+    }
+    s.trim_checkpoints();
+    s.undo_memory.publish(&s.project, &s.undo, &s.redo, s.state);
+    Ok(json!({"name": name, "replaced": replaced, "count": s.undo_memory.checkpoints.len()}))
+}
+
+pub(crate) fn list(s: &mut Session, _: &Value) -> CmdResult {
+    let sizes = s.undo_memory.checkpoint_sizes(&s.project);
+    let rows = s.undo_memory.checkpoints.iter().zip(sizes).map(|(c, bytes)| json!({"name": c.name, "time": c.time, "bytes": bytes}));
+    Ok(Value::Array(rows.collect()))
+}
+
+pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
+    let name = name_of(p)?;
+    let Some(checkpoint) = s.undo_memory.checkpoints.iter().find(|c| c.name == name) else {
+        return Err(format!("no checkpoint named \"{name}\" (project.checkpoints lists them; they last until the project closes)"));
+    };
+    // As an agent undoes only its own step: it doesn't take the user's work back with a restore.
+    if s.actor.is_some() && checkpoint.user_steps != s.user_steps {
+        return Err(format!("an agent cannot restore \"{name}\": the user changed the project since it was taken"));
+    }
+    let (mut project, written) = (checkpoint.project.clone(), checkpoint.files_written);
+    let (layout, trust, constructions) = (checkpoint.layout, checkpoint.trust.clone(), checkpoint.constructions.clone());
+    for warning in Session::wait_in_place_point_clouds(&mut project, s.in_place_wait)? {
+        s.warn(warning);
+    }
+    let saved = saved_since(&s.project, &project);
+    // Its rows aren't new ones: an edited database layer keeps their keys ([`crate::fresh_source_ids`]).
+    s.restored_from = Some(project.clone());
+    s.merged = None;
+    let (mut current, ..) = s.swap_project(project, layout, trust, constructions, None);
+    let kept = s.keep_swapped_rows(&mut current);
+    s.touch_geometry_except(&kept);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::cmd::connections::came_back(s);
+
+    let mut said = NoticeText::format(
+        "Restored checkpoint \"{name}\"; Undo returns to how the project was. The project wasn't saved.",
+        [("name", name.clone().into())],
+    );
+    if s.files_written != written {
+        said = NoticeText::format("{restored} Files written since the checkpoint (saves, exports) stay as they are.", [("restored", said)]);
+    }
+    if !saved.is_empty() {
+        said = NoticeText::format(
+            "{restored} Saved or read again from their source since: {layers}. Restoring doesn't take back what was written there.",
+            [("restored", said), ("layers", saved.join(", ").into())],
+        );
+    }
+    s.notify_text(said, false);
+    Ok(json!({"name": name, "savedSince": saved}))
+}
+
+/// The layers whose file or database record changed since `checkpoint`: restoring the project
+/// doesn't take back what was written there.
+fn saved_since(current: &Project, checkpoint: &Project) -> Vec<String> {
+    fn layers(p: &Project) -> impl Iterator<Item = &rustgis_map::Layer> {
+        p.maps.iter().flat_map(|m| &m.layers)
+    }
+    layers(current)
+        .filter(|now| {
+            layers(checkpoint).find(|then| then.instance_id() == now.instance_id()).is_some_and(|then| {
+                now.synced != then.synced
+                    || match (now.edit_versions(), then.edit_versions()) {
+                        (Some(a), Some(b)) => !a.shares(b),
+                        (a, b) => a.is_some() != b.is_some(),
+                    }
+            })
+        })
+        .map(|l| l.name.clone())
+        .collect()
+}
+
+impl Session {
+    /// Drops the oldest checkpoints past their limits, and says which.
+    pub(crate) fn trim_checkpoints(&mut self) {
+        self.undo_memory.trim_checkpoints(&self.project);
+        self.say_dropped_checkpoints();
+    }
+
+    pub(crate) fn say_dropped_checkpoints(&mut self) {
+        let dropped = std::mem::take(&mut self.undo_memory.dropped_checkpoints);
+        if dropped.is_empty() {
+            return;
+        }
+        let text = NoticeText::format(
+            "Dropped the checkpoints {names}: a project keeps up to {limit}, within its memory budget.",
+            [("names", dropped.join(", ").into()), ("limit", MAX_CHECKPOINTS.to_string().into())],
+        );
+        self.notify_loss(LossCode::DroppedCheckpoints, text);
+    }
+}
