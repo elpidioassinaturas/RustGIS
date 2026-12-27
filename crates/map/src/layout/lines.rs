@@ -177,7 +177,9 @@ pub(super) fn clamp_line_points(points: &mut Vec<(f64, f64)>) -> bool {
 type P = (f64, f64);
 
 /// The cubic Bézier pieces of the centripetal Catmull-Rom curve through `points`, which passes
-/// through each of them and doesn't loop or overshoot between two close ones.
+/// through each of them and doesn't loop or overshoot between two close ones: C. Yuksel, S. Schaefer
+/// and J. Keyser, "Parameterization and Applications of Catmull-Rom Curves", Computer-Aided Design
+/// 43(7), 2011, with each piece's control points those of the same cubic written as a Bézier curve.
 fn curve_pieces(points: &[P]) -> Vec<[P; 4]> {
     // The parameter's step between two points: the square root of their distance.
     let step = |a: P, b: P| (b.0 - a.0).hypot(b.1 - a.1).sqrt();
@@ -231,7 +233,9 @@ pub fn curve_box(points: &[P]) -> ((f64, f64, f64, f64), Vec<P>) {
 }
 
 /// The straight line from the start to the end of the curve through `points` across the box `r`: its
-/// box, direction and heads, each at the end it was at. `None` when they are at one place.
+/// box, direction and heads, each at the end it was at. `None` when they are at one place. Within a
+/// quarter of a millimetre of level or upright it is made so, as [`line_at_angle`] does, which moves
+/// each end by an eighth at most and gives it a box wide enough to pick up.
 pub fn curve_straight(
     points: &[P],
     (x, y, w, h): (f64, f64, f64, f64),
