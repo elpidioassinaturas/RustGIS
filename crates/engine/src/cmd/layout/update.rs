@@ -593,7 +593,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 _ => *head,
             };
             let line = rustgis_map::layout::curve_straight(points, (e.x, e.y, e.w, e.h), head);
-            Some(line.ok_or("the curve ends where it starts, so no straight line joins its ends: give a \"dir\" as well")?)
+            // An angle or a length turns the box about its centre, whichever way it ran.
+            if line.is_none() && !gives(p, "angle") && !gives(p, "length") {
+                return Err("the curve ends where it starts, so no straight line joins its ends: give a \"dir\" as well".into());
+            }
+            line
         }
         _ => None,
     };
@@ -607,6 +611,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             let place = |k: &str, held: f64| f(p, k).map_or(held, |v| v.clamp(-5000.0, 5000.0));
             let (x, y, w, h) = (place("x", e.x), place("y", e.y), side("w", e.w), side("h", e.h));
             let placed: Vec<_> = points.iter().map(|(u, v)| (x + u * w, y + v * h)).collect();
+            // Nearer than points may be given, they would be read back as one.
+            if placed.windows(2).any(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1) < MIN_ELEMENT_MM) {
+                return Err("that size puts two of the curve's points at the same place".into());
+            }
             let (rect, across) = super::elements::checked_curve_box(&placed)?;
             Some(((rect.0 - x, rect.1 - y, rect.2, rect.3), across))
         }

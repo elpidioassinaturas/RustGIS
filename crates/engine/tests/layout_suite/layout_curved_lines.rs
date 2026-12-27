@@ -161,6 +161,20 @@ fn a_curve_that_cant_be_straightened_or_stretched_so_is_kept() {
         assert!(err.contains(said), "{err}");
         assert_eq!(s.project.layouts[0].elements, before);
     }
+    // Pressed until its points would be one, which a saved file would lose, it is refused.
+    let tiny = add(&mut s, json!({"kind": "line", "points": [[0, 0], [0.1, 0]]})).unwrap();
+    let err = (0..4).find_map(|_| s.run("layout.update", &json!({"element": tiny, "w": 0.05})).err());
+    assert_eq!(err.as_deref(), Some("that size puts two of the curve's points at the same place"));
+    // An angle or a length turns a closed curve's box about its centre.
+    for (key, value) in [("angle", 45), ("length", 30)] {
+        s.run("layout.update", &json!({"element": closed, "points": null, key: value})).unwrap();
+        let e = element(&s, closed);
+        let ElementKind::Line { dir, head, points, .. } = &e.kind else { panic!("a line") };
+        let r = (e.x, e.y, e.w, e.h);
+        let got = if key == "angle" { rustgis_map::layout::line_angle(r, *dir, *head) } else { rustgis_map::layout::line_length(r, *dir) };
+        assert!(points.is_empty() && (got - f64::from(value)).abs() < 1e-6, "{key}: {got}");
+        s.run("layout.update", &json!({"element": closed, "points": [[20, 20], [80, 60], [20, 20]]})).unwrap();
+    }
     // Told which way to run, it has its box.
     s.run("layout.update", &json!({"element": closed, "points": null, "dir": "falling", "w": 50})).unwrap();
     assert_eq!(element(&s, closed).w, 50.0);
