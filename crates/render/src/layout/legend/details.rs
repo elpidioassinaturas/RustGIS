@@ -60,7 +60,10 @@ fn code_room(area: Rect, shape: rustgis_map::layout::LegendPatchShape, edge: f32
         rustgis_map::layout::LegendPatchShape::Circle => std::f32::consts::FRAC_1_SQRT_2,
         _ => 0.9,
     };
-    let room = |across: f32| (across * part).min(across - edge).max(0.0);
+    let room = |across: f32| match shape {
+        rustgis_map::layout::LegendPatchShape::Circle => ((across - edge) * part).max(0.0),
+        _ => (across * part).min(across - edge).max(0.0),
+    };
     (((area.left() + area.right()) / 2.0, (area.top() + area.bottom()) / 2.0), (room(area.width()), room(area.height())))
 }
 

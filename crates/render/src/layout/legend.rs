@@ -2359,25 +2359,26 @@ pub(super) fn legend_column(
                         (ppp, across, (lead + swatch_in, label_in - swatch_in)),
                     );
                     if let Some(code) = given.detail.map(|d| d.code.trim()).filter(|c| !c.is_empty()) {
-                        let cell = (r.x() + swatch_in, top, sw, own);
-                        let face = level_face(label, opts.face, false);
-                        let px = LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp;
                         // A line or a marker has no box to write it in.
-                        let area = Some(gt)
-                            .filter(|gt| !matches!(gt, GeometryType::Point | GeometryType::Polyline))
-                            .and_then(|_| swatch::swatch_box(cell, across));
-                        let k = l.size_factor(opts.scale);
-                        let edge = if s.stroke.a() > 0 { s.stroke_width.max(0.0) * ppp * k } else { 0.0 };
-                        match area.map(|area| details::code_at(code, (area, across.shape, edge), px, face)) {
-                            Some(Some((x, y, px))) => {
+                        if matches!(gt, GeometryType::Point | GeometryType::Polyline) {
+                            undrawn.count([details::Unwritten::NoBox]);
+                        } else {
+                            let cell = (r.x() + swatch_in, top, sw, own);
+                            let face = level_face(label, opts.face, false);
+                            let px = LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp;
+                            let k = l.size_factor(opts.scale);
+                            let edge = if s.stroke.a() > 0 { s.stroke_width.max(0.0) * ppp * k } else { 0.0 };
+                            if let Some((x, y, px)) = swatch::swatch_box(cell, across)
+                                .and_then(|area| details::code_at(code, (area, across.shape, edge), px, face))
+                            {
                                 let at = (ppp, across, k, edge);
                                 let behind = (map.layer_opacity(l), opts.patch.paper);
                                 let under = details::under_code(l, (&s, fills), (sw, own), at, behind);
                                 let ink = rustgis_map::layout::chart_ink_on(under, opts.patch.paper);
                                 legend_line(pm, code, (x, y), px, ink, face, text);
+                            } else {
+                                undrawn.count([details::Unwritten::Cramped]);
                             }
-                            Some(None) => undrawn.count([details::Unwritten::Cramped]),
-                            None => undrawn.count([details::Unwritten::NoBox]),
                         }
                     }
                     undrawn.count(given.detail.filter(|d| d.has_text()).map(|_| details::Unwritten::Text));

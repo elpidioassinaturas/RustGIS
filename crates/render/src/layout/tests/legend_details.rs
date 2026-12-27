@@ -266,6 +266,17 @@ fn a_short_code_is_drawn_whatever_the_patch_and_the_resolution() {
         classes[0].1.stroke_width = 8.0;
     }
     assert_eq!(written(&map, "Qg", own(opts(false)), 4.0), (None, 1));
+    // A circular patch's outline shrinks the inner circle before inscribing the code's box.
+    let big_circle = LegendOptions { patch: Patch { shape: LegendPatchShape::Circle, ..Patch::new(16.0, 16.0) }, ..own(opts(false)) };
+    if let rustgis_map::Renderer::Unique { classes, .. } = &mut map.layers[0].renderer {
+        classes[0].1.stroke_width = 0.0;
+    }
+    let (Some(plain_circle), 0) = written(&map, "Qg", big_circle, 4.0) else { panic!("plain circle code") };
+    if let rustgis_map::Renderer::Unique { classes, .. } = &mut map.layers[0].renderer {
+        classes[0].1.stroke_width = 4.0;
+    }
+    let (Some(outlined_circle), 0) = written(&map, "Qg", big_circle, 4.0) else { panic!("outlined circle code") };
+    assert!(outlined_circle < plain_circle * 0.8, "{outlined_circle} vs {plain_circle}");
 }
 
 /// A raster's class has a box too, and a legend's halo leaves its code as it is.
