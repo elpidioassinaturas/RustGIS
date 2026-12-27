@@ -645,6 +645,16 @@ pub(super) fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
                     add(s[1], w / 2.0, (dx / len, dy / len));
                 }
             }
+            // Its joins are round: where the stroke turns, a side of its circle is outside the turn
+            // when it is ahead of the stretch before and behind the one after.
+            for s in c.shaft.windows(3) {
+                let along = |(ux, uy): (f64, f64), i: usize| ux * (s[i + 1].0 - s[i].0) + uy * (s[i + 1].1 - s[i].1);
+                for (ux, uy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    if along((ux, uy), 0) >= 0.0 && along((ux, uy), 1) <= 0.0 {
+                        add((s[1].0 + ux * w / 2.0, s[1].1 + uy * w / 2.0), 0.0, (ux, uy));
+                    }
+                }
+            }
             for (tip, way) in c.heads {
                 add(tip, 0.0, way);
                 add((tip.0 - way.0 * c.head_len, tip.1 - way.1 * c.head_len), (c.head_len * 0.45).max(w), way);

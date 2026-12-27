@@ -567,6 +567,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let kind_now = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
     let new_points = match kind_now {
         Some(ElementKind::Line { .. }) => super::elements::line_points(p)?,
+        // Alone they would change nothing, and mark the project as one with a curve.
+        Some(ElementKind::MapFrame { .. }) if gives(p, "points") && !gives(p, "shape") => {
+            return Err("a map frame takes points with its shape: give \"shape\" as well".into());
+        }
         Some(ElementKind::MapFrame { .. }) => None,
         _ if gives(p, "points") => return Err("only lines and arrows take points, and a map frame with its shape".into()),
         _ => None,
@@ -578,16 +582,36 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         return Err(format!("a curved line takes no {k}: move its points, or give \"points\": null for a straight one"));
     }
     // A curve made straight again runs between its ends, unless a "dir" says otherwise.
-    let straight = s.project.layouts.get(li).and_then(|l| l.element(id)).and_then(|e| match &e.kind {
-        ElementKind::Line { points, head, .. } if new_points == Some(None) && !gives(p, "dir") => {
+    let now = s.project.layouts.get(li).and_then(|l| l.element(id));
+    let straight = match now.map(|e| (e, &e.kind)) {
+        Some((e, ElementKind::Line { points, head, .. })) if new_points == Some(None) && !points.is_empty() && !gives(p, "dir") => {
+            if let Some(k) = ["w", "h"].into_iter().find(|k| gives(p, k)) {
+                return Err(format!("a curve made straight runs between its ends: give a \"dir\" with the {k}, or no {k}"));
+            }
             let head = match &restyled {
                 Some(ElementKind::Line { head, .. }) => *head,
                 _ => *head,
             };
-            rustgis_map::layout::curve_straight(points, (e.x, e.y, e.w, e.h), head)
+            let line = rustgis_map::layout::curve_straight(points, (e.x, e.y, e.w, e.h), head);
+            Some(line.ok_or("the curve ends where it starts, so no straight line joins its ends: give a \"dir\" as well")?)
         }
         _ => None,
-    });
+    };
+    // Stretched, the curve through the points bends another way: the box is again what it takes.
+    // It is kept from where the box was put, for whatever moves the box as well.
+    let side = |k: &str, held: f64| f(p, k).map_or(held, |v| v.clamp(MIN_ELEMENT_MM, 5000.0));
+    let stretched = match now.map(|e| (e, &e.kind)) {
+        Some((e, ElementKind::Line { points, .. }))
+            if new_points.is_none() && !points.is_empty() && (f(p, "w").is_some() || f(p, "h").is_some()) =>
+        {
+            let place = |k: &str, held: f64| f(p, k).map_or(held, |v| v.clamp(-5000.0, 5000.0));
+            let (x, y, w, h) = (place("x", e.x), place("y", e.y), side("w", e.w), side("h", e.h));
+            let placed: Vec<_> = points.iter().map(|(u, v)| (x + u * w, y + v * h)).collect();
+            let (rect, across) = super::elements::checked_curve_box(&placed)?;
+            Some(((rect.0 - x, rect.1 - y, rect.2, rect.3), across))
+        }
+        _ => None,
+    };
     // A line turned to an "angle" or made a "length" long, about its centre: its new box,
     // direction and heads.
     let (angle, length) = (given_num(p, "angle", "a number of degrees")?, given_num(p, "length", "a number of mm")?);
@@ -1137,13 +1161,11 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             (e.x, e.y, e.w, e.h) = rect;
             across
         });
-    } else if (f(p, "w").is_some() || f(p, "h").is_some())
+    } else if let Some(((dx, dy, w, h), across)) = stretched
         && let ElementKind::Line { points, .. } = &mut e.kind
-        && !points.is_empty()
     {
-        // Stretched, the curve through the points bends another way: the box is again what it takes.
-        let placed: Vec<_> = points.iter().map(|(u, v)| (e.x + u * e.w, e.y + v * e.h)).collect();
-        ((e.x, e.y, e.w, e.h), *points) = rustgis_map::layout::curve_box(&placed);
+        (e.x, e.y, e.w, e.h) = (e.x + dx, e.y + dy, w, h);
+        *points = across;
     }
     if let Some(indicators) = new_indicator {
         e.kind.set_extent_indicators(indicators);

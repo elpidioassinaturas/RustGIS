@@ -1118,7 +1118,8 @@ impl ElementKind {
     /// text's `outline` (none) and `fill` (solid, #3459), a table's `sort` (none), a north arrow's `svg` (its
     /// own drawing, the built-in arrow back), and a profile's
     /// `fill` (none), `min` and `max` (its samples' own), a bivariate key's `xClasses` and `yClasses`
-    /// (the order its classes are found in, #5197), a curved line's `points` (straight, #5199), and the weight, colour and size of each of
+    /// (the order its classes are found in, #5197), a curved line's `points` (straight, #5199),
+    /// and the weight, colour and size of each of
     /// a legend's levels (#3676).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")

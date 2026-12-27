@@ -71,4 +71,10 @@ fn a_curve_off_the_page_is_said_by_its_own_ink() {
     assert!(left == 0.0 && right == 0.0 && bottom == 0.0);
     // Its top, and half its 1 pt stroke.
     assert!((top - 3.0 - 0.5 * 25.4 / 96.0).abs() < 0.02, "{top}");
+    // Turned back on itself, its round join goes past the point it turns at.
+    let mut back = page(&[(50.0, 40.0), (100.0, 40.0), (50.0, 40.0)], LineHead::None, None);
+    let ElementKind::Line { width, .. } = &mut back.elements[0].kind else { panic!("a line") };
+    *width = 10.0;
+    let right = elements_off_page(&back).first().expect("over the right").past[2];
+    assert!((right - 5.0 * 25.4 / 96.0).abs() < 0.02, "{right}");
 }

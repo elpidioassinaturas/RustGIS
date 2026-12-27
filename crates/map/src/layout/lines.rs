@@ -115,7 +115,11 @@ pub fn line_length(r: (f64, f64, f64, f64), dir: LineDir) -> f64 {
 /// [`line_angle`]) centred on `center`. A single head moves to the end it must be at to keep
 /// pointing that way; a nearly level or upright line gets a box [`LINE_BOX_MM`] across.
 pub fn line_at_angle(center: (f64, f64), length: f64, angle: f64, head: LineHead) -> ((f64, f64, f64, f64), LineDir, LineHead) {
-    let length = finite_or(length, 10.0).clamp(MIN_ELEMENT_MM, 5000.0);
+    line_along(center, finite_or(length, 10.0).clamp(MIN_ELEMENT_MM, 5000.0), angle, head)
+}
+
+/// [`line_at_angle`] for a length already known to be one a line can have, across a box's diagonal too.
+fn line_along(center: (f64, f64), length: f64, angle: f64, head: LineHead) -> ((f64, f64, f64, f64), LineDir, LineHead) {
     let a = finite_or(angle, 0.0).to_radians();
     // From tail to tip, on the page.
     let (dx, dy) = (length * a.cos(), -length * a.sin());
@@ -239,7 +243,7 @@ pub fn curve_straight(
     let (tail, tip) = if head == LineHead::Start { (b, a) } else { (a, b) };
     let angle = (tail.1 - tip.1).atan2(tip.0 - tail.0).to_degrees();
     let center = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
-    (length >= MIN_ELEMENT_MM).then(|| line_at_angle(center, length, angle, head))
+    (length >= MIN_ELEMENT_MM).then(|| line_along(center, length, angle, head))
 }
 
 /// A curved line as it is drawn: its shaft, and each head's tip with the way it points (a unit

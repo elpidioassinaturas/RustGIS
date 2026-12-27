@@ -145,7 +145,7 @@ pub(in crate::cmd::layout) fn table_sort(ds: &rustgis_data::Dataset, name: &str,
 }
 
 /// A curve's box, in mm, and its points as fractions across it.
-type CurveBox = ((f64, f64, f64, f64), Vec<(f64, f64)>);
+pub(in crate::cmd::layout) type CurveBox = ((f64, f64, f64, f64), Vec<(f64, f64)>);
 
 /// A line's or arrow's `points` (#5199): the box of the curve through them and the points across it,
 /// `Some(None)` for `null`, which makes it straight again, and `None` when not given.
@@ -178,11 +178,17 @@ pub(in crate::cmd::layout) fn line_points(p: &Value) -> Result<Option<Option<Cur
     if let Some(k) = ["x", "y", "w", "h", "dir", "angle", "length"].into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null())) {
         return Err(format!("give a line its points or its {k}, not both"));
     }
-    let (rect, across) = rustgis_map::layout::curve_box(&points);
+    Ok(Some(Some(checked_curve_box(&points)?)))
+}
+
+/// The box of the curve through `points` and the points across it, refused past what an element's
+/// place and size can be.
+pub(in crate::cmd::layout) fn checked_curve_box(points: &[(f64, f64)]) -> Result<CurveBox, String> {
+    let (rect, across) = rustgis_map::layout::curve_box(points);
     if rect.0 < -5000.0 || rect.1 < -5000.0 || rect.2 > 5000.0 || rect.3 > 5000.0 {
         return Err("a line's curve is up to 5000 mm across, and within 5000 mm of the page's corner".into());
     }
-    Ok(Some(Some((rect, across))))
+    Ok((rect, across))
 }
 
 /// A line's "dir": `default` when it's not given (or null), an error when it's not a direction's

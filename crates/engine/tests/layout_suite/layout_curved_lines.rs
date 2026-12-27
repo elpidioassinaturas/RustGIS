@@ -139,3 +139,34 @@ fn wrong_points_are_refused_and_change_nothing() {
     assert_eq!(err, "only lines and arrows take points, and a map frame with its shape");
     assert!(add(&mut s, json!({"kind": "rectangle", "points": [[1, 2], [30, 40]]})).unwrap_err().contains("points"));
 }
+
+/// What a curve can't become is refused before anything of it changes.
+#[test]
+fn a_curve_that_cant_be_straightened_or_stretched_so_is_kept() {
+    let mut s = sheet();
+    let closed = add(&mut s, json!({"kind": "arrow", "points": [[20, 20], [80, 60], [20, 20]]})).unwrap();
+    let wide = add(&mut s, json!({"kind": "line", "points": [[20, 20], [4920, 30], [4920, 50], [20, 60]]})).unwrap();
+    let frame = s.run("layout.addFrame", &json!({"x": 5, "y": 5, "w": 50, "h": 50})).unwrap()["element"].as_u64().unwrap();
+    let corners = json!([[0, 0], [1, 0], [1, 1]]);
+    for (id, p, said) in [
+        (json!(closed), json!({"points": null}), "the curve ends where it starts"),
+        (json!(closed), json!({"points": null, "w": 50}), "give a \"dir\" with the w, or no w"),
+        (json!(wide), json!({"h": 5000}), "a line's curve is up to 5000 mm across"),
+        (json!(frame), json!({"points": corners}), "a map frame takes points with its shape"),
+    ] {
+        let before = s.project.layouts[0].elements.clone();
+        let mut p = p;
+        p["element"] = id;
+        let err = s.run("layout.update", &p).unwrap_err();
+        assert!(err.contains(said), "{err}");
+        assert_eq!(s.project.layouts[0].elements, before);
+    }
+    // Told which way to run, it has its box.
+    s.run("layout.update", &json!({"element": closed, "points": null, "dir": "falling", "w": 50})).unwrap();
+    assert_eq!(element(&s, closed).w, 50.0);
+    // Longer than an angled line may be given, it still joins its ends.
+    let long = add(&mut s, json!({"kind": "line", "points": [[0, 0], [4000, 4000]]})).unwrap();
+    s.run("layout.update", &json!({"element": long, "points": null})).unwrap();
+    let e = element(&s, long);
+    assert!(e.x.abs() < 1e-6 && (e.w - 4000.0).abs() < 1e-6 && (e.h - 4000.0).abs() < 1e-6, "{} {} {}", e.x, e.w, e.h);
+}
