@@ -55,7 +55,7 @@ fn applying_a_theme_shows_what_it_recorded_in_one_undo_step() {
     let steps = s.undo_labels().count();
 
     let (r, notices) = said(&mut s, "map.theme.apply", json!({"name": "with RELIEF"}));
-    assert_eq!(r, json!({"name": "With relief", "changed": 5, "uncovered": 0, "missing": 0}));
+    assert_eq!(r, json!({"name": "With relief", "changed": 5, "uncovered": 0, "shared": 0, "missing": 0}));
     assert_eq!(shown(&s), recorded);
     assert_eq!(notices, Vec::<String>::new(), "it covers everything");
     assert_eq!(s.undo_labels().count(), steps + 1, "one step");
@@ -79,7 +79,7 @@ fn applying_a_theme_leaves_what_it_does_not_record_and_says_so() {
     s.run("map.addTiles", &json!({"url": "https://new.example.com/{z}/{x}/{y}.png", "name": "New", "overlay": true})).unwrap();
     show_tiles(&mut s, "New", false);
     let (r, notices) = said(&mut s, "map.theme.apply", json!({"name": "Old"}));
-    assert_eq!(r, json!({"name": "Old", "changed": 0, "uncovered": 2, "missing": 0}));
+    assert_eq!(r, json!({"name": "Old", "changed": 0, "uncovered": 2, "shared": 0, "missing": 0}));
     assert_eq!(notices, ["Theme 'Old' doesn't cover 2 layer(s) or group(s) of this map: their visibility is left as it was"]);
     assert!(!s.map().tiles.iter().any(|t| t.name == "New" && t.visible), "left hidden");
 
@@ -110,20 +110,6 @@ fn a_renamed_tile_layer_stays_in_its_themes() {
     let r = s.run("map.theme.apply", &json!({"name": "Both"})).unwrap();
     assert_eq!((r["changed"].clone(), r["uncovered"].clone(), r["missing"].clone()), (json!(1), json!(0), json!(0)));
     assert!(s.map().tiles.iter().all(|t| t.visible));
-}
-
-#[test]
-fn tile_layers_that_share_a_name_are_said_when_a_theme_records_them() {
-    let shared =
-        "Web tile layers that share a name are told apart only by their order: give them different names for a map theme to keep to each";
-    let mut s = stacked();
-    let (_, notices) = said(&mut s, "map.theme.add", json!({"name": "Apart"}));
-    assert_eq!(notices, Vec::<String>::new());
-    s.run("map.addTiles", &json!({"url": "https://other.example.com/{z}/{x}/{y}.png", "name": "Relief", "overlay": true})).unwrap();
-    let (_, notices) = said(&mut s, "map.theme.add", json!({"name": "Shared"}));
-    assert_eq!(notices, [shared]);
-    let (_, notices) = said(&mut s, "map.theme.update", json!({"name": "Apart"}));
-    assert_eq!(notices, [shared]);
 }
 
 #[test]
@@ -254,19 +240,27 @@ fn a_file_s_themes_are_bounded_and_named_with_notices() {
     themes[1]["name"] = json!("");
     themes[2]["name"] = json!("A");
     themes[0]["layers"] = json!(vec![json!({"id": 1, "visible": true}); 10_003]);
+    // A record of a tile layer since removed, its name past the limit.
+    themes[0]["tiles"] = json!([{"name": "n".repeat(121), "visible": true}]);
     file["maps"][0]["themes"] = json!(themes);
     let mut p = Project::from_json(&file.to_string()).unwrap();
     let kept = &p.maps[0].themes;
     assert_eq!((kept.len(), kept[0].layers.len()), (200, 10_000));
     assert_eq!([&kept[0].name, &kept[1].name, &kept[2].name], ["a", "Theme", "A 2"]);
-    let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
-    for want in [
-        "2 map theme(s) past the 200 a map keeps removed",
-        "3 map theme record(s) past the 10000 a theme keeps of each kind removed",
-        "199 map theme name(s) cut to 120 characters, filled in or numbered",
+    use rustgis_data::loss::LossCode;
+    let said: Vec<_> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| (n.text.english(), n.loss)).collect();
+    for (want, code) in [
+        ("2 map theme(s) past the 200 a map keeps removed", LossCode::DroppedOverLimit),
+        ("3 map theme record(s) past the 10000 a theme keeps of each kind removed", LossCode::DroppedOverLimit),
+        ("199 map theme name(s) cut to 120 characters, filled in or numbered", LossCode::ChangedRepaired),
+        ("1 web tile layer name(s) in map themes cut to 120 characters", LossCode::ChangedTruncated),
     ] {
-        assert_eq!(said.iter().filter(|t| t.contains(want)).count(), 1, "{want}: {said:?}");
+        let of: Vec<_> = said.iter().filter(|(t, _)| t.contains(want)).map(|(_, c)| *c).collect();
+        assert_eq!(of, [Some(code)], "{want}: {said:?}");
     }
+    let mut clean = Project::from_json(&serde_json::to_string(&p).unwrap()).unwrap();
+    let again: Vec<_> = clean.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    assert!(!again.iter().any(|t| t.contains("theme")), "{again:?}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -292,34 +286,107 @@ fn map_files_keep_themes_and_a_mobile_package_says_it_leaves_them_out() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// What `map.theme.*` says of `n` web tile layers theme `name` can't tell apart.
+fn shared(name: &str, n: usize) -> String {
+    format!(
+        "Map theme '{name}' leaves {n} web tile layer(s) as they are: their name alone doesn't say which of its records is theirs. Give web tile layers different names and update the theme"
+    )
+}
+
 #[test]
-fn applying_says_when_only_their_order_tells_recorded_tile_layers_apart() {
-    let shared =
-        "Web tile layers that share a name are told apart only by their order: give them different names for a map theme to keep to each";
+fn tile_layers_a_theme_cannot_tell_apart_are_left_and_said() {
     let second = json!({"url": "https://other.example.com/{z}/{x}/{y}.png", "name": "Relief", "overlay": true});
 
-    // Added after the theme, on top: it takes the record by its order.
+    // Added after the theme, shown while the recorded one is hidden.
     let mut s = stacked();
-    s.run("map.theme.add", &json!({"name": "Before"})).unwrap();
+    show_tiles(&mut s, "Relief", false);
+    let (_, notices) = said(&mut s, "map.theme.add", json!({"name": "a"}));
+    assert_eq!(notices, Vec::<String>::new());
     s.run("map.addTiles", &second).unwrap();
-    let (_, notices) = said(&mut s, "map.theme.apply", json!({"name": "Before"}));
-    assert!(notices.iter().any(|n| n == shared), "{notices:?}");
+    let before = shown(&s);
+    let (r, notices) = said(&mut s, "map.theme.apply", json!({"name": "a"}));
+    assert_eq!(r, json!({"name": "a", "changed": 0, "uncovered": 0, "shared": 2, "missing": 0}));
+    assert_eq!((shown(&s), notices), (before, vec![shared("a", 2)]));
+    let listed = s.run("map.themes", &Value::Null).unwrap();
+    assert_eq!((listed[0]["shared"].clone(), listed[0]["uncovered"].clone()), (json!(2), json!(0)), "{listed}");
 
-    // One of two removed: the one left may take the other's record.
-    s.run("map.theme.update", &json!({"name": "Before"})).unwrap();
-    let at = s.map().tiles.iter().position(|t| t.name == "Relief").unwrap();
-    s.map_mut().tiles.remove(at);
-    let (_, notices) = said(&mut s, "map.theme.apply", json!({"name": "Before"}));
-    assert!(notices.iter().any(|n| n == shared), "{notices:?}");
+    // Recorded both ways: said at once.
+    let (_, notices) = said(&mut s, "map.theme.update", json!({"name": "a"}));
+    assert_eq!(notices, [shared("a", 2)]);
+    let (_, notices) = said(&mut s, "map.theme.add", json!({"name": "b"}));
+    assert_eq!(notices, [shared("b", 2)]);
 
-    // A shared name the theme doesn't record is no matter of its own.
+    // Renamed apart and recorded again: nothing to say.
+    s.run("map.setTiles", &json!({"index": 0, "rename": "Other"})).unwrap();
+    s.run("map.theme.update", &json!({"name": "a"})).unwrap();
+    let (r, notices) = said(&mut s, "map.theme.apply", json!({"name": "a"}));
+    assert_eq!((r["shared"].clone(), notices), (json!(0), Vec::new()));
+}
+
+#[test]
+fn a_cog_tile_layer_opened_as_a_raster_layer_stays_in_its_themes() {
     let mut s = stacked();
-    s.map_mut().tiles.clear();
-    s.run("map.theme.add", &json!({"name": "Bare"})).unwrap();
-    s.run("map.addTiles", &second).unwrap();
-    s.run("map.addTiles", &json!({"url": "https://third.example.com/{z}/{x}/{y}.png", "name": "Relief", "overlay": true})).unwrap();
-    let (_, notices) = said(&mut s, "map.theme.apply", json!({"name": "Bare"}));
-    assert!(!notices.iter().any(|n| n == shared), "{notices:?}");
+    let mut image = rustgis_map::TileLayer::new("Image", rustgis_map::TileKind::Cog, "https://example.com/a.tif");
+    image.visible = false;
+    s.map_mut().tiles.push(image);
+    s.run("map.theme.add", &json!({"name": "Hidden"})).unwrap();
+    show_tiles(&mut s, "Image", true);
+    let saved = serde_json::to_string(&s.project).unwrap();
+    let mut read = Session::new(Project::from_json(&saved).unwrap());
+    assert!(read.map().layer_by_name("Image").is_some_and(|l| l.visible), "opened as a raster layer");
+    let r = read.run("map.theme.apply", &json!({"name": "Hidden"})).unwrap();
+    assert_eq!((r["uncovered"].clone(), r["missing"].clone()), (json!(0), json!(0)), "{r}");
+    assert!(read.map().layer_by_name("Image").is_some_and(|l| !l.visible), "hidden as recorded");
+}
+
+#[test]
+fn a_theme_changed_after_a_review_needs_a_new_one() {
+    use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    for change in ["record", "group", "tile"] {
+        let mut s = stacked();
+        s.run("map.theme.add", &json!({"name": "a"})).unwrap();
+        let call = Call::script("map.theme.apply {\"name\": \"a\"}\nproject.connections {}");
+        let scope = Scope::assistant(4887, std::sync::Arc::new(Live));
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("needs review") };
+        let remembered = approved.remember().unwrap();
+        let Outcome::NeedsApproval(unchanged) = s.review(&scope, &call) else { panic!("needs review") };
+        assert!(unchanged.covered_by(&remembered));
+        match change {
+            "record" => s.map_mut().themes[0].layers[0].visible ^= true,
+            "group" => {
+                s.map_mut().add_group(rustgis_map::LayerGroup::new("Later"));
+            }
+            _ => s.map_mut().tiles[0].name = "Renamed".into(),
+        }
+        let Outcome::NeedsApproval(changed) = s.review(&scope, &call) else { panic!("needs review") };
+        assert!(!changed.covered_by(&remembered), "{change}");
+    }
+}
+
+#[test]
+fn theme_notices_can_be_translated() {
+    fn keys(s: &mut Session, id: &str, params: Value) -> Vec<bool> {
+        let mark = s.notice_mark();
+        s.run(id, &params).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.text.contains("heme")).map(|n| n.translated(|t, _| t.to_string()).is_some()).collect()
+    }
+    let mut s = stacked();
+    s.run("map.theme.add", &json!({"name": "a"})).unwrap();
+    s.run("map.addTiles", &json!({"url": "https://other.example.com/{z}/{x}/{y}.png", "name": "Relief", "overlay": true})).unwrap();
+    s.run("layer.remove", &json!({"layer": "Rivers"})).unwrap();
+    assert_eq!(keys(&mut s, "map.theme.apply", json!({"name": "a"})), [true, true]);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = std::env::temp_dir().join(format!("rustgis-theme-notice-{}.rgismpk", std::process::id()));
+        assert_eq!(keys(&mut s, "map.package", json!({"path": path.to_str(), "mobile": true})), [true]);
+        std::fs::remove_file(path).ok();
+    }
 }
 
 #[test]

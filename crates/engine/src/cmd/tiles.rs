@@ -1032,6 +1032,7 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut
             i += 1;
             continue;
         }
+        let themed = m.theme_tile_records(i);
         let t = m.tiles.remove(i);
         // The later scan covers only the layers that stay tiles.
         if let Some(text) = ignored_tms(&t) {
@@ -1070,6 +1071,8 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut
             name = format!("{} ({nth})", t.name);
         }
         let id = m.add_raster(name, rl);
+        // Map themes record it as the layer it now is.
+        m.follow_tile_to_layer(&t.name, &themed, id);
         if let Some(l) = m.layer_mut(id) {
             l.visible = t.visible;
             l.transparency = (1.0 - t.opacity.clamp(0.0, 1.0)) * 100.0;

@@ -564,15 +564,17 @@ map.theme.remove {"name": "Land use"}
 map.themes
 ```
 
-- **Apply** shows and hides what the theme records, as one undo step. A layer, tile layer or group
-  added after the theme keeps its visibility, and a notice says how many it didn't cover, and how
+- **Apply** shows and hides what the theme records, as one undo step. A layer, group or tile layer
+  of a new name added after the theme keeps its visibility, and a notice says how many it didn't cover, and how
   many it records that are no longer in the map. **Update** records the map as it is now.
 - A theme doesn't record the view (use a bookmark for that), the basemap set by `map.basemap`
   when it isn't a web tile layer, or styles.
-- Web tile layers are matched by name, same-named ones in their order, so a removed tile layer
-  added again under its name is covered again. Renaming one with `map.setTiles` keeps it in its
-  themes. Give web tile layers different names: **New**, **Update** and **Apply** say when a theme
-  records a name two of them share.
+- Web tile layers have no saved id, so they are matched by name, and no order is guessed. Where
+  the map holds more tile layers of a name than the theme records, or the theme records that name
+  both shown and hidden, they are left as they are, and **New**, **Update** and **Apply** say so:
+  give them different names and update the theme. Renaming with `map.setTiles` keeps a tile layer
+  in its themes when no other tile layer has the old or the new name. A plain COG tile layer that
+  a project or map file opens as a raster layer stays in its themes where its name told it apart.
 - Themes belong to their map: they are saved with it in the project and in a map file, and
   `map.duplicate` copies them. A map takes up to 200. A mobile map package leaves them out, as it
   drops hidden layers, and publishing to GeoLens leaves them out too; both say so.

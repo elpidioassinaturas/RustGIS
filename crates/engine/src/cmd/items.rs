@@ -1377,8 +1377,9 @@ fn package_map(
         s.say(said);
     }
     if mobile && themes > 0 {
-        let text = format!("Mobile map package: {themes} map theme(s) left out, as it drops the hidden layers they may show");
-        s.notify_loss(rustgis_data::loss::LossCode::DroppedReference, text.into());
+        let text = "Mobile map package: {themes} map theme(s) left out, as it drops the hidden layers they may show";
+        let text = crate::notice_text::NoticeText::format(text, [("themes", themes.to_string().into())]);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedReference, text);
     }
     if let Some(said) = rustgis_data::unplaced_note("Mobile map package", &unplaced.1.join(", "), unplaced.0) {
         s.say(said);

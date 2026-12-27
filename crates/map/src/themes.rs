@@ -30,7 +30,8 @@ pub struct MapTheme {
     /// Its layer groups, by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<ThemeItem>,
-    /// Its web tile layers, which have no saved id: by name, same-named ones in their order.
+    /// Its web tile layers, which have no saved id: by name, so one is only told apart where
+    /// [`Map::theme_state`] says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiles: Vec<ThemeTile>,
 }
@@ -56,6 +57,8 @@ pub struct ThemeApplied {
     pub changed: usize,
     /// In the map but not in the theme: left as they are.
     pub uncovered: usize,
+    /// Web tile layers left as they are, as their name doesn't say which record is theirs.
+    pub shared: usize,
     /// In the theme but no longer in the map.
     pub missing: usize,
 }
@@ -69,6 +72,8 @@ pub struct ThemeState {
     pub tiles: Vec<Option<bool>>,
     /// Recorded but no longer in the map.
     pub missing: usize,
+    /// How many of `tiles` are None because their recorded name doesn't say which is which.
+    pub shared: usize,
 }
 
 /// What [`Map::repair_themes`] changed in a file's themes.
@@ -78,6 +83,8 @@ pub struct ThemeRepairs {
     pub entries_removed: usize,
     /// Names cut, filled in or numbered.
     pub renamed: usize,
+    /// Web tile layer names in theme records cut.
+    pub tile_names_cut: usize,
 }
 
 impl Map {
@@ -101,26 +108,11 @@ impl Map {
         })
     }
 
-    /// For each of the map's tile layers, the entry of `theme.tiles` that records it: the nth tile
-    /// layer of a name takes the nth entry of that name. `renamed` reads one layer by the name it
-    /// had.
-    fn theme_tile_entries(&self, theme: &MapTheme, renamed: Option<(usize, &str)>) -> Vec<Option<usize>> {
-        let mut by_name: HashMap<&str, std::collections::VecDeque<usize>> = HashMap::new();
-        for (i, t) in theme.tiles.iter().enumerate() {
-            by_name.entry(t.name.as_str()).or_default().push_back(i);
-        }
-        self.tiles
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let name = renamed.filter(|(j, _)| *j == i).map_or(t.name.as_str(), |(_, old)| old);
-                by_name.get_mut(name).and_then(std::collections::VecDeque::pop_front)
-            })
-            .collect()
-    }
-
     /// What theme `index` records of the map's layers, groups and web tile layers. None when
     /// there is no such theme.
+    ///
+    /// Web tile layers have no saved id, so a name says which only when the theme's records of it
+    /// agree and the map holds no more tile layers of it than that. No order is guessed.
     pub fn theme_state(&self, index: usize) -> Option<ThemeState> {
         let theme = self.themes.get(index)?;
         let mut layers = HashMap::new();
@@ -131,20 +123,39 @@ impl Map {
         for e in &theme.groups {
             groups.entry(e.id).or_insert(e.visible);
         }
-        let recorded = layers.len() + groups.len() + theme.tiles.len();
+        // By name: how many records, the first one's visibility and whether all agree.
+        let mut records: HashMap<&str, (usize, bool, bool)> = HashMap::new();
+        for t in &theme.tiles {
+            let of = records.entry(t.name.as_str()).or_insert((0, t.visible, true));
+            of.0 += 1;
+            of.2 &= of.1 == t.visible;
+        }
+        let mut here: HashMap<&str, usize> = HashMap::new();
+        for t in &self.tiles {
+            *here.entry(t.name.as_str()).or_default() += 1;
+        }
+        let recorded = layers.len() + groups.len();
         let layers: Vec<_> = self.layers.iter().map(|l| layers.get(&l.id).copied()).collect();
         let groups: Vec<_> = self.groups.iter().map(|g| groups.get(&g.id).copied()).collect();
-        let tiles: Vec<_> =
-            self.theme_tile_entries(theme, None).into_iter().map(|at| at.and_then(|at| theme.tiles.get(at)).map(|t| t.visible)).collect();
-        let found = layers.iter().chain(&groups).chain(&tiles).filter(|v| v.is_some()).count();
-        Some(ThemeState { layers, groups, tiles, missing: recorded.saturating_sub(found) })
+        let mut shared = 0;
+        let tiles = (self.tiles.iter())
+            .map(|t| {
+                let &(times, visible, agree) = records.get(t.name.as_str())?;
+                let told = agree && here.get(t.name.as_str()).is_some_and(|n| *n <= times);
+                shared += usize::from(!told);
+                told.then_some(visible)
+            })
+            .collect();
+        let found = layers.iter().chain(&groups).filter(|v| v.is_some()).count();
+        let gone: usize = records.iter().map(|(name, of)| of.0.saturating_sub(here.get(name).copied().unwrap_or(0))).sum();
+        Some(ThemeState { layers, groups, tiles, missing: recorded.saturating_sub(found) + gone, shared })
     }
 
     /// Shows and hides what theme `index` records; what it doesn't record stays as it is. None
     /// when there is no such theme.
     pub fn apply_theme(&mut self, index: usize) -> Option<ThemeApplied> {
         let state = self.theme_state(index)?;
-        let mut done = ThemeApplied { missing: state.missing, ..ThemeApplied::default() };
+        let mut done = ThemeApplied { missing: state.missing, shared: state.shared, ..ThemeApplied::default() };
         let mut set = |visible: &mut bool, want: Option<bool>| match want {
             Some(want) => {
                 done.changed += usize::from(*visible != want);
@@ -155,27 +166,41 @@ impl Map {
         self.layers.iter_mut().zip(state.layers).for_each(|(l, want)| set(&mut l.visible, want));
         self.groups.iter_mut().zip(state.groups).for_each(|(g, want)| set(&mut g.visible, want));
         self.tiles.iter_mut().zip(state.tiles).for_each(|(t, want)| set(&mut t.visible, want));
+        // Counted apart from those the theme doesn't record.
+        done.uncovered = done.uncovered.saturating_sub(done.shared);
         Some(done)
     }
 
-    /// Keeps each theme's record of tile layer `index`, just renamed from `old`.
+    /// Keeps each theme's record of tile layer `index`, just renamed from `old`, where no other
+    /// tile layer has either name: a shared one doesn't say whose a record is, so none moves.
     pub fn follow_tile_rename(&mut self, index: usize, old: &str) {
         let Some(new) = self.tiles.get(index).map(|t| t.name.clone()) else { return };
-        let entries: Vec<Vec<Option<usize>>> = self.themes.iter().map(|th| self.theme_tile_entries(th, Some((index, old)))).collect();
-        for (theme, entries) in self.themes.iter_mut().zip(entries) {
-            let mut rest: Vec<Option<ThemeTile>> = std::mem::take(&mut theme.tiles).into_iter().map(Some).collect();
-            // In the map's order, so same-named layers keep their own entries; then the rest.
-            let mut ordered = Vec::with_capacity(rest.len());
-            for (i, at) in entries.into_iter().enumerate() {
-                if let Some(mut t) = at.and_then(|at| rest.get_mut(at)).and_then(Option::take) {
-                    if i == index {
-                        t.name.clone_from(&new);
-                    }
-                    ordered.push(t);
-                }
+        if self.tiles.iter().enumerate().any(|(i, t)| i != index && (t.name == old || t.name == new)) {
+            return;
+        }
+        for theme in &mut self.themes {
+            let mut records = theme.tiles.iter_mut().filter(|t| t.name == old);
+            let Some(first) = records.next() else { continue };
+            if records.all(|t| t.visible == first.visible) {
+                first.name.clone_from(&new);
             }
-            ordered.extend(rest.into_iter().flatten());
-            theme.tiles = ordered;
+        }
+    }
+
+    /// What each theme records for tile layer `index`, taken before it turns into a raster layer
+    /// (see [`Map::follow_tile_to_layer`]).
+    pub fn theme_tile_records(&self, index: usize) -> Vec<Option<bool>> {
+        (0..self.themes.len()).map(|i| self.theme_state(i).and_then(|s| s.tiles.get(index).copied().flatten())).collect()
+    }
+
+    /// Moves each theme's record of the tile layer `name`, now raster layer `id`, to its layers.
+    pub fn follow_tile_to_layer(&mut self, name: &str, records: &[Option<bool>], id: u32) {
+        for (theme, visible) in self.themes.iter_mut().zip(records) {
+            let Some(visible) = *visible else { continue };
+            if let Some(at) = theme.tiles.iter().position(|t| t.name == name) {
+                theme.tiles.remove(at);
+                theme.layers.push(ThemeItem { id, visible });
+            }
         }
     }
 
@@ -193,6 +218,7 @@ impl Map {
             theme.tiles.truncate(MAX_THEME_ENTRIES);
             // Trimmed and cut as the tile layer's own name is, so the two still match.
             for t in &mut theme.tiles {
+                done.tile_names_cut += usize::from(t.name.trim().chars().nth(MAX_TILE_NAME).is_some());
                 t.name = t.name.trim().chars().take(MAX_TILE_NAME).collect();
             }
             let cut: String = theme.name.trim().chars().take(MAX_THEME_NAME).collect();
@@ -226,18 +252,69 @@ mod tests {
         m.tiles.iter().map(|t| t.visible).collect()
     }
 
-    #[test]
-    fn same_named_tile_layers_keep_their_own_entries_through_a_rename() {
+    fn themed(tiles: &[(&str, bool)]) -> Map {
         let mut m = Map::new("Map");
-        tile(&mut m, "Imagery", true);
-        tile(&mut m, "Imagery", false);
+        for (name, visible) in tiles {
+            tile(&mut m, name, *visible);
+        }
         let theme = m.record_theme("First".into()).unwrap();
         m.themes.push(theme);
-        m.tiles[0].name = "Satellite".into();
-        m.follow_tile_rename(0, "Imagery");
+        m
+    }
+
+    /// Every tile layer flipped, the theme applied: what it did, and what is shown.
+    fn applied(m: &mut Map) -> (ThemeApplied, Vec<bool>) {
         m.tiles.iter_mut().for_each(|t| t.visible = !t.visible);
         let done = m.apply_theme(0).unwrap();
-        assert_eq!((done, shown(&m)), (ThemeApplied { changed: 2, uncovered: 0, missing: 0 }, vec![true, false]));
+        (done, shown(m))
+    }
+
+    fn done(changed: usize, uncovered: usize, shared: usize, missing: usize) -> ThemeApplied {
+        ThemeApplied { changed, uncovered, shared, missing }
+    }
+
+    #[test]
+    fn a_name_two_tile_layers_hold_tells_them_apart_only_when_the_records_agree() {
+        // Shown differently: neither is guessed, in either order.
+        let mut m = themed(&[("Imagery", true), ("Imagery", false)]);
+        assert_eq!(applied(&mut m), (done(0, 0, 2, 0), vec![false, true]));
+        m.tiles.reverse();
+        assert_eq!(applied(&mut m), (done(0, 0, 2, 0), vec![false, true]));
+        // One removed: the other's record can't be told.
+        m.tiles.pop();
+        assert_eq!(applied(&mut m).0, done(0, 0, 1, 1));
+
+        // Shown alike: there is nothing to tell apart, one removed or not.
+        let mut m = themed(&[("Imagery", true), ("Imagery", true)]);
+        assert_eq!(applied(&mut m), (done(2, 0, 0, 0), vec![true, true]));
+        m.tiles.pop();
+        assert_eq!(applied(&mut m), (done(1, 0, 0, 1), vec![true]));
+
+        // One more than recorded: which is new can't be told.
+        let mut m = themed(&[("Imagery", false)]);
+        tile(&mut m, "Imagery", true);
+        assert_eq!(applied(&mut m), (done(0, 0, 2, 0), vec![true, false]));
+    }
+
+    #[test]
+    fn a_record_follows_a_rename_only_between_names_of_one_tile_layer() {
+        let mut m = themed(&[("A", false)]);
+        m.tiles[0].name = "C".into();
+        m.follow_tile_rename(0, "A");
+        assert_eq!(applied(&mut m), (done(1, 0, 0, 0), vec![false]));
+
+        // A tile layer the theme doesn't record, put before A and renamed to it, takes nothing
+        // and A's record stays for when the name is its alone again.
+        let mut m = themed(&[("A", false)]);
+        tile(&mut m, "B", true);
+        m.tiles.swap(0, 1);
+        m.tiles[0].name = "A".into();
+        m.follow_tile_rename(0, "B");
+        assert_eq!(applied(&mut m), (done(0, 0, 2, 0), vec![false, true]));
+        m.tiles[0].name = "B".into();
+        m.follow_tile_rename(0, "A");
+        assert_eq!(m.themes[0].tiles, [ThemeTile { name: "A".into(), visible: false }]);
+        assert_eq!(applied(&mut m), (done(0, 1, 0, 0), vec![true, false]));
     }
 
     #[test]
@@ -265,6 +342,6 @@ mod tests {
         let new = layer(&mut m, "b");
         assert!(new != a && new != group, "{new}");
         let done = m.apply_theme(0).unwrap();
-        assert_eq!(done, ThemeApplied { changed: 0, uncovered: 1, missing: 2 });
+        assert_eq!(done, ThemeApplied { changed: 0, uncovered: 1, shared: 0, missing: 2 });
     }
 }

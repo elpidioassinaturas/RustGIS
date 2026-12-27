@@ -4155,6 +4155,7 @@ struct Repaired {
     themes_removed: Tally,
     theme_entries_removed: Tally,
     themes_renamed: Tally,
+    theme_tile_names_cut: Tally,
     tile_addresses: Tally,
     tile_entries: Tally,
     tile_styles: Tally,
@@ -4171,6 +4172,7 @@ impl Repaired {
         self.themes_removed.add(done.themes_removed, map);
         self.theme_entries_removed.add(done.entries_removed, map);
         self.themes_renamed.add(done.renamed, map);
+        self.theme_tile_names_cut.add(done.tile_names_cut, map);
     }
 
     /// Groups successful tile repairs by kind without keeping any saved addresses.
@@ -4262,13 +4264,6 @@ impl Repaired {
         );
         let t = &self.group_names_cut;
         say(ReadPart::Maps, t, message("{n} group name(s) cut to 200 characters {when} (in {places})", t, vec![]));
-        for (t, key) in [
-            (&self.themes_removed, "{n} map theme(s) past the 200 a map keeps removed {when} (in {places})"),
-            (&self.theme_entries_removed, "{n} map theme record(s) past the 10000 a theme keeps of each kind removed {when} (in {places})"),
-            (&self.themes_renamed, "{n} map theme name(s) cut to 120 characters, filled in or numbered {when} (in {places})"),
-        ] {
-            say(ReadPart::Maps, t, message(key, t, vec![]));
-        }
         let t = &self.group_settings;
         say(
             ReadPart::Maps,
@@ -4347,6 +4342,29 @@ impl Repaired {
             );
             let full = NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", text)]);
             notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::DroppedReference, full)));
+        }
+        for (t, code, key) in [
+            (&self.themes_removed, LossCode::DroppedOverLimit, "{n} map theme(s) past the 200 a map keeps removed {when} (in {places})"),
+            (
+                &self.theme_entries_removed,
+                LossCode::DroppedOverLimit,
+                "{n} map theme record(s) past the 10000 a theme keeps of each kind removed {when} (in {places})",
+            ),
+            (
+                &self.themes_renamed,
+                LossCode::ChangedRepaired,
+                "{n} map theme name(s) cut to 120 characters, filled in or numbered {when} (in {places})",
+            ),
+            (
+                &self.theme_tile_names_cut,
+                LossCode::ChangedTruncated,
+                "{n} web tile layer name(s) in map themes cut to 120 characters {when} (in {places})",
+            ),
+        ] {
+            if t.count > 0 {
+                let full = NoticeText::format("{name}: {message}", [("name", name.clone().into()), ("message", message(key, t, vec![]))]);
+                notices.push((ReadPart::Maps, ReadNotice::loss(code, full)));
+            }
         }
         let t = &self.tile_settings;
         if t.count > 0 {
