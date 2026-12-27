@@ -144,10 +144,12 @@ pub(in crate::cmd::layout) fn table_sort(ds: &rustgis_data::Dataset, name: &str,
     table_columns(ds, &[name], &held)?.pop().ok_or_else(|| format!("no field '{name}' in {}", ds.name))
 }
 
+/// A curve's box, in mm, and its points as fractions across it.
+type CurveBox = ((f64, f64, f64, f64), Vec<(f64, f64)>);
+
 /// A line's or arrow's `points` (#5199): the box of the curve through them and the points across it,
 /// `Some(None)` for `null`, which makes it straight again, and `None` when not given.
-#[allow(clippy::type_complexity)]
-pub(in crate::cmd::layout) fn line_points(p: &Value) -> Result<Option<Option<((f64, f64, f64, f64), Vec<(f64, f64)>)>>, String> {
+pub(in crate::cmd::layout) fn line_points(p: &Value) -> Result<Option<Option<CurveBox>>, String> {
     let (least, most) = rustgis_map::layout::LINE_POINTS;
     let given = match p.get("points") {
         None => return Ok(None),
