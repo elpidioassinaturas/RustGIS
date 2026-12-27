@@ -310,3 +310,25 @@ fn a_selection_does_not_bring_back_the_count_before_save_edits() {
         assert_eq!(counts(&s), (Some(3), Some(3)), "{command}");
     }
 }
+
+/// A selection keeps the rows from being carried over, so the layer is read again: that isn't an
+/// edit of a layer read in place, which would refuse the restore (#4884).
+#[test]
+fn restoring_a_checkpoint_with_a_selection_reads_the_layer_again() {
+    for selected_when_taken in [false, true] {
+        let (mut s, _, id) = session();
+        let select = |s: &mut Session| drop(s.run("select.rows", &json!({"layer": id, "rows": [2]})).unwrap());
+        if selected_when_taken {
+            select(&mut s);
+        }
+        s.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+        if !selected_when_taken {
+            select(&mut s);
+        }
+        s.run("layout.new", &json!({"name": "Page"})).unwrap();
+        s.run("project.restore", &json!({"name": "a"})).unwrap();
+        draw(&mut s);
+        assert!(s.project.layouts.is_empty());
+        assert_eq!(shown(&s, id), (4, 4));
+    }
+}

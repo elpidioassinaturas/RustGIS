@@ -38,7 +38,7 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{} → [{name, time: milliseconds since 1970 (UTC), bytes: memory it holds beyond the open project}] (the project's checkpoints, oldest first)"#),
         C::new("project.restore", "Restore Checkpoint", "Project", crate::checkpoints::restore).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"name": string} → {name, savedSince: [layer name]} (brings the project back to a checkpoint as one Undo step, keeping its file and without saving it. Files written and database edits saved since stay as they are, and the notice says which. An agent can't restore a checkpoint the user has changed the project since)"#),
+            .params(r#"{"name": string} → {name, savedSince: [layer name]} (brings the project back to a checkpoint as one Undo step, keeping its file and without saving it. Files written and database edits saved since stay as they are, and the notice names the layers saved to a database or read again since. An agent can't restore a checkpoint the user has changed the project since)"#),
         C::new("tool.set", "Set Map Tool", "Home › Navigate", set_tool).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"tool": "explore"|"select"|"selectPolygon"|"selectLasso"|"selectRadius"|"zoomIn"|"measure"|"measureArea"|"createPoint"|"createLine"|"createPolygon"|"editVertices"|"rotatedBox"|"circle"|"cutPolygon"|"reshape"|"graphicPoint"|"graphicText"|"graphicLine"|"graphicCurve"|"graphicFreehand"|"graphicPolygon"|"graphicLasso"|"graphicRectangle"|"graphicCircle"|"graphicEllipse"|"graphicPicture"}"#),

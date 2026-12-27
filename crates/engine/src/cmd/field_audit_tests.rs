@@ -2670,4 +2670,27 @@ fn a_restored_checkpoint_keeps_row_ids_and_names_what_was_saved() {
     assert_eq!(ids(&s), before);
     let said = s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("\n");
     assert!(said.contains("Saved or read again from their source since: R."), "{said}");
+    // A layer no longer there, or not yet there at the checkpoint, keeps what it saved too. The
+    // restored layer is from before a save, so it is added anew to save again.
+    s.run("layer.remove", &json!({"layer": "R"})).unwrap();
+    s.run("gpkg.addLayer", &json!({"path": gpkg, "table": "roads", "name": "R"})).unwrap();
+    let r = layer(&s, "R");
+    s.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+    let delete = |s: &mut Session| {
+        s.run("select.rows", &json!({"layer": r, "rows": [0]})).unwrap();
+        s.run("edit.delete", &Value::Null).unwrap();
+    };
+    delete(&mut s);
+    s.run("gpkg.saveEdits", &json!({"layer": "R"})).unwrap();
+    s.run("layer.remove", &json!({"layer": "R"})).unwrap();
+    assert_eq!(s.run("project.restore", &json!({"name": "a"})).unwrap()["savedSince"], json!(["R"]));
+    s.run("layer.remove", &json!({"layer": "R"})).unwrap();
+    s.run("project.checkpoint", &json!({"name": "b"})).unwrap();
+    assert_eq!(s.run("project.restore", &json!({"name": "b"})).unwrap()["savedSince"], json!([]));
+    s.run("gpkg.addLayer", &json!({"path": gpkg, "table": "roads", "name": "Later"})).unwrap();
+    let later = layer(&s, "Later");
+    s.run("select.rows", &json!({"layer": later, "rows": [0]})).unwrap();
+    s.run("edit.delete", &Value::Null).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "Later"})).unwrap();
+    assert_eq!(s.run("project.restore", &json!({"name": "b"})).unwrap()["savedSince"], json!(["Later"]));
 }

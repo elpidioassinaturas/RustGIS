@@ -51,7 +51,9 @@ fn restore_brings_the_project_back_as_one_undo_step() {
     assert_eq!(s.path.as_deref(), Some(std::path::Path::new("kept.rgis")));
     assert!(s.dirty());
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert_eq!(said, ["Restored checkpoint \"start\"; Undo returns to how the project was. The project wasn't saved."]);
+    let restored = "Restored checkpoint \"start\"; Undo returns to how the project was. The project wasn't saved, \
+                    and files written since the checkpoint stay as they are.";
+    assert_eq!(said, [restored]);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!((layers(&s), rows(&s, "Cities")), (changed, cities + 1));
     // The checkpoint stays, to go back to again.
@@ -188,4 +190,17 @@ fn the_session_log_has_the_checkpoint_a_restore_names() {
     for command in ["project.checkpoint", "project.restore"] {
         assert!(logged.contains(&command), "{logged:?}");
     }
+}
+
+/// A script that replaces a checkpoint and then fails has still replaced it, and that stays said.
+#[test]
+fn a_replaced_checkpoint_is_said_though_its_script_fails() {
+    let mut s = world();
+    take(&mut s, "a");
+    let mark = s.notice_mark();
+    let script = "layer.remove {\"layer\": \"Lakes\"}\nproject.checkpoint {\"name\": \"a\"}\nlayer.remove {\"layer\": \"no such\"}";
+    assert!(s.run("script.run", &json!({"script": script})).is_err());
+    assert!(layers(&s).contains(&"Lakes".to_string()));
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t == "Checkpoint \"a\" was replaced."), "{said:?}");
 }

@@ -18,8 +18,8 @@ pub(crate) struct Checkpoint {
     pub(crate) memory: undo_memory::SnapshotMemory,
     /// [`Session::user_steps`] when it was taken.
     user_steps: u64,
-    /// [`Session::files_written`] when it was taken.
-    files_written: u64,
+    /// How long [`Session::database_saves`] was when it was taken.
+    database_saves: usize,
 }
 
 impl Checkpoint {
@@ -47,7 +47,7 @@ pub(crate) fn take(s: &mut Session, p: &Value) -> CmdResult {
         constructions: s.constructions.clone(),
         memory: undo_memory::SnapshotMemory::of(&project),
         user_steps: s.user_steps,
-        files_written: s.files_written,
+        database_saves: s.database_saves.len(),
         project,
     };
     let list = &mut s.undo_memory.checkpoints;
@@ -56,7 +56,10 @@ pub(crate) fn take(s: &mut Session, p: &Value) -> CmdResult {
     let replaced = list.len() != before;
     list.push(checkpoint);
     if replaced {
+        // It stays replaced though a script around this fails, so it stays said.
+        let mark = s.notice_mark();
         s.notify_text(NoticeText::format("Checkpoint \"{name}\" was replaced.", [("name", name.clone().into())]), false);
+        s.retain_written_notices(mark);
     }
     s.trim_checkpoints();
     s.undo_memory.publish(&s.project, &s.undo, &s.redo, s.state);
@@ -78,14 +81,20 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
     if s.actor.is_some() && checkpoint.user_steps != s.user_steps {
         return Err(format!("an agent cannot restore \"{name}\": the user changed the project since it was taken"));
     }
-    let (mut project, written) = (checkpoint.project.clone(), checkpoint.files_written);
+    let (mut project, saves) = (checkpoint.project.clone(), checkpoint.database_saves);
     let (layout, trust, constructions) = (checkpoint.layout, checkpoint.trust.clone(), checkpoint.constructions.clone());
     for warning in Session::wait_in_place_point_clouds(&mut project, s.in_place_wait)? {
         s.warn(warning);
     }
-    let saved = saved_since(&s.project, &project);
+    let mut saved = saved_since(&s.project, &project);
+    for layer in s.database_saves.get(saves..).unwrap_or_default() {
+        if !saved.contains(layer) {
+            saved.push(layer.clone());
+        }
+    }
     // Its rows aren't new ones: an edited database layer keeps their keys ([`crate::fresh_source_ids`]).
     s.restored_from = Some(project.clone());
+    s.restores = s.restores.wrapping_add(1);
     s.merged = None;
     let (mut current, ..) = s.swap_project(project, layout, trust, constructions, None);
     let kept = s.keep_swapped_rows(&mut current);
@@ -94,12 +103,9 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
     crate::cmd::connections::came_back(s);
 
     let mut said = NoticeText::format(
-        "Restored checkpoint \"{name}\"; Undo returns to how the project was. The project wasn't saved.",
+        "Restored checkpoint \"{name}\"; Undo returns to how the project was. The project wasn't saved, and files written since the checkpoint stay as they are.",
         [("name", name.clone().into())],
     );
-    if s.files_written != written {
-        said = NoticeText::format("{restored} Files written since the checkpoint (saves, exports) stay as they are.", [("restored", said)]);
-    }
     if !saved.is_empty() {
         said = NoticeText::format(
             "{restored} Saved or read again from their source since: {layers}. Restoring doesn't take back what was written there.",

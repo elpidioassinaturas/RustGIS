@@ -357,6 +357,7 @@ pub(crate) struct Before {
     merge: Option<u64>,
     new_map_basemap: Option<rustgis_map::Basemap>,
     map_uses_view: bool,
+    restores: u64,
 }
 
 impl Before {
@@ -374,6 +375,7 @@ impl Before {
             merge,
             new_map_basemap: (id == "map.new").then_some(s.new_map_basemap).flatten(),
             map_uses_view: id == "map.new" && s.project.coordinate_system.is_some(),
+            restores: s.restores,
         })
     }
 
@@ -454,7 +456,9 @@ impl Before {
             record.shape = Some(Shape::of(&s.project));
             if let Ok(bytes) = encode(&record) {
                 // A later checkpoint keeps imported data even if its input file goes away.
-                let checkpoint = !record.inputs.is_empty() || matches!(id, "edit.undo" | "edit.redo" | "project.restore");
+                // Replaying can't restore a checkpoint, by itself or in a script.
+                let restored = self.restores != s.restores;
+                let checkpoint = !record.inputs.is_empty() || matches!(id, "edit.undo" | "edit.redo") || restored;
                 return Recorded::Entry { bytes, checkpoint, before: self.state };
             }
             record.stop = Some(Stop::Size);
@@ -973,6 +977,25 @@ mod tests {
         };
         assert_eq!(replay.step(&mut restored, &bytes).err().unwrap().reason, "it used your default raster style");
         assert_eq!(restored.map().layers.len(), 1);
+    }
+
+    /// Replaying can't go back to a checkpoint, so a script that restored one gets a fresh
+    /// recovery copy, as the command by itself does (#4884).
+    #[test]
+    fn a_script_that_restores_a_checkpoint_takes_a_recovery_copy() {
+        let mut live = Session::new(Project::default());
+        live.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        live.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        let script = "layout.new\nproject.restore {\"name\": \"a\"}\nproject.rename {\"name\": \"after\"}";
+        live.run("script.run", &json!({"script": script})).unwrap();
+        let Recorded::Entry { checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        assert!(checkpoint);
+        // What comes after, without a restore, takes none for it.
+        live.run("project.rename", &json!({"name": "later"})).unwrap();
+        let Recorded::Entry { checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        assert!(!checkpoint);
     }
 
     #[test]

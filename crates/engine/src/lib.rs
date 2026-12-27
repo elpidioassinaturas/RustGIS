@@ -1600,8 +1600,11 @@ pub struct Session {
     /// Edits and history moves the user made, which an agent doesn't restore a checkpoint over
     /// (#4884).
     user_steps: u64,
-    /// Files written ([`Session::notify_written`]), which restoring a checkpoint leaves.
-    files_written: u64,
+    /// The layers saved to a GeoPackage or PostGIS, in the order saved: restoring a checkpoint
+    /// names those saved since it, in the project or not.
+    database_saves: Vec<String>,
+    /// How many times a checkpoint was restored, for the recovery journal.
+    restores: u64,
     /// The checkpoint the command running now restored, for [`fresh_source_ids`].
     restored_from: Option<Project>,
     /// File writes committed inside the outer command, retained through layer removal or a
@@ -1890,14 +1893,18 @@ fn strip_windows(p: &mut Project) {
 
 /// The first streamed layer whose features or fields differ between two versions of a project
 /// for a reason other than a read of its source. Each map is compared with its own earlier
-/// version, wherever it now is among the maps (`map.move`, #2802).
-fn edited_streamed(before: &Project, after: &Project) -> Option<String> {
+/// version, wherever it now is among the maps (`map.move`, #2802). When a checkpoint was
+/// `restored`, a layer it brought back without rows is one to read again, not an edit (#4884).
+fn edited_streamed(before: &Project, after: &Project, restored: bool) -> Option<String> {
     let schema = |l: &rustgis_map::Layer| l.dataset.fields.iter().map(|f| (f.name.clone(), f.ty)).collect::<Vec<_>>();
     let earlier = |ma: &rustgis_map::Map| before.maps.iter().find(|mb| mb.instance_id() == ma.instance_id());
     for (mb, ma) in after.maps.iter().filter_map(|ma| Some((earlier(ma)?, ma))) {
         for la in ma.layers.iter().filter(|l| l.is_streamed()) {
             let Some(lb) = mb.layers.iter().find(|l| l.id == la.id && l.is_streamed()) else { continue };
             let reads = |l: &rustgis_map::Layer| l.source.as_ref().map(|s| s.reads);
+            if restored && la.dataset.features.is_empty() {
+                continue;
+            }
             if reads(la) == reads(lb) && (la.dataset.features != lb.dataset.features || schema(la) != schema(lb)) {
                 return Some(la.name.clone());
             }
@@ -2335,7 +2342,8 @@ impl Session {
             journal_command_caller: None,
             restorable: 0,
             user_steps: 0,
-            files_written: 0,
+            database_saves: Vec::new(),
+            restores: 0,
             restored_from: None,
             published_syncs: Vec::new(),
             actor: None,
@@ -2792,7 +2800,7 @@ impl Session {
     /// Drops what is kept only to draw again sooner, for a system short of memory (a phone says
     /// so): the tile and drawing caches ([`render::release_memory`]), the drawing copies of the
     /// layers switched off, their merged features too, also where a snapshot shares them, and the
-    /// merged features Undo and Redo steps hold that no layer shown shares. Each is made or
+    /// merged features Undo, Redo and checkpoints hold that no layer shown shares. Each is made or
     /// fetched again when next wanted; layers, results and Undo history are kept.
     pub fn release_memory(&mut self) {
         crate::render::release_memory();
@@ -2801,8 +2809,9 @@ impl Session {
             layer.clear_cache();
         }
         let shown: Vec<&rustgis_map::Layer> = self.project.maps.iter().flat_map(|map| &map.layers).filter(|layer| layer.visible).collect();
-        for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            for layer in step.0.maps.iter_mut().flat_map(|map| &mut map.layers) {
+        let steps = self.undo.iter_mut().chain(self.redo.iter_mut()).map(|step| &mut step.0);
+        for project in steps.chain(self.undo_memory.checkpoints.iter_mut().map(|c| &mut c.project)) {
+            for layer in project.maps.iter_mut().flat_map(|map| &mut map.layers) {
                 if !shown.iter().any(|live| live.shares_merged_with(layer)) {
                     layer.release_merged();
                 }
@@ -3834,7 +3843,7 @@ impl Session {
         // A command that changed a streamed layer's features or fields (not by reading its
         // source) would lose the change at the next read: undone, with a way to edit it instead.
         let res = match (&res, &snapshot) {
-            (Ok(_), Some(snap)) => match edited_streamed(snap, &self.project) {
+            (Ok(_), Some(snap)) => match edited_streamed(snap, &self.project, self.restored_from.is_some()) {
                 Some(name) => Err(streamed_refusal(label, &name)),
                 None if self.request_only => res,
                 None => fresh_source_ids(snap, &mut self.project, self.restored_from.as_ref(), &mut self.constructions).and(res),
@@ -4819,7 +4828,6 @@ impl Session {
     /// an in-memory edit. It follows the ordinary redaction, bounds and diagnostics path, but
     /// survives a later enclosing command's rollback.
     pub(crate) fn notify_written(&mut self, text: impl Into<String>) {
-        self.files_written = self.files_written.wrapping_add(1);
         let mark = self.notice_mark();
         self.notify(text, false);
         self.retain_written_notices(mark);
