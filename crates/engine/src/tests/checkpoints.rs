@@ -82,7 +82,7 @@ fn a_script_takes_and_restores_a_checkpoint_in_one_step() {
     let script = "project.checkpoint {\"name\": \"a\"}\nlayer.remove {\"layer\": \"Cities\"}\nproject.restore {\"name\": \"a\"}";
     run(&mut s, "script.run", json!({"script": script}));
     assert_eq!(rows(&s, "Cities"), cities);
-    assert!(s.undo_depth() <= depth + 1);
+    assert_eq!(s.undo_depth(), depth + 1);
 }
 
 #[test]
@@ -216,4 +216,103 @@ fn a_checkpoint_taken_before_save_as_keeps_the_new_name() {
     restore(&mut s, "start");
     assert_eq!(s.project.name, "Atlas");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn assistant_cannot_restore_over_users_changes_but_can_over_its_own() {
+    use crate::policy::{AssistantAccess, Call, Effects, Revocation, Scope};
+    use std::sync::Arc;
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let mut s = world();
+    let scope = Scope::assistant(4884, Arc::new(Live)).with_access(AssistantAccess::Full);
+    s.run_scoped(scope.clone(), &Call::command("project.checkpoint", json!({"name": "a"}))).unwrap();
+    s.run_scoped(
+        scope.clone(),
+        &Call::command("edit.addFeature", json!({"layer": "Cities", "geometry": {"type": "Point", "coordinates": [1.0, 2.0]}})),
+    )
+    .unwrap();
+    // Only Assistant edits since the checkpoint: restore succeeds.
+    s.run_scoped(scope.clone(), &Call::command("project.restore", json!({"name": "a"}))).unwrap();
+    // Native user edit after the checkpoint: Assistant restore is refused even at Full access.
+    add_city(&mut s);
+    let err = s.run_scoped(scope, &Call::command("project.restore", json!({"name": "a"}))).unwrap_err();
+    assert_eq!(err.to_string(), "an agent cannot restore \"a\": the user changed the project since it was taken");
+    // The user can still restore it.
+    restore(&mut s, "a");
+}
+
+#[test]
+fn user_script_checkpoint_boundary_respects_order() {
+    use crate::policy::{AssistantAccess, Call, Effects, Revocation, Scope};
+    use std::sync::Arc;
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let mut s = world();
+    let scope = Scope::assistant(4885, Arc::new(Live)).with_access(AssistantAccess::Full);
+    // Checkpoint taken as the last command of a user script: no user changes after it.
+    run(&mut s, "script.run", json!({"script": "project.rename {\"name\": \"after\"}\nproject.checkpoint {\"name\": \"end\"}"}));
+    s.run_scoped(scope.clone(), &Call::command("project.restore", json!({"name": "end"}))).unwrap();
+    // User edit after a checkpoint inside the same script: agent restore is refused.
+    run(&mut s, "script.run", json!({"script": "project.checkpoint {\"name\": \"mid\"}\nproject.rename {\"name\": \"later\"}"}));
+    let err = s.run_scoped(scope, &Call::command("project.restore", json!({"name": "mid"}))).unwrap_err();
+    assert_eq!(err.to_string(), "an agent cannot restore \"mid\": the user changed the project since it was taken");
+}
+
+#[test]
+fn eviction_notice_survives_failed_script() {
+    let mut s = world();
+    for i in 0..10 {
+        take(&mut s, &format!("c{i}"));
+    }
+    let mark = s.notice_mark();
+    let script = "project.checkpoint {\"name\": \"c10\"}\nlayer.remove {\"layer\": \"no such\"}";
+    assert!(s.run("script.run", &json!({"script": script})).is_err());
+    assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedCheckpoints)));
+    assert!(!names(&mut s).contains(&"c0".to_string()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn linked_raster_reload_appears_in_saved_since() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let dir = std::env::temp_dir().join(format!("rustgis-checkpoint-raster-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dem.tif");
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let grid = Raster::new("dem", 2, 2, vec![vec![1.0, 2.0, 3.0, 4.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    std::fs::write(&path, geotiff::write(&grid, 0).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    run(&mut s, "layer.addData", json!({"path": path, "name": "DEM"}));
+    take(&mut s, "before-reload");
+    let updated = Raster::new("dem", 2, 2, vec![vec![5.0, 6.0, 7.0, 8.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    std::fs::write(&path, geotiff::write(&updated, 0).unwrap()).unwrap();
+    run(&mut s, "layer.reloadData", json!({"layer": "DEM"}));
+    let mark = s.notice_mark();
+    let out = restore(&mut s, "before-reload");
+    assert_eq!(out["savedSince"], json!(["DEM"]));
+    let said = s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("\n");
+    assert!(said.contains("Saved or read again from their source since: DEM."), "{said}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn session_script_comments_out_restore_after_failed_script() {
+    let mut s = world();
+    take(&mut s, "a");
+    let script = "layer.remove {\"layer\": \"Lakes\"}\nproject.checkpoint {\"name\": \"a\"}\nlayer.remove {\"layer\": \"no such\"}";
+    assert!(s.run("script.run", &json!({"script": script})).is_err());
+    restore(&mut s, "a");
+    let out = run(&mut s, "project.sessionScript", json!({"format": "command"}));
+    let text = out["text"].as_str().unwrap();
+    assert!(text.contains("# project.restore"), "{text}");
+    assert!(!text.lines().any(|l| l.trim_start().starts_with("project.restore")), "{text}");
 }

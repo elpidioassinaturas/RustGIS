@@ -615,6 +615,7 @@ impl Budget {
         let redo_drop = redo.len() - redo_keep;
         undo.drain(..undo_drop);
         redo.drain(..redo_drop);
+        seen.extend(self.checkpoints.iter().flat_map(|c| c.memory.rows.iter()).map(Piece::id));
         self.estimates.retain(|id, (key, _)| seen.contains(id) && key.is_held());
         if undo_drop + redo_drop == 0 {
             return None;
@@ -819,6 +820,9 @@ impl Budget {
                 open = self.held_with_live_buffers(live, &[], &[], live_buffers);
             }
         }
+        let history_before = self.held_with_live_buffers(live, undo, redo, live_buffers);
+        let room = usable.saturating_sub(history_before.saturating_add(running));
+        let room = free.map_or(room, |free| room.min(free.saturating_add(before.saturating_sub(history_before)).saturating_sub(margin)));
         let mut aside = Aside { room, ..Aside::default() };
         while !fits(self.held_with_live_buffers(live, undo, redo, live_buffers), copy) {
             if !redo.is_empty() {
@@ -830,7 +834,7 @@ impl Budget {
             }
         }
         let after = self.held_with_live_buffers(live, undo, redo, live_buffers);
-        aside.held = Some(self.reserve(before.saturating_sub(after)));
+        aside.held = Some(self.reserve(history_before.saturating_sub(after)));
         Ok((Some(aside).filter(|aside| aside.len() > 0), copy))
     }
 
@@ -2911,5 +2915,75 @@ mod tests {
         assert_eq!(session.state(), state_before);
         assert_eq!(session.undo_depth(), depth_before);
         assert!(session.can_redo(), "Redo history stays intact");
+    }
+
+    #[test]
+    fn trim_retains_cached_estimates_for_checkpoint_only_allocations() {
+        let mut session = session(4096);
+        session.undo_memory.memory = None;
+        session.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+        let keys: Vec<_> = session.undo_memory.checkpoints[0].memory.rows.clone();
+        assert!(!keys.is_empty());
+        // Remove the layer and drop all Undo snapshots so every piece is held only by the checkpoint.
+        session.run("layer.remove", &json!({"layer": "rows"})).unwrap();
+        session.undo.clear();
+        let _ = session.undo_memory.checkpoint_sizes(&session.project);
+        assert!(keys.iter().all(|k| session.undo_memory.estimates.contains_key(&k.id())));
+        session.undo_memory.trim(&session.project, &mut session.undo, &mut session.redo);
+        assert!(keys.iter().all(|k| session.undo_memory.estimates.contains_key(&k.id())));
+    }
+
+    #[test]
+    fn make_room_reserves_only_set_aside_history_and_recomputes_room_after_checkpoint_eviction() {
+        let mut session = session(4096);
+        session.undo_memory.memory = None;
+        session.run("project.checkpoint", &json!({"name": "cp"})).unwrap();
+        edit(&mut session, "b");
+        edit(&mut session, "c");
+        let with_all = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        let open_with_cp = session.undo_memory.held(&session.project, &[], &[]);
+        let (live_only, with_history_no_cp) = {
+            let kept = std::mem::take(&mut session.undo_memory.checkpoints);
+            let live_only = session.undo_memory.held(&session.project, &[], &[]);
+            let with_history_no_cp = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+            session.undo_memory.checkpoints = kept;
+            (live_only, with_history_no_cp)
+        };
+        assert!(open_with_cp > live_only);
+        assert!(with_all > with_history_no_cp);
+        assert!(with_history_no_cp > live_only);
+        // Choose `copy` and `usable` so `open_with_cp + copy > usable` (forces checkpoint eviction)
+        // and `with_history_no_cp + copy > usable` (also sets aside Undo history), while
+        // `live_only + copy <= usable` (succeeds after both).
+        let cp_bytes = open_with_cp - live_only;
+        let history_bytes = with_history_no_cp - live_only;
+        let copy = cp_bytes.max(history_bytes) + 64;
+        let target_usable = live_only + copy + history_bytes / 2;
+        assert!(target_usable < open_with_cp + copy);
+        assert!(target_usable < with_history_no_cp + copy);
+        // Binary-search physical memory whose `usable` equals `target_usable` (or just above).
+        let (mut low, mut high) = (0u64, 1u64 << 40);
+        while low < high {
+            let mid = (low + high) / 2;
+            if rustgis_data::memory::usable(Some(mid)).is_some_and(|u| u >= target_usable) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        session.undo_memory.memory = Some(low);
+        let usable = rustgis_data::memory::usable(session.undo_memory.memory).unwrap();
+        assert!(usable < open_with_cp + copy && usable < with_history_no_cp + copy);
+        let (aside, _) = session
+            .undo_memory
+            .make_room(&session.project, &mut session.undo, &mut session.redo, copy, |_, _| Ok(None), session.state)
+            .ok()
+            .expect("make_room should succeed");
+        assert_eq!(session.undo_memory.dropped_checkpoints, ["cp"]);
+        let aside = aside.expect("undo history should also be set aside");
+        let reserved = session.undo_memory.in_flight.load(std::sync::atomic::Ordering::Relaxed);
+        let after = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        assert_eq!(reserved, with_history_no_cp.saturating_sub(after));
+        assert_eq!(aside.room, usable.saturating_sub(with_history_no_cp));
     }
 }

@@ -17,7 +17,7 @@ pub(crate) struct Checkpoint {
     constructions: construction::Cache,
     pub(crate) memory: undo_memory::SnapshotMemory,
     /// [`Session::user_steps`] when it was taken.
-    user_steps: u64,
+    pub(crate) user_steps: u64,
     /// How long [`Session::database_saves`] was when it was taken.
     database_saves: usize,
 }
@@ -86,17 +86,33 @@ pub(crate) fn list(s: &mut Session, _: &Value) -> CmdResult {
 
 pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
     let name = name_of(p)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.journal_replay.is_some() {
+        return Err("it went back to a checkpoint, which isn't kept after RustGIS closes".into());
+    }
     let Some(checkpoint) = s.undo_memory.checkpoints.iter().find(|c| c.name == name) else {
         return Err(format!("no checkpoint named \"{name}\" (project.checkpoints lists them; they last until the project closes)"));
     };
     // As an agent undoes only its own step: it doesn't take the user's work back with a restore.
-    if s.actor.is_some() && checkpoint.user_steps != s.user_steps {
+    if (!s.policy_caller_is_user() || s.actor.is_some()) && checkpoint.user_steps != s.user_steps {
         return Err(format!("an agent cannot restore \"{name}\": the user changed the project since it was taken"));
     }
     let (mut project, saves) = (checkpoint.project.clone(), checkpoint.database_saves);
     let (layout, trust, constructions) = (checkpoint.layout, checkpoint.trust.clone(), checkpoint.constructions.clone());
     for warning in Session::wait_in_place_point_clouds(&mut project, s.in_place_wait)? {
         s.warn(warning);
+    }
+    let mut restored_ids = Vec::new();
+    for map in &project.maps {
+        let map_id = map.instance_id();
+        for layer in &map.layers {
+            if layer.edit_versions().is_some() {
+                let mut ids = Vec::new();
+                ids.try_reserve(layer.dataset.features.len()).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
+                ids.extend(layer.dataset.features.rows().map(|f| f.id()));
+                restored_ids.push((map_id, layer.id, ids));
+            }
+        }
     }
     let mut saved = saved_since(&s.project, &project);
     for layer in s.database_saves.get(saves..).unwrap_or_default() {
@@ -105,11 +121,21 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     // Its rows aren't new ones: an edited database layer keeps their keys ([`crate::fresh_source_ids`]).
-    s.restored_from = Some(project.clone());
     s.restores = s.restores.wrapping_add(1);
     s.merged = None;
     let (mut current, ..) = s.swap_project(project, layout, trust, constructions, None);
     let kept = s.keep_swapped_rows(&mut current);
+    let mut empty_streamed = Vec::new();
+    for map in &s.project.maps {
+        let map_id = map.instance_id();
+        for layer in &map.layers {
+            if layer.is_streamed() && layer.dataset.features.is_empty() {
+                empty_streamed.push((map_id, layer.id));
+            }
+        }
+    }
+    s.restored_source_ids = restored_ids;
+    s.restored_empty_streamed = empty_streamed;
     s.touch_geometry_except(&kept);
     #[cfg(not(target_arch = "wasm32"))]
     crate::cmd::connections::came_back(s);
@@ -164,6 +190,8 @@ impl Session {
             "Dropped the checkpoints {names}: a project keeps up to {limit}, within its memory budget.",
             [("names", dropped.join(", ").into()), ("limit", MAX_CHECKPOINTS.to_string().into())],
         );
+        let mark = self.notice_mark();
         self.notify_loss(LossCode::DroppedCheckpoints, text);
+        self.retain_written_notices(mark);
     }
 }

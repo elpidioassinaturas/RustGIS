@@ -1605,8 +1605,12 @@ pub struct Session {
     database_saves: Vec<String>,
     /// How many times a checkpoint was restored, for the recovery journal.
     restores: u64,
-    /// The checkpoint the command running now restored, for [`fresh_source_ids`].
-    restored_from: Option<Project>,
+    /// Streamed layers `(map_instance_id, layer_id)` left empty by a checkpoint restore in the
+    /// running command, exempted from [`edited_streamed`]'s feature check (#4884).
+    restored_empty_streamed: Vec<(u64, u32)>,
+    /// Row IDs of editable database layers `(map_instance_id, layer_id, ids)` brought back by a
+    /// checkpoint restore in the running command, for [`fresh_source_ids`] (#4884).
+    restored_source_ids: Vec<(u64, u32, Vec<u64>)>,
     /// File writes committed inside the outer command, retained through layer removal or a
     /// project replacement so its rollback can restore the current source-file record.
     published_syncs: Vec<(u64, String, rustgis_data::sync::Synced)>,
@@ -1893,19 +1897,19 @@ fn strip_windows(p: &mut Project) {
 
 /// The first streamed layer whose features or fields differ between two versions of a project
 /// for a reason other than a read of its source. Each map is compared with its own earlier
-/// version, wherever it now is among the maps (`map.move`, #2802). When a checkpoint was
-/// `restored`, a layer it brought back without rows is one to read again, not an edit (#4884).
-fn edited_streamed(before: &Project, after: &Project, restored: bool) -> Option<String> {
+/// version, wherever it now is among the maps (`map.move`, #2802). Layers in
+/// `restored_empty_streamed` were left empty by a checkpoint restore in this command, so staying
+/// empty with the same schema is a layer to read again, not an edit (#4884).
+fn edited_streamed(before: &Project, after: &Project, restored_empty_streamed: &[(u64, u32)]) -> Option<String> {
     let schema = |l: &rustgis_map::Layer| l.dataset.fields.iter().map(|f| (f.name.clone(), f.ty)).collect::<Vec<_>>();
     let earlier = |ma: &rustgis_map::Map| before.maps.iter().find(|mb| mb.instance_id() == ma.instance_id());
     for (mb, ma) in after.maps.iter().filter_map(|ma| Some((earlier(ma)?, ma))) {
+        let map_id = ma.instance_id();
         for la in ma.layers.iter().filter(|l| l.is_streamed()) {
             let Some(lb) = mb.layers.iter().find(|l| l.id == la.id && l.is_streamed()) else { continue };
             let reads = |l: &rustgis_map::Layer| l.source.as_ref().map(|s| s.reads);
-            if restored && la.dataset.features.is_empty() {
-                continue;
-            }
-            if reads(la) == reads(lb) && (la.dataset.features != lb.dataset.features || schema(la) != schema(lb)) {
+            let restored_empty = la.dataset.features.is_empty() && restored_empty_streamed.contains(&(map_id, la.id));
+            if reads(la) == reads(lb) && ((!restored_empty && la.dataset.features != lb.dataset.features) || schema(la) != schema(lb)) {
                 return Some(la.name.clone());
             }
         }
@@ -1931,7 +1935,7 @@ fn source_id_set_bytes(rows: usize) -> usize {
 fn fresh_source_ids(
     before: &Project,
     after: &mut Project,
-    restored: Option<&Project>,
+    restored: &[(u64, u32, Vec<u64>)],
     constructions: &mut construction::Cache,
 ) -> Result<(), String> {
     // Each map with its own earlier version, wherever it now is (`map.move`, #2802).
@@ -1954,11 +1958,9 @@ fn fresh_source_ids(
             had.try_reserve(rows.len()).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
             had.extend(rows.rows().map(|f| f.id()));
             // Rows a checkpoint brought back had their keys when it was taken (#4884).
-            if let Some(back) =
-                restored.and_then(|p| p.maps.iter().find(|m| m.instance_id() == map)).and_then(|m| m.layers.iter().find(|l| l.id == la.id))
-            {
-                had.try_reserve(back.dataset.features.len()).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
-                had.extend(back.dataset.features.rows().map(|f| f.id()));
+            if let Some((_, _, ids)) = restored.iter().find(|(m, l, _)| *m == map && *l == la.id) {
+                had.try_reserve(ids.len()).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
+                had.extend(ids.iter().copied());
             }
             let reused: Vec<usize> = (0..la.dataset.features.len())
                 .filter(|&i| la.dataset.features.row(i).is_some_and(|f| !had.contains(&f.id()) && loaded(f.id())))
@@ -2344,7 +2346,8 @@ impl Session {
             user_steps: 0,
             database_saves: Vec::new(),
             restores: 0,
-            restored_from: None,
+            restored_empty_streamed: Vec::new(),
+            restored_source_ids: Vec::new(),
             published_syncs: Vec::new(),
             actor: None,
             back: Vec::new(),
@@ -3746,8 +3749,12 @@ impl Session {
         let unchanged = std::mem::replace(&mut self.request_only, outer);
         let moved = before.is_some_and(|before| self.restored() != before);
         let kept = !spec.atomic || matches!(res, Ok(Ok(_)));
+        let edited = moved || (spec.mutates && kept && !unchanged);
         self.shared_steps.requested |= unchanged;
-        self.shared_steps.edited |= moved || (spec.mutates && kept && !unchanged);
+        self.shared_steps.edited |= edited;
+        if edited && !self.is_agent_caller() {
+            self.user_steps = self.user_steps.wrapping_add(1);
+        }
         self.keep_open_layout();
         res.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
@@ -3779,6 +3786,9 @@ impl Session {
         let construction_snapshot = self.constructions.clone();
         let trust = (self.trusted_tasks.clone(), self.trusted_models.clone(), self.trusted_notebooks.clone());
         let state = self.state;
+        let start_user_steps = self.user_steps;
+        let saved_restored = (!self.restored_source_ids.is_empty() || !self.restored_empty_streamed.is_empty())
+            .then(|| (self.restored_source_ids.clone(), self.restored_empty_streamed.clone()));
         // The merge key asked for applies to this command only, whatever it does; and to a
         // command run by itself, not to those it runs.
         let merge = if self.depth == 0 { self.merge.take() } else { None };
@@ -3843,10 +3853,10 @@ impl Session {
         // A command that changed a streamed layer's features or fields (not by reading its
         // source) would lose the change at the next read: undone, with a way to edit it instead.
         let res = match (&res, &snapshot) {
-            (Ok(_), Some(snap)) => match edited_streamed(snap, &self.project, self.restored_from.is_some()) {
+            (Ok(_), Some(snap)) => match edited_streamed(snap, &self.project, &self.restored_empty_streamed) {
                 Some(name) => Err(streamed_refusal(label, &name)),
                 None if self.request_only => res,
-                None => fresh_source_ids(snap, &mut self.project, self.restored_from.as_ref(), &mut self.constructions).and(res),
+                None => fresh_source_ids(snap, &mut self.project, &self.restored_source_ids, &mut self.constructions).and(res),
             },
             _ => res,
         };
@@ -3913,7 +3923,7 @@ impl Session {
                 }
                 self.redo.clear();
                 self.state = self.new_state();
-                if self.actor.is_none() {
+                if !self.is_agent_caller() && self.user_steps == start_user_steps {
                     self.user_steps = self.user_steps.wrapping_add(1);
                 }
             }
@@ -3958,6 +3968,13 @@ impl Session {
                 self.constructions = construction_snapshot;
                 self.sync_policy_generation();
                 self.state = state;
+                for checkpoint in &mut self.undo_memory.checkpoints {
+                    if checkpoint.user_steps > start_user_steps {
+                        checkpoint.user_steps = u64::MAX;
+                    }
+                }
+                self.user_steps = start_user_steps;
+                (self.restored_source_ids, self.restored_empty_streamed) = saved_restored.unwrap_or_default();
                 if let Some(c) = counts {
                     self.edit_counts = c;
                 }
@@ -4076,7 +4093,8 @@ impl Session {
         // Nested guards leave their losses pending: only after the outermost rollback has
         // withdrawn completion notices may these go to ordinary notice consumers.
         if self.depth == 0 {
-            self.restored_from = None;
+            self.restored_empty_streamed.clear();
+            self.restored_source_ids.clear();
             self.flush_loss_notices();
         }
         if mutates {
@@ -5959,10 +5977,19 @@ impl Session {
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
         // Only within one project: a step that opened another (a task's) swaps whole projects.
+        if files.as_ref().is_some_and(|f| f.identity != self.file_identity) {
+            self.undo_memory.checkpoints.clear();
+        }
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
         (cur, was, old_trust, old_constructions)
+    }
+
+    /// Whether the current call comes from the Assistant, an agent, or an attributed actor
+    /// rather than the user (#4884).
+    pub(crate) fn is_agent_caller(&self) -> bool {
+        self.policy_agent() || self.actor.is_some()
     }
 
     /// The layers a swap left with the rows or geometry they had, by instance id.
@@ -5979,7 +6006,7 @@ impl Session {
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.undo.pop() else { return false };
         let (mut cur, was, old_trust, old_constructions) = self.swap_project(p, saved, trust, constructions, files.as_mut());
-        if self.actor.is_none() {
+        if !self.is_agent_caller() {
             self.user_steps = self.user_steps.wrapping_add(1);
         }
         let kept = self.keep_swapped_rows(&mut cur);
@@ -6006,7 +6033,7 @@ impl Session {
         self.merged = None;
         let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.redo.pop() else { return false };
         let (mut cur, was, old_trust, old_constructions) = self.swap_project(p, saved, trust, constructions, files.as_mut());
-        if self.actor.is_none() {
+        if !self.is_agent_caller() {
             self.user_steps = self.user_steps.wrapping_add(1);
         }
         let kept = self.keep_swapped_rows(&mut cur);

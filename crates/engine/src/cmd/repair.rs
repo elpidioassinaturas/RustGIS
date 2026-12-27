@@ -127,6 +127,9 @@ fn reload_data(s: &mut Session, p: &Value) -> CmdResult {
                 layer.map_or("Layer", |l| l.name.as_str())
             )
         })?;
+        if let Some(name) = s.map().layer(id).map(|l| l.name.clone()) {
+            s.database_saves.push(name);
+        }
         s.notify(format!("{}: data reloaded from {path}", s.map().layer(id).map_or("Layer", |l| l.name.as_str())), false);
         Ok(json!({"layer": id, "path": path, "table": table}))
     }

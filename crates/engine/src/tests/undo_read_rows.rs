@@ -332,3 +332,23 @@ fn restoring_a_checkpoint_with_a_selection_reads_the_layer_again() {
         assert_eq!(shown(&s, id), (4, 4));
     }
 }
+
+/// After a script restores a checkpoint, later commands in the same transaction still cannot edit
+/// a streamed layer's rows or schema (#4884).
+#[test]
+fn a_script_cannot_edit_a_streamed_layer_after_restoring_a_checkpoint() {
+    let (mut s, _, id) = session();
+    s.run("project.checkpoint", &json!({"name": "a"})).unwrap();
+    s.run("layout.new", &json!({"name": "Page"})).unwrap();
+    // Restore brings the layer back with its 4 rows kept; emptying it in the same transaction must
+    // still be caught by `edited_streamed` and rolled back.
+    let err = s
+        .guarded("Script", true, |s| {
+            s.run("project.restore", &json!({"name": "a"}))?;
+            s.map_mut().layer_mut(id).unwrap().dataset.features = Vec::new().into();
+            Ok(Value::Null)
+        })
+        .unwrap_err();
+    assert!(err.contains("read in place"), "{err}");
+    assert_eq!(shown(&s, id), (4, 4));
+}

@@ -31,7 +31,7 @@ pub fn commands() -> Vec<C> {
             .key("Mod+Y")
             .view()
             .when(|s| if s.can_redo() { None } else { Some("nothing to redo") }),
-        C::new("project.checkpoint", "Save Checkpoint", "Project", crate::checkpoints::take).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("project.checkpoint", "Save Checkpoint", "Project", crate::checkpoints::take).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Edits))
             .view()
             .params(r#"{"name": string} → {name, replaced, count} (keeps the project as it is now, in memory until it closes, to go back to with project.restore: layers, styles, labels, layouts, data held in the project and the view; data read from files and databases isn't copied. A name used before is replaced. Up to 10 are kept, within the undoBytes budget: the oldest are dropped, and said)"#),
         C::new("project.checkpoints", "List Checkpoints", "Project", crate::checkpoints::list).roles(&[]).effects(crate::policy::Effects::NONE)
