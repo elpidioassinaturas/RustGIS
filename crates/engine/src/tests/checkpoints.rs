@@ -204,3 +204,16 @@ fn a_replaced_checkpoint_is_said_though_its_script_fails() {
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t == "Checkpoint \"a\" was replaced."), "{said:?}");
 }
+
+#[test]
+fn a_checkpoint_taken_before_save_as_keeps_the_new_name() {
+    let dir = std::env::temp_dir().join(format!("rustgis-checkpoint-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = world();
+    take(&mut s, "start");
+    run(&mut s, "layer.remove", json!({"layer": "Lakes"}));
+    run(&mut s, "project.saveAs", json!({"path": dir.join("Atlas.rgis")}));
+    restore(&mut s, "start");
+    assert_eq!(s.project.name, "Atlas");
+    std::fs::remove_dir_all(dir).unwrap();
+}

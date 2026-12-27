@@ -22,6 +22,18 @@ pub(crate) struct Checkpoint {
     database_saves: usize,
 }
 
+impl Session {
+    /// Save As named the project after its file: the checkpoints that had the old name follow,
+    /// so restoring one doesn't bring back the name of the file it was saved from.
+    pub(crate) fn name_checkpoints(&mut self, was: &str, name: &str) {
+        for checkpoint in &mut self.undo_memory.checkpoints {
+            if checkpoint.project.name == was {
+                checkpoint.project.name = name.to_string();
+            }
+        }
+    }
+}
+
 impl Checkpoint {
     /// After its project changed in place.
     pub(crate) fn remeasure(&mut self) {

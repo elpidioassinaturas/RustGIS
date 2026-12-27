@@ -1637,6 +1637,7 @@ fn download(s: &mut Session, command: &str, path: PathBuf, rename: bool) -> CmdR
         let done = format!("Download offered: {file}. The browser doesn't say whether it saved the file.");
         let taken: Box<dyn FnOnce(&mut Session) + Send> = Box::new(move |s: &mut Session| {
             if name != old && s.project.name == old {
+                s.name_checkpoints(&old, &name);
                 s.project.name = name;
                 s.mark_unsaved();
             }
