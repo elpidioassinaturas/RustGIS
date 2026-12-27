@@ -1434,6 +1434,10 @@ fn set(s: &mut Session, p: &Value) -> CmdResult {
         t.url = url;
     }
     let new_name = t.name.clone();
+    // Map themes record tile layers by name: theirs follows.
+    if let Some(old) = old_name.as_deref().filter(|o| *o != new_name) {
+        m.follow_tile_rename(i, old);
+    }
     // In the drawing order of all the map's layers: past the next layer, a map layer too (#808).
     match (ps(p, "move"), p.get("to").filter(|v| !v.is_null())) {
         (Some(_), Some(_)) => return Err("give move or to, not both".into()),

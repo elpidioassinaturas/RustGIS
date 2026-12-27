@@ -548,6 +548,34 @@ rustgis-cli run --sample --cmd 'map.route={"from":"Brandenburg Gate, Berlin","to
 On the web, plan routes in the Directions pane; `map.route` cannot fetch a route or look up
 place names there. On the desktop, its optional `url` selects another Valhalla server.
 
+## Map themes
+
+A map theme records which of a map's layers, web tile layers and groups are visible, under a name,
+to show the map in several versions from the same layers: relief or satellite under the same
+roads, with or without the land use. There is no menu for themes yet: run the commands from a
+script, the command line, Python or the Assistant.
+
+```
+map.theme.add {"name": "With land use"}
+map.theme.apply {"name": "With land use"}
+map.theme.update {"name": "With land use"}
+map.theme.rename {"name": "With land use", "newName": "Land use"}
+map.theme.remove {"name": "Land use"}
+map.themes
+```
+
+- **Apply** shows and hides what the theme records, as one undo step. A layer, tile layer or group
+  added after the theme keeps its visibility, and a notice says how many it didn't cover, and how
+  many it records that are no longer in the map. **Update** records the map as it is now.
+- A theme doesn't record the view (use a bookmark for that), the basemap set by `map.basemap`
+  when it isn't a web tile layer, or styles.
+- Web tile layers are matched by name, same-named ones in their order, so a removed tile layer
+  added again under its name is covered again. Renaming one with `map.setTiles` keeps it in its
+  themes. Give web tile layers different names: **New** and **Update** say when two share one.
+- Themes belong to their map: they are saved with it in the project and in a map file, and
+  `map.duplicate` copies them. A map takes up to 200. A mobile map package leaves them out, as it
+  drops hidden layers, and publishing to GeoLens leaves them out too; both say so.
+
 ## Basemaps
 
 <figure markdown="span">

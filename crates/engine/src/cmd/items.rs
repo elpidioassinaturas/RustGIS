@@ -1300,6 +1300,8 @@ fn mobile_map(mut m: Map) -> Map {
     let hidden: Vec<u32> = m.layers.iter().filter(|l| !kept(l)).map(|l| l.id).collect();
     m.release_tiles(&hidden);
     m.layers.retain(|l| kept(l));
+    // A theme may show one of the layers just dropped: left out rather than kept in part.
+    m.themes.clear();
     m
 }
 
@@ -1313,6 +1315,7 @@ fn package_map(
     out: Output<'_>,
 ) -> Result<Vec<u8>, String> {
     let mut m = embedded_map(s.map(), &mut MAX_EMBED.clone());
+    let themes = m.themes.len();
     if mobile {
         m = mobile_map(m);
     }
@@ -1372,6 +1375,10 @@ fn package_map(
     }
     if let Some(said) = drops.note("Mobile map package, simplifying") {
         s.say(said);
+    }
+    if mobile && themes > 0 {
+        let text = format!("Mobile map package: {themes} map theme(s) left out, as it drops the hidden layers they may show");
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedReference, text.into());
     }
     if let Some(said) = rustgis_data::unplaced_note("Mobile map package", &unplaced.1.join(", "), unplaced.0) {
         s.say(said);

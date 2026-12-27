@@ -274,6 +274,7 @@ pub const CAPABILITIES: &[&str] = &[
     KEYFRAME_TURN,
     "shaded-relief-z-scaling",
     EMPTY_GROUP_ORDER,
+    MAP_THEMES,
     TABLE_DEFINITION_QUERY,
     "shaded-relief-tones",
     "layout-picture-clip",
@@ -294,6 +295,8 @@ pub(crate) const KEYFRAME_TURN: &str = "keyframe-turn";
 /// #4065): an older reader would list it at the end of its level and save the project without
 /// the anchor.
 pub(crate) const EMPTY_GROUP_ORDER: &str = "empty-group-order";
+/// A map's themes (`Map::themes`, #4887): an older reader would save the map without them.
+pub(crate) const MAP_THEMES: &str = "map-themes";
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
 pub(crate) const FIELD_CONFLICTS: &str = "field-conflicts";
@@ -2333,6 +2336,7 @@ impl Project {
             let tidy = m.tidy_groups();
             done.group_parents.add(tidy.parents, &m.name);
             done.group_anchors.add(tidy.anchors, &m.name);
+            done.themes(m.repair_themes(), &m.name);
             // A projection this version can't use (a hand edit, or a newer file) falls back to
             // Web Mercator rather than being named while another is drawn.
             if let rustgis_map::Projection::Custom(code) = &m.projection
@@ -2526,6 +2530,7 @@ impl Project {
                 let tidy = area.data.tidy_groups();
                 done.group_parents.add(tidy.parents, &area.data.name);
                 done.group_anchors.add(tidy.anchors, &area.data.name);
+                done.themes(area.data.repair_themes(), &area.data.name);
             }
         }
         self.unread_rasters.absorb(unread_rasters);
@@ -4147,6 +4152,9 @@ struct Repaired {
     water_shore: Tally,
     /// A map whose projection was lost has bookmarks, which stay in that projection's units.
     bookmarks_kept: bool,
+    themes_removed: Tally,
+    theme_entries_removed: Tally,
+    themes_renamed: Tally,
     tile_addresses: Tally,
     tile_entries: Tally,
     tile_styles: Tally,
@@ -4158,6 +4166,13 @@ struct Repaired {
 }
 
 impl Repaired {
+    /// What a map's themes lost or had renamed to be read.
+    fn themes(&mut self, done: rustgis_map::themes::ThemeRepairs, map: &str) {
+        self.themes_removed.add(done.themes_removed, map);
+        self.theme_entries_removed.add(done.entries_removed, map);
+        self.themes_renamed.add(done.renamed, map);
+    }
+
     /// Groups successful tile repairs by kind without keeping any saved addresses.
     fn tile(&mut self, repairs: rustgis_map::tiles::TileRepairs, name: &str) {
         self.tile_addresses.add(repairs.addresses, name);
@@ -4247,6 +4262,13 @@ impl Repaired {
         );
         let t = &self.group_names_cut;
         say(ReadPart::Maps, t, message("{n} group name(s) cut to 200 characters {when} (in {places})", t, vec![]));
+        for (t, key) in [
+            (&self.themes_removed, "{n} map theme(s) past the 200 a map keeps removed {when} (in {places})"),
+            (&self.theme_entries_removed, "{n} map theme record(s) past the 10000 a theme keeps of each kind removed {when} (in {places})"),
+            (&self.themes_renamed, "{n} map theme name(s) cut to 120 characters, filled in or numbered {when} (in {places})"),
+        ] {
+            say(ReadPart::Maps, t, message(key, t, vec![]));
+        }
         let t = &self.group_settings;
         say(
             ReadPart::Maps,

@@ -1,0 +1,293 @@
+//! Map themes (#4887): `map.theme.*` and `map.themes`, and themes saved with their map.
+
+use serde_json::{Value, json};
+
+use crate::{Project, Session};
+
+/// The sample world, whose map has layers, with a group and two web tile layers.
+fn stacked() -> Session {
+    let mut s = super::world();
+    s.run("group.add", &json!({"name": "Base", "layers": ["Countries"]})).unwrap();
+    for name in ["Relief", "Satellite"] {
+        let url = format!("https://{}.example.com/{{z}}/{{x}}/{{y}}.png", name.to_lowercase());
+        s.run("map.addTiles", &json!({"url": url, "name": name, "overlay": true})).unwrap();
+    }
+    s
+}
+
+/// The names of the layers, groups and tile layers the active map shows.
+fn shown(s: &Session) -> Vec<String> {
+    let m = s.map();
+    (m.layers.iter().filter(|l| l.visible).map(|l| l.name.clone()))
+        .chain(m.groups.iter().filter(|g| g.visible).map(|g| g.name.clone()))
+        .chain(m.tiles.iter().filter(|t| t.visible).map(|t| t.name.clone()))
+        .collect()
+}
+
+fn show(s: &mut Session, layer: &str, visible: bool) {
+    s.run("layer.visibility", &json!({"layer": layer, "visible": visible})).unwrap();
+}
+
+fn show_tiles(s: &mut Session, name: &str, visible: bool) {
+    s.run("map.setTiles", &json!({"name": name, "visible": visible})).unwrap();
+}
+
+fn said(s: &mut Session, id: &str, params: Value) -> (Value, Vec<String>) {
+    let mark = s.notice_mark();
+    let r = s.run(id, &params).unwrap();
+    (r, s.notices_since(mark).iter().map(|n| n.text.clone()).collect())
+}
+
+#[test]
+fn applying_a_theme_shows_what_it_recorded_in_one_undo_step() {
+    let mut s = stacked();
+    show(&mut s, "Cities", false);
+    s.run("group.set", &json!({"group": "Base", "visible": false})).unwrap();
+    show_tiles(&mut s, "Satellite", false);
+    let recorded = shown(&s);
+    assert_eq!(s.run("map.theme.add", &json!({"name": "With relief"})).unwrap(), json!({"name": "With relief"}));
+    show(&mut s, "Cities", true);
+    show(&mut s, "Rivers", false);
+    s.run("group.set", &json!({"group": "Base", "visible": true})).unwrap();
+    show_tiles(&mut s, "Satellite", true);
+    show_tiles(&mut s, "Relief", false);
+    let before = shown(&s);
+    let steps = s.undo_labels().count();
+
+    let (r, notices) = said(&mut s, "map.theme.apply", json!({"name": "with RELIEF"}));
+    assert_eq!(r, json!({"name": "With relief", "changed": 5, "uncovered": 0, "missing": 0}));
+    assert_eq!(shown(&s), recorded);
+    assert_eq!(notices, Vec::<String>::new(), "it covers everything");
+    assert_eq!(s.undo_labels().count(), steps + 1, "one step");
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(shown(&s), before);
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(shown(&s), recorded);
+
+    // Nothing to show or hide is no undo step.
+    let steps = s.undo_labels().count();
+    assert_eq!(s.run("map.theme.apply", &json!({"name": "With relief"})).unwrap()["changed"], 0);
+    assert_eq!(s.undo_labels().count(), steps);
+}
+
+#[test]
+fn applying_a_theme_leaves_what_it_does_not_record_and_says_so() {
+    let mut s = stacked();
+    s.run("map.theme.add", &json!({"name": "Old"})).unwrap();
+    // Added after the theme: a layer, a group and a tile layer.
+    s.run("group.add", &json!({"name": "Later", "layers": ["Lakes"]})).unwrap();
+    s.run("map.addTiles", &json!({"url": "https://new.example.com/{z}/{x}/{y}.png", "name": "New", "overlay": true})).unwrap();
+    show_tiles(&mut s, "New", false);
+    let (r, notices) = said(&mut s, "map.theme.apply", json!({"name": "Old"}));
+    assert_eq!(r, json!({"name": "Old", "changed": 0, "uncovered": 2, "missing": 0}));
+    assert_eq!(notices, ["Theme 'Old' doesn't cover 2 layer(s) or group(s) of this map: their visibility is left as it was"]);
+    assert!(!s.map().tiles.iter().any(|t| t.name == "New" && t.visible), "left hidden");
+
+    // Removed since: a layer and a tile layer.
+    s.run("layer.remove", &json!({"layer": "Rivers"})).unwrap();
+    let (r, notices) = said(&mut s, "map.theme.apply", json!({"name": "Old"}));
+    assert_eq!(r["missing"], 1);
+    assert_eq!(
+        notices,
+        [
+            "Theme 'Old' doesn't cover 2 layer(s) or group(s) of this map: their visibility is left as it was. It also records 1 layer(s) or group(s) that are no longer in this map"
+        ]
+    );
+    s.run("map.theme.update", &json!({"name": "Old"})).unwrap();
+    let (r, notices) = said(&mut s, "map.theme.apply", json!({"name": "Old"}));
+    assert_eq!((r["uncovered"].clone(), r["missing"].clone(), notices), (json!(0), json!(0), Vec::new()));
+    s.run("map.removeTiles", &json!({"name": "New"})).unwrap();
+    let (_, notices) = said(&mut s, "map.theme.apply", json!({"name": "Old"}));
+    assert_eq!(notices, ["Theme 'Old' records 1 layer(s) or group(s) that are no longer in this map"]);
+}
+
+#[test]
+fn a_renamed_tile_layer_stays_in_its_themes() {
+    let mut s = stacked();
+    s.run("map.theme.add", &json!({"name": "Both"})).unwrap();
+    s.run("map.setTiles", &json!({"name": "Relief", "rename": "Hillshade"})).unwrap();
+    show_tiles(&mut s, "Hillshade", false);
+    let r = s.run("map.theme.apply", &json!({"name": "Both"})).unwrap();
+    assert_eq!((r["changed"].clone(), r["uncovered"].clone(), r["missing"].clone()), (json!(1), json!(0), json!(0)));
+    assert!(s.map().tiles.iter().all(|t| t.visible));
+}
+
+#[test]
+fn tile_layers_that_share_a_name_are_said_when_a_theme_records_them() {
+    let shared =
+        "Web tile layers that share a name are told apart only by their order: give them different names for a map theme to keep to each";
+    let mut s = stacked();
+    let (_, notices) = said(&mut s, "map.theme.add", json!({"name": "Apart"}));
+    assert_eq!(notices, Vec::<String>::new());
+    s.run("map.addTiles", &json!({"url": "https://other.example.com/{z}/{x}/{y}.png", "name": "Relief", "overlay": true})).unwrap();
+    let (_, notices) = said(&mut s, "map.theme.add", json!({"name": "Shared"}));
+    assert_eq!(notices, [shared]);
+    let (_, notices) = said(&mut s, "map.theme.update", json!({"name": "Apart"}));
+    assert_eq!(notices, [shared]);
+}
+
+#[test]
+fn themes_are_updated_renamed_listed_and_removed() {
+    let mut s = stacked();
+    s.run("map.theme.add", &json!({"name": " Day "})).unwrap();
+    assert_eq!(s.run("map.theme.add", &json!({"name": "day"})).unwrap()["name"], "day 2", "a taken name is numbered");
+    show(&mut s, "Cities", false);
+    s.run("map.theme.update", &json!({"name": "day 2"})).unwrap();
+    let steps = s.undo_labels().count();
+    s.run("map.theme.update", &json!({"name": "day 2"})).unwrap();
+    assert_eq!(s.undo_labels().count(), steps, "nothing changed, no step");
+    assert_eq!(s.run("map.theme.rename", &json!({"name": "day 2", "newName": "Day"})).unwrap()["name"], "Day 2");
+    assert_eq!(s.run("map.theme.rename", &json!({"name": "Day 2", "newName": "Night"})).unwrap()["name"], "Night");
+
+    s.run("map.addTiles", &json!({"url": "https://new.example.com/{z}/{x}/{y}.png", "name": "New", "overlay": true})).unwrap();
+    s.run("layer.remove", &json!({"layer": "Rivers"})).unwrap();
+    let listed = s.run("map.themes", &Value::Null).unwrap();
+    let night = &listed[1];
+    assert_eq!((night["name"].clone(), night["hidden"].clone()), (json!("Night"), json!(["Cities"])), "{listed}");
+    assert_eq!((night["uncovered"].clone(), night["missing"].clone()), (json!(1), json!(1)), "{listed}");
+    let visible = night["visible"].as_array().unwrap();
+    assert!(["Lakes", "Base", "Relief", "Satellite"].iter().all(|n| visible.contains(&json!(n))), "{listed}");
+
+    s.run("map.theme.remove", &json!({"name": "DAY"})).unwrap();
+    assert_eq!(s.map().themes.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Night"]);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.map().themes.len(), 2);
+}
+
+#[test]
+fn theme_commands_refuse_what_they_cannot_do() {
+    let mut s = stacked();
+    let long = "n".repeat(121);
+    for (id, params, want) in [
+        ("map.theme.add", json!({}), "name is required"),
+        ("map.theme.add", json!({"name": "  "}), "name is required"),
+        ("map.theme.add", json!({"name": 7}), "name is required"),
+        ("map.theme.add", json!({"name": long}), "name is 121 characters: a map theme's name takes at most 120"),
+        ("map.theme.add", json!({"name": "a", "map": "Nowhere"}), "no map 'Nowhere'"),
+        ("map.theme.apply", json!({"name": "a"}), "no map theme 'a'"),
+        ("map.theme.apply", json!({}), "name is required"),
+        ("map.theme.update", json!({"name": "a"}), "no map theme 'a'"),
+        ("map.theme.rename", json!({"name": "a"}), "newName is required"),
+        ("map.theme.remove", json!({"name": "a"}), "no map theme 'a'"),
+    ] {
+        let error = s.run(id, &params).unwrap_err();
+        assert!(error.contains(want), "{id} {params}: {error}");
+    }
+    let theme = s.map().record_theme("t".into()).unwrap();
+    s.map_mut().themes = (0..200).map(|i| rustgis_map::MapTheme { name: format!("t{i}"), ..theme.clone() }).collect();
+    assert_eq!(s.run("map.theme.add", &json!({"name": "more"})).unwrap_err(), "a map keeps at most 200 themes");
+}
+
+#[test]
+fn themes_belong_to_their_map() {
+    let mut s = stacked();
+    let home = s.map().name.clone();
+    s.run("map.theme.add", &json!({"name": "All"})).unwrap();
+    s.run("map.duplicate", &json!({"name": "Copy"})).unwrap();
+    show(&mut s, "Cities", false);
+    // Another map's theme changes that map, not the one in view.
+    s.run("map.theme.apply", &json!({"name": "All", "map": home})).unwrap();
+    assert!(!shown(&s).contains(&"Cities".to_string()), "the copy stays as it was");
+    assert_eq!(s.run("map.theme.apply", &json!({"name": "All"})).unwrap()["changed"], 1, "the copy has the theme");
+    s.run("map.remove", &json!({"name": "Copy"})).unwrap();
+    assert_eq!(s.map().themes.len(), 1);
+}
+
+#[test]
+fn a_session_script_and_a_script_run_apply_themes_again() {
+    let mut s = stacked();
+    s.run("map.theme.add", &json!({"name": "All"})).unwrap();
+    s.run("script.run", &json!({"script": "layer.visibility {\"layer\": \"Cities\", \"visible\": false}\nmap.theme.add {\"name\": \"No cities\"}\nmap.theme.apply {\"name\": \"All\"}"}))
+        .unwrap();
+    assert!(shown(&s).contains(&"Cities".to_string()));
+    let text = s.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.lines().any(|l| l.starts_with("map.theme.apply") && l.contains("All")), "{text}");
+    let mut again = super::world();
+    again.run("script.run", &json!({"script": text})).unwrap();
+    assert_eq!(again.map().themes, s.map().themes, "{text}");
+    assert_eq!(shown(&again), shown(&s), "{text}");
+}
+
+#[test]
+fn themes_are_saved_with_their_map_and_required_to_read_it() {
+    let mut s = stacked();
+    let plain = serde_json::to_value(&s.project).unwrap();
+    assert!(plain["maps"][0].get("themes").is_none() && plain.get("requires").is_none(), "no themes, no new key");
+    show(&mut s, "Cities", false);
+    s.run("map.theme.add", &json!({"name": "No cities"})).unwrap();
+    let saved = serde_json::to_string(&s.project).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["requires"], json!(["map-themes"]));
+    let mut read = Project::from_json(&saved).unwrap();
+    assert_eq!(read.maps[0].themes, s.map().themes);
+    assert!(!read.take_read_notices(&crate::project::ALL_PARTS).iter().any(|n| n.text.english().contains("theme")));
+
+    let requires = |p: &Project| serde_json::to_value(p).unwrap()["requires"].clone();
+    for step in ["map.theme.add", "script.run"] {
+        let mut p = Project::default();
+        let params = match step {
+            "script.run" => json!({"script": "map.theme.apply {\"name\": \"a\"}"}),
+            _ => json!({"name": "a"}),
+        };
+        p.tasks.push(serde_json::from_value(json!({"name": "t", "steps": [{"title": "s", "command": step, "params": params}]})).unwrap());
+        assert_eq!(requires(&p), json!(["map-themes"]), "{step}");
+    }
+}
+
+#[test]
+fn the_fixture_s_theme_opens_and_applies() {
+    let mut p = Project::from_json(include_str!("../../../../schema/fixtures/map_themes.rgis")).unwrap();
+    assert!(!p.take_read_notices(&crate::project::ALL_PARTS).iter().any(|n| n.text.english().contains("theme")));
+    assert_eq!(serde_json::to_value(&p).unwrap()["requires"], json!(["map-themes"]));
+    let mut s = Session::new(p);
+    assert_eq!(shown(&s), ["Huts", "Paths"]);
+    s.run("map.theme.apply", &json!({"name": "Huts only"})).unwrap();
+    assert_eq!(shown(&s), ["Huts"]);
+}
+
+#[test]
+fn a_file_s_themes_are_bounded_and_named_with_notices() {
+    let mut s = stacked();
+    s.run("map.theme.add", &json!({"name": "a"})).unwrap();
+    let mut file = serde_json::to_value(&s.project).unwrap();
+    let theme = file["maps"][0]["themes"][0].clone();
+    let mut themes = vec![theme; 202];
+    themes[1]["name"] = json!("");
+    themes[2]["name"] = json!("A");
+    themes[0]["layers"] = json!(vec![json!({"id": 1, "visible": true}); 10_003]);
+    file["maps"][0]["themes"] = json!(themes);
+    let mut p = Project::from_json(&file.to_string()).unwrap();
+    let kept = &p.maps[0].themes;
+    assert_eq!((kept.len(), kept[0].layers.len()), (200, 10_000));
+    assert_eq!([&kept[0].name, &kept[1].name, &kept[2].name], ["a", "Theme", "A 2"]);
+    let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    for want in [
+        "2 map theme(s) past the 200 a map keeps removed",
+        "3 map theme record(s) past the 10000 a theme keeps of each kind removed",
+        "199 map theme name(s) cut to 120 characters, filled in or numbered",
+    ] {
+        assert_eq!(said.iter().filter(|t| t.contains(want)).count(), 1, "{want}: {said:?}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn map_files_keep_themes_and_a_mobile_package_says_it_leaves_them_out() {
+    let dir = std::env::temp_dir().join(format!("rustgis-map-themes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let mut s = super::world();
+    s.run("map.theme.add", &json!({"name": "All"})).unwrap();
+    s.run("map.save", &json!({"path": file("m.rgismap")})).unwrap();
+    let text = std::fs::read_to_string(file("m.rgismap")).unwrap();
+    assert!(serde_json::from_str::<Value>(&text).unwrap()["requires"].as_array().unwrap().contains(&json!("map-themes")));
+    s.run("map.import", &json!({"path": file("m.rgismap")})).unwrap();
+    assert_eq!(s.map().themes.len(), 1);
+    assert_eq!(s.run("map.theme.apply", &json!({"name": "All"})).unwrap()["uncovered"], 0);
+
+    let want = "Mobile map package: 1 map theme(s) left out, as it drops the hidden layers they may show";
+    let (_, notices) = said(&mut s, "map.package", json!({"path": file("full.rgismpk")}));
+    assert!(!notices.iter().any(|t| t.contains("theme")), "{notices:?}");
+    let (_, notices) = said(&mut s, "map.package", json!({"path": file("mobile.rgismpk"), "mobile": true}));
+    assert_eq!(notices.iter().filter(|t| t.contains("theme")).collect::<Vec<_>>(), [want]);
+    std::fs::remove_dir_all(&dir).ok();
+}
