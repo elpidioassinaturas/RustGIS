@@ -551,10 +551,16 @@ impl LegendRow<'_> {
         crate::report::wrap_lines(shown, width, |t| f64::from(text::measure_in(t, pt, face)), MAX_TEXT_LINES)
     }
 
-    /// How wide the widest of the `lines` of the text under its title or label is, in points.
+    /// Whether the wrap width broke the text under its title or label into its `lines`, beyond the
+    /// text's own line breaks.
+    fn breaks_paragraph(&self, lines: &[String], look: Look) -> bool {
+        look.wrap.is_some() && self.paragraph().is_some_and(|t| lines.len() > t.lines().count().min(MAX_TEXT_LINES))
+    }
+
+    /// How wide the widest of the drawn `lines` of the text under its title or label is, in points.
     fn paragraph_width(&self, lines: &[String], size: f32, look: Look) -> f32 {
         let Some((pt, face)) = self.paragraph_face(size, look) else { return 0.0 };
-        lines.iter().map(|line| text::measure_in(line, pt, face)).fold(0.0, f32::max)
+        lines.iter().take(MAX_TEXT_LINES).map(|line| text::measure_in(line, pt, face)).fold(0.0, f32::max)
     }
 
     /// How wide its name or label is in a legend `size` times the default drawn as `look`, on one
@@ -681,7 +687,7 @@ impl RowSizes {
         for ((row, lines), below) in rows.iter().zip(&paragraphs).zip(&mut below) {
             if !lines.is_empty() {
                 let (first, pitch) = row.paragraph_pitches(size, look);
-                *below += first + (lines.len() - 1) as f32 * pitch;
+                *below += first + (lines.len().min(MAX_TEXT_LINES) - 1) as f32 * pitch;
             }
         }
         // In one row, every entry is as tall as the tallest, so their first lines share one line;
@@ -1422,13 +1428,14 @@ impl Trials<'_, '_> {
     /// more words on a line: when neither `text_size` nor the least size fits (what
     /// [`largest_fitting`] leaves then), the largest of the sizes between them that does, each
     /// tried in turn in `n` columns (or from `n` up under [`LegendFit::AdjustColumnsAndSize`]).
-    /// None are tried when no name is broken at `text_size`, as none is at a smaller one and rows
-    /// as they are only narrow with their text; nor when the rows are too tall at the least size
+    /// None are tried when no name, nor text under one, is broken at `text_size`, as none is at a
+    /// smaller one and rows as they are only narrow with their text; nor when the rows are too tall at the least size
     /// in the most columns the fit may use, since a smaller text is never taller (both but for a
     /// name past the lines a text draws).
     fn between(&mut self, n: usize, fit: LegendFit, text_size: f64) -> Option<Fitted> {
         let start = self.take(legend_size(text_size));
-        let breaks = start.lines.iter().any(|lines| !lines.is_empty());
+        let breaks = start.lines.iter().any(|lines| !lines.is_empty())
+            || self.rows.iter().zip(&start.paragraphs).any(|(row, lines)| row.breaks_paragraph(lines, self.look));
         self.sizes.push(start);
         if !breaks {
             return None;
@@ -1689,7 +1696,8 @@ pub(super) fn legend_rows_missing<'a>(
 /// under them shows, each as `"<heading>": layer '<name>'` or `"<heading>": class '<label>' of
 /// '<layer>'`.
 ///
-/// Under `details` (#5196), a class's row bears its title in place of its label, and its code.
+/// Under `details` (#5196), a class's row bears its title in place of its label, its code, and its
+/// text under them.
 pub(super) fn legend_rows_headed<'a>(
     map: &'a Map,
     drawn: Option<&[(u32, Vec<LegendEntry>)]>,

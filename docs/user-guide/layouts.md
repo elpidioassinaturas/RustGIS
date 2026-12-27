@@ -944,7 +944,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     takes off all a class has (a blank or `null` `"code"`, `"title"` or `"text"` takes off that one alone, and
     one the command doesn't name stays), a layer's `null` or `{}` all of its classes', and `{}` the whole
     legend's. Sizes drawn one inside another (`"sizes": "nested"`) keep their labels, which is said
-    when the legend is drawn. Codes and titles follow a renamed layer as its class labels do; when a class's
+    when the legend is drawn. Codes, titles and texts follow a renamed layer as its class labels do; when a class's
     own label changes, its title waits for it under the old one, as its class label does. A project
     or layout file with such a legend lists it in its `requires`, and longer titles (past 200
     characters), codes (past 20) and texts (past 1000) in one are cut on opening, and said.

@@ -143,8 +143,44 @@ fn a_text_is_broken_to_the_wrap_width_and_cut_past_200_lines() {
     let given = details("shapes", &[("a", ["", "T", &long])]);
     let (_, (lines, said)) = drawn(&map, Some(&given), own(opts(false)), (300.0, 3000.0, 1), WHITE);
     assert_eq!(lines.iter().filter(|l| l.0 == "x").count(), 200);
-    let want = "the text of 1 class(es) is cut at its 200th line: a wider wrapWidth gives it fewer".to_string();
+    let want = "the text of 1 class(es) is cut at its 200th line: a wider wrapWidth or fewer line breaks of its own shorten it".to_string();
     assert_eq!(said, [(Some(LossCode::DroppedLegendDetail), want)]);
+    // The line past the last is given no room, up or across.
+    let sizes = |text: &str| {
+        let given = details("shapes", &[("a", ["", "T", text])]);
+        let o = own(opts(false));
+        let (rows, ..) = legend_rows_headed(&map, None, &o, (&[], Some(&given)));
+        let sides = symbol_sides(&rows, 1e6);
+        let sizes = RowSizes::of(&rows, &sides, 1.0, o.look());
+        let m = Measured::new(&rows, &sides, &sizes);
+        (m.heights.to_vec(), widest(m))
+    };
+    let drawn = vec!["x"; 200].join("\n");
+    assert_eq!(sizes(&format!("{drawn}\nwide wide wide wide wide wide")), sizes(&drawn));
+}
+
+/// A text broken at the wrap width can be narrower at a middle size than at the least: a fit finds
+/// that size, as it does for a broken name.
+#[test]
+fn a_fit_finds_a_middle_size_for_a_broken_text() {
+    let map = classed(GeometryType::Polygon, &[NAVY]);
+    let given = details("shapes", &[("a", ["", "", "CCCC CCCC"])]);
+    let o = |mm: f64, pt: f64| LegendOptions { wrap: Some(mm), size: legend_size(pt), text_size: pt, ..own(opts(false)) };
+    let at = |mm: f64, pt: f64| {
+        let o = o(mm, pt);
+        let (rows, ..) = legend_rows_headed(&map, None, &o, (&[], Some(&given)));
+        let sides = symbol_sides(&rows, 1e6);
+        widest(Measured::new(&rows, &sides, &RowSizes::of(&rows, &sides, legend_size(pt), o.look())))
+    };
+    let (mm, pt) = (50..300)
+        .flat_map(|tenth| (1..20).map(move |step| (f64::from(tenth) / 10.0, 4.0 + 0.25 * f64::from(step))))
+        .find(|&(mm, pt)| at(mm, pt) < at(mm, 4.0) - 1.0 && at(mm, pt) < at(mm, 9.0) - 1.0)
+        .expect("a width that breaks the text at a middle size and not at the least");
+    let o = o(mm, 9.0);
+    let (rows, ..) = legend_rows_headed(&map, None, &o, (&[], Some(&given)));
+    let room = (at(mm, pt) + 0.5, 600.0);
+    let fitted = fit_legend_patched(&rows, o.look(), (1, LegendFit::AdjustSize), room, (1e6, 9.0));
+    assert!(fitted.fits() && fitted.text_size >= pt, "{mm} mm, {pt} pt: {fitted:?}");
 }
 
 /// A row whose text the box has no height for is left out whole; a text in a legend in one row keeps

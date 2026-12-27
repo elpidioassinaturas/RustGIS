@@ -1926,17 +1926,23 @@ fn legend_has_headings(e: &rustgis_map::layout::Element) -> bool {
 
 /// Whether a command's `classDetails` gives a class one of the parts `keys`, not blank.
 fn gives_class_detail(params: &Value, keys: &[&str]) -> bool {
+    has_class_detail(params, |d| keys.iter().any(|k| d.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())))
+}
+
+/// Whether a command's `classDetails` has a class whose details `wanted` finds.
+fn has_class_detail(params: &Value, wanted: impl Fn(&Value) -> bool) -> bool {
     params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
         let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
-        classes.any(|d| keys.iter().any(|k| d.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())))
+        classes.any(&wanted)
     })
 }
 
-/// A layout command that gives a legend's class a text (#5196): a reader that knows codes and titles
-/// alone refuses the command, though it keeps a saved legend's text and says it isn't drawn.
+/// A layout command that names a `text` for a legend's class (#5196): a reader that knows codes and
+/// titles alone refuses the key, even one that takes a text off, though it keeps a saved legend's
+/// text and says it isn't drawn.
 fn command_uses_legend_class_texts(id: &str, params: &Value) -> bool {
     match id {
-        "layout.addElement" | "layout.update" => gives_class_detail(params, &["text"]),
+        "layout.addElement" | "layout.update" => has_class_detail(params, |d| d.get("text").is_some()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_texts)),
         _ => false,
     }

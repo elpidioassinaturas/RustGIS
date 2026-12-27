@@ -573,7 +573,7 @@ A legend left out a code, title or text it gives a class (`classDetails`), or a 
 
 **Where you see it:** exporting or drawing a layout whose legend gives such classes a title, code, text or a `classLabels` text alongside a title. The notice counts the classes.
 
-**What to do:** List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; give a long text a wider `wrapWidth`; take off either the classLabels text or the title.
+**What to do:** List the sizes one under another (`sizes`: `rows`); give a class with a code a larger patch (`patchWidth`, `patchHeight`), a shorter code, or a line's row a patch of `shape` `box`; give a long text a wider `wrapWidth` or fewer line breaks; take off either the classLabels text or the title.
 
 ### `dropped.label-move` { #dropped.label-move }
 

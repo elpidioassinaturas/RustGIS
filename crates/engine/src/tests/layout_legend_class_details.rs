@@ -236,6 +236,7 @@ fn details_require_their_capability_and_travel_in_a_layout_file() {
         ("script.run", script(&titled), &[TITLES]),
         ("layout.addElement", json!({"kind": "legend", "classDetails": texted}), &[TITLES, TEXTS]),
         ("script.run", script(&texted), &[TITLES, TEXTS]),
+        ("layout.update", json!({"element": 1, "classDetails": {"Countries": {"Africa": {"text": null}}}}), &[TEXTS]),
         ("layout.import", json!({"text": layout.replace("\"title\":\"t\"", "\"text\":\"t\"")}), &[TITLES]),
     ] {
         let mut p = Project::default();

@@ -840,7 +840,9 @@ pub(crate) fn legend_details_left_out([texts, no_box, cramped, nested, labels]: 
     let legend = ELEMENT.with_borrow(Clone::clone).map_or_else(String::new, |e| format!("{e}: "));
     let mut left = Vec::new();
     if texts > 0 {
-        left.push(format!("the text of {texts} class(es) is cut at its 200th line: a wider wrapWidth gives it fewer"));
+        left.push(format!(
+            "the text of {texts} class(es) is cut at its 200th line: a wider wrapWidth or fewer line breaks of its own shorten it"
+        ));
     }
     if no_box > 0 {
         left.push(format!("the code of {no_box} class(es) isn't drawn, as a line or point row has no box to write it in"));
