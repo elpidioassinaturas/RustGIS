@@ -1933,7 +1933,7 @@ pub(crate) fn source_id_set_bytes(rows: usize) -> usize {
 fn fresh_source_ids(
     before: &Project,
     after: &mut Project,
-    restored: &[(u64, u32, Vec<u64>)],
+    restored: &[(u64, u32, std::collections::HashSet<u64>)],
     constructions: &mut construction::Cache,
 ) -> Result<(), String> {
     // Each map with its own earlier version, wherever it now is (`map.move`, #2802).
@@ -6058,11 +6058,14 @@ impl Session {
         true
     }
 
-    /// After undo or redo swaps the project: each map's time slider stays on the step it was
-    /// moved to (moving through time isn't an undo step), its other settings as restored.
+    /// After undo, redo or checkpoint restore swaps the project: each surviving map's time slider
+    /// stays on the step it was moved to (moving through time isn't an undo step), matching by map
+    /// identity so renames and reorders keep the slider position too.
     fn keep_time_position(&mut self, before: &Project) {
-        for (m, old) in self.project.maps.iter_mut().zip(&before.maps).filter(|(m, o)| m.name == o.name) {
-            if let (Some(t), Some(at)) = (m.time.as_mut(), old.time.as_ref().map(|t| t.current)) {
+        for m in &mut self.project.maps {
+            if let Some(old) = before.maps.iter().find(|o| o.instance_id() == m.instance_id())
+                && let (Some(t), Some(at)) = (m.time.as_mut(), old.time.as_ref().map(|t| t.current))
+            {
                 t.go_to(at);
                 m.apply_time();
             }

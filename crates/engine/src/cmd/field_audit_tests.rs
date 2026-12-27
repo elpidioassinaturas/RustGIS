@@ -2662,6 +2662,11 @@ fn a_restored_checkpoint_keeps_row_ids_and_names_what_was_saved() {
     delete(&mut s);
     assert_eq!(s.run("project.restore", &json!({"name": "a"})).unwrap()["savedSince"], json!([]));
     assert_eq!(ids(&s), before);
+    // Removing the layer and restoring in one script (shared transaction) still keeps row ids.
+    delete(&mut s);
+    let script = "layer.remove {\"layer\": \"R\"}\nproject.restore {\"name\": \"a\"}";
+    s.run("script.run", &json!({"script": script})).unwrap();
+    assert_eq!(ids(&s), before);
     delete(&mut s);
     s.run("gpkg.saveEdits", &json!({"layer": "R"})).unwrap();
     let mark = s.notice_mark();

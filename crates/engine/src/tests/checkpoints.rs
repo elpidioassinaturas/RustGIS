@@ -367,3 +367,36 @@ fn plugin_can_restore_its_own_checkpoint_but_not_over_user_edits() {
     let err = s.as_session_plugin(loaded, |s| s.run("project.restore", &json!({"name": "p"}))).unwrap().unwrap_err();
     assert!(err.contains("the user changed the project since it was taken"), "{err}");
 }
+
+#[test]
+fn restore_preserves_time_slider_position_across_map_rename() {
+    let mut s = world();
+    let mut slider = rustgis_map::time::TimeSlider::spanning(0.0, 100.0);
+    slider.dates = vec![0.0, 50.0, 100.0];
+    s.map_mut().time = Some(slider);
+    take(&mut s, "t0");
+    run(&mut s, "map.rename", json!({"name": "Renamed Map"}));
+    s.map_mut().time.as_mut().unwrap().go_to(50.0);
+    assert_eq!(s.map().time.as_ref().unwrap().current, 50.0);
+    restore(&mut s, "t0");
+    assert_eq!(s.map().time.as_ref().unwrap().current, 50.0);
+}
+
+#[test]
+fn session_script_comments_out_task_restore_after_divergence() {
+    let mut s = world();
+    take(&mut s, "a");
+    run(
+        &mut s,
+        "task.new",
+        json!({"name": "Rollback", "steps": [{"title": "Restore", "command": "project.restore", "params": {"name": "a"}}]}),
+    );
+    // A failed script diverges checkpoints.
+    assert!(
+        s.run("script.run", &json!({"script": "project.checkpoint {\"name\": \"a\"}\nlayer.remove {\"layer\": \"missing\"}"})).is_err()
+    );
+    run(&mut s, "task.run", json!({"task": "Rollback"}));
+    let out = run(&mut s, "project.sessionScript", json!({"format": "python"}));
+    let text = out["text"].as_str().unwrap();
+    assert!(!text.lines().any(|l| l.trim_start().starts_with("s.run(\"task.run\"")), "{text}");
+}

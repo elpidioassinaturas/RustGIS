@@ -732,6 +732,8 @@ fn repair_tiles(s: &mut Session, p: &Value) -> CmdResult {
         }
         let slot = s.map_mut().tiles.get_mut(i).ok_or("the tile layer no longer exists")?;
         *slot = new;
+        let tile_name = slot.name.clone();
+        s.database_saves.push(tile_name);
         Ok(json!({"index": i, "path": full}))
     }
 }
