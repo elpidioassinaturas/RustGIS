@@ -1013,6 +1013,47 @@ fn user_deleted_row_with_heights_is_not_counted_as_trigger_removed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A layer made from selected features has their heights and measures, row for row in the order they
+/// were selected, whether ascending (shared parts) or out of order (row-by-row copy), and from a
+/// streamed layer's view rows as well.
+#[test]
+fn a_layer_made_from_a_selection_keeps_heights_and_measures() {
+    let mut s = session();
+    let of = |ds: &Dataset| ds.features.rows().map(|r| (r.geometry().cloned(), r.zm().cloned())).collect::<Vec<_>>();
+    let all = of(&s.map().layers[0].dataset);
+    // `feature_heights.rgis` holds one feature with Z and M, one with neither, and one with Z alone.
+    assert_eq!(all.iter().filter(|(_, zm)| zm.as_ref().is_some_and(|zm| zm.z().is_some() && zm.m().is_some())).count(), 1);
+    assert_eq!(all.iter().filter(|(_, zm)| zm.as_ref().is_some_and(|zm| zm.z().is_some() && zm.m().is_none())).count(), 1);
+    assert_eq!(all.iter().filter(|(_, zm)| zm.is_none()).count(), 1);
+    let id = s.map().layers[0].id;
+    for order in [(0..all.len()).collect::<Vec<_>>(), (0..all.len()).rev().collect::<Vec<_>>()] {
+        s.map_mut().layer_mut(id).unwrap().selection = order.clone();
+        let made = s.run("select.layerFromSelection", &json!({"layer": id})).unwrap()["layer"].as_u64().unwrap() as u32;
+        let made = &s.map().layer(made).unwrap().dataset;
+        let expected: Vec<_> = order.iter().map(|&i| all[i].clone()).collect();
+        assert_eq!(of(made), expected);
+        assert_eq!(made.features.rows().map(|r| r.id()).collect::<Vec<_>>(), (1..=made.features.len() as u64).collect::<Vec<_>>());
+    }
+    // From rows loaded for the view of a streamed GeoPackage layer as well.
+    let dir = dir("selection-streamed");
+    s.active_layer = Some(id);
+    let path = dir.join("wells.gpkg").to_string_lossy().into_owned();
+    s.run("share.exportLayer", &json!({"path": path})).unwrap();
+    let (_, said) = run(&mut s, "layer.addData", &json!({"path": path, "stream": true}));
+    assert!(said.is_empty(), "{said:?}");
+    let streamed_id = s.map().layers.iter().max_by_key(|l| l.id).unwrap().id;
+    assert!(s.map().layer(streamed_id).unwrap().is_streamed());
+    s.map_mut().sync_sources(&rustgis_geom::Extent::new(-180.0, -90.0, 180.0, 90.0), 1000.0, true);
+    let streamed_all = of(&s.map().layer(streamed_id).unwrap().dataset);
+    assert_eq!(streamed_all, all);
+    s.map_mut().layer_mut(streamed_id).unwrap().selection = (0..all.len()).rev().collect();
+    let made = s.run("select.layerFromSelection", &json!({"layer": streamed_id})).unwrap()["layer"].as_u64().unwrap() as u32;
+    let made = &s.map().layer(made).unwrap().dataset;
+    assert_eq!(of(made), all.into_iter().rev().collect::<Vec<_>>());
+    assert_eq!(made.features.rows().map(|r| r.id()).collect::<Vec<_>>(), (1..=made.features.len() as u64).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Exported to a GeoPackage and added again, whole or in place, the features have what they had; a
 /// GeoJSON file made from the layer read in place says the measures it leaves out, as one made from
 /// the rows does.
@@ -1038,6 +1079,87 @@ fn a_geopackage_brings_back_heights_and_measures() {
         let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": out}));
         assert_eq!(said.len(), 1, "stream {stream}: {said:?}");
         assert!(said[0].contains("1 feature(s) of") && said[0].contains("M values (measures)"), "stream {stream}: {said:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A layer added whole, read in place or loaded to edit records the vertical system its file gives,
+/// by its definition or by a compound code alone; read in place, heights in an unknown one are
+/// marked so when they are read (#726).
+#[test]
+fn a_layer_added_records_its_vertical_system_whole_or_in_place() {
+    use rustgis_data::crs_block::CrsBlock;
+    let dir = dir("vertical");
+    let nap = CrsBlock::of_epsg(5709);
+    assert!(nap.is_some());
+    let mut ds = Dataset::new("t", GeometryType::Point, vec![]);
+    let at = Geometry::Point(Coord::new(155_000.0, 463_000.0));
+    ds.push(Some(at.clone()), vec![]);
+    ds.features.set_shape(0, Some(Shape::with_zm(at, Zm::new(Some(vec![5.0]), None).unwrap()).unwrap()), &mut ZmDrops::default());
+    let mut s = Session::new(Project::default());
+    for (name, code, definition, wanted) in
+        [("defined", 7415, true, nap.clone()), ("coded", 7415, false, nap.clone()), ("flat", 28992, true, Some(CrsBlock::unknown()))]
+    {
+        let crs = rustgis_data::raster::Crs::from_epsg(code).unwrap();
+        ds.crs = Some(crs);
+        ds.held_in = crs;
+        let path = dir.join(format!("{name}.gpkg"));
+        rustgis_data::io::write_path_in(&ds, &path, crs).unwrap();
+        if !definition {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute("UPDATE gpkg_spatial_ref_sys SET definition = 'undefined' WHERE srs_id = ?1", [code]).unwrap();
+        }
+        for stream in [false, true] {
+            let (_, said) = run(&mut s, "layer.addData", &json!({"path": path, "stream": stream}));
+            assert!(said.is_empty(), "{name} {stream}: {said:?}");
+            let layer = s.map().layers.iter().max_by_key(|l| l.id).unwrap();
+            assert_eq!(layer.is_streamed(), stream);
+            assert_eq!(layer.load_all().unwrap().crs_block, wanted, "{name} {stream}");
+            // Whether there are any is known once they are read.
+            let held = if stream && code == 28992 { None } else { wanted.clone() };
+            assert_eq!(layer.dataset.crs_block, held, "{name} {stream}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A layer whose file is replaced by one with heights in another vertical system records that one
+/// when it is read again: Reload Data on a layer read in place, and Reload Data and Discard Edits on
+/// one loaded to edit. A layer read whole keeps what it was read with (#726).
+#[test]
+fn heights_read_again_have_the_vertical_system_of_their_file() {
+    use rustgis_data::crs_block::CrsBlock;
+    let dir = dir("replaced");
+    let path = dir.join("t.gpkg");
+    let write = |code: u32| {
+        let crs = rustgis_data::raster::Crs::from_epsg(code).unwrap();
+        let mut ds = Dataset::new("t", GeometryType::Point, vec![]);
+        let at = Geometry::Point(Coord::new(155_000.0, 463_000.0));
+        ds.push(Some(at.clone()), vec![]);
+        ds.features.set_shape(0, Some(Shape::with_zm(at, Zm::new(Some(vec![5.0]), None).unwrap()).unwrap()), &mut ZmDrops::default());
+        ds.crs = Some(crs);
+        ds.held_in = crs;
+        let _ = std::fs::remove_file(&path);
+        rustgis_data::io::write_path_in(&ds, &path, crs).unwrap();
+    };
+    let nap = CrsBlock::of_epsg(5709);
+    assert!(nap.is_some());
+    for (editable, command) in [(false, "layer.reloadData"), (true, "layer.reloadData"), (true, "gpkg.discardEdits")] {
+        write(7415);
+        let mut s = Session::new(Project::default());
+        if editable {
+            s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap();
+        } else {
+            s.run("layer.addData", &json!({"path": path, "stream": true})).unwrap();
+        }
+        let id = s.map().layers[0].id;
+        assert_eq!(s.map().layers[0].dataset.crs_block, nap, "{command} {editable}");
+        write(28992);
+        s.run(command, &json!({"layer": id})).unwrap();
+        let l = &s.map().layers[0];
+        let now = l.load_all().map_or_else(|_| l.dataset.crs_block.clone(), |ds| ds.crs_block);
+        assert_ne!(l.dataset.crs_block, nap, "{command} {editable}");
+        assert_eq!(now, Some(CrsBlock::unknown()), "{command} {editable}");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

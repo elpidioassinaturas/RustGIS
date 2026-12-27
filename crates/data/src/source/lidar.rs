@@ -78,7 +78,7 @@ impl LidarSource {
                 e.expand(*c);
                 e
             }),
-            None => features.rows().filter_map(|f| f.geometry()).fold(Extent::EMPTY, |e, g| e.union(&g.extent())),
+            None => features.rows().filter(|f| f.has_geometry()).fold(Extent::EMPTY, |e, f| e.union(&f.extent())),
         };
         // The reader's messages start with the layer's name, which the source's notes add.
         let prefix = format!("{name}: ");
@@ -94,6 +94,7 @@ impl LidarSource {
             indexed: false,
             notes,
             zm_dropped: false,
+            crs_block: None,
         };
         Ok(LidarSource { info, features: features.into_vec(), skipped: report.skipped, crs, places })
     }

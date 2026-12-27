@@ -212,8 +212,8 @@ loss_codes! {
     DroppedVerticalCrs => (
         "dropped.vertical-crs",
         Dropped,
-        "A coordinate system gives a vertical system for heights that RustGIS does not keep, so heights are read as they are, without it.",
-        "Nothing changes in x and y. Where heights matter, note the vertical system the file names, and compare heights only with data in the same one."
+        "A vertical system for heights is not kept: one a coordinate system gives, so heights are read as they are, without it, or a layer's own, which an exported file does not say.",
+        "Nothing changes in x and y. Where heights matter, note the vertical system the message names, and compare heights only with data in the same one."
     ),
     ChangedStaleSidecar => (
         "changed.stale-sidecar",
@@ -512,7 +512,7 @@ loss_codes! {
     DroppedDisplayFilter => (
         "dropped.display-filter",
         Dropped,
-        "Display filters that could not be read on a layer's reloaded fields were removed.",
+        "Display filters that could not be read on a layer's reloaded fields were removed, or, after a cut-short answer, kept but not applied.",
         "Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.",
     ),
     DroppedExclusion => (
@@ -944,7 +944,7 @@ loss_codes! {
     AssumedNoQuery => (
         "assumed.no-query",
         Assumed,
-        "A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query; other operations ignore it for that operation.",
+        "A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query, unless the service cut its answer short: the query is then kept, as its field may be in what was left out, and isn't applied. Other operations ignore it for that operation.",
         "Fix or clear the layer's definition query (Data › Definition Query)."
     ),
     AssumedTimeZone => (

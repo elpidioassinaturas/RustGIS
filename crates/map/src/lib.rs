@@ -76,6 +76,7 @@ pub struct LockedPlace {
     pub lines: u8,
 }
 
+use rustgis_data::crs_block::CrsBlock;
 use rustgis_data::raster::Crs;
 use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent};
@@ -818,6 +819,7 @@ impl Layer {
             self.dataset.crs = info.coordinate_system();
             // The new source's Z and M, which reading it drops (see `Dataset::zm_dropped`).
             self.dataset.zm_dropped = info.zm_dropped;
+            self.dataset.crs_block = CrsBlock::read_again(self.dataset.crs_block.as_ref(), info.crs_block.clone());
         }
         self.dataset.source = src.linked_file().map(String::from);
         self.source = Some(src);
@@ -891,6 +893,7 @@ impl Layer {
             self.dataset.geometry_type = info.geometry_type;
             self.dataset.crs = info.coordinate_system();
             self.dataset.zm_dropped = info.zm_dropped;
+            self.dataset.crs_block = CrsBlock::read_again(self.dataset.crs_block.as_ref(), info.crs_block.clone());
             if let Some(removed) = removed {
                 source.saw_read_notes(&[removed.into()]);
             }
@@ -1713,7 +1716,7 @@ impl Layer {
             };
         }
         ds.source = self.dataset.source.clone();
-        ds.crs_block = self.dataset.crs_block.clone();
+        ds.crs_block = CrsBlock::read_again(self.dataset.crs_block.as_ref(), ds.crs_block.take());
         Ok((ds, report))
     }
 
@@ -1759,7 +1762,7 @@ impl Layer {
         // (A source declaring no geometry type takes its first geometry's when exported, as a
         // whole read does.)
         ds.source = self.dataset.source.clone();
-        ds.crs_block = self.dataset.crs_block.clone();
+        ds.crs_block = CrsBlock::read_again(self.dataset.crs_block.as_ref(), info.crs_block.clone());
         Ok(Some((src, ds)))
     }
 
@@ -6317,7 +6320,7 @@ pub fn within_view_distance(rows: &mut [bool], dataset: &rustgis_data::Dataset, 
         let local = rustgis_geom::lonlat_to_merc_unclamped(centre);
         for (r, keep) in rows.iter_mut().enumerate() {
             if *keep {
-                let e = dataset.features.geometry(r).map(rustgis_data::Geometry::extent).filter(|e| !e.is_empty());
+                let e = dataset.features.row(r).map(rustgis_data::RowRef::extent).filter(|e| !e.is_empty());
                 *keep = local.is_finite()
                     && e.is_some_and(|e| {
                         let near = Coord::new(local.x.clamp(e.min_x, e.max_x), local.y.clamp(e.min_y, e.max_y));
@@ -10440,6 +10443,7 @@ mod tests {
             indexed: true,
             notes: Default::default(),
             zm_dropped: false,
+            crs_block: None,
         };
         let src: Box<dyn FeatureSource> = Box::new(RemoteExtent(info, remote::file(url)));
         let layer = Layer::new_streamed(1, source::SourceLayer::from_path(url, None, src));

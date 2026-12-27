@@ -61,7 +61,7 @@ fn drawn(
     pm.fill(tiny_skia::Color::from_rgba8(behind.r(), behind.g(), behind.b(), 255));
     crate::canvas::with_canvas(&mut pm, |c| {
         let r = Rect::from_xywh(0.0, 0.0, w * 4.0, h * 4.0).unwrap();
-        legend_headed(c, r, map, (("", ""), columns, LegendFit::Manual, (&[], details)), None, o, INK, 4.0);
+        legend_headed(c, r, map, (("", ""), columns, LegendFit::Manual, (&[], details)), None, o, INK, 4.0, false);
     });
     let said = crate::approximations::take().into_iter().map(|n| (n.loss, n.text)).collect();
     (pm, (LINES_AT.take().unwrap_or_default(), said))
@@ -244,7 +244,7 @@ fn a_short_code_is_drawn_whatever_the_patch_and_the_resolution() {
         LINES_AT.set(Some(Vec::new()));
         crate::canvas::with_canvas(&mut Pixmap::new(1600, 1600).unwrap(), |c| {
             let r = Rect::from_xywh(0.0, 0.0, 300.0 * ppp, 200.0 * ppp).unwrap();
-            legend_headed(c, r, map, (("", ""), 1, LegendFit::Manual, (&[], Some(&given))), None, o, INK, f64::from(ppp));
+            legend_headed(c, r, map, (("", ""), 1, LegendFit::Manual, (&[], Some(&given))), None, o, INK, f64::from(ppp), false);
         });
         let lines = LINES_AT.take().unwrap_or_default();
         let size = |t: &str| lines.iter().find(|l| l.0 == t).map(|l| l.3);
