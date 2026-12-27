@@ -315,4 +315,55 @@ fn session_script_comments_out_restore_after_failed_script() {
     let text = out["text"].as_str().unwrap();
     assert!(text.contains("# project.restore"), "{text}");
     assert!(!text.lines().any(|l| l.trim_start().starts_with("project.restore")), "{text}");
+
+    // Nested project.restore inside a later script.run must also be commented out in Python format.
+    run(&mut s, "script.run", json!({"script": "project.restore {\"name\": \"a\"}\nproject.rename {\"name\": \"ok\"}"}));
+    let py = run(&mut s, "project.sessionScript", json!({"format": "python"}));
+    let py_text = py["text"].as_str().unwrap();
+    assert!(!py_text.lines().any(|l| l.trim_start().starts_with("s.run(\"script.run\"")), "{py_text}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn linked_raster_repair_appears_in_saved_since() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let dir = std::env::temp_dir().join(format!("rustgis-checkpoint-repair-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path1 = dir.join("dem1.tif");
+    let path2 = dir.join("dem2.tif");
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let grid1 = Raster::new("dem1", 2, 2, vec![vec![1.0, 2.0, 3.0, 4.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let grid2 = Raster::new("dem2", 2, 2, vec![vec![5.0, 6.0, 7.0, 8.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    std::fs::write(&path1, geotiff::write(&grid1, 0).unwrap()).unwrap();
+    std::fs::write(&path2, geotiff::write(&grid2, 0).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    run(&mut s, "layer.addData", json!({"path": path1, "name": "DEM"}));
+    take(&mut s, "before-repair");
+    run(&mut s, "layer.repairSource", json!({"layer": "DEM", "path": path2}));
+    let out = restore(&mut s, "before-repair");
+    assert_eq!(out["savedSince"], json!(["DEM"]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plugin_can_restore_its_own_checkpoint_but_not_over_user_edits() {
+    isolate_plugins();
+    let plug_id = "checkpoint-edit-plugin";
+    plugin(plug_id, &["edit"]);
+    let loaded = rustgis_plugins::get(plug_id).unwrap();
+    let mut s = world();
+    let res = s
+        .as_session_plugin(loaded.clone(), |s| {
+            s.run("project.checkpoint", &json!({"name": "p"}))?;
+            s.run("project.rename", &json!({"name": "ByPlugin"}))?;
+            s.run("project.restore", &json!({"name": "p"}))
+        })
+        .unwrap();
+    assert!(res.is_ok(), "plugin should restore its own checkpoint: {res:?}");
+    // A native user edit blocks the plugin from restoring over it.
+    add_city(&mut s);
+    let err = s.as_session_plugin(loaded, |s| s.run("project.restore", &json!({"name": "p"}))).unwrap().unwrap_err();
+    assert!(err.contains("the user changed the project since it was taken"), "{err}");
 }

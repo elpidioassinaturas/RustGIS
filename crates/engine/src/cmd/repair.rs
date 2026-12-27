@@ -127,9 +127,6 @@ fn reload_data(s: &mut Session, p: &Value) -> CmdResult {
                 layer.map_or("Layer", |l| l.name.as_str())
             )
         })?;
-        if let Some(name) = s.map().layer(id).map(|l| l.name.clone()) {
-            s.database_saves.push(name);
-        }
         s.notify(format!("{}: data reloaded from {path}", s.map().layer(id).map_or("Layer", |l| l.name.as_str())), false);
         Ok(json!({"layer": id, "path": path, "table": table}))
     }
@@ -475,6 +472,9 @@ fn install(s: &mut Session, prepared: Prepared, reloading: bool) -> Result<(), S
                 s.say(note.prefixed(&name));
             }
         }
+    }
+    if let Some(name) = s.map().layer(id).map(|l| l.name.clone()) {
+        s.database_saves.push(name);
     }
     Ok(())
 }
@@ -862,7 +862,9 @@ fn reload_tiles(s: &mut Session, p: &Value) -> CmdResult {
         rustgis_render::rustgis_tiles::cache::reload_archive(&path);
         let slot = s.map_mut().tiles.get_mut(i).ok_or("the tile layer no longer exists")?;
         *slot = new;
-        let message = format!("Reloaded {} from {path}; undo cannot restore overwritten file contents", slot.name);
+        let tile_name = slot.name.clone();
+        let message = format!("Reloaded {tile_name} from {path}; undo cannot restore overwritten file contents");
+        s.database_saves.push(tile_name);
         if cancel_view {
             s.style_view = None;
         }

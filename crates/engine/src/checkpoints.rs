@@ -4,6 +4,18 @@ use crate::{CmdResult, Project, Session, construction, notice_text::NoticeText, 
 use rustgis_data::loss::LossCode;
 use serde_json::{Value, json};
 
+use std::sync::Arc;
+
+/// Compact summary of what a checkpoint restore did inside the current command/script, shared
+/// behind an [`Arc`] so nested guarded steps copy only a reference count (#4884).
+#[derive(Default)]
+pub(crate) struct Restored {
+    /// Streamed layers `(map_instance_id, layer_id)` left empty by a checkpoint restore.
+    pub(crate) empty_streamed: Vec<(u64, u32)>,
+    /// Loaded row IDs `(map_instance_id, layer_id, ids)` brought back into editable layers.
+    pub(crate) source_ids: Vec<(u64, u32, Vec<u64>)>,
+}
+
 /// How many checkpoints a project keeps.
 pub(crate) const MAX_CHECKPOINTS: usize = 10;
 
@@ -94,7 +106,7 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
         return Err(format!("no checkpoint named \"{name}\" (project.checkpoints lists them; they last until the project closes)"));
     };
     // As an agent undoes only its own step: it doesn't take the user's work back with a restore.
-    if (!s.policy_caller_is_user() || s.actor.is_some()) && checkpoint.user_steps != s.user_steps {
+    if s.is_agent_caller() && checkpoint.user_steps != s.user_steps {
         return Err(format!("an agent cannot restore \"{name}\": the user changed the project since it was taken"));
     }
     let (mut project, saves) = (checkpoint.project.clone(), checkpoint.database_saves);
@@ -102,18 +114,8 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
     for warning in Session::wait_in_place_point_clouds(&mut project, s.in_place_wait)? {
         s.warn(warning);
     }
-    let mut restored_ids = Vec::new();
-    for map in &project.maps {
-        let map_id = map.instance_id();
-        for layer in &map.layers {
-            if layer.edit_versions().is_some() {
-                let mut ids = Vec::new();
-                ids.try_reserve(layer.dataset.features.len()).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
-                ids.extend(layer.dataset.features.rows().map(|f| f.id()));
-                restored_ids.push((map_id, layer.id, ids));
-            }
-        }
-    }
+    let id_budget = rustgis_data::memory::planned(8 << 20, 128 << 20, 1);
+    let restored_ids = restored_source_ids(&s.project, &project, s.depth > 1, &name, id_budget)?;
     let mut saved = saved_since(&s.project, &project);
     for layer in s.database_saves.get(saves..).unwrap_or_default() {
         if !saved.contains(layer) {
@@ -134,8 +136,16 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
     }
-    s.restored_source_ids = restored_ids;
-    s.restored_empty_streamed = empty_streamed;
+    let mut source_ids = s.restored_checkpoint.as_ref().map_or_else(Vec::new, |prev| prev.source_ids.clone());
+    for (map_id, layer_id, ids) in restored_ids {
+        if let Some((_, _, existing)) = source_ids.iter_mut().find(|(m, l, _)| *m == map_id && *l == layer_id) {
+            existing.try_reserve(ids.len()).map_err(|e| format!("could not reserve restored row IDs: {e}"))?;
+            existing.extend(ids);
+        } else {
+            source_ids.push((map_id, layer_id, ids));
+        }
+    }
+    s.restored_checkpoint = Some(Arc::new(Restored { empty_streamed, source_ids }));
     s.touch_geometry_except(&kept);
     #[cfg(not(target_arch = "wasm32"))]
     crate::cmd::connections::came_back(s);
@@ -152,6 +162,78 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> CmdResult {
     }
     s.notify_text(said, false);
     Ok(json!({"name": name, "savedSince": saved}))
+}
+
+/// Loaded row IDs present in `checkpoint` that were absent from `current` (so `fresh_source_ids`
+/// preserves restored deletions' original keys without allocating full layer copies or exceeding
+/// the planned memory limit).
+fn restored_source_ids(
+    current: &Project,
+    checkpoint: &Project,
+    in_script: bool,
+    name: &str,
+    budget: usize,
+) -> Result<Vec<(u64, u32, Vec<u64>)>, String> {
+    let too_large = || {
+        format!(
+            "restoring \"{name}\" needs more memory than planned to reconcile edited database row IDs; save or reload the database layer first"
+        )
+    };
+    let mut out = Vec::new();
+    let mut kept_bytes = 0usize;
+    for ma in &checkpoint.maps {
+        let map_id = ma.instance_id();
+        let mb = current.maps.iter().find(|mb| mb.instance_id() == map_id);
+        for la in &ma.layers {
+            let Some(versions) = la.edit_versions() else { continue };
+            let also = la.postgis.as_ref().and(la.gpkg.as_ref()).map(|g| &g.versions);
+            let loaded = |id: u64| versions.get(id).is_some() || also.is_some_and(|v| v.get(id).is_some());
+            let lb = mb.and_then(|m| m.layers.iter().find(|l| l.id == la.id));
+            let ids = match lb {
+                Some(lb) => {
+                    let same_rows = lb.edit_versions().is_some_and(|b| b.shares(versions));
+                    if !same_rows || la.dataset.features.shares(&lb.dataset.features) {
+                        continue;
+                    }
+                    let set_bytes = crate::source_id_set_bytes(lb.dataset.features.len());
+                    if kept_bytes.saturating_add(set_bytes) > budget {
+                        return Err(too_large());
+                    }
+                    let mut had = std::collections::HashSet::new();
+                    had.try_reserve(lb.dataset.features.len()).map_err(|e| format!("could not reserve source row IDs: {e}"))?;
+                    had.extend(lb.dataset.features.rows().map(|f| f.id()));
+                    let mut brought = Vec::new();
+                    for id in la.dataset.features.rows().map(|f| f.id()).filter(|id| !had.contains(id) && loaded(*id)) {
+                        let next_bytes = kept_bytes.saturating_add(brought.len().saturating_add(1).saturating_mul(size_of::<u64>()));
+                        if next_bytes.saturating_add(set_bytes) > budget {
+                            return Err(too_large());
+                        }
+                        brought.try_reserve(1).map_err(|e| format!("could not reserve restored row IDs: {e}"))?;
+                        brought.push(id);
+                    }
+                    brought
+                }
+                None if in_script => {
+                    let mut brought = Vec::new();
+                    for id in la.dataset.features.rows().map(|f| f.id()).filter(|id| loaded(*id)) {
+                        let next_bytes = kept_bytes.saturating_add(brought.len().saturating_add(1).saturating_mul(size_of::<u64>()));
+                        if next_bytes > budget {
+                            return Err(too_large());
+                        }
+                        brought.try_reserve(1).map_err(|e| format!("could not reserve restored row IDs: {e}"))?;
+                        brought.push(id);
+                    }
+                    brought
+                }
+                None => continue,
+            };
+            if !ids.is_empty() {
+                kept_bytes = kept_bytes.saturating_add(ids.len().saturating_mul(size_of::<u64>()));
+                out.push((map_id, la.id, ids));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The layers whose file or database record changed since `checkpoint`: restoring the project

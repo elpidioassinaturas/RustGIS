@@ -1061,6 +1061,7 @@ struct PutAside {
     undo: Vec<Step>,
     redo: Vec<Step>,
     checkpoints: Vec<checkpoints::Checkpoint>,
+    database_saves: Vec<String>,
     back: Vec<Camera>,
     forward: Vec<Camera>,
     last_camera: Option<Camera>,
@@ -1600,17 +1601,14 @@ pub struct Session {
     /// Edits and history moves the user made, which an agent doesn't restore a checkpoint over
     /// (#4884).
     user_steps: u64,
-    /// The layers saved to a GeoPackage or PostGIS, in the order saved: restoring a checkpoint
-    /// names those saved since it, in the project or not.
-    database_saves: Vec<String>,
+    /// The layers saved to a GeoPackage or PostGIS, or reloaded/repaired from their source, in
+    /// order: restoring a checkpoint names those changed since it, in the project or not.
+    pub(crate) database_saves: Vec<String>,
     /// How many times a checkpoint was restored, for the recovery journal.
     restores: u64,
-    /// Streamed layers `(map_instance_id, layer_id)` left empty by a checkpoint restore in the
-    /// running command, exempted from [`edited_streamed`]'s feature check (#4884).
-    restored_empty_streamed: Vec<(u64, u32)>,
-    /// Row IDs of editable database layers `(map_instance_id, layer_id, ids)` brought back by a
-    /// checkpoint restore in the running command, for [`fresh_source_ids`] (#4884).
-    restored_source_ids: Vec<(u64, u32, Vec<u64>)>,
+    /// Shared record of streamed layers left empty and editable-layer row IDs brought back by a
+    /// checkpoint restore in the running command/script (#4884).
+    restored_checkpoint: Option<std::sync::Arc<checkpoints::Restored>>,
     /// File writes committed inside the outer command, retained through layer removal or a
     /// project replacement so its rollback can restore the current source-file record.
     published_syncs: Vec<(u64, String, rustgis_data::sync::Synced)>,
@@ -1919,7 +1917,7 @@ fn edited_streamed(before: &Project, after: &Project, restored_empty_streamed: &
 
 /// The reconciliation set preallocates for every old key. Estimate the power-of-two buckets
 /// at a 7/8 load factor, one control byte per bucket, and padding for a control group.
-fn source_id_set_bytes(rows: usize) -> usize {
+pub(crate) fn source_id_set_bytes(rows: usize) -> usize {
     if rows == 0 {
         return 0;
     }
@@ -2346,8 +2344,7 @@ impl Session {
             user_steps: 0,
             database_saves: Vec::new(),
             restores: 0,
-            restored_empty_streamed: Vec::new(),
-            restored_source_ids: Vec::new(),
+            restored_checkpoint: None,
             published_syncs: Vec::new(),
             actor: None,
             back: Vec::new(),
@@ -3787,8 +3784,7 @@ impl Session {
         let trust = (self.trusted_tasks.clone(), self.trusted_models.clone(), self.trusted_notebooks.clone());
         let state = self.state;
         let start_user_steps = self.user_steps;
-        let saved_restored = (!self.restored_source_ids.is_empty() || !self.restored_empty_streamed.is_empty())
-            .then(|| (self.restored_source_ids.clone(), self.restored_empty_streamed.clone()));
+        let saved_restored = self.restored_checkpoint.clone();
         // The merge key asked for applies to this command only, whatever it does; and to a
         // command run by itself, not to those it runs.
         let merge = if self.depth == 0 { self.merge.take() } else { None };
@@ -3853,11 +3849,15 @@ impl Session {
         // A command that changed a streamed layer's features or fields (not by reading its
         // source) would lose the change at the next read: undone, with a way to edit it instead.
         let res = match (&res, &snapshot) {
-            (Ok(_), Some(snap)) => match edited_streamed(snap, &self.project, &self.restored_empty_streamed) {
-                Some(name) => Err(streamed_refusal(label, &name)),
-                None if self.request_only => res,
-                None => fresh_source_ids(snap, &mut self.project, &self.restored_source_ids, &mut self.constructions).and(res),
-            },
+            (Ok(_), Some(snap)) => {
+                let empty_streamed = self.restored_checkpoint.as_deref().map_or(&[][..], |r| &r.empty_streamed);
+                let source_ids = self.restored_checkpoint.as_deref().map_or(&[][..], |r| &r.source_ids);
+                match edited_streamed(snap, &self.project, empty_streamed) {
+                    Some(name) => Err(streamed_refusal(label, &name)),
+                    None if self.request_only => res,
+                    None => fresh_source_ids(snap, &mut self.project, source_ids, &mut self.constructions).and(res),
+                }
+            }
             _ => res,
         };
         // Queued for download in a project the command opened, then gave up for the one before.
@@ -3974,7 +3974,7 @@ impl Session {
                     }
                 }
                 self.user_steps = start_user_steps;
-                (self.restored_source_ids, self.restored_empty_streamed) = saved_restored.unwrap_or_default();
+                self.restored_checkpoint = saved_restored;
                 if let Some(c) = counts {
                     self.edit_counts = c;
                 }
@@ -4093,8 +4093,7 @@ impl Session {
         // Nested guards leave their losses pending: only after the outermost rollback has
         // withdrawn completion notices may these go to ordinary notice consumers.
         if self.depth == 0 {
-            self.restored_empty_streamed.clear();
-            self.restored_source_ids.clear();
+            self.restored_checkpoint = None;
             self.flush_loss_notices();
         }
         if mutates {
@@ -4138,6 +4137,7 @@ impl Session {
             undo: take(&mut self.undo),
             redo: take(&mut self.redo),
             checkpoints: take(&mut self.undo_memory.checkpoints),
+            database_saves: take(&mut self.database_saves),
             back: take(&mut self.back),
             forward: take(&mut self.forward),
             last_camera: self.last_camera.take(),
@@ -4205,6 +4205,7 @@ impl Session {
             undo,
             redo,
             checkpoints,
+            database_saves,
             back,
             forward,
             last_camera,
@@ -4261,6 +4262,7 @@ impl Session {
         self.constructions = constructions;
         (self.undo, self.redo, self.back, self.forward, self.last_camera) = (undo, redo, back, forward, last_camera);
         self.undo_memory.checkpoints = checkpoints;
+        self.database_saves = database_saves;
         self.history_projection = history_projection;
         (self.state, self.saved) = (state, saved);
         (self.project_starts, self.history_from_file) = (project_starts, history_from_file);
@@ -5979,6 +5981,7 @@ impl Session {
         // Only within one project: a step that opened another (a task's) swaps whole projects.
         if files.as_ref().is_some_and(|f| f.identity != self.file_identity) {
             self.undo_memory.checkpoints.clear();
+            self.undo_memory.dropped_checkpoints.clear();
         }
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
@@ -5986,10 +5989,12 @@ impl Session {
         (cur, was, old_trust, old_constructions)
     }
 
-    /// Whether the current call comes from the Assistant, an agent, or an attributed actor
-    /// rather than the user (#4884).
+    /// Whether the current call comes from the Assistant, an agent, a plugin, or an attributed
+    /// actor rather than the user (#4884). Shared by `user_steps` accounting and checkpoint
+    /// restore protection so plugins can restore their own checkpoints while user and user-item
+    /// edits remain protected.
     pub(crate) fn is_agent_caller(&self) -> bool {
-        self.policy_agent() || self.actor.is_some()
+        self.policy_agent() || self.policy_plugin() || self.actor.is_some()
     }
 
     /// The layers a swap left with the rows or geometry they had, by instance id.

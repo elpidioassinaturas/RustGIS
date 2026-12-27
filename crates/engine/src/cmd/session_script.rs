@@ -349,22 +349,24 @@ impl Walk {
         if let Some(path) = e.inputs.iter().find(|i| i.incomplete.is_none() && self.gone.changed(i)) {
             notes.push(format!("It read {}, which has changed since.", line(&path.path)));
         }
+        if cmd == "script.run"
+            && self.checkpoint_diverged
+            && params.get("script").and_then(Value::as_str).is_some_and(|lines| {
+                lines.lines().filter_map(crate::parameters::script_line).any(|l| l.is_ok_and(|(id, _)| id == "project.restore"))
+            })
+        {
+            return with("a step before it isn't made here as it was made then, so this would restore a different state".into());
+        }
         if self.format == Format::Command && super::workflows::refused_in_script(&cmd) {
             // A script's own lines run one by one; anything else a script can't run is run by itself.
             if cmd == "script.run"
                 && let Some(lines) = params.get("script").and_then(Value::as_str)
             {
-                // An undo among them would take back a step of the script's own instead, and a
-                // restore after a diverged step would restore a different state.
+                // An undo among them would take back a step of the script's own instead.
                 let undoes = lines
                     .lines()
                     .filter_map(crate::parameters::script_line)
                     .any(|l| l.is_ok_and(|(id, _)| matches!(id.as_str(), "edit.undo" | "edit.redo")));
-                let diverged_restore = self.checkpoint_diverged
-                    && lines.lines().filter_map(crate::parameters::script_line).any(|l| l.is_ok_and(|(id, _)| id == "project.restore"));
-                if diverged_restore {
-                    return with("a step before it isn't made here as it was made then, so this would restore a different state".into());
-                }
                 if !undoes {
                     let nested = nested.unwrap_or_else(|| Nested::of(lines));
                     self.made.extend(nested.made);
