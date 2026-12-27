@@ -516,6 +516,47 @@ impl LegendRow<'_> {
         self.label(size, look).map_or(0.0, |(_, pt, _)| (line_pitch_mm(f64::from(pt)) * PT_PER_MM) as f32)
     }
 
+    /// The text a legend writes under its title or label (#5196).
+    fn paragraph(&self) -> Option<&str> {
+        match self {
+            LegendRow::Class(_, _, own) => own.detail.filter(|d| d.has_text()).map(|d| d.text.trim()),
+            _ => None,
+        }
+    }
+
+    /// The size in points and the face of the text under its title or label; `None` without one.
+    fn paragraph_face(&self, size: f32, look: Look) -> Option<(f32, text::Face)> {
+        let level = look.styles.label;
+        self.paragraph()?;
+        Some((LEGEND_LABEL_PT * size * level.factor() * details::TEXT_PART, level_face(level, look.face, false)))
+    }
+
+    /// The distances, in points, from the last line of its title or label to the first of the text
+    /// under it, and between two of the text's.
+    fn paragraph_pitches(&self, size: f32, look: Look) -> (f32, f32) {
+        let pitch = self.broken_lines_pitch(size, look);
+        let next = pitch * details::TEXT_PART;
+        ((pitch + next) / 2.0, next)
+    }
+
+    /// The lines of the text under its title or label: broken to the legend's wrap width as its label
+    /// is ([`LegendRow::broken_lines`]), or at the text's own line breaks alone without one. One line
+    /// past [`MAX_TEXT_LINES`] when the text goes on.
+    fn paragraph_lines(&self, size: f32, look: Look) -> Vec<String> {
+        let (Some(shown), Some((pt, face))) = (self.paragraph(), self.paragraph_face(size, look)) else { return Vec::new() };
+        let Some(width) = look.wrap else {
+            return shown.lines().take(MAX_TEXT_LINES + 1).map(str::to_string).collect();
+        };
+        let width = (width + COLORBAR_TITLE_SLACK_MM) * PT_PER_MM;
+        crate::report::wrap_lines(shown, width, |t| f64::from(text::measure_in(t, pt, face)), MAX_TEXT_LINES)
+    }
+
+    /// How wide the widest of the `lines` of the text under its title or label is, in points.
+    fn paragraph_width(&self, lines: &[String], size: f32, look: Look) -> f32 {
+        let Some((pt, face)) = self.paragraph_face(size, look) else { return 0.0 };
+        lines.iter().map(|line| text::measure_in(line, pt, face)).fold(0.0, f32::max)
+    }
+
     /// How wide its name or label is in a legend `size` times the default drawn as `look`, on one
     /// line, in points; 0 for a picture, which has none.
     pub(super) fn text_width(&self, size: f32, look: Look) -> f32 {
@@ -621,6 +662,8 @@ pub(super) struct RowSizes {
     /// The lines each row's name or label is broken into ([`LegendRow::broken_lines`]); none for
     /// one drawn as it is.
     lines: Vec<Vec<String>>,
+    /// The lines of the text under each row's title or label (#5196); none for one without.
+    paragraphs: Vec<Vec<String>>,
     /// How much of each row's height lies under the room its first line takes.
     below: Vec<f32>,
 }
@@ -634,6 +677,13 @@ impl RowSizes {
         let mut heights: Vec<f32> = rows.iter().zip(sides).map(|(row, &side)| row.height_beside(side, size, look)).collect();
         let (lines, pitches): (Vec<Vec<String>>, Vec<f32>) = rows.iter().map(|row| row.broken_lines(size, look)).unzip();
         let mut below: Vec<f32> = lines.iter().zip(pitches).map(|(lines, pitch)| lines.len().saturating_sub(1) as f32 * pitch).collect();
+        let paragraphs: Vec<Vec<String>> = rows.iter().map(|row| row.paragraph_lines(size, look)).collect();
+        for ((row, lines), below) in rows.iter().zip(&paragraphs).zip(&mut below) {
+            if !lines.is_empty() {
+                let (first, pitch) = row.paragraph_pitches(size, look);
+                *below += first + (lines.len() - 1) as f32 * pitch;
+            }
+        }
         // In one row, every entry is as tall as the tallest, so their first lines share one line;
         // a block of nested sizes keeps its own height. So do the names over them.
         if matches!(rows.first(), Some(LegendRow::OneRow)) {
@@ -654,13 +704,13 @@ impl RowSizes {
         }
         let texts = rows
             .iter()
-            .zip(&lines)
-            .map(|(row, lines)| match row {
+            .zip(lines.iter().zip(&paragraphs))
+            .map(|(row, (lines, paragraph))| match row {
                 LegendRow::Picture(p, _) => (LEGEND_INDENT + picture_size(p).0) * size,
-                _ => row.lines_width(lines, size, look),
+                _ => row.lines_width(lines, size, look).max(row.paragraph_width(paragraph, size, look)),
             })
             .collect();
-        RowSizes { size, patch, flush, heights, texts, lines, below }
+        RowSizes { size, patch, flush, heights, texts, lines, paragraphs, below }
     }
 
     /// These measures as a box `room` points wide draws the rows: a legend picture wider than it,
@@ -695,6 +745,8 @@ pub(super) struct Measured<'m, 'a> {
     texts: &'m [f32],
     /// The lines each row's name or label is drawn in; none for one drawn as it is.
     pub(super) lines: &'m [Vec<String>],
+    /// The lines of the text under each row's title or label; none for one without.
+    paragraphs: &'m [Vec<String>],
     below: &'m [f32],
     /// How many times the default the rows are measured at ([`legend_size`]).
     size: f32,
@@ -713,6 +765,7 @@ impl<'m, 'a> Measured<'m, 'a> {
             heights: &sizes.heights,
             texts: &sizes.texts,
             lines: &sizes.lines,
+            paragraphs: &sizes.paragraphs,
             below: &sizes.below,
             size: sizes.size,
             patch: sizes.patch,
@@ -730,6 +783,7 @@ impl<'m, 'a> Measured<'m, 'a> {
             heights: cut(self.heights),
             texts: cut(self.texts),
             lines: self.lines.get(range.clone()).unwrap_or_default(),
+            paragraphs: self.paragraphs.get(range.clone()).unwrap_or_default(),
             below: self.below.get(range).unwrap_or_default(),
             size: self.size,
             patch: self.patch,
@@ -2254,10 +2308,10 @@ pub(super) fn legend_column(
     // Where a class's swatch and its label start: in under its layer's name, or flush without one.
     let (swatch_in, label_in) = class_indents(!opts.names);
     let (swatch_in, label_in) = (swatch_in * size * ppp, label_in * size * ppp);
-    let mut rows = m.rows.iter().zip(m.heights).zip(m.sides).zip(m.lines.iter().zip(m.below)).peekable();
+    let mut rows = m.rows.iter().zip(m.heights).zip(m.sides).zip(m.lines.iter().zip(m.below).zip(m.paragraphs)).peekable();
     // The rows' index as the iterator gives them, so a stop says which row it left first.
     let mut at = 0usize;
-    while let Some((((row, &row_height), &side), (lines, &below))) = rows.next() {
+    while let Some((((row, &row_height), &side), ((lines, &below), paragraph))) = rows.next() {
         at += 1;
         if let LegendRow::Picture(p, _) = row {
             match &**p {
@@ -2399,12 +2453,19 @@ pub(super) fn legend_column(
                             }
                         }
                     }
-                    undrawn.count(given.detail.filter(|d| d.has_text()).map(|_| details::Unwritten::Text));
+                    undrawn.count((paragraph.len() > MAX_TEXT_LINES).then_some(details::Unwritten::Text));
                     undrawn.count(given.eclipsed_label.then_some(details::Unwritten::Label));
                 }
                 let at = (r.x() + sw + label_in, top + own / 2.0);
                 let pt = LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp;
                 write(pm, &en.label, at, pt, label_ink, level_face(label, opts.face, given.titled()));
+                if let Some((px, face)) = row.paragraph_face(size, opts.look()) {
+                    let (first, next) = row.paragraph_pitches(size, opts.look());
+                    let y = at.1 + pitch * lines.len().saturating_sub(1) as f32 + first * ppp;
+                    for (i, line) in paragraph.iter().take(MAX_TEXT_LINES).enumerate() {
+                        legend_line(pm, line, (at.0, y + next * ppp * i as f32), px * 1.33 * ppp, label_ink, face, text);
+                    }
+                }
             }
             LegendRow::Heat(l, heat) => {
                 // Its labels in the first and last of the rows the bar is tall.

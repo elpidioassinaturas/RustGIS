@@ -742,9 +742,10 @@ Projects with a legend that gives a class a code, title or text (`class_details`
 `layout-legend-class-titles`, so an older reader refuses them instead of drawing the labels alone
 and saving the legend again without them (#5196). The first readers of this name keep a code and
 say that they don't draw it, so a code asks for no other name (a saved
-command that gives one is refused there, which is said); a text is still kept, not drawn and
-said. Saved `layout.addElement` and
-`layout.update` commands whose `classDetails` give a code or a title require it too; `null`, a blank one and an
+command that gives one is refused there, which is said). They keep a text too and say that they don't
+draw it, so a legend with one asks for no other name, but a saved command that gives one requires
+`layout-legend-class-texts` as well. Saved `layout.addElement` and
+`layout.update` commands whose `classDetails` give a code, a title or a text require the first; `null`, a blank one and an
 empty object need nothing. A saved `layout.import` whose `text` has such a legend requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
 

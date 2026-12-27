@@ -96,21 +96,73 @@ fn a_legend_without_details_draws_as_before() {
     }
 }
 
-/// The text a file gives a class beside its title, or alone, isn't drawn, which is said with the
-/// classes counted.
+/// A class's text is written under its title or its label, at the same left edge and nine tenths of
+/// the size, and the rows below move down by its lines; a class without one keeps its row.
 #[test]
-fn a_text_is_not_drawn_and_said() {
+fn a_text_is_under_its_title_or_label_and_moves_the_rows_below() {
     let map = classed(GeometryType::Polygon, &[NAVY, SAND, NAVY]);
-    let given = details("shapes", &[("a", ["", "Quartz", "in veins"]), ("b", ["", "", "alone"]), ("c", ["", "Clay", ""])]);
+    let plain = drawn(&map, None, own(opts(false)), (300.0, 200.0, 1), WHITE).1.0;
+    let given = details("shapes", &[("a", ["", "Quartz", "in veins\nand sills"]), ("b", ["", "", "alone"])]);
     let (_, (lines, said)) = drawn(&map, Some(&given), own(opts(false)), (300.0, 200.0, 1), WHITE);
-    assert_eq!(lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Quartz", "b", "Clay"]);
-    let want = "the text of 2 class(es) isn't drawn".to_string();
+    assert_eq!(said, []);
+    assert_eq!(lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Quartz", "in veins", "and sills", "b", "alone", "c"]);
+    let [title, one, two, label, alone, last] = lines.as_slice() else { panic!("{lines:?}") };
+    assert_eq!((title.1, title.2, title.3), (plain[0].1, plain[0].2, plain[0].3), "the first row starts where it did");
+    for text in [one, two, alone] {
+        assert!(text.1 == title.1 && (text.3 - title.3 * 0.9).abs() < 1e-3, "{text:?}");
+    }
+    let (first, next) = (one.2 - title.2, two.2 - one.2);
+    assert!(first > next && next > one.3 * 0.9, "{first} {next}");
+    assert!((alone.2 - label.2 - first).abs() < 0.01);
+    let row = plain[1].2 - plain[0].2;
+    for (above, below, more) in [(title, label, first + next), (label, last, first)] {
+        assert!((below.2 - above.2 - row - more).abs() < 0.01, "{above:?} {below:?}");
+    }
+}
+
+/// A text is broken to the legend's wrap width, whole words to a line; one longer than a text draws
+/// is cut there, and said.
+#[test]
+fn a_text_is_broken_to_the_wrap_width_and_cut_past_200_lines() {
+    let map = classed(GeometryType::Polygon, &[NAVY, SAND]);
+    let shown = "Sand, silt and gravel of the present rivers and their terraces";
+    let given = details("shapes", &[("a", ["", "Alluvium", shown])]);
+    let o = || LegendOptions { wrap: Some(30.0), ..own(opts(false)) };
+    let (_, (lines, said)) = drawn(&map, Some(&given), o(), (300.0, 300.0, 1), WHITE);
+    let text: Vec<&str> = lines[1..lines.len() - 1].iter().map(|l| l.0.as_str()).collect();
+    assert!(text.len() > 2 && text.join(" ") == shown, "{text:?}");
+    assert_eq!((lines.last().unwrap().0.as_str(), said), ("b", vec![]));
+    // The column is as wide as the lines, not the whole text.
+    let width = |o: LegendOptions| {
+        let (rows, ..) = legend_rows_headed(&map, None, &o, (&[], Some(&given)));
+        let sizes = RowSizes::of(&rows, &symbol_sides(&rows, 1e6), 1.0, o.look());
+        widest(Measured::new(&rows, &symbol_sides(&rows, 1e6), &sizes))
+    };
+    assert!(width(o()) < width(own(opts(false))) / 2.0);
+    let long = vec!["x"; 201].join("\n");
+    let given = details("shapes", &[("a", ["", "T", &long])]);
+    let (_, (lines, said)) = drawn(&map, Some(&given), own(opts(false)), (300.0, 3000.0, 1), WHITE);
+    assert_eq!(lines.iter().filter(|l| l.0 == "x").count(), 200);
+    let want = "the text of 1 class(es) is cut at its 200th line: a wider wrapWidth gives it fewer".to_string();
     assert_eq!(said, [(Some(LossCode::DroppedLegendDetail), want)]);
+}
+
+/// A row whose text the box has no height for is left out whole; a text in a legend in one row keeps
+/// its entries' first lines level.
+#[test]
+fn a_text_stays_whole_with_its_row() {
+    let map = classed(GeometryType::Polygon, &[NAVY, SAND]);
+    let given = details("shapes", &[("b", ["", "", "one\ntwo\nthree\nfour"])]);
+    let names = |h: f32, o: LegendOptions| drawn(&map, Some(&given), o, (300.0, h, 1), WHITE).1.0;
+    assert_eq!(names(50.0, own(opts(false))).iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["a"]);
+    assert_eq!(names(200.0, own(opts(false))).len(), 6);
+    let level = names(200.0, LegendOptions { one_row: true, ..own(opts(false)) });
+    assert!(level.len() == 6 && (level[0].2 - level[1].2).abs() < 0.01, "{level:?}");
 }
 
 /// When a file gives a class both a title and a `classLabels` text, the title is drawn and the
 /// skipped `classLabels` text is said with the classes counted; a class with only a text
-/// still draws its `classLabels` text.
+/// draws its `classLabels` text over it.
 #[test]
 fn a_class_with_both_a_title_and_a_class_label_draws_the_title_and_says_so() {
     let map = classed(GeometryType::Polygon, &[NAVY, SAND]);
@@ -119,9 +171,8 @@ fn a_class_with_both_a_title_and_a_class_label_draws_the_title_and_says_so() {
     labels.by_layer.insert("shapes".into(), [("a".into(), "Label A".into()), ("b".into(), "Label B".into())].into());
     let o = LegendOptions { class_labels: &labels, ..own(opts(false)) };
     let (_, (lines, said)) = drawn(&map, Some(&given), o, (300.0, 200.0, 1), WHITE);
-    assert_eq!(lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Quartz", "Label B"]);
-    let want = "the text of 1 class(es) isn't drawn; the classLabels text of 1 class(es) isn't drawn, as each has a title in classDetails"
-        .to_string();
+    assert_eq!(lines.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Quartz", "Label B", "Sand"]);
+    let want = "the classLabels text of 1 class(es) isn't drawn, as each has a title in classDetails".to_string();
     assert_eq!(said, [(Some(LossCode::DroppedLegendDetail), want)]);
 }
 
