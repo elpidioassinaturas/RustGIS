@@ -79,16 +79,29 @@ fn add(s: &mut Session, p: &Value) -> CmdResult {
     }
     let name = unique_name(map, None, &given);
     let theme = map.record_theme(name.clone())?;
+    let ti = map.themes.len();
     map.themes.push(theme);
     super::say_name_cut(s, "New Map Theme", "the name given", &given, &name);
-    say_shared_tile_names(s, mi);
+    say_shared_tile_names(s, mi, ti);
     Ok(json!({"name": name}))
 }
 
-/// Web tile layers have no saved id, so a theme records them by name: say when a name is shared.
-fn say_shared_tile_names(s: &mut Session, mi: usize) {
-    let mut seen = std::collections::HashSet::new();
-    let shared = s.project.maps.get(mi).is_some_and(|m| m.tiles.iter().any(|t| !seen.insert(t.name.as_str())));
+/// Web tile layers have no saved id, so a theme records them by name: say when a name theme `ti`
+/// records is shared, by the map's tile layers or (one removed since) by its own records.
+fn say_shared_tile_names(s: &mut Session, mi: usize, ti: usize) {
+    let shared = s.project.maps.get(mi).is_some_and(|m| {
+        let mut here = std::collections::HashMap::new();
+        for t in &m.tiles {
+            *here.entry(t.name.as_str()).or_insert(0) += 1;
+        }
+        let mut recorded = std::collections::HashSet::new();
+        m.themes.get(ti).is_some_and(|theme| {
+            theme.tiles.iter().any(|t| {
+                let again = !recorded.insert(t.name.as_str());
+                here.get(t.name.as_str()).is_some_and(|n| again || *n > 1)
+            })
+        })
+    });
     if shared {
         let text = "Web tile layers that share a name are told apart only by their order: give them different names for a map theme to keep to each";
         s.notify(text, false);
@@ -113,6 +126,7 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
         (0, _) => s.notify(format!("Theme '{name}' records {gone}"), false),
         _ => s.notify(format!("{left}. It also records {gone}"), false),
     }
+    say_shared_tile_names(s, mi, ti);
     Ok(json!({"name": name, "changed": done.changed, "uncovered": uncovered, "missing": missing}))
 }
 
@@ -127,7 +141,7 @@ fn update(s: &mut Session, p: &Value) -> CmdResult {
     } else {
         *theme = now;
     }
-    say_shared_tile_names(s, mi);
+    say_shared_tile_names(s, mi, ti);
     Ok(json!({"name": name}))
 }
 

@@ -571,7 +571,8 @@ map.themes
   when it isn't a web tile layer, or styles.
 - Web tile layers are matched by name, same-named ones in their order, so a removed tile layer
   added again under its name is covered again. Renaming one with `map.setTiles` keeps it in its
-  themes. Give web tile layers different names: **New** and **Update** say when two share one.
+  themes. Give web tile layers different names: **New**, **Update** and **Apply** say when a theme
+  records a name two of them share.
 - Themes belong to their map: they are saved with it in the project and in a map file, and
   `map.duplicate` copies them. A map takes up to 200. A mobile map package leaves them out, as it
   drops hidden layers, and publishing to GeoLens leaves them out too; both say so.

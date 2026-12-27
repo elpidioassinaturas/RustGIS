@@ -191,11 +191,9 @@ impl Map {
             }
             done.entries_removed += theme.tiles.len().saturating_sub(MAX_THEME_ENTRIES);
             theme.tiles.truncate(MAX_THEME_ENTRIES);
-            // Cut as the tile layer's own name is, so the two still match.
+            // Trimmed and cut as the tile layer's own name is, so the two still match.
             for t in &mut theme.tiles {
-                if t.name.chars().nth(MAX_TILE_NAME).is_some() {
-                    t.name = t.name.chars().take(MAX_TILE_NAME).collect();
-                }
+                t.name = t.name.trim().chars().take(MAX_TILE_NAME).collect();
             }
             let cut: String = theme.name.trim().chars().take(MAX_THEME_NAME).collect();
             let base = if cut.is_empty() { "Theme".to_string() } else { cut };

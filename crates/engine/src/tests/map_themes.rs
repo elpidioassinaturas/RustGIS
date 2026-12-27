@@ -291,3 +291,49 @@ fn map_files_keep_themes_and_a_mobile_package_says_it_leaves_them_out() {
     assert_eq!(notices.iter().filter(|t| t.contains("theme")).collect::<Vec<_>>(), [want]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn applying_says_when_only_their_order_tells_recorded_tile_layers_apart() {
+    let shared =
+        "Web tile layers that share a name are told apart only by their order: give them different names for a map theme to keep to each";
+    let second = json!({"url": "https://other.example.com/{z}/{x}/{y}.png", "name": "Relief", "overlay": true});
+
+    // Added after the theme, on top: it takes the record by its order.
+    let mut s = stacked();
+    s.run("map.theme.add", &json!({"name": "Before"})).unwrap();
+    s.run("map.addTiles", &second).unwrap();
+    let (_, notices) = said(&mut s, "map.theme.apply", json!({"name": "Before"}));
+    assert!(notices.iter().any(|n| n == shared), "{notices:?}");
+
+    // One of two removed: the one left may take the other's record.
+    s.run("map.theme.update", &json!({"name": "Before"})).unwrap();
+    let at = s.map().tiles.iter().position(|t| t.name == "Relief").unwrap();
+    s.map_mut().tiles.remove(at);
+    let (_, notices) = said(&mut s, "map.theme.apply", json!({"name": "Before"}));
+    assert!(notices.iter().any(|n| n == shared), "{notices:?}");
+
+    // A shared name the theme doesn't record is no matter of its own.
+    let mut s = stacked();
+    s.map_mut().tiles.clear();
+    s.run("map.theme.add", &json!({"name": "Bare"})).unwrap();
+    s.run("map.addTiles", &second).unwrap();
+    s.run("map.addTiles", &json!({"url": "https://third.example.com/{z}/{x}/{y}.png", "name": "Relief", "overlay": true})).unwrap();
+    let (_, notices) = said(&mut s, "map.theme.apply", json!({"name": "Bare"}));
+    assert!(!notices.iter().any(|n| n == shared), "{notices:?}");
+}
+
+#[test]
+fn a_file_s_spaced_tile_name_still_matches_its_theme() {
+    let mut s = stacked();
+    s.run("map.theme.add", &json!({"name": "a"})).unwrap();
+    let mut file = serde_json::to_value(&s.project).unwrap();
+    for list in ["/maps/0/tiles", "/maps/0/themes/0/tiles"] {
+        for t in file.pointer_mut(list).and_then(Value::as_array_mut).unwrap() {
+            let spaced = format!(" {} ", t["name"].as_str().unwrap());
+            t["name"] = json!(spaced);
+        }
+    }
+    let mut read = Session::new(Project::from_json(&file.to_string()).unwrap());
+    let r = read.run("map.theme.apply", &json!({"name": "a"})).unwrap();
+    assert_eq!((r["uncovered"].clone(), r["missing"].clone()), (json!(0), json!(0)));
+}
