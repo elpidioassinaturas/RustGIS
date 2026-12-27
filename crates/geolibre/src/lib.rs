@@ -942,6 +942,66 @@ const STAGING_SCALE_LIMIT: f64 = 0.005;
 struct InputFields {
     counted: std::collections::HashSet<*const Dataset>,
     changes: rustgis_data::io::FieldRenames,
+    /// The layers whose polygons lie on the left of their rings, how many of the rings staged would
+    /// be read as another side, and the datasets looked at.
+    left_rings: Vec<(String, usize)>,
+    looked_at: std::collections::HashSet<*const Dataset>,
+}
+
+impl InputFields {
+    /// Counts the rings among the `rows` of the layer `name` (all of them when empty) that would
+    /// be read as another side once its source's statement that its polygons lie on the left of
+    /// their rings is gone (#1354): the GeoJSON staged for a tool doesn't say it. A layer held in
+    /// a projected system is looked at in longitude/latitude, as its rings are read.
+    fn count_left_rings(&mut self, name: &str, ds: &Dataset, rows: &[usize]) -> Result<(), String> {
+        // Vertices between looks at Cancel; a ring counts as 4096 more, so small rings add up too.
+        const PACE: usize = 1 << 22;
+        // A local engineering drawing has no poles.
+        if !ds.polygon_on_left || ds.coord_crs() == Crs::Engineering || !self.looked_at.insert(std::ptr::from_ref(ds)) {
+            return Ok(());
+        }
+        let from = (ds.coord_crs() != Crs::LonLat).then(|| ds.coord_crs().transformer().ok()).flatten();
+        let changes = |ring: &[Coord], hole: bool| match &from {
+            None => rustgis_geom::loop_changes_side(ring, hole),
+            Some(tf) => {
+                let ring: Option<Vec<Coord>> = ring.iter().map(|&c| tf.to_lonlat(c)).collect();
+                ring.is_some_and(|ring| rustgis_geom::loop_changes_side(&ring, hole))
+            }
+        };
+        let count = if rows.is_empty() { ds.features.len() } else { rows.len() };
+        // Starting full: Cancel is looked at before the first ring.
+        let (mut rings, mut work) = (0usize, PACE);
+        for k in 0..count {
+            let row = if rows.is_empty() { Some(k) } else { rows.get(k).copied() };
+            let Some(Geometry::Polygon(polys)) = row.and_then(|i| ds.features.geometry(i)) else { continue };
+            for (n, ring) in polys.iter().flat_map(|rings| rings.iter().enumerate()) {
+                work = work.saturating_add(ring.len()).saturating_add(PACE / 1024);
+                if work >= PACE {
+                    work = 0;
+                    rustgis_data::progress::check().map_err(|e| format!("{name}: {e}"))?;
+                }
+                rings += usize::from(changes(ring, n > 0));
+            }
+        }
+        if rings > 0 {
+            self.left_rings.push((name.to_string(), rings));
+        }
+        Ok(())
+    }
+
+    /// The one notice for all the layers counted, or `None` when no ring is affected.
+    fn ring_side_note(&self, tool: &str) -> Option<Note> {
+        let rings: usize = self.left_rings.iter().map(|(_, n)| n).sum();
+        let names = self.left_rings.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        (rings > 0).then(|| {
+            Note::loss(
+                LossCode::DroppedRingSide,
+                format!(
+                    "{tool}: the source of {names} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {rings} ring(s) going around a pole will be read as their smaller side by the tool"
+                ),
+            )
+        })
+    }
 }
 
 /// A vector layer (its selection, if any) as GeoJSON in `crs`, converted from the system it is held
@@ -1023,6 +1083,9 @@ pub struct Job {
     args: Vec<(String, Arg)>,
     /// (file name, layer name) for each declared output.
     outputs: Vec<(String, String)>,
+    /// The project's standalone tables' names, which a split report's later tables keep off
+    /// ([`block_name`]).
+    tables: Vec<String>,
     crs: Crs,
     /// The one system every input is in: the map's layers as staged, a file as its header says
     /// ([`path_crs`]). `None` when they differ or one isn't known.
@@ -1168,6 +1231,7 @@ fn stage(
             let text = rustgis_data::io::to_csv(&lonlat).map_err(|e| format!("{value}: {e}"))?;
             return Ok(job.stage(value, "csv", text.into_bytes()));
         }
+        fields.count_left_rings(value, ds, inputs.selection(value))?;
         let (bytes, lost) = vector_bytes(ds, inputs.selection(value), stage_crs, tf, fields)?;
         if lost > 0 {
             job.notes.push(Note::loss(
@@ -1584,6 +1648,7 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         files: Vec::new(),
         args: Vec::new(),
         outputs: Vec::new(),
+        tables: inputs.table_names(),
         crs,
         own,
         first: None,
@@ -1646,7 +1711,9 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
                 // A name a layer, a table or an earlier output of this run has gets a number, so two
                 // runs don't give two layers of one name. Said when it was the name given.
                 let taken = |n: &str| {
-                    inputs.dataset(n).is_some() || inputs.raster(n).is_some() || job.outputs.iter().any(|(_, o)| o.eq_ignore_ascii_case(n))
+                    inputs.dataset(n).is_some()
+                        || inputs.raster(n).is_some()
+                        || job.tables.iter().chain(job.outputs.iter().map(|(_, o)| o)).any(|o| o.eq_ignore_ascii_case(n))
                 };
                 let free = numbered(base, &suffix, taken);
                 if given.is_some() && free != name {
@@ -1725,7 +1792,9 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         shortened |= given.is_some() && base.chars().count() > room;
         let name: String = base.chars().take(room).chain(SUFFIX.chars()).collect();
         let taken = |n: &str| {
-            inputs.dataset(n).is_some() || inputs.raster(n).is_some() || job.outputs.iter().any(|(_, o)| o.eq_ignore_ascii_case(n))
+            inputs.dataset(n).is_some()
+                || inputs.raster(n).is_some()
+                || job.tables.iter().chain(job.outputs.iter().map(|(_, o)| o)).any(|o| o.eq_ignore_ascii_case(n))
         };
         let free = numbered(base, SUFFIX, taken);
         if given.is_some() && free != name {
@@ -1734,7 +1803,9 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         job.outputs.push((PCA_REPORT.to_string(), free));
     }
     // One notice per kind, with a count.
+    let ring_side = fields.ring_side_note(spec.name);
     job.notes.extend(fields.changes.geojson_note(spec.name));
+    job.notes.extend(ring_side);
     if !renamed.is_empty() {
         job.notes.push(Note::plain(format!(
             "{}: {} output name(s) in use already, so numbered: {}",
@@ -2840,18 +2911,36 @@ fn non_finite_cells_emptied(bytes: &mut Vec<u8>) -> rustgis_data::Result<usize> 
 }
 
 /// The name of a later block of a multi-table report: the output's, then the block's first header
-/// cell ("glr report term"), or its number where that cell is empty or the name is taken.
-fn block_name(output: &str, bytes: &[u8], block: &std::ops::Range<usize>, taken: &[String]) -> String {
+/// cell ("glr report term"), or its number where that cell is empty or the name is taken: by an
+/// earlier block (`given`) or by a table of the project (`tables`), which it would replace.
+fn block_name(output: &str, bytes: &[u8], block: &std::ops::Range<usize>, given: &[String], tables: &[String]) -> String {
     let line = bytes.get(block.clone()).unwrap_or_default();
     let line = line.split(|&b| b == b'\n').next().unwrap_or_default();
-    let first = line.split(|&b| b == b',').next().unwrap_or_default();
-    let first = String::from_utf8_lossy(first);
-    let first = first.trim().trim_matches('"').trim();
+    let first = first_cell(&String::from_utf8_lossy(line));
+    let first = first.trim();
+    let taken = |name: &String| given.iter().chain(tables).any(|t| t.eq_ignore_ascii_case(name));
     let name = format!("{output} {first}");
-    if !first.is_empty() && !taken.contains(&name) {
+    if !first.is_empty() && !taken(&name) {
         return name;
     }
-    (taken.len() + 1..).map(|n| format!("{output} {n}")).find(|n| !taken.contains(n)).unwrap_or(name)
+    (given.len() + 1..).map(|n| format!("{output} {n}")).find(|n| !taken(n)).unwrap_or(name)
+}
+
+/// The first cell of a CSV line: up to its first comma, or, quoted, to the closing quote, a doubled
+/// quote inside it read as one.
+fn first_cell(line: &str) -> String {
+    let Some(quoted) = line.trim_start().strip_prefix('"') else {
+        return line.split(',').next().unwrap_or_default().to_string();
+    };
+    let mut cell = String::new();
+    let mut chars = quoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' && chars.next_if_eq(&'"').is_none() {
+            break;
+        }
+        cell.push(c);
+    }
+    cell
 }
 
 /// What a split report says: how many tables it holds, and the ones read (one that couldn't be
@@ -3162,7 +3251,7 @@ pub(crate) fn finish_within(
             // one that wasn't read has said why.
             let (mut given, mut read) = (Vec::new(), Vec::new());
             for (i, block) in blocks.iter().enumerate() {
-                let block_name = if i == 0 { layer_name.clone() } else { block_name(&layer_name, bytes, block, &given) };
+                let block_name = if i == 0 { layer_name.clone() } else { block_name(&layer_name, bytes, block, &given, &job.tables) };
                 let mut part = bytes.get(block.clone()).unwrap_or_default().to_vec();
                 if let Some(l) =
                     load_csv_part(f, &mut part, &block_name, job, dir, &mut messages, &mut losses, &mut emptied, budget_remaining.as_mut())

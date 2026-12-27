@@ -195,7 +195,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage or FlatGeobuf, or GeoJSON for heights alone."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf or GeoParquet 2.0, or GeoJSON or GeoParquet 1.1 for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -561,7 +561,7 @@ loss_codes! {
         "changed.encoding",
         Changed,
         "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
-        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. For a MapInfo file, correct the Charset line of its .mif. For a member of a ZIP, rename it and zip it again with UTF-8 names. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
     ),
     ChangedRounded => (
         "changed.rounded",
@@ -1233,6 +1233,10 @@ impl Notes {
     /// Says that `features` more had an infinite height or measure, read as missing: one note,
     /// whose count grows.
     pub(crate) fn count_infinite_zm(&mut self, features: u64) {
+        // Called for each feature read: only one that has such a value makes the note again.
+        if features == 0 {
+            return;
+        }
         let infinite = |note: &&mut Note| note.tally.as_ref().is_some_and(|t| t.counted == Counted::InfiniteZm);
         let note = self.0.iter_mut().find(infinite);
         let before = note.as_ref().and_then(|n| n.tally.as_ref()?.count).unwrap_or(0);

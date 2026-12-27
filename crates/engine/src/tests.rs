@@ -7295,9 +7295,9 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "scaleBar", "element": 1, "unitLabelPosition": "", "decimals": "x", "textSize": "NaN", "fit": {"x": 1}}),
         json!({"kind": "scaleBar", "element": 1, "subdivisions": 1e308, "divisionsBeforeZero": -1e308, "decimals": f64::MAX, "textSize": -1e308, "unitLabel": null}),
         json!({"kind": "scaleBar", "element": 1, "unitLabel": "x".repeat(5000), "fit": "adjustWidth", "labelPosition": "below", "unitLabelPosition": "afterBar"}),
-        json!({"kind": "text", "element": 1, "valign": {}, "lineSpacing": [null], "case": 7}),
+        json!({"kind": "text", "element": 1, "valign": {}, "lineSpacing": [null], "case": 7, "markup": [1]}),
         json!({"kind": "dynamicText", "element": 1, "valign": "", "lineSpacing": f64::MAX, "case": "x".repeat(5000)}),
-        json!({"kind": "scaleBar", "element": 1, "valign": "middle", "lineSpacing": "1e309", "case": null}),
+        json!({"kind": "scaleBar", "element": 1, "valign": "middle", "lineSpacing": "1e309", "case": null, "markup": "x"}),
         json!({"kind": "legend", "element": 1, "decimals": 2, "textSize": f64::INFINITY, "fit": "adjustDivision", "unitLabel": "m"}),
         // A legend's fit and layer names: of the wrong kind, too long, or given to another kind.
         json!({"kind": "legend", "element": 1, "fit": {}, "showLayerNames": [null], "columns": f64::MAX}),
@@ -15718,6 +15718,10 @@ fn plugin_settings_are_erased_by_uninstalling_the_plugin() {
 #[test]
 fn plugin_tool_layer_inputs_take_a_crs() {
     use crate::cmd::gp::plugin_start;
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::tests::isolate_process_test("tests::plugin_tool_layer_inputs_take_a_crs") {
+        return;
+    }
     let mut s = world();
     let mut m: Value = serde_json::from_str(&rustgis_plugins::testing::manifest("eng-tool-crs", &[])).unwrap();
     m["tools"][0]["params"][0]["crs"] = json!("layer");
@@ -49620,6 +49624,7 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
         case: Default::default(),
         halo: Default::default(),
         outline: None,
+        markup: false,
         fill: Default::default(),
     };
     let card = || ElementKind::Rectangle {
