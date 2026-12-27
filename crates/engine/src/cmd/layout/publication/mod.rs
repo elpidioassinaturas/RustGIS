@@ -790,6 +790,7 @@ fn publication_inner(
                                         dir: LineDir::Vertical,
                                         head: LineHead::None,
                                         dash: None,
+                                        points: Vec::new(),
                                     },
                                 ));
                             }
@@ -933,7 +934,14 @@ fn publication_inner(
                         around.push((
                             "Footer Rule".into(),
                             (x0, rule, iw, 1.0),
-                            ElementKind::Line { color: soft, width: 0.5, dir: LineDir::Horizontal, head: LineHead::None, dash: None },
+                            ElementKind::Line {
+                                color: soft,
+                                width: 0.5,
+                                dir: LineDir::Horizontal,
+                                head: LineHead::None,
+                                dash: None,
+                                points: Vec::new(),
+                            },
                         ));
                         // The headline figures, in columns of one width between the map and the rule,
                         // as tall as the tallest.
@@ -1006,7 +1014,14 @@ fn publication_inner(
                             around.push((
                                 "Panel Rule".into(),
                                 (ix, y + 1.5 * k, tw, 1.0),
-                                ElementKind::Line { color: accent, width: 1.0, dir: LineDir::Horizontal, head: LineHead::None, dash: None },
+                                ElementKind::Line {
+                                    color: accent,
+                                    width: 1.0,
+                                    dir: LineDir::Horizontal,
+                                    head: LineHead::None,
+                                    dash: None,
+                                    points: Vec::new(),
+                                },
                             ));
                             y += 4.0 * k;
                         }
@@ -1100,7 +1115,14 @@ fn publication_inner(
                         around.push((
                             "Column Rule".into(),
                             (cx, cy, cw, 1.0),
-                            ElementKind::Line { color: accent, width: 1.5, dir: LineDir::Horizontal, head: LineHead::None, dash: None },
+                            ElementKind::Line {
+                                color: accent,
+                                width: 1.5,
+                                dir: LineDir::Horizontal,
+                                head: LineHead::None,
+                                dash: None,
+                                points: Vec::new(),
+                            },
                         ));
                         cy += 3.0 * k;
                         if let Some(hd) = headings.get(2).filter(|h| !h.trim().is_empty()) {

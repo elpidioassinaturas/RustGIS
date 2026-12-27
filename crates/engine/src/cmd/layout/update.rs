@@ -314,7 +314,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 _ => ElementKind::Ellipse { fill, outline, width, dash },
             }))
         }
-        ElementKind::Line { color: c, width, dir, head, dash } => {
+        ElementKind::Line { color: c, width, dir, head, dash, points } => {
             if ["color", "width", "dir", "head", "dash"].iter().all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
@@ -322,7 +322,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             let dir = line_dir(p, *dir)?;
             let head = line_head(p, *head)?;
             let width = shape_width(p, *width)?.clamp(super::elements::LINE_WIDTH.0, super::elements::LINE_WIDTH.1);
-            Ok(Some(ElementKind::Line { color: color(p, "color", *c)?, width, dir, head, dash }))
+            Ok(Some(ElementKind::Line { color: color(p, "color", *c)?, width, dir, head, dash, points: points.clone() }))
         }
         _ => Ok(None),
     }
@@ -562,11 +562,37 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         held = said;
         (restyle(kind, p)?, grid, indicator, numbers, hidden, border, sections)
     };
+    // The points a line or arrow curves through (#5199), checked before anything changes; a map frame's
+    // are its shape's corners.
+    let kind_now = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
+    let new_points = match kind_now {
+        Some(ElementKind::Line { .. }) => super::elements::line_points(p)?,
+        Some(ElementKind::MapFrame { .. }) => None,
+        _ if gives(p, "points") => return Err("only lines and arrows take points, and a map frame with its shape".into()),
+        _ => None,
+    };
+    if new_points.is_none()
+        && kind_now.is_some_and(ElementKind::line_curves)
+        && let Some(k) = ["dir", "angle", "length"].into_iter().find(|k| gives(p, k))
+    {
+        return Err(format!("a curved line takes no {k}: move its points, or give \"points\": null for a straight one"));
+    }
+    // A curve made straight again runs between its ends, unless a "dir" says otherwise.
+    let straight = s.project.layouts.get(li).and_then(|l| l.element(id)).and_then(|e| match &e.kind {
+        ElementKind::Line { points, head, .. } if new_points == Some(None) && !gives(p, "dir") => {
+            let head = match &restyled {
+                Some(ElementKind::Line { head, .. }) => *head,
+                _ => *head,
+            };
+            rustgis_map::layout::curve_straight(points, (e.x, e.y, e.w, e.h), head)
+        }
+        _ => None,
+    });
     // A line turned to an "angle" or made a "length" long, about its centre: its new box,
     // direction and heads.
     let (angle, length) = (given_num(p, "angle", "a number of degrees")?, given_num(p, "length", "a number of mm")?);
     let new_line = match (angle, length) {
-        (None, None) => None,
+        (None, None) => straight,
         _ => {
             let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
             let ElementKind::Line { dir, head, .. } = &e.kind else {
@@ -581,18 +607,18 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             if length.is_some_and(|n| n < super::elements::LINE_LENGTH_MM.0 || n > super::elements::LINE_LENGTH_MM.1) {
                 return Err("length is 0.1 mm or more and up to 5000 mm".into());
             }
-            let r = (e.x, e.y, e.w, e.h);
-            let length = length.unwrap_or_else(|| line_length(r, *dir));
+            let (r, dir, head) = straight.unwrap_or(((e.x, e.y, e.w, e.h), *dir, *head));
+            let length = length.unwrap_or_else(|| line_length(r, dir));
             if length <= 0.0 {
                 return Err("length is more than 0 mm".into());
             }
             // The angle the line points now, read with its current heads; it turns with the new.
-            let angle = angle.unwrap_or_else(|| line_angle(r, *dir, *head));
+            let angle = angle.unwrap_or_else(|| line_angle(r, dir, head));
             let head = match &restyled {
                 Some(ElementKind::Line { head, .. }) => *head,
-                _ => *head,
+                _ => head,
             };
-            Some(checked_line_at_angle((e.x + e.w / 2.0, e.y + e.h / 2.0), length, angle, head)?)
+            Some(checked_line_at_angle((r.0 + r.2 / 2.0, r.1 + r.3 / 2.0), length, angle, head)?)
         }
     };
     let map_name = match ps(p, "map") {
@@ -1103,6 +1129,21 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         if let ElementKind::Line { dir, head, .. } = &mut e.kind {
             (*dir, *head) = (d, hd);
         }
+    }
+    if let Some(curve) = new_points
+        && let ElementKind::Line { points, .. } = &mut e.kind
+    {
+        *points = curve.map_or_else(Vec::new, |(rect, across)| {
+            (e.x, e.y, e.w, e.h) = rect;
+            across
+        });
+    } else if (f(p, "w").is_some() || f(p, "h").is_some())
+        && let ElementKind::Line { points, .. } = &mut e.kind
+        && !points.is_empty()
+    {
+        // Stretched, the curve through the points bends another way: the box is again what it takes.
+        let placed: Vec<_> = points.iter().map(|(u, v)| (e.x + u * e.w, e.y + v * e.h)).collect();
+        ((e.x, e.y, e.w, e.h), *points) = rustgis_map::layout::curve_box(&placed);
     }
     if let Some(indicators) = new_indicator {
         e.kind.set_extent_indicators(indicators);

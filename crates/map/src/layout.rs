@@ -1376,7 +1376,10 @@ impl Layout {
                 ElementKind::Rectangle { width, .. } | ElementKind::Ellipse { width, .. } => {
                     *width = finite_or(*width, 1.0).clamp(0.0, 50.0)
                 }
-                ElementKind::Line { width, .. } => *width = finite_or(*width, 1.0).clamp(0.1, 50.0),
+                ElementKind::Line { width, points, .. } => {
+                    *width = finite_or(*width, 1.0).clamp(0.1, 50.0);
+                    cut |= clamp_line_points(points);
+                }
                 // A picture's file `picture_source_kept` doesn't keep (only a hand-edited one) is
                 // dropped.
                 ElementKind::Picture { source, .. } if source.as_deref().is_some_and(|s| !picture_source_kept(s)) => *source = None,
