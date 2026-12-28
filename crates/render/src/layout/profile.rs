@@ -95,7 +95,7 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
     if band >= r.bands.len() {
         return Err(format!("its layer '{}' has no band {} (it has {})", layer.name, p.band, r.bands.len()));
     }
-    let base_env = p.fills.as_ref().map(|_| series_env(layout, maps).unwrap_or_default());
+    let base_env = p.fills.as_ref().map(|_| series_env(layout, maps)).transpose()?;
     let split = |line: &[(Coord, f64)]| {
         p.fills
             .as_ref()

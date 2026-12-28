@@ -317,11 +317,15 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
                 continue;
             }
             // Cover every 360-degree world copy that meets the unwrapped section extent.
-            let first_turn = ((wx0 - c) / 360.0).floor() as i64;
-            let last_turn = ((wx1 - a) / 360.0).ceil() as i64;
-            if first_turn > last_turn || last_turn - first_turn > 64 {
+            let first_f = ((wx0 - c) / 360.0).floor();
+            let last_f = ((wx1 - a) / 360.0).ceil();
+            if first_f > last_f {
                 continue;
             }
+            if !(first_f.is_finite() && last_f.is_finite()) || last_f - first_f > 64.0 || first_f < -1e9 || last_f > 1e9 {
+                return none(format!("'{}' spans too many world turns along its section line to fill reliably", layer.name));
+            }
+            let (first_turn, last_turn) = (first_f as i64, last_f as i64);
             for k in first_turn..=last_turn {
                 let turn = k as f64 * 360.0;
                 if !whole.meets(&Around([a + turn, b, c + turn, d])) {
@@ -795,5 +799,26 @@ mod tests {
         map.layers[0].dataset.push(Some(Geometry::Polygon(vec![vec![bad_ring]])), Vec::new());
         let lossy = split(&map, &fills, &line, (100_000.0, false), &Env::default());
         assert_eq!(lossy.unprojected, 1);
+    }
+
+    /// Extreme finite longitudes cannot overflow the turn-range calculation or drop silently.
+    #[test]
+    fn extreme_longitude_span_reports_notice_without_overflow() {
+        let mut ds = rustgis_data::Dataset::new("Huge", GeometryType::Polygon, Vec::new());
+        let ring = vec![
+            Coord::new(-1e30, -10.0),
+            Coord::new(1e30, -10.0),
+            Coord::new(1e30, 10.0),
+            Coord::new(-1e30, 10.0),
+            Coord::new(-1e30, -10.0),
+        ];
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+        let mut map = Map::new("M");
+        map.add_dataset(ds);
+        let line = [(Coord::new(-1.0, 0.0), 0.0), (Coord::new(1.0, 0.0), 200_000.0)];
+        let fills = ProfileFills { layer: "Huge".into(), field: None, labels: false };
+        let res = split(&map, &fills, &line, (100_000.0, false), &Env::default());
+        assert!(res.bands.is_empty());
+        assert!(res.why.as_deref().is_some_and(|w| w.contains("too many world turns")), "{res:?}");
     }
 }
