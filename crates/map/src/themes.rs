@@ -81,6 +81,8 @@ pub struct ThemeState {
 pub struct ThemeRepairs {
     pub themes_removed: usize,
     pub entries_removed: usize,
+    /// Web tile layer records past [`crate::tiles::MAX_TILE_LAYERS`] removed.
+    pub tile_entries_removed: usize,
     /// Names cut, filled in or numbered.
     pub renamed: usize,
     /// Web tile layer names in theme records cut.
@@ -211,10 +213,26 @@ impl Map {
     /// [`MAX_THEME_ENTRIES`] layer records.
     pub fn follow_tile_to_layer(&mut self, name: &str, records: &[Option<bool>], id: u32) -> usize {
         let mut dropped = 0usize;
+        // Another tile of the same name still in `self.tiles` keeps its own record; when none
+        // remains, every agreeing record of `name` belonged to this tile and is cleared together.
+        let any_left = self.tiles.iter().any(|t| t.name == name);
         for (theme, visible) in self.themes.iter_mut().zip(records) {
             let Some(visible) = *visible else { continue };
-            if let Some(at) = theme.tiles.iter().position(|t| t.name == name) {
-                theme.tiles.remove(at);
+            let had = if any_left {
+                theme
+                    .tiles
+                    .iter()
+                    .position(|t| t.name == name)
+                    .map(|at| {
+                        theme.tiles.remove(at);
+                    })
+                    .is_some()
+            } else {
+                let before = theme.tiles.len();
+                theme.tiles.retain(|t| t.name != name);
+                theme.tiles.len() < before
+            };
+            if had {
                 if theme.layers.len() < MAX_THEME_ENTRIES {
                     theme.layers.push(ThemeItem { id, visible });
                 } else {
@@ -235,15 +253,17 @@ impl Map {
                 done.entries_removed += items.len().saturating_sub(MAX_THEME_ENTRIES);
                 items.truncate(MAX_THEME_ENTRIES);
             }
-            done.entries_removed += theme.tiles.len().saturating_sub(MAX_THEME_ENTRIES);
-            theme.tiles.truncate(MAX_THEME_ENTRIES);
+            // A map holds at most `MAX_TILE_LAYERS` web tile layers, so a theme keeps no more.
+            done.tile_entries_removed += theme.tiles.len().saturating_sub(crate::tiles::MAX_TILE_LAYERS);
+            theme.tiles.truncate(crate::tiles::MAX_TILE_LAYERS);
             // Trimmed and cut as the tile layer's own name is, so the two still match.
             for t in &mut theme.tiles {
                 done.tile_names_cut += usize::from(t.name.trim().chars().nth(MAX_TILE_NAME).is_some());
                 t.name = t.name.trim().chars().take(MAX_TILE_NAME).collect();
             }
             let cut: String = theme.name.trim().chars().take(MAX_THEME_NAME).collect();
-            let base = if cut.is_empty() { "Theme".to_string() } else { cut };
+            let cut = cut.trim_end();
+            let base = if cut.is_empty() { "Theme".to_string() } else { cut.to_string() };
             let name = numbered_within(&base, MAX_THEME_NAME, |n| taken.contains(&n.to_lowercase()));
             taken.insert(name.to_lowercase());
             done.renamed += usize::from(name != theme.name);
@@ -369,10 +389,48 @@ mod tests {
         let mut m = themed(&[("Image", false)]);
         m.themes[0].layers = (1..=MAX_THEME_ENTRIES as u32).map(|id| ThemeItem { id, visible: true }).collect();
         let records = m.all_theme_tile_records();
+        m.tiles.clear();
         let dropped = m.follow_tile_to_layer("Image", &records[0], MAX_THEME_ENTRIES as u32 + 1);
         assert_eq!(dropped, 1);
         assert_eq!(m.themes[0].layers.len(), MAX_THEME_ENTRIES);
         assert!(m.themes[0].tiles.is_empty());
+    }
+
+    #[test]
+    fn converting_the_last_tile_clears_all_agreeing_records_and_two_converting_each_keep_one() {
+        // Two agreeing records, one tile already removed: converting the last tile clears both.
+        let mut m = themed(&[("Image", false), ("Image", false)]);
+        m.tiles.pop();
+        let records = m.all_theme_tile_records();
+        m.tiles.remove(0);
+        let id = layer(&mut m, "Image");
+        m.follow_tile_to_layer("Image", &records[0], id);
+        assert!(m.themes[0].tiles.is_empty(), "{:?}", m.themes[0].tiles);
+        assert_eq!(m.apply_theme(0).unwrap(), done(1, 0, 0, 0));
+
+        // Two agreeing records, both tiles converting: each gets its own layer record.
+        let mut m = themed(&[("Image", false), ("Image", false)]);
+        let records = m.all_theme_tile_records();
+        m.tiles.remove(0);
+        let id1 = layer(&mut m, "Image");
+        m.follow_tile_to_layer("Image", &records[0], id1);
+        m.tiles.remove(0);
+        let id2 = layer(&mut m, "Image (2)");
+        m.follow_tile_to_layer("Image", &records[1], id2);
+        assert!(m.themes[0].tiles.is_empty());
+        assert_eq!(m.apply_theme(0).unwrap(), done(2, 0, 0, 0));
+    }
+
+    #[test]
+    fn truncated_theme_name_trims_trailing_space() {
+        let mut m = Map::new("Map");
+        let theme = MapTheme { name: format!("{} y", "x".repeat(MAX_THEME_NAME - 1)), layers: vec![], groups: vec![], tiles: vec![] };
+        m.themes.push(theme);
+        let repaired = m.repair_themes();
+        assert_eq!(repaired.renamed, 1);
+        let expected = "x".repeat(MAX_THEME_NAME - 1);
+        assert_eq!(m.themes[0].name, expected);
+        assert_eq!(m.theme_index(&expected), Some(0));
     }
 
     #[test]

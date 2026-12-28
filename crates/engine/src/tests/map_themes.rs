@@ -240,18 +240,21 @@ fn a_file_s_themes_are_bounded_and_named_with_notices() {
     themes[1]["name"] = json!("");
     themes[2]["name"] = json!("A");
     themes[0]["layers"] = json!(vec![json!({"id": 1, "visible": true}); 10_003]);
-    // A record of a tile layer since removed, its name past the limit.
-    themes[0]["tiles"] = json!([{"name": "n".repeat(121), "visible": true}]);
+    // A record of a tile layer since removed, its name past the limit, plus excess tile records.
+    let mut tile_recs = vec![json!({"name": "n".repeat(121), "visible": true})];
+    tile_recs.extend((0..34).map(|i| json!({"name": format!("t{i}"), "visible": true})));
+    themes[0]["tiles"] = json!(tile_recs);
     file["maps"][0]["themes"] = json!(themes);
     let mut p = Project::from_json(&file.to_string()).unwrap();
     let kept = &p.maps[0].themes;
-    assert_eq!((kept.len(), kept[0].layers.len()), (200, 10_000));
+    assert_eq!((kept.len(), kept[0].layers.len(), kept[0].tiles.len()), (200, 10_000, rustgis_map::tiles::MAX_TILE_LAYERS));
     assert_eq!([&kept[0].name, &kept[1].name, &kept[2].name], ["a", "Theme", "A 2"]);
     use rustgis_data::loss::LossCode;
     let said: Vec<_> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| (n.text.english(), n.loss)).collect();
     for (want, code) in [
         ("2 map theme(s) past the 200 a map keeps removed", LossCode::DroppedOverLimit),
         ("3 map theme record(s) past the 10000 a theme keeps of each kind removed", LossCode::DroppedOverLimit),
+        ("3 web tile layer record(s) past the 32 a map theme keeps removed", LossCode::DroppedOverLimit),
         ("199 map theme name(s) cut to 120 characters, filled in or numbered", LossCode::ChangedRepaired),
         ("1 web tile layer name(s) in map themes cut to 120 characters", LossCode::ChangedTruncated),
     ] {
@@ -480,5 +483,38 @@ fn importing_a_standalone_map_repairs_themes_before_converting_cog_tiles() {
     let r = into.run("map.theme.apply", &json!({"name": "Hidden"})).unwrap();
     assert_eq!((r["uncovered"].clone(), r["missing"].clone()), (json!(0), json!(0)), "{r}");
     assert!(into.map().layer_by_name("Image").is_some_and(|l| !l.visible));
+
+    // A spaced non-COG tile layer also matches its repaired theme record on standalone import, and
+    // a spaced non-COG tile with the same name as a COG keeps the COG record ambiguous.
+    let path2 = dir.join("spaced.rgismap");
+    let mut s2 = super::world();
+    let mut xyz = rustgis_map::TileLayer::new("Relief", rustgis_map::TileKind::Raster, "https://example.com/{z}/{x}/{y}.png");
+    xyz.visible = false;
+    s2.map_mut().tiles.push(xyz);
+    s2.run("map.theme.add", &json!({"name": "No relief"})).unwrap();
+    show_tiles(&mut s2, "Relief", true);
+    s2.run("map.save", &json!({"path": path2.to_str().unwrap()})).unwrap();
+    let mut file2: Value = serde_json::from_str(&std::fs::read_to_string(&path2).unwrap()).unwrap();
+    file2["tiles"][0]["name"] = json!(" Relief ");
+    file2["themes"][0]["tiles"][0]["name"] = json!(" Relief ");
+    std::fs::write(&path2, file2.to_string()).unwrap();
+    let mut into2 = super::world();
+    into2.run("map.import", &json!({"path": path2.to_str().unwrap()})).unwrap();
+    let r2 = into2.run("map.theme.apply", &json!({"name": "No relief"})).unwrap();
+    assert_eq!((r2["changed"].clone(), r2["uncovered"].clone(), r2["missing"].clone()), (json!(1), json!(0), json!(0)), "{r2}");
+    assert!(into2.map().tiles.iter().all(|t| !t.visible));
+
+    let path3 = dir.join("ambig.rgismap");
+    let mut s3 = super::world();
+    let mut cog = rustgis_map::TileLayer::new("Image", rustgis_map::TileKind::Cog, "https://example.com/a.tif");
+    cog.visible = false;
+    s3.map_mut().tiles.push(cog);
+    s3.run("map.theme.add", &json!({"name": "Hidden"})).unwrap();
+    show_tiles(&mut s3, "Image", true);
+    s3.map_mut().tiles.push(rustgis_map::TileLayer::new(" Image ", rustgis_map::TileKind::Raster, "https://example.com/{z}/{x}/{y}.png"));
+    s3.run("map.save", &json!({"path": path3.to_str().unwrap()})).unwrap();
+    let mut into3 = super::world();
+    into3.run("map.import", &json!({"path": path3.to_str().unwrap()})).unwrap();
+    assert!(into3.map().themes[0].layers.iter().all(|e| e.id != into3.map().layer_by_name("Image").unwrap().id));
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -648,14 +648,22 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             if let Some(d) = dir.as_deref().and_then(Path::to_str) {
                 crate::project::resolve_file_paths(d, m.file_paths_mut());
             }
-            // Bound and normalize themes (and plain COG tile names) before turning plain COG
-            // tile layers into raster layers, matching project loading so trimmed tile names still
-            // match and theme limits hold before conversion.
+            // Bound and normalize themes and all tile names before turning plain COG tile layers
+            // into raster layers, matching project loading so trimmed tile names still match and
+            // ambiguity across COG and non-COG tiles is preserved.
             let mut theme_repairs = m.repair_themes();
+            let mut tile_names_cut = 0usize;
             for t in &mut m.tiles {
-                if super::tiles::cog_tile_is_raster(t) {
-                    t.name = t.name.trim().chars().take(120).collect();
-                }
+                let trimmed = t.name.trim();
+                tile_names_cut += usize::from(trimmed.chars().nth(120).is_some());
+                t.name = trimmed.chars().take(120).collect();
+            }
+            if tile_names_cut > 0 {
+                let text = crate::notice_text::NoticeText::format(
+                    "{n} tile layer name(s) cut to 120 characters while importing the map (in {map})",
+                    [("n", tile_names_cut.to_string().into()), ("map", m.name.clone().into())],
+                );
+                s.notify_loss(rustgis_data::loss::LossCode::ChangedTruncated, text);
             }
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).

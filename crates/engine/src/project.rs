@@ -4156,6 +4156,7 @@ struct Repaired {
     bookmarks_kept: bool,
     themes_removed: Tally,
     theme_entries_removed: Tally,
+    theme_tile_entries_removed: Tally,
     themes_renamed: Tally,
     theme_tile_names_cut: Tally,
     tile_addresses: Tally,
@@ -4173,6 +4174,7 @@ impl Repaired {
     fn themes(&mut self, done: rustgis_map::themes::ThemeRepairs, map: &str) {
         self.themes_removed.add(done.themes_removed, map);
         self.theme_entries_removed.add(done.entries_removed, map);
+        self.theme_tile_entries_removed.add(done.tile_entries_removed, map);
         self.themes_renamed.add(done.renamed, map);
         self.theme_tile_names_cut.add(done.tile_names_cut, map);
     }
@@ -4351,6 +4353,11 @@ impl Repaired {
                 &self.theme_entries_removed,
                 LossCode::DroppedOverLimit,
                 "{n} map theme record(s) past the 10000 a theme keeps of each kind removed {when} (in {places})",
+            ),
+            (
+                &self.theme_tile_entries_removed,
+                LossCode::DroppedOverLimit,
+                "{n} web tile layer record(s) past the 32 a map theme keeps removed {when} (in {places})",
             ),
             (
                 &self.themes_renamed,
