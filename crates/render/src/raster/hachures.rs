@@ -317,30 +317,34 @@ pub(crate) fn hachures(
             if !inside(nc, nr) {
                 break;
             }
-            if let Some(w) = &water {
-                let dc_seg = across(nc - c);
-                let dr_seg = nr - row;
-                let n = (dc_seg.abs().max(dr_seg.abs()).ceil() as usize).min(256);
-                let mut wet = false;
-                for s in 1..n {
-                    let frac = s as f64 / n as f64;
-                    let mut sc = c + dc_seg * frac;
-                    if let Some(ww) = wrap {
-                        let ww = ww as f64;
-                        sc = sc.rem_euclid(ww);
-                        if sc >= ww {
-                            sc = 0.0;
-                        }
-                    }
-                    let sr = row + dr_seg * frac;
-                    if w.level(r, (sc.floor() as i64, sr.floor() as i64)).is_some() {
-                        wet = true;
-                        break;
+            // Step across intermediate cells so a stroke never bridges a narrow no-data, masked,
+            // transparent, or water strip.
+            let dc_seg = across(nc - c);
+            let dr_seg = nr - row;
+            let n = (dc_seg.abs().max(dr_seg.abs()).ceil() as usize).min(256);
+            let mut blocked = false;
+            for s in 1..n {
+                let frac = s as f64 / n as f64;
+                let mut sc = c + dc_seg * frac;
+                if let Some(ww) = wrap {
+                    let ww = ww as f64;
+                    sc = sc.rem_euclid(ww);
+                    if sc >= ww {
+                        sc = 0.0;
                     }
                 }
-                if wet {
+                let sr = row + dr_seg * frac;
+                let (ci, ri) = (sc.floor() as i64, sr.floor() as i64);
+                if super::value(r, &style.mask, band, ci, ri, wrap).is_none()
+                    || ground.transparent(sc, sr)
+                    || water.as_ref().is_some_and(|w| w.level(r, (ci, ri)).is_some())
+                {
+                    blocked = true;
                     break;
                 }
+            }
+            if blocked {
+                break;
             }
             // Past a valley's floor, or under the slope strokes start from, it ends.
             let Some(next) = steep(nc, nr).filter(|n| n.0 < height) else { break };
@@ -638,6 +642,22 @@ mod tests {
         assert!(
             strokes.iter().all(|s| !(s.first().unwrap().0 > 200.0 && s.last().unwrap().0 < 199.5)),
             "a stroke bridged the narrow water strip"
+        );
+    }
+
+    #[test]
+    fn strokes_do_not_bridge_a_narrow_no_data_strip() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2000.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let tan50 = 50f64.to_radians().tan();
+        // A 1-cell no-data strip at col 99 (x = 990..1000), narrower than one 42 m step at res = 30.
+        let row: Vec<f32> = (0..200).map(|c| if c == 99 { -9999.0 } else { ((f64::from(c) * 10.0 + 5.0) * tan50) as f32 }).collect();
+        let r =
+            Raster::new("dem", 200, 200, vec![row.repeat(200)], gt, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let strokes = drawn(&r, &style(&r, None, Some(RockHachures::DEFAULT), 0.0), &view(1000.0, 30.0), 1, MAX_SEEDS).unwrap().strokes();
+        assert!(!strokes.is_empty());
+        assert!(
+            strokes.iter().all(|s| !(s.first().unwrap().0 > 200.0 && s.last().unwrap().0 < 199.5)),
+            "a stroke bridged the narrow no-data strip"
         );
     }
 

@@ -479,7 +479,7 @@ pub(crate) fn whole_for_tiles(map: &rustgis_map::Map, l: &rustgis_map::Layer) ->
     use rustgis_map::raster::RasterRenderer;
     if l.raster.as_ref().is_some_and(|r| matches!(r.style.renderer, RasterRenderer::ShadedRelief { rock_hachures: Some(_), .. })) {
         return Err(format!(
-            "'{}' has rock hachures, which web tiles can't take: take them off (raster.symbology with \"rockHachures\": false) before exporting tiles",
+            "'{}' has rock hachures, which web tiles can't take: take them off (raster.symbology with \"type\": \"shadedRelief\" and \"rockHachures\": false) before exporting tiles",
             l.name
         ));
     }

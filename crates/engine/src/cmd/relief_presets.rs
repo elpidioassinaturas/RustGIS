@@ -2,12 +2,12 @@
 //! A preset holds only the light (sun, Z factor, cast shadows and their softness, sky, fill light,
 //! ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation,
 //! texture shading, adapted light, coloured light, rock and rock hachures), not the colour ramp,
-//! stretch or resampling: the ramp belongs to the
-//! data and the map's purpose, the light to the terrain, so one preset serves many maps. A few come
-//! built in ([`BUILT_IN`]); those the user saves are kept with the app's preferences
-//! (`Session::relief_presets`), not the project, which holds only the values applied. A preset is
-//! `raster.symbology`'s keys for a Shaded Relief, so a setting a later RustGIS adds joins them
-//! without a new format; one this version doesn't know is kept, and said when applied.
+//! stretch or resampling: the ramp belongs to the data and the map's purpose, the light to the
+//! terrain, so one preset serves many maps. A few come built in ([`BUILT_IN`]); those the user saves
+//! are kept with the app's preferences (`Session::relief_presets`), not the project, which holds
+//! only the values applied. A preset is `raster.symbology`'s keys for a Shaded Relief, so a setting
+//! a later RustGIS adds joins them without a new format; one this version doesn't know is kept, and
+//! said when applied.
 
 use serde_json::{Map, Value, json};
 
@@ -139,8 +139,9 @@ pub fn read_saved(text: &str) -> Option<(Map<String, Value>, Map<String, Value>)
 }
 
 /// The settings of a saved preset this version doesn't apply (a newer RustGIS saved them), top
-/// level or within `flats`, `rock` and `rockHachures` (`"flats.mode"`): keys it doesn't know, and keys it knows
-/// holding a value of a kind it can't read (`"balanced": "auto"`, `"rock": {"from": "30deg"}`).
+/// level or within `flats`, `rock` and `rockHachures` (`"flats.mode"`): keys it doesn't know, and
+/// keys it knows holding a value of a kind it can't read (`"balanced": "auto"`, `"rock": {"from":
+/// "30deg"}`).
 fn foreign_keys(settings: Option<&Value>) -> Vec<String> {
     let Some(m) = settings.and_then(Value::as_object) else { return Vec::new() };
     m.iter()
