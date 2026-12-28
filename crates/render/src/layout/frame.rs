@@ -65,8 +65,8 @@ pub(super) struct FrameOver<'a> {
     /// The grids, in drawing order, and whether the layout writes a decimal comma.
     pub(super) grids: &'a [Grid],
     pub(super) comma: bool,
-    /// The section lines drawn, each with its ends ([`section_ends`]).
-    pub(super) sections: &'a [(&'a Section, SectionEnds)],
+    /// The section lines drawn, each with its points ([`section_trace`]).
+    pub(super) sections: &'a [(&'a Section, Vec<(f64, f64)>)],
     /// Its extent indicators' fills, over the grid and sections.
     pub(super) fills: &'a [ExtentFill<'a>],
     /// The frame's shape, which the attribution stays inside; none for its whole box.
@@ -707,7 +707,7 @@ pub(super) fn finish_frame(
     map: &Map,
     ppp: f64,
     grids: Option<(&Map, &View, &[Grid], bool)>,
-    sections: &[(&Section, SectionEnds)],
+    sections: &[(&Section, Vec<(f64, f64)>)],
     fills: Option<(&View, &[ExtentFill])>,
     shape: Option<Drawn>,
 ) -> (Canvas, bool) {

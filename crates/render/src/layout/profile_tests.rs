@@ -73,7 +73,7 @@ fn a_profile_is_read_along_the_line_on_the_page() {
         (SectionLine::Vertical(PEDRA_DA_MINA), |e, _| e - 500_000.0, ProfileSide::Right),
     ] {
         let maps = vec![utm_map(mantiqueira(z).unwrap())];
-        let (l, id) = page(line, side, (0.0, 0.0));
+        let (l, id) = page(line.clone(), side, (0.0, 0.0));
         let (s, section) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
         assert_eq!(section.name, "A");
         let (lo, hi) = s.range().unwrap();
@@ -328,7 +328,8 @@ fn a_profile_with_gaps_says_how_many_samples_have_no_value() {
 /// drawn does; on one page it says nothing of pages (#2863).
 #[test]
 fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
-    let note = |cells, blank| ProfileNote { layout: String::new(), element: 2, name: "Profile".into(), why: None, cells, blank, cut: 0 };
+    let note =
+        |cells, blank| ProfileNote { layout: String::new(), element: 2, name: "Profile".into(), why: None, cells, blank, cut: 0, over: 0 };
     let notes: BTreeMap<ProfileNote, usize> = [(note(12_000, (0, 10_000)), 2), (note(0, (133, 1242)), 1)].into_iter().collect();
     assert_eq!(
         profiles_notice(&notes, 3),
@@ -429,6 +430,7 @@ fn a_lone_sample_between_gaps_is_drawn() {
         _ => None,
     });
     let samples = ProfileSamples {
+        free: false,
         along: (0..n).map(|i| f64::from(i) * 10.0).collect(),
         metres: (0..n).map(|i| f64::from(i) * 100.0).collect(),
         values: values.collect(),
@@ -475,6 +477,7 @@ fn a_horizontal_profiles_long_title_stops_short_of_its_second_name() {
     let title = "Perfil topográfico da Serra da Mantiqueira, do Pico das Agulhas Negras à Pedra da Mina";
     let n = 41;
     let samples = ProfileSamples {
+        free: false,
         along: (0..n).map(|i| f64::from(i) * 3.0).collect(),
         metres: (0..n).map(|i| f64::from(i) * 100.0).collect(),
         values: (0..n).map(|i| Some(f64::from(i))).collect(),

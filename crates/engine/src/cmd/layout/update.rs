@@ -539,7 +539,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         };
         let sections = match (kind, p.get("section").filter(|v| !v.is_null())) {
-            (ElementKind::MapFrame { sections, .. }, Some(v)) => Some(sections_updated(v, sections)?),
+            (ElementKind::MapFrame { sections, map, scale, .. }, Some(v)) => {
+                let map = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map));
+                Some(sections_updated(v, sections, map.map(|m| (m, *scale)))?)
+            }
             (_, Some(_)) => return Err("only map frames have section lines".into()),
             _ => None,
         };
