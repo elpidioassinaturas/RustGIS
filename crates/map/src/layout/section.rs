@@ -119,12 +119,12 @@ impl Section {
             s.name = s.name.trim().chars().take(MAX_SECTION_NAME).collect::<String>().trim_end().to_string();
             s.width = finite_or(s.width, SECTION_WIDTH).clamp(SECTION_WIDTHS.0, SECTION_WIDTHS.1);
             match &mut s.line {
-                SectionLine::Horizontal(at) | SectionLine::Vertical(at) => *at = in_range(*at),
-                SectionLine::Line(ends) => ends.iter_mut().for_each(|c| *c = in_range(*c)),
+                SectionLine::Horizontal(at) | SectionLine::Vertical(at) => *at = section_place(*at),
+                SectionLine::Line(ends) => ends.iter_mut().for_each(|c| *c = section_place(*c)),
                 SectionLine::Path(path) => {
                     cut |= path.len() > MAX_SECTION_VERTICES;
                     path.truncate(MAX_SECTION_VERTICES);
-                    path.iter_mut().for_each(|c| *c = in_range(*c));
+                    path.iter_mut().for_each(|c| *c = section_place(*c));
                 }
             }
         }
@@ -141,8 +141,9 @@ impl Section {
     }
 }
 
-/// A section's place brought into range (a layout file is hostile input).
-fn in_range(at: Coord) -> Coord {
+/// A section's place brought into range (a layout file is hostile input). One brought into range as
+/// it is added reads back the same.
+pub fn section_place(at: Coord) -> Coord {
     let x = finite_or(at.x, 0.0).clamp(-540.0, 540.0);
     // (A longitude past ±180° is the same place a turn nearer.)
     let x = if x.abs() > 180.0 { (x + 180.0).rem_euclid(360.0) - 180.0 } else { x };

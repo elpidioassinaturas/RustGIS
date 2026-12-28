@@ -75,6 +75,7 @@ pub fn section_moved(
 
 const NOT_SHOWN: &str = "its place isn't one the frame's map shows";
 const TOO_SHORT: &str = "it has fewer than two places";
+const TORN: &str = "it crosses the edge where the frame's map is cut";
 
 /// About how many pieces a section over the ground is cut into, so that it bends with the frame's
 /// projection, besides its own vertices.
@@ -99,17 +100,100 @@ pub(super) fn path_points(path: &[Coord]) -> Vec<Coord> {
     out
 }
 
+/// A frame's outline as drawn, in its points, its sides listed by the rows of the frame they reach,
+/// so that a long section is checked against a layer's polygons without reading every side each time.
+struct Bounds {
+    sides: Vec<[(f64, f64); 2]>,
+    rows: Vec<Vec<usize>>,
+    top: f64,
+    height: f64,
+}
+
+/// The most rows [`Bounds`] lists its sides by.
+const BOUNDS_ROWS: usize = 64;
+
+impl Bounds {
+    /// The outline of `shape` on a frame `w` × `h` points.
+    fn new(shape: Drawn, (w, h): (f64, f64)) -> Bounds {
+        let (bw, bh) = if matches!(shape, Drawn::Shape(FrameShape::Circle)) { (w.min(h), w.min(h)) } else { (w, h) };
+        let place = |&(u, v): &(f64, f64)| ((w - bw) / 2.0 + u * bw, (h - bh) / 2.0 + v * bh);
+        let mut sides: Vec<[(f64, f64); 2]> = Vec::new();
+        let mut ring = |r: &[(f64, f64)]| {
+            sides.extend(r.iter().zip(r.iter().cycle().skip(1)).map(|(a, b)| [place(a), place(b)]));
+        };
+        match shape {
+            Drawn::Shape(s) => ring(&s.outline()),
+            Drawn::Rings(rings) => rings.iter().for_each(|r| ring(r)),
+        }
+        let (top, bottom) = sides.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        let count = (sides.len() / 8).clamp(1, BOUNDS_ROWS);
+        let mut out = Bounds { sides, rows: vec![Vec::new(); count], top, height: ((bottom - top) / count as f64).max(1e-9) };
+        for (i, [a, b]) in out.sides.iter().enumerate() {
+            let (first, last) = (out.row(a.1.min(b.1)), out.row(a.1.max(b.1)));
+            out.rows.iter_mut().take(last + 1).skip(first).for_each(|r| r.push(i));
+        }
+        out
+    }
+
+    fn row(&self, y: f64) -> usize {
+        (((y - self.top) / self.height).max(0.0) as usize).min(self.rows.len().saturating_sub(1))
+    }
+
+    fn reaching(&self, first: usize, last: usize) -> impl Iterator<Item = &[(f64, f64); 2]> {
+        self.rows.iter().take(last + 1).skip(first).flatten().filter_map(|i| self.sides.get(*i))
+    }
+
+    /// Whether the outline holds a point, by its winding number, as the shape is filled; a point on
+    /// the edge counts either side.
+    fn holds(&self, (x, y): (f64, f64)) -> bool {
+        let row = self.row(y);
+        let winding: i32 = self
+            .reaching(row, row)
+            .filter(|[a, b]| (a.1 <= y) != (b.1 <= y) && a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0) <= x)
+            .map(|[a, _]| if a.1 <= y { 1 } else { -1 })
+            .sum();
+        winding != 0
+    }
+
+    /// Whether it holds the straight piece from `p` to `q`, whose ends it holds: each stretch
+    /// between the outline's sides it crosses.
+    fn holds_piece(&self, p: (f64, f64), q: (f64, f64)) -> bool {
+        let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+        let mut cuts = vec![0.0, 1.0];
+        cuts.extend(self.reaching(self.row(p.1.min(q.1)), self.row(p.1.max(q.1))).filter_map(|[a, b]| {
+            let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+            let across = dx * ey - dy * ex;
+            let t = ((a.0 - p.0) * ey - (a.1 - p.1) * ex) / across;
+            let u = ((a.0 - p.0) * dy - (a.1 - p.1) * dx) / across;
+            ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+        }));
+        cuts.sort_by(f64::total_cmp);
+        // (Stretches under a millionth of a point are the two sides of one corner.)
+        let least = 1e-6 / dx.hypot(dy).max(1e-6);
+        cuts.windows(2).all(|w| {
+            let [a, b] = w else { return true };
+            let t = (a + b) / 2.0;
+            b - a <= least || self.holds((p.0 + dx * t, p.1 + dy * t))
+        })
+    }
+}
+
 /// Where `line` is drawn on a frame `w` × `h` points, from its A end: the two ends of one straight
 /// on the page ([`section_ends`]), or the places of one over the ground (#5194) as the frame's
-/// projection puts them, drawn only when all of it is within the frame's `shape`.
-pub fn section_trace(
+/// projection puts them, drawn only when all of it is within the frame's `shape` as drawn, a layer's
+/// polygons included.
+pub(super) fn section_trace(
     map: &Map,
     cam: &rustgis_map::Camera,
     (w, h): (f64, f64),
-    shape: &FrameShape,
+    shape: Drawn,
     line: &SectionLine,
 ) -> Result<Vec<(f64, f64)>, &'static str> {
-    let Some(path) = line.path() else { return section_ends(map, cam, (w, h), shape, line).map(Vec::from) };
+    let Some(path) = line.path() else {
+        // (One straight on the page is cut by the mask of a frame shaped by a layer's polygons.)
+        let shape = if let Drawn::Shape(shape) = shape { shape } else { &FrameShape::Rectangle };
+        return section_ends(map, cam, (w, h), shape, line).map(Vec::from);
+    };
     let mut points = path_points(path);
     if points.len() < 2 {
         return Err(TOO_SHORT);
@@ -120,30 +204,31 @@ pub fn section_trace(
         points.iter_mut().for_each(|p| p.x += turns);
     }
     let globe = section_globe(map, cam, (w, h));
-    let trace: Option<Vec<(f64, f64)>> = points
-        .iter()
-        .map(|&at| {
-            match &globe {
-                Some(g) => g.forward(at),
-                None => map.to_map(at).and_then(|m| cam.try_to_screen(m, w, h)),
-            }
-            .filter(|(x, y)| x.is_finite() && y.is_finite())
-        })
-        .collect();
-    let trace = trace.ok_or(NOT_SHOWN)?;
-    let (bw, bh) = if *shape == FrameShape::Circle { (w.min(h), w.min(h)) } else { (w, h) };
-    let outline: Vec<(f64, f64)> = shape.outline().into_iter().map(|(u, v)| ((w - bw) / 2.0 + u * bw, (h - bh) / 2.0 + v * bh)).collect();
-    // By its winding number, as the shape is filled; a point on the edge counts either side.
-    let inside = |(x, y): (f64, f64)| {
-        let winding: i32 = outline
-            .iter()
-            .zip(outline.iter().cycle().skip(1))
-            .filter(|(a, b)| (a.1 <= y) != (b.1 <= y) && a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0) <= x)
-            .map(|(a, _)| if a.1 <= y { 1 } else { -1 })
-            .sum();
-        winding != 0
+    let place = |at: Coord| {
+        match &globe {
+            Some(g) => g.forward(at),
+            // (A place the projection holds to its reach is drawn elsewhere: not shown, as in
+            // `section_px`.)
+            None => map
+                .to_map(at)
+                .filter(|&m| map.to_lonlat(m).is_none_or(|back| same_place(back, at)))
+                .and_then(|m| cam.try_to_screen(m, w, h)),
+        }
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
     };
-    if !trace.iter().all(|&p| inside(p)) {
+    let trace: Vec<(f64, f64)> = points.iter().map(|&at| place(at)).collect::<Option<_>>().ok_or(NOT_SHOWN)?;
+    // Where a world projection's map is cut, a piece's two ends are drawn at its two sides, and
+    // its middle by one of them.
+    let whole = |((a, b), (p, q)): ((&Coord, &Coord), (&(f64, f64), &(f64, f64)))| {
+        place(Coord::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0))
+            .is_some_and(|m| (m.0 - (p.0 + q.0) / 2.0).hypot(m.1 - (p.1 + q.1) / 2.0) <= 1.0 + (q.0 - p.0).hypot(q.1 - p.1) / 4.0)
+    };
+    if globe.is_none() && !points.iter().zip(points.iter().skip(1)).zip(trace.iter().zip(trace.iter().skip(1))).all(whole) {
+        return Err(TORN);
+    }
+    let bounds = Bounds::new(shape, (w, h));
+    let pieces = trace.iter().zip(trace.iter().skip(1));
+    if !trace.iter().all(|&p| bounds.holds(p)) || !pieces.into_iter().all(|(&p, &q)| bounds.holds_piece(p, q)) {
         return Err("it runs outside the frame");
     }
     Ok(trace)
@@ -164,7 +249,7 @@ pub fn section_ends(
     line: &SectionLine,
 ) -> Result<SectionEnds, &'static str> {
     if line.path().is_some() {
-        let trace = section_trace(map, cam, (w, h), shape, line)?;
+        let trace = section_trace(map, cam, (w, h), Drawn::Shape(shape), line)?;
         return Ok([trace.first().copied().ok_or(TOO_SHORT)?, trace.last().copied().ok_or(TOO_SHORT)?]);
     }
     let globe = section_globe(map, cam, (w, h));
@@ -240,9 +325,17 @@ pub fn sections_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<SectionGap> {
         }
         let shown = map_index(maps, map).and_then(|i| maps.get(i)).map(|m| (m, frame_camera(m, *center, *scale, *bearing, *pitch)));
         let size = (e.w * PT_PER_MM, e.h * PT_PER_MM);
+        // The polygons that shape it, as it is drawn: only a section over the ground asks for them.
+        let rings =
+            shown.as_ref().filter(|_| sections.iter().any(|s| s.line.path().is_some())).and_then(|(m, cam)| shape_rings(m, e, *cam));
+        let drawn = match (&rings, shape) {
+            (Some(rings), _) => Drawn::Rings(rings),
+            (None, FrameShape::Layer { .. }) => Drawn::Shape(&FrameShape::Rectangle),
+            (None, shape) => Drawn::Shape(shape),
+        };
         gaps.extend(sections.iter().filter_map(|s| {
             let why = match &shown {
-                Some((m, cam)) => section_trace(m, cam, size, shape, &s.line).err()?,
+                Some((m, cam)) => section_trace(m, cam, size, drawn, &s.line).err()?,
                 None => "its frame's map is missing",
             };
             Some(SectionGap { frame: e.id, frame_name: e.name.clone(), section: s.name.clone(), why })

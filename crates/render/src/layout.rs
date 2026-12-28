@@ -921,7 +921,7 @@ fn draw_page(
                 // clear of the grid's labels.
                 let grids: Vec<Grid> = drawn_grids(e).cloned().collect();
                 let sections: Vec<_> =
-                    sections.iter().filter_map(|s| Some((s, section_trace(map, &cam, (fw, fh), shape, &s.line).ok()?))).collect();
+                    sections.iter().filter_map(|s| Some((s, section_trace(map, &cam, (fw, fh), outline, &s.line).ok()?))).collect();
                 let over = FrameOver {
                     grids: &grids,
                     comma: layout.decimal_comma,

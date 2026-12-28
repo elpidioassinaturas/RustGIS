@@ -6943,6 +6943,12 @@ mod tests {
                     "kind": {"Ellipse": {"fill": [255, 255, 255, 255], "outline": [0, 0, 0, 255], "width": 0.5}}, "shadow": {}}]}).to_string()}),
             ),
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
+            (
+                &["layout-section", "layout-section-line"],
+                "layout.addElement",
+                json!({"kind": "section", "direction": "line", "from": [0, 0], "to": [1, 1]}),
+            ),
+            (&["layout-profile", "layout-section-line"], "layout.addElement", json!({"kind": "profile", "exaggeration": 5})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
             // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone

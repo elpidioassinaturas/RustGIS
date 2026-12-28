@@ -531,3 +531,22 @@ fn a_horizontal_profiles_long_title_stops_short_of_its_second_name() {
     }
     assert!(text_losses(&l, &maps, 96.0, &info).is_empty(), "{:?}", text_losses(&l, &maps, 96.0, &info));
 }
+
+/// An exaggeration sets the axis' top, so a `max` kept beside it cuts nothing and isn't said to; and
+/// an axis whose span is lost beside its values still runs up (#5194).
+#[test]
+fn an_exaggerated_profile_is_not_said_cut_at_its_max() {
+    let maps = vec![utm_map(mantiqueira(|e, _| e - 500_000.0).unwrap())];
+    let (mut l, id) = page(SectionLine::Line([AGULHAS_NEGRAS, PEDRA_DA_MINA]), ProfileSide::Bottom, (0.0, 0.0));
+    let set = |l: &mut Layout, exaggeration| {
+        let Some(ElementKind::Profile(p)) = l.element_mut(id).map(|e| &mut e.kind) else { panic!("a profile") };
+        (p.max, p.exaggeration) = (Some(1.0), exaggeration);
+    };
+    set(&mut l, None);
+    assert!(profiles_not_drawn(&l, &maps).iter().any(|n| n.cut > 0));
+    set(&mut l, Some(0.01));
+    assert_eq!(profiles_not_drawn(&l, &maps), []);
+    let samples = ProfileSamples { free: true, metres: vec![0.0, 1e-3], values: vec![Some(1e15); 2], ..ProfileSamples::default() };
+    let (lo, hi, _) = scaled_axis(profile_of(&l, id), (1e15, 1e15), 1e4, &samples, 100.0, 50.0);
+    assert!(hi > lo, "{lo} {hi}");
+}

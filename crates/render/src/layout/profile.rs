@@ -213,6 +213,8 @@ pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
 /// What profile `e` says of what it read ([`profiles_not_drawn`]), if anything.
 pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(ProfileSamples, Section), String>) -> Option<ProfileNote> {
     let (min, max) = match &e.kind {
+        // (An exaggeration sets the top: a `max` kept beside it cuts nothing.)
+        ElementKind::Profile(p) if p.exaggeration.is_some() => (p.given_range().0, None),
         ElementKind::Profile(p) => p.given_range(),
         _ => (None, None),
     };
@@ -398,7 +400,8 @@ fn scaled_axis(p: &Profile, (data, _): (f64, f64), exaggeration: f64, s: &Profil
     let span = (f64::from(plot.max(0.0)) * total / (run.abs().max(1e-9) * exaggeration)).max(1e-9);
     let step = round_step(span, 4.0);
     let lo = p.given_range().0.unwrap_or_else(|| (data / step).floor() * step);
-    (lo, lo + span, step)
+    // (Values so large that the span is lost beside them still have an axis.)
+    (lo, (lo + span).max(lo.next_up()), step)
 }
 
 /// Across a profile `thick` pixels deep at `k` pixels a point: its distance axis' ticks (pixels

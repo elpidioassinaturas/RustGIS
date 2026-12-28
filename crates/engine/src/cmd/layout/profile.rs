@@ -343,8 +343,10 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
             }
         }
     }
-    // A change of height or of scale can cut a profile at its exaggeration's top.
-    let reread = ["section", "layer", "band", "side", "exaggeration"].iter().any(|k| gives(p, k)) || placed.is_some();
+    // A change of its box or its base can cut a profile at its exaggeration's top.
+    let reread = ["section", "layer", "band", "side", "exaggeration"].iter().any(|k| gives(p, k))
+        || (new.exaggeration.is_some() && (boxed || gives(p, "thickness") || p.get("min").is_some()))
+        || (placed.is_some() && (gives(p, "w") || gives(p, "h")));
     let off_before = off_page(s, li, id);
     let l = s.project.layouts.get_mut(li).ok_or("no layout")?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
@@ -393,14 +395,25 @@ pub(in crate::cmd::layout) fn say_profile_drawn(s: &mut Session, li: usize, id: 
 }
 
 /// The profiles of section line `old` of frame `frame` named `new` instead, after the line was
-/// renamed: they follow it.
+/// renamed: they follow it. One on a side the line, turned the other way, has no profile on goes to
+/// that line's own side, as one moved to such a line does.
 pub(in crate::cmd::layout) fn profiles_follow_section(l: &mut Layout, frame: u32, old: &str, new: &str) {
+    let turned = match l.element(frame).map(|e| &e.kind) {
+        Some(ElementKind::MapFrame { sections, .. }) => Section::find(sections, new)
+            .and_then(|i| sections.get(i))
+            .filter(|s| s.line.path().is_none())
+            .map(|s| (ProfileSide::default_for(&s.line), matches!(s.line, SectionLine::Vertical(_)))),
+        _ => None,
+    };
     for e in &mut l.elements {
         if let ElementKind::Profile(p) = &mut e.kind
             && p.frame == frame
             && p.section.eq_ignore_ascii_case(old)
         {
             p.section = new.to_string();
+            if let Some((side, _)) = turned.filter(|(_, vertical)| p.side.is_horizontal() == *vertical) {
+                p.side = side;
+            }
         }
     }
 }

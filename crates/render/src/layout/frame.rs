@@ -285,6 +285,13 @@ fn shape_view(e: &rustgis_map::layout::Element, camera: rustgis_map::Camera) -> 
     View { width: e.w * PT_PER_MM, height: e.h * PT_PER_MM, pixels_per_point: 1.0, camera, sky: false }
 }
 
+/// The rings a layer's polygons shape the map frame `e` by, seen by `camera`, as [`layer_rings`] but
+/// saying nothing; `None` for any other shape, and where it is drawn as its rectangle.
+pub(super) fn shape_rings(map: &Map, e: &rustgis_map::layout::Element, camera: rustgis_map::Camera) -> Option<Vec<Vec<(f64, f64)>>> {
+    let ElementKind::MapFrame { shape: FrameShape::Layer { layer, filter, buffer }, .. } = &e.kind else { return None };
+    placed_rings(map, &shape_view(e, camera), layer, filter.as_deref(), *buffer, (e.w, e.h)).ok().map(|(rings, _)| rings)
+}
+
 /// Why a frame on a globe is drawn as its rectangle.
 const GLOBE_UNSHAPED: &str = "a frame on a globe isn't shaped by polygons yet";
 

@@ -52,8 +52,9 @@ impl ProfileSide {
 }
 
 /// A profile element: the values of a raster's band along a section line of its map frame, drawn
-/// beside the frame (or, for a section over the ground (#5194), anywhere on the page) as a line, filled under it or not, with a value axis, a distance axis and the
-/// section's names at its ends. Its box isn't its own: it takes the frame's side along its length
+/// beside the frame (or, for a section over the ground (#5194), anywhere on the page) as a line,
+/// filled under it or not, with a value axis, a distance axis and the section's names at its ends.
+/// Beside its frame its box isn't its own: it takes the frame's side along its length
 /// ([`Profile::rect`]), so it follows the frame when the frame is moved or resized.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {

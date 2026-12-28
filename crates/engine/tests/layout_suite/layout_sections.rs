@@ -483,3 +483,72 @@ fn a_path_over_the_antimeridian_joins_and_one_outside_longitude_latitude_is_refu
     }
     assert_eq!(sections(&s, frame).len(), 1);
 }
+
+/// A feature with vertices past ±180° is kept as a reopened project has it (#5194).
+#[test]
+fn a_path_past_180_reads_back_as_it_was_added() {
+    let (mut s, frame) = with_ground();
+    let c = Coord::new;
+    let mut ds = Dataset::new("Far", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
+    ds.push(Some(Geometry::Line(vec![vec![c(170.0, 0.0), c(185.0, 5.0), c(190.0, 0.0)]])), vec![Data::Int(1)]);
+    s.map_mut().add_dataset(ds);
+    s.run("layout.addElement", &json!({"kind": "section", "direction": "path", "layer": "Far", "where": "n = 1"})).unwrap();
+    let line = sections(&s, frame)[0].line.clone();
+    assert_eq!(line, SectionLine::Path(vec![c(170.0, 0.0), c(-175.0, 5.0), c(-170.0, 0.0)]));
+    let reopened = Project::from_json(&serde_json::to_string(&s.project).unwrap()).unwrap();
+    let kind = reopened.layouts[0].element(frame as u32).map(|e| &e.kind);
+    let Some(ElementKind::MapFrame { sections, .. }) = kind else { panic!("a frame") };
+    assert_eq!(sections[0].line, line);
+}
+
+/// A section turned the other way takes its profile to that line's side, whichever way it ran, and
+/// the profile is still drawn (#5194).
+#[test]
+fn a_section_turned_takes_its_profile_to_a_side_it_can_lie_on() {
+    use rustgis_map::layout::ProfileSide;
+    let (mut s, frame) = with_ground();
+    s.run("layout.addElement", &json!({"kind": "section", "direction": "line", "from": [9, 49], "to": [11, 50.2]})).unwrap();
+    let (id, _) = profile_of(&mut s, "A");
+    for (direction, side) in [("vertical", ProfileSide::Right), ("horizontal", ProfileSide::Bottom)] {
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": frame, "section": {"name": "A", "direction": direction, "at": [10, 50]}})).unwrap();
+        let l = &s.project.layouts[0];
+        let Some(ElementKind::Profile(p)) = l.element(id).map(|e| &e.kind) else { panic!("a profile") };
+        assert_eq!(p.side, side, "{direction}");
+        assert!(profile_samples(l, &s.project.maps, p).is_ok(), "{direction}: {:?}", said(&s, mark));
+    }
+}
+
+/// A path given with its frame's new map is read from that map (#5194).
+#[test]
+fn a_path_given_with_another_map_is_read_from_that_map() {
+    let (mut s, frame) = with_ground();
+    let c = Coord::new;
+    let mut other = rustgis_map::Map::new("Other");
+    let mut ds = Dataset::new("Ridges", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
+    ds.push(Some(Geometry::Line(vec![vec![c(9.0, 50.0), c(10.0, 50.0)]])), vec![Data::Int(1)]);
+    other.add_dataset(ds);
+    s.project.maps.push(other);
+    s.run("layout.addElement", &json!({"kind": "section"})).unwrap();
+    let section = json!({"name": "A", "direction": "path", "layer": "Ridges", "where": "n = 1"});
+    s.run("layout.update", &json!({"element": frame, "map": "Other", "section": section})).unwrap();
+    assert_eq!(sections(&s, frame)[0].line, SectionLine::Path(vec![c(9.0, 50.0), c(10.0, 50.0)]));
+}
+
+/// An exaggerated profile beside its frame made thinner says that it is cut at the top (#5194).
+#[test]
+fn a_thinner_exaggerated_profile_says_it_is_cut() {
+    let (mut s, _) = with_ground();
+    s.run("layout.addElement", &json!({"kind": "section", "direction": "vertical", "at": [10, 50]})).unwrap();
+    let (id, _) = profile_of(&mut s, "A");
+    let cut = |s: &mut Session, p: Value| {
+        let mark = s.notice_mark();
+        s.run("layout.update", &p).unwrap();
+        said(s, mark).iter().any(|t| t.contains("too low for their exaggeration"))
+    };
+    let most = [2000, 1000, 500, 200, 100, 50, 20, 10]
+        .into_iter()
+        .find(|e| !cut(&mut s, json!({"element": id, "thickness": 200, "exaggeration": e})));
+    assert!(most.is_some());
+    assert!(cut(&mut s, json!({"element": id, "thickness": 40})));
+}
