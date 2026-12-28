@@ -964,7 +964,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `layout.update {"element": 3, "wrapWidth": 60, "classDetails": {"Geology": {"Qa": {"title": "Alluvium", "text": "Sand and gravel of the present rivers."}}}}`.
     It is written in the labels' font and colour at nine tenths of their size, and the rows
     below move down by its height. It is broken into lines at `"wrapWidth"`; without one, only at its
-    own line breaks, so a long text needs a width. At most 1000 characters, and 200 lines: the rest is
+    own line breaks and past 500 characters, so a long text needs a width. At most 1000 characters, and 200 lines: the rest is
     left out, and said when the legend is drawn. Like a name's lines, a text stays whole with
     its row: a row the box has no height for is left out, and said. Sizes drawn one inside
     another have no room for one.

@@ -7367,7 +7367,8 @@ mod tests {
         // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
         // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
         // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
-        const ONLY_FOR_COMMANDS: [&str; 6] = [
+        const ONLY_FOR_COMMANDS: [&str; 7] = [
+            "layout-legend-class-texts",
             "layout-publication-language",
             "layout-publication-scale",
             "layout-publication-locator-map",

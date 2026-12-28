@@ -183,6 +183,44 @@ fn a_fit_finds_a_middle_size_for_a_broken_text() {
     assert!(fitted.fits() && fitted.text_size >= pt, "{mm} mm, {pt} pt: {fitted:?}");
 }
 
+/// A text's line longer than a line draws goes on in the next, parted at a space when it has one, with
+/// a wrap width or without: none of it is lost.
+#[test]
+fn a_line_past_500_characters_is_drawn_whole() {
+    let map = classed(GeometryType::Polygon, &[NAVY]);
+    let (word, spaced) = (format!("{}Z", "a".repeat(500)), format!("{} {}Z", "a".repeat(300), "b".repeat(300)));
+    for (text, want) in [(&word, vec![500, 1]), (&spaced, vec![300, 301])] {
+        let given = details("shapes", &[("a", ["", "", text])]);
+        for wrap in [None, Some(2000.0)] {
+            let o = LegendOptions { wrap, size: legend_size(4.0), text_size: 4.0, ..own(opts(false)) };
+            let (_, (lines, said)) = drawn(&map, Some(&given), o, (300.0, 300.0, 1), WHITE);
+            let got: Vec<usize> = lines[1..].iter().map(|l| l.0.chars().count()).collect();
+            assert_eq!((got, said), (want.clone(), vec![]), "{wrap:?}");
+            assert!(lines.last().unwrap().0.ends_with('Z'));
+        }
+    }
+}
+
+/// A fit that finds no size tries fewer the more its texts hold, so its work doesn't grow with them.
+#[test]
+fn a_fit_tries_fewer_sizes_for_much_text() {
+    let long = "Sand gravel ".repeat(83);
+    let measures = |classes: u8| {
+        let map = classed(GeometryType::Polygon, &vec![NAVY; usize::from(classes)]);
+        let names: Vec<String> = (0..classes).map(|i| char::from(b'a' + i).to_string()).collect();
+        let all: Vec<_> = names.iter().map(|n| (n.as_str(), ["", "", long.as_str()])).collect();
+        let given = details("shapes", &all);
+        let o = LegendOptions { wrap: Some(60.0), size: legend_size(72.0), text_size: 72.0, ..own(opts(false)) };
+        let (rows, ..) = legend_rows_headed(&map, None, &o, (&[], Some(&given)));
+        TEXT_MEASURES.with(|n| n.set(0));
+        let fitted = fit_legend_patched(&rows, o.look(), (1, LegendFit::AdjustSize), (1.0, 1e9), (1e6, 72.0));
+        assert!(!fitted.fits());
+        TEXT_MEASURES.with(std::cell::Cell::get)
+    };
+    let (few, many) = (measures(9), measures(26));
+    assert!(few > 0 && many < few * 2, "{few} {many}");
+}
+
 /// A row whose text the box has no height for is left out whole; a text in a legend in one row keeps
 /// its entries' first lines level.
 #[test]

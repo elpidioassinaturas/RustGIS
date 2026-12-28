@@ -834,8 +834,9 @@ pub(crate) fn legend_swatch_left_out(name: &str) {
 }
 
 /// A legend left out what it gives some classes (#5196), each how many: the end of a text
-/// longer than a text draws, the code of a row with no box to write it in, a code its patch has no room for, the details of
-/// sizes drawn one inside another, and the `classLabels` text of those that also have a title.
+/// longer than a text draws, the code of a row with no box to write it in, a code its patch has no
+/// room for, the details of sizes drawn one inside another, and the `classLabels` text of those that
+/// also have a title.
 pub(crate) fn legend_details_left_out([texts, no_box, cramped, nested, labels]: [usize; 5]) {
     let legend = ELEMENT.with_borrow(Clone::clone).map_or_else(String::new, |e| format!("{e}: "));
     let mut left = Vec::new();
