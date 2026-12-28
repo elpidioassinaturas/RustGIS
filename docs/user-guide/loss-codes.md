@@ -925,7 +925,7 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 
 ### `approximated.rock-hachures` { #approximated.rock-hachures }
 
-A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one frame tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.
+A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one drawing tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.
 
 **Where you see it:** drawing the map or exporting it (PNG, PDF or SVG) with rock hachures (`raster.symbology` `"rockHachures"`). The notice names the layer, and the spacing drawn or the reason for the picture.
 

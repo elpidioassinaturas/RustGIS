@@ -5,6 +5,8 @@
 //! map's own coordinates, so panning doesn't move the strokes; on a globe or a tilted view, whose
 //! map coordinates aren't spaced evenly on the page, on a grid of the view's.
 
+use std::sync::atomic::Ordering;
+
 use rustgis_data::raster::{Raster, Reprojection};
 use rustgis_geom::Coord;
 use rustgis_map::raster::{RasterRenderer, RasterStyle, Resampling};
@@ -15,7 +17,7 @@ use crate::View;
 use crate::canvas::Canvas;
 use crate::terrain::Water;
 
-/// Most seeds tried in one frame: past it the grid is widened, and said.
+/// Most seeds a layer tries in one drawing: past it the grid is widened, and said.
 pub(crate) const MAX_SEEDS: usize = 250_000;
 /// Logical points to a millimetre of the page (a point is 1/96 inch, as in a symbol).
 const PT_PER_MM: f64 = 96.0 / 25.4;
@@ -156,6 +158,7 @@ pub(crate) fn hachures(
     let k = view.pixels_per_point;
     let at = |sx: f64, sy: f64| source(r, view, place, direct, k, sx, sy);
     let wrap = full_turn_width(r);
+    let turn = r.crs.is_geographic().then(|| 360.0 / r.transform.pixel_width.abs());
     // The view's points the raster is under, with room for strokes that start just off it.
     let (lo, hi) = region(r, view, place, direct, length)?;
     let (grid, factor) = seed_grid(view, place, h.spacing * PT_PER_MM, lo, hi, max_seeds)?;
@@ -200,8 +203,10 @@ pub(crate) fn hachures(
         let Some((mut height, mut gx, mut gy)) = steep(c, row) else { return };
         // How the raster's columns and rows move for a point right and a point down here.
         let (Some(right), Some(down)) = (at(sx + 1.0, sy), at(sx, sy + 1.0)) else { return };
-        let (ax, ay) = (r.wrap_col(right.0) - c, right.1 - row);
-        let (bx, by) = (r.wrap_col(down.0) - c, down.1 - row);
+        // The short way round, where a point over crosses a world raster's seam.
+        let across = |d: f64| turn.map_or(d, |t| d - t * (d / t).round());
+        let (ax, ay) = (across(r.wrap_col(right.0) - c), right.1 - row);
+        let (bx, by) = (across(r.wrap_col(down.0) - c), down.1 - row);
         let det = ax * by - bx * ay;
         if !(det.is_finite() && det.abs() > 1e-12) {
             return;
@@ -239,15 +244,26 @@ pub(crate) fn hachures(
     let count = usize::try_from(grid.j.1 - grid.j.0 + 1).ok()?;
     rows.try_reserve_exact(count).ok()?;
     rows.resize_with(count, || None);
-    super::each_chunk(threads, rows.iter_mut().zip(grid.j.0..), |(slot, j)| {
-        if crate::cancel::requested() {
-            return;
+    // The rows dealt out in turn, a hand to each thread, as `each_chunk` gives an item a thread
+    // of its own.
+    let mut hands: Vec<Vec<(&mut Option<Path>, i64)>> = (0..threads.clamp(1, count.max(1))).map(|_| Vec::new()).collect();
+    let n = hands.len();
+    for (k, row) in rows.iter_mut().zip(grid.j.0..).enumerate() {
+        hands[k % n].push(row);
+    }
+    // The flag is this thread's: the others are handed it.
+    let stop = crate::cancel::current();
+    super::each_chunk(n, hands.into_iter(), |hand| {
+        for (slot, j) in hand {
+            if stop.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return;
+            }
+            let mut pb = PathBuilder::new();
+            for i in grid.i.0..=grid.i.1 {
+                stroke(i, j, &mut pb);
+            }
+            *slot = pb.finish();
         }
-        let mut pb = PathBuilder::new();
-        for i in grid.i.0..=grid.i.1 {
-            stroke(i, j, &mut pb);
-        }
-        *slot = pb.finish();
     });
     Some(Hachures {
         paths: rows.into_iter().flatten().collect(),
@@ -430,6 +446,31 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_frame_stops_tracing_on_every_thread() {
+        let r = plane(50.0);
+        let style = style(&r, None, Some(TWO_MM), 0.0);
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _stop = crate::cancel::install(flag);
+        for threads in [1, 4] {
+            let h = drawn(&r, &style, &view(1000.0, 1.0), threads, MAX_SEEDS).unwrap();
+            assert!(h.strokes().is_empty(), "on {threads} threads");
+        }
+    }
+
+    #[test]
+    fn strokes_start_beside_a_world_rasters_seam() {
+        // A degree to a cell, steep and rising east across 180°.
+        let gt = GeoTransform { origin_x: -180.0, origin_y: 90.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let row: Vec<f32> = (0..360).map(|c| (-1e7 * (f64::from(c) - 179.5).to_radians().sin()) as f32).collect();
+        let r = Raster::new("world", 360, 180, vec![row.repeat(180)], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let camera = Camera { center: Coord::new(20_037_508.342_789_244, 0.0), res: 1000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 400.0, height: 400.0, pixels_per_point: 1.0, camera, sky: false };
+        let h = drawn(&r, &style(&r, None, Some(TWO_MM), 0.0), &view, 1, MAX_SEEDS).unwrap();
+        // The seam is at x = 200: seeds within a point of it look a point right across it.
+        assert!(h.strokes().iter().any(|s| s[0].0 >= 199.0 && s[0].0 < 200.0 && s[1].0 < s[0].0), "none beside the seam");
+    }
+
+    #[test]
     fn a_stroke_ends_where_the_ground_turns_gentle() {
         // Steep west of x = 1000, flat east of it.
         let r = dem(|x| if x < 1000.0 { (x - 1000.0) * 60f64.to_radians().tan() } else { 0.0 });
@@ -463,6 +504,14 @@ mod tests {
         let (asked, got) = h.widened.unwrap();
         assert!(asked == 2.0 && got > asked, "{asked} {got}");
         assert!(h.strokes().len() <= 300);
+        let _ = crate::approximations::take();
+        crate::approximations::hachures_widened("dem", 1.2, 1.2 * 3.0);
+        let said = crate::approximations::take();
+        assert!(
+            said.iter().any(|n| n.text.contains("seeded 3.6 mm apart, not 1.2 mm")),
+            "{:?}",
+            said.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
         assert!(drawn(&r, &style, &view(1000.0, 1.0), 1, MAX_SEEDS).unwrap().widened.is_none());
     }
 

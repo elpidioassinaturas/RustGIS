@@ -7360,7 +7360,7 @@ fn draw_frame_attempt(
                 };
                 // Its rock hachures (#5195), worked out here to be drawn over the relief. A raster
                 // read in place draws without them, its grid here being coarser than the ground
-                // they are traced on; said once it isn't a preview of the read.
+                // they are traced on, and said. A raster still being read draws them once it lands.
                 let hachured = matches!(rl.style.renderer, rustgis_map::RasterRenderer::ShadedRelief { rock_hachures: Some(_), .. });
                 let strokes = if hachured && address.is_none() && !preview {
                     raster::hachures(

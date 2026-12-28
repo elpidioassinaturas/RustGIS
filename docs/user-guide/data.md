@@ -2309,8 +2309,8 @@ keep the current hachures' (or the defaults), and `false` removes them. The stro
 lit and shaded faces. They are drawn over the relief and under the layers above, as vectors in a PDF
 or SVG (part of the layer's picture when it has a mask or a tone curve), and follow the smoothed
 heights of a generalised relief. A raster read in place draws none, and web tiles refuse a layer
-that has them. A frame tries at most 250,000 seeds: past that the spacing is widened by a whole
-factor, and said.
+that has them. A layer tries at most 250,000 seeds in a drawing: past that the spacing is widened
+by a whole factor, and said.
 
 **Ambient** and **Balanced light**, on a Shaded Relief layer (`raster.symbology` `"ambient"`, 0 to
 1, and `"balanced"`, true or false), set how the sun's light shades the colour. Each cell is drawn
