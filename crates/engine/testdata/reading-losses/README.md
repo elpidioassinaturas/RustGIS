@@ -38,7 +38,7 @@ metadata declares version `1.0.0`, primary column `geometry`, encoding `WKB` and
 geometry type `Point` or `Point Z`. CRS is omitted, meaning the format's default
 OGC:CRS84. This is not a fixture for an unknown CRS or for CRS fallback behavior.
 
-The independently encoded [Shapefile pairs](SHAPEFILE.md) cover point and line Z/M loss.
+The independently encoded [Shapefile pairs](SHAPEFILE.md) cover point and line Z/M.
 
 ## XLSX
 
@@ -209,7 +209,7 @@ but not covered here, not necessarily a known bug. CRS assumptions remain separa
 | GML | Z, M (4-D, with Z) | members/holes/curves, attributes |
 | CityGML / CityJSON (distinct parsers) | Varying line Z in each | Other dimensions, surfaces/members/holes, attributes |
 | DXF | Varying line Z, unreadable entity/vertex | Other entities/curves/parts, attributes |
-| MapInfo MIF/MID | Unreadable object, arc, short part/ring, a character set that is missing or unknown, a byte outside it | Other geometry and attribute conversion |
+| MapInfo MIF/MID | Unreadable object, arc with equal angles or overflowing box, short part/ring, a character set that is missing or unknown, a byte outside it | Other geometry and attribute conversion |
 | OSM PBF | Missing member/node, unclosed/outside inner ring | Other relations, attributes; native coordinates are XY |
 | Feature-service PBF (distinct sniffed PBF parser) | Point Z and M, separately | Other geometries/dimensions, geometry members, attributes |
 | GeoPackage / FlatGeobuf / GeoParquet / FileGDB (distinct readers) | Z in each | M, members/parts/curves where supported, attributes |

@@ -888,6 +888,19 @@ fn raster_of(values: Vec<f32>, data_type: &str) -> (Map, u32) {
 }
 
 #[test]
+fn map_themes_are_said_to_be_unpublished() {
+    let (mut m, _) = with_raster();
+    let said = |m: &Map| {
+        let plan = map::plan(m, "k", &|l: &Layer| Shows::Upload(format!("k-l{}", l.id)), &[]).unwrap();
+        plan.loss.iter().any(|l| l.path == "settings" && l.detail.contains("map themes"))
+    };
+    assert!(!said(&m));
+    let theme = m.record_theme("All".into()).unwrap();
+    m.themes.push(theme);
+    assert!(said(&m));
+}
+
+#[test]
 fn a_raster_layer_is_uploaded_with_its_colormap_and_stretch() {
     use rustgis_map::{RasterRenderer, Stretch};
     let (mut m, id) = with_raster();
@@ -1010,6 +1023,19 @@ fn a_graduated_style_checks_for_cancel_while_scanning_empty_values() {
         Renderer::graduated(&l.dataset, &[], "pop", 2, ClassMethod::NaturalBreaks, Ramp::Greys, sym("fee5d9", "ffffff", 0.5, 0.0)).unwrap();
     for _ in 0..8192 {
         l.dataset.push_next(None, vec![]);
+    }
+    assert_cancelled_scanning(&m);
+}
+
+#[test]
+fn proportional_symbols_check_for_cancel_while_looking_for_an_empty_value() {
+    let (mut m, id) = map_with(&POINTS.replace("null", "300"), "sites");
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = Renderer::proportional(&l.dataset, &[], "population", sym("fee5d9", "ffffff", 0.5, 6.0)).unwrap();
+    let mut row = vec![rustgis_data::Value::Null; l.dataset.fields.len()];
+    row[l.dataset.field_index("population").unwrap()] = rustgis_data::Value::Int(200);
+    for _ in 0..8192 {
+        l.dataset.push_next(None, row.clone());
     }
     assert_cancelled_scanning(&m);
 }

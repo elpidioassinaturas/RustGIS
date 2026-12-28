@@ -143,6 +143,12 @@ loss_codes! {
         "Some unsaved changes couldn't be restored after RustGIS closed unexpectedly. Copies skipped because they are damaged or need a newer version stay on disk.",
         "Do the step the message names, and any after it, again. If no step is named, do your last changes again. If the copy needs a newer version, update RustGIS to restore it.",
     ),
+    DroppedCheckpoints => (
+        "dropped.checkpoints",
+        Dropped,
+        "The oldest checkpoints of the project were dropped, past the number or the memory kept for them.",
+        "Save a copy of the project for any state you need to keep longer.",
+    ),
     DroppedSessionCommands => (
         "dropped.session-commands",
         Dropped,
@@ -170,8 +176,8 @@ loss_codes! {
     DroppedCells => (
         "dropped.cells",
         Dropped,
-        "Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another.",
-        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area."
+        "Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another. So were the values an ASCII grid holds past the cells its header gives.",
+        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area. For an ASCII grid, check ncols and nrows in the header."
     ),
     DroppedOverlap => (
         "dropped.overlap",
@@ -195,7 +201,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -527,6 +533,12 @@ loss_codes! {
         "A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap.",
         "Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there.",
     ),
+    DroppedTable => (
+        "dropped.table",
+        Dropped,
+        "Tables or views of a database file were left out because they have no geometry column.",
+        "Join the table to one with a geometry column in an SQL query (`layer.addSql`), or export it to CSV and add that as a table.",
+    ),
     ChangedRepaired => (
         "changed.repaired",
         Changed,
@@ -677,6 +689,18 @@ loss_codes! {
         "A label report placed names approximately: either the map also shows layers read in place whose features weren't read from their sources (only rows already in memory were drawn, so their names and obstacles may differ from the full layers), or the layout's map frame has a non-rectangular shape and the report counts pre-clip placement inside its bounding box.",
         "Load layers read in place whole first (`layer.loadAll`) or hide them before running `labels.report`; for a shaped map frame, check the rendered page to see which labels the frame's shape clips.",
     ),
+    ApproximatedTravelTime => (
+        "approximated.travel-time",
+        Approximated,
+        "A travel time was worked out with something assumed: a line with no usable speed was travelled at the tool's configured Speed.",
+        "Add the missing speeds to the network layer's speed field, or set Speed to the value you want for lines without one.",
+    ),
+    ApproximatedAreaGrid => (
+        "approximated.area-grid",
+        Approximated,
+        "A reached-area polygon was drawn on a coarser grid than its trim distance asked for, to stay within memory, so its outline is rougher than the requested spacing.",
+        "Use smaller breaks or a larger Trim Distance, or run on a computer with more free memory, for a finer polygon outline.",
+    ),
     ApproximatedDatum => (
         "approximated.datum",
         Approximated,
@@ -766,6 +790,12 @@ loss_codes! {
         Approximated,
         "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back."
+    ),
+    ApproximatedScanTurn => (
+        "approximated.scan-turn",
+        Approximated,
+        "A scan turned over the map was made at a coarser grid than its file's pixels, because the turned picture would hold more samples than this computer's limit for one raster.",
+        "Crop the file, or turn a smaller scan, to keep its resolution; a computer with more free memory keeps more of it."
     ),
     ApproximatedTerrainTiles => (
         "approximated.terrain-tiles",
@@ -994,6 +1024,12 @@ loss_codes! {
         Assumed,
         "A Shapefile's .shx index couldn't be read or isn't one, so RustGIS paired its shapes with the .dbf rows in the order the .shp holds them.",
         "Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again."
+    ),
+    AssumedTravelDirection => (
+        "assumed.travel-direction",
+        Assumed,
+        "A line's one-way value was not understood, so RustGIS took the line as open both ways.",
+        "Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed)."
     ),
 }
 

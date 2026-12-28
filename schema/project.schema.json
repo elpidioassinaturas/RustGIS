@@ -1571,6 +1571,7 @@
           "raster-scaled",
           "scan-exif",
           "scan-fit",
+          "scan-turn",
           "point-clusters",
           "features-merged",
           "polygons-inverted",
@@ -1587,6 +1588,7 @@
           "keyframe-turn",
           "shaded-relief-z-scaling",
           "empty-group-order",
+          "map-themes",
           "table-definition-query",
           "shaded-relief-tones",
           "layout-picture-clip"
@@ -1831,6 +1833,7 @@
     "raster-scaled",
     "scan-exif",
     "scan-fit",
+    "scan-turn",
     "point-clusters",
     "features-merged",
     "polygons-inverted",
@@ -1847,6 +1850,7 @@
     "keyframe-turn",
     "shaded-relief-z-scaling",
     "empty-group-order",
+    "map-themes",
     "table-definition-query",
     "shaded-relief-tones",
     "layout-picture-clip"

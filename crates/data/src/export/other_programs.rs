@@ -559,20 +559,31 @@ fn gdal_reads_and_writes_the_heights_and_measures_of_our_exports() {
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
-    for ext in ["gpkg", "fgb"] {
+    for ext in ["gpkg", "fgb", "shp"] {
         for file in export(&ds, ext, Crs::LonLat, dir.path()) {
             let path = file.display().to_string();
-            let text = ogr2ogr(&["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"]);
-            assert!(text.contains(" ZM ((1 1 0 10,2 2 -7.5 20))"), "{path}: {text}");
-            // A FlatGeobuf file has one shape of coordinate, so what a row lacks is missing there, not 0.
-            let flat = if ext == "fgb" { "LINESTRING ZM ((5 1 nan nan,6 2 nan nan))" } else { "LINESTRING ((5 1,6 2))" };
-            assert!(text.contains(flat), "{path}: {text}");
-            for back in ["gpkg", "fgb"] {
+            // By default GDAL takes a Shapefile's measures only when its first shape has one.
+            let all: &[&str] = if ext == "shp" { &["-oo", "ADJUST_GEOM_TYPE=ALL_SHAPES"] } else { &[] };
+            let text = ogr2ogr(&[&["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"], all].concat());
+            assert!(text.contains(" ZM (") && text.contains("(1 1 0 10,2 2 -7.5 20)"), "{path}: {text}");
+            // A file of one shape of coordinate says what a row lacks as missing, not as 0.
+            match ext {
+                "gpkg" => assert!(text.contains("LINESTRING ((5 1,6 2))"), "{path}: {text}"),
+                "fgb" => assert!(text.contains("LINESTRING ZM ((5 1 nan nan,6 2 nan nan))"), "{path}: {text}"),
+                _ => assert!(text.contains("5 1 nan") && text.contains("6 2 nan"), "{path}: {text}"),
+            }
+            for back in ["gpkg", "fgb", "shp"] {
                 let theirs = file.with_extension(format!("theirs.{back}"));
                 let _ = std::fs::remove_file(&theirs);
-                // GDAL is told which shape of coordinate a FlatGeobuf file has.
-                let dim: &[&str] = if back == "fgb" { &["-dim", "XYZM"] } else { &[] };
-                ogr2ogr(&[&[theirs.display().to_string().as_str(), &path], dim].concat());
+                // A FlatGeobuf file has one shape of coordinate, so GDAL is told which.
+                // Nor does GDAL (3.12) write a Shapefile of a height that is missing, which a file with
+                // one shape for all gives the feature without any.
+                let how: &[&str] = match back {
+                    "fgb" => &["-dim", "XYZM"],
+                    "shp" => &["-where", "name = 'raised'"],
+                    _ => &[],
+                };
+                ogr2ogr(&[&[theirs.display().to_string().as_str(), &path], how, all].concat());
                 let (read, _) = crate::io::read_path(&theirs).unwrap();
                 let found = read.features.rows().find(|r| r.value(0).to_value() == Value::Text("raised".into())).unwrap();
                 assert_eq!(found.zm(), Some(&zm), "{}", theirs.display());
@@ -612,7 +623,10 @@ fn an_export_is_read_back_in_the_vertical_system_of_its_heights() {
     let dir = tempfile::tempdir().unwrap();
     for (vertical, crs, code) in VERTICAL {
         let ds = raised(Some(vertical));
-        let at = crs.transformer().unwrap().from_lonlat(Coord::new(5.387, 52.155)).unwrap();
+        // A datum shift is taken at the height: 0.1 mm at 7.5 m from WGS 84 to RD New (PROJ 9.9.1).
+        let mut there = ds.clone();
+        there.hold_in(crs).unwrap();
+        let Some(&Geometry::Point(at)) = there.features.geometry(0) else { panic!("{crs:?}") };
         let mut files: Vec<_> = ["gpkg", "fgb", "parquet"].into_iter().flat_map(|ext| export(&ds, ext, crs, dir.path())).collect();
         let native = dir.path().join(format!("native-{vertical}-{}.parquet", crs.epsg()));
         let layout = ParquetLayout { version: GeoParquetVersion::V2_0, ..Default::default() };
@@ -654,6 +668,49 @@ fn an_export_is_read_back_in_the_vertical_system_of_its_heights() {
             let (want, by) = if read.held_in == Crs::LonLat { (Coord::new(5.387, 52.155), 1e-9) } else { (at, 1e-6) };
             assert!((p.x - want.x).abs() < by && (p.y - want.y).abs() < by, "{what}: {p:?}, not {want:?} (held in {:?})", read.held_in);
         }
+    }
+}
+
+/// Heights above the ellipsoid are written above that of the file's datum, whole and in chunks: 600 m
+/// above WGS 84's at Bern are 550.377863 m above LV95's (PROJ 9.9.1, `raster::heights`).
+#[test]
+fn an_export_writes_heights_above_the_files_own_ellipsoid() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ds = raised(None);
+    let bern = Geometry::Point(Coord::new(7.438_632_495, 46.951_082_877));
+    let shape = crate::Shape::with_zm(bern, crate::Zm::new(Some(vec![600.0]), None).unwrap()).unwrap();
+    ds.features.set_shape(0, Some(shape), &mut crate::ZmDrops::default());
+    ds.crs_block = Some(crate::crs_block::CrsBlock::ellipsoidal());
+    let mut files: Vec<_> = ["gpkg", "fgb", "parquet"].into_iter().flat_map(|ext| export(&ds, ext, Crs::Epsg(2056), dir.path())).collect();
+    // A Shapefile of lines converts each row as it writes it.
+    let ends = Geometry::Line(vec![vec![Coord::new(7.438_632_495, 46.951_082_877), Coord::new(7.439, 46.951)]]);
+    let shape = crate::Shape::with_zm(ends.clone(), crate::Zm::new(Some(vec![600.0, 600.0]), None).unwrap()).unwrap();
+    let mut lines = Dataset::new("raised", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+    lines.crs_block.clone_from(&ds.crs_block);
+    lines.push_next(Some(ends), vec![Value::Text("N1".into())]);
+    lines.features.set_shape(0, Some(shape), &mut crate::ZmDrops::default());
+    let shp = dir.path().join("lines.shp");
+    crate::io::write_path_in(&lines, &shp, Crs::Epsg(2056)).unwrap();
+    files.push(shp);
+    for file in files {
+        let src = crate::source::open_path(&file, None).unwrap();
+        let (read, _) = crate::source::materialize(src.as_ref()).unwrap();
+        let z = read.features.zm(0).and_then(crate::Zm::z).unwrap()[0];
+        assert!((z - 550.377863).abs() < 1e-5, "{}: {z}", file.display());
+        // And as another program reads it.
+        let path = file.display().to_string();
+        let parquet = path.ends_with(".parquet");
+        let text = if parquet && crate::source::duckdb::test_runs().unwrap() {
+            let sql = format!("LOAD spatial; SELECT ST_Z(geometry) AS z FROM read_parquet('{}')", path.replace('\'', "''"));
+            Command::new(crate::source::duckdb::program().unwrap()).args(["-json", "-c", &sql]).output().unwrap()
+        } else if !parquet && crate::source::gdal::test_runs().unwrap() {
+            let args = ["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"];
+            Command::new(crate::source::gdal::program("ogr2ogr").unwrap()).args(args).output().unwrap()
+        } else {
+            continue;
+        };
+        let said = String::from_utf8_lossy(&text.stdout);
+        assert!(text.status.success() && said.contains("550.37786"), "{path}: {said} {}", String::from_utf8_lossy(&text.stderr));
     }
 }
 

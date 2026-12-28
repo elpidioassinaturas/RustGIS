@@ -170,6 +170,7 @@ applied),
 at most an "ignores 'breaks'" notice (#4074); a Classify layer saved with manual breaks needs
 nothing, as an older reader draws and keeps it as saved),
 `scan-fit` (a scan fitted in its own layer by `raster.georeference` with `keepSource`: the layer's `georef`, the points and parameters the pixels are made from again on open, which an older reader would draw unfitted),
+`scan-turn` (a scan turned about the centre of its box by `raster.moveScan` with `turn`: the layer's `turn`, the degrees clockwise its pixels are made from the file again on open, which an older reader would draw unturned in the box),
 `scan-exif` (a placed JPEG's file grid, stored as `scan_exif`, or a saved import that may
 apply JPEG orientation). A box over the original JPEG records a turn or mirror. Reopening checks
 the tag and computes the sampling step anew. A placement embedded as a GeoTIFF keeps the original
@@ -213,6 +214,10 @@ refuses them instead of moving the empty group to the end of its level and savin
 without the anchor. Groups that hold layers, and unanchored empty groups (`before` omitted),
 require nothing.
 
+Projects and map files with a map theme (`themes` on a map, #4887), or with a saved `map.theme.*`
+step, require `map-themes`, so an older reader refuses them instead of saving the map again without
+its themes. A map without themes leaves the key out.
+
 Projects, model files and web tools that save a percent-slope function require `slope-percent`:
 an older reader must refuse them rather than run the saved function in degrees. Project
 requirements also cover executable task steps, replayable history and notebook command cells.
@@ -237,7 +242,9 @@ needs nothing.
 The `model-layer-lists` capability protects array inputs on multi-layer step ports, wired
 names containing a semicolon and tool results feeding multi-layer ports. A result can inherit
 a semicolon from its source or get one at run time. Older runners split one such name into
-several layers. A text list of ordinary names still needs no capability.
+several layers. The same capability protects a literal such as `" %1 "` on a single-layer
+port because older converters trim it and connect the first step instead. A text list of
+ordinary names still needs no capability.
 
 Every capability a saved command can need, except `table-export-order` (no tool node runs
 `share.exportTable`), also reads a `model.run` whose `graph` is given inline, in a saved task step,
@@ -971,8 +978,9 @@ A layer or table may also record the vertical coordinate system of its heights i
 `VerticalCRS`, `{"vertical": "unknown"}` when it has heights in a system the file didn't give, or
 `{"vertical": "ellipsoidal"}` for heights above the ellipsoid of the layer's own datum, which a
 release from before that word takes as unknown and keeps.
-Its horizontal system is `held_in`, so the two can't disagree. The block is recorded, not applied:
-converting the layer into another system leaves it as it is. Projects, map files and layer files
+Its horizontal system is `held_in`, so the two can't disagree. Converting the layer into another
+horizontal system leaves the block as it is, and the heights too, but for ellipsoidal ones: they are
+above the ellipsoid of the new system's datum then. Projects, map files and layer files
 with one require `crs-block`, a window onto a streamed source too. A vertical system this version
 can't use, or any other word, is taken as unknown, said once as the file is read
 (`assumed.vertical-crs`), and saved again unchanged. Reading a file with heights records it
