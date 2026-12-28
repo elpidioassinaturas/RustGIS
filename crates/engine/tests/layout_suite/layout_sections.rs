@@ -580,3 +580,126 @@ fn a_thinner_exaggerated_profile_says_it_is_cut() {
     s.run("layout.update", &json!({"element": id, "exaggeration": null})).unwrap();
     assert!(said(&s, mark).iter().any(|t| t.contains("cut at their axis' given ends")), "{:?}", said(&s, mark));
 }
+
+/// Two polygons that meet at `middle`° east, classed by "rock".
+fn geology(s: &mut Session, middle: f64) {
+    let c = Coord::new;
+    let mut ds = Dataset::new("Geology", GeometryType::Polygon, vec![Field::new("rock", FieldType::Text)]);
+    for (rock, west, east) in [("Gneiss", -60.0, middle), ("Granite", middle, 80.0)] {
+        let ring = vec![c(west, 40.0), c(east, 40.0), c(east, 60.0), c(west, 60.0), c(west, 40.0)];
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Data::Text(rock.into())]);
+    }
+    s.map_mut().add_dataset(ds);
+    s.run("layer.symbology", &json!({"layer": "Geology", "type": "unique", "field": "rock"})).unwrap();
+}
+
+fn colour_of(s: &Session, row: usize) -> rustgis_map::Rgba {
+    let l = s.map().layer_by_name("Geology").unwrap();
+    let fill = l.renderer.symbol_for(&l.dataset, row).fill;
+    fill.with_alpha((f32::from(fill.a()) * l.opacity()).round() as u8)
+}
+
+#[test]
+fn a_profiles_fills_split_the_area_where_the_section_crosses_the_polygons() {
+    let (mut s, frame) = with_ground();
+    geology(&mut s, 10.0);
+    s.run("layout.addElement", &json!({"kind": "section", "at": [10, 50]})).unwrap();
+    s.run("layout.addElement", &json!({"kind": "section", "direction": "vertical", "at": [12, 50]})).unwrap();
+    s.run("layout.addElement", &json!({"kind": "section", "direction": "line", "from": [9, 49], "to": [11, 50]})).unwrap();
+    s.run("layout.addElement", &json!({"kind": "section", "direction": "path", "layer": "Ridges", "where": "n = 1"})).unwrap();
+    let mut ids = Vec::new();
+    for name in ["A", "B", "C", "D"] {
+        let added = json!({"kind": "profile", "section": name, "layer": "DEM", "fills": {"layer": "Geology"}});
+        ids.push(s.run("layout.addElement", &added).unwrap()["element"].as_u64().unwrap() as u32);
+    }
+    let split = |s: &Session, id: u32| {
+        let l = &s.project.layouts[0];
+        let Some(ElementKind::Profile(p)) = l.element(id).map(|e| &e.kind) else { panic!("a profile") };
+        let (samples, _) = profile_samples(l, &s.project.maps, p).unwrap();
+        (samples.fills.clone().unwrap(), samples)
+    };
+    // Horizontal, line and path: two parts that meet where the section is at 10° east, each in its
+    // class's colour, from end to end.
+    for id in [ids[0], ids[2], ids[3]] {
+        let (fills, samples) = split(&s, id);
+        let total = *samples.metres.last().unwrap();
+        let [west, east] = fills.bands.as_slice() else { panic!("{:?}", fills.bands) };
+        assert_eq!((west.label.as_str(), east.label.as_str()), ("Gneiss", "Granite"));
+        assert_eq!((west.colour, east.colour), (colour_of(&s, 0), colour_of(&s, 1)));
+        assert!(west.from.abs() < 1e-6 && (east.to - total).abs() < 1e-6 && (west.to - east.from).abs() < 1e-3, "{fills:?}");
+        assert_eq!(fills.why, None);
+    }
+    // The line's ends are a degree either side of 10° east: the boundary is half way.
+    let (fills, samples) = split(&s, ids[2]);
+    let half = fills.bands[0].to / samples.metres.last().unwrap();
+    assert!((half - 0.5).abs() < 0.005, "{half}");
+    // The vertical one at 12° east is in the granite throughout.
+    let (fills, _) = split(&s, ids[1]);
+    assert!(fills.bands.len() == 1 && fills.bands[0].label == "Granite", "{fills:?}");
+    // A field names the parts; a class switched off and rows a query leaves out colour nothing.
+    s.run("layout.update", &json!({"element": ids[0], "fills": {"field": "ROCK", "labels": true}})).unwrap();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Geology").unwrap().definition_query = Some("rock = 'Granite'".into());
+    let (fills, _) = split(&s, ids[0]);
+    assert!(fills.bands.len() == 1 && fills.bands[0].label == "Granite", "{fills:?}");
+    let Some(ElementKind::Profile(p)) = s.project.layouts[0].element(ids[0]).map(|e| &e.kind) else { panic!("a profile") };
+    let given = p.fills.clone().unwrap();
+    assert_eq!((given.layer.as_str(), given.field.as_deref(), given.labels), ("Geology", Some("rock"), true));
+    // The layer renamed is followed.
+    s.run("layer.rename", &json!({"layer": "Geology", "name": "Rocks"})).unwrap();
+    let Some(ElementKind::Profile(p)) = s.project.layouts[0].element(ids[0]).map(|e| &e.kind) else { panic!("a profile") };
+    assert_eq!(p.fills.as_ref().unwrap().layer, "Rocks");
+    // Gone, the profile is drawn without them, and says so; null takes them off.
+    s.map_mut().layers.retain(|l| l.name != "Rocks");
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": ids[0], "title": "x", "band": 1})).unwrap();
+    assert!(said(&s, mark).iter().any(|t| t.contains("without their polygons' colours") && t.contains("no layer 'Rocks'")));
+    s.run("layout.update", &json!({"element": ids[0], "fills": null})).unwrap();
+    let Some(ElementKind::Profile(p)) = s.project.layouts[0].element(ids[0]).map(|e| &e.kind) else { panic!("a profile") };
+    assert_eq!(p.fills, None);
+    let _ = frame;
+}
+
+#[test]
+fn a_profiles_fills_take_a_polygon_layer_and_say_when_none_is_crossed() {
+    let (mut s, _) = with_ground();
+    geology(&mut s, 10.0);
+    s.run("layout.addElement", &json!({"kind": "section", "at": [10, 50]})).unwrap();
+    let before = s.project.layouts[0].clone();
+    for (fills, key) in [
+        (json!({"layer": "Ridges"}), "isn't a polygon layer"),
+        (json!({"layer": "DEM"}), "isn't a polygon layer"),
+        (json!({"layer": "Geology", "field": "age"}), "no field 'age'"),
+        (json!({"layer": "Geology", "label": true}), "takes no \"label\""),
+        (json!({"field": "rock"}), "fills is"),
+        (json!("Geology"), "fills is"),
+    ] {
+        let err = s.run("layout.addElement", &json!({"kind": "profile", "layer": "DEM", "fills": fills})).unwrap_err();
+        assert!(err.contains(key), "{fills}: {err}");
+    }
+    assert_eq!(s.project.layouts[0], before);
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Geology").unwrap().definition_query = Some("rock = 'Basalt'".into());
+    let mark = s.notice_mark();
+    s.run("layout.addElement", &json!({"kind": "profile", "layer": "DEM", "fills": {"layer": "Geology"}})).unwrap();
+    assert!(said(&s, mark).iter().any(|t| t.contains("no polygon of 'Geology' lies along its section line")), "{:?}", said(&s, mark));
+}
+
+#[test]
+fn profile_fills_capability_follows_saved_layouts_and_commands() {
+    let text = include_str!("../../../../schema/fixtures/layout_profile_fills.rgis");
+    let fixture = Project::from_json(text).unwrap();
+    let saved = serde_json::to_value(&fixture).unwrap();
+    assert!(saved["requires"].as_array().unwrap().contains(&json!("layout-profile-fills")), "{}", saved["requires"]);
+    assert_eq!(Project::from_json(&saved.to_string()).unwrap().layouts, fixture.layouts);
+    let mut base = json!({"format": 2, "name": "p", "maps": saved["maps"], "active_map": 0});
+    for (command, params, required) in [
+        ("layout.addElement", json!({"kind": "profile", "fills": {"layer": "Geology"}}), true),
+        ("layout.addElement", json!({"kind": "profile", "fills": null}), false),
+        ("layout.update", json!({"element": 2, "fills": {"labels": true}}), true),
+        ("layout.update", json!({"element": 2, "fills": null}), false),
+    ] {
+        base["tasks"] = json!([{"name": "Task", "steps": [{"title": "S", "command": command, "params": params}]}]);
+        let saved = serde_json::to_value(Project::from_json(&base.to_string()).unwrap()).unwrap();
+        let needs = saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-profile-fills")));
+        assert_eq!(needs, required, "{command} {params}");
+    }
+}

@@ -14593,7 +14593,12 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
                     replace(layer)
                 }
                 ElementKind::Colorbar { frame, layer: Some(layer), .. } if frames.contains(frame) => replace(layer),
-                ElementKind::Profile(p) if frames.contains(&p.frame) => replace(&mut p.layer),
+                ElementKind::Profile(p) if frames.contains(&p.frame) => {
+                    replace(&mut p.layer);
+                    if let Some(fills) = &mut p.fills {
+                        replace(&mut fills.layer);
+                    }
+                }
                 ElementKind::Bivariate(key) if frames.contains(&key.frame) => replace(&mut key.layer),
                 // A frame of this map shaped by its layer (#3457).
                 ElementKind::MapFrame { shape: rustgis_map::layout::FrameShape::Layer { layer, .. }, .. }
@@ -15089,7 +15094,9 @@ fn layouts_follow_removal(s: &mut Session, names: &[String]) {
                     vec![layer]
                 }
                 ElementKind::Colorbar { frame, layer: Some(layer), .. } if frames.contains(frame) => vec![layer],
-                ElementKind::Profile(p) if frames.contains(&p.frame) => vec![&p.layer],
+                ElementKind::Profile(p) if frames.contains(&p.frame) => {
+                    std::iter::once(&p.layer).chain(p.fills.as_ref().map(|f| &f.layer)).map(String::as_str).collect()
+                }
                 ElementKind::Bivariate(key) if frames.contains(&key.frame) => vec![&key.layer],
                 ElementKind::Text { text, .. } if texts_read_this_map => {
                     rustgis_map::layout::stat_tokens(text).iter().map(|t| t.layer).collect()
