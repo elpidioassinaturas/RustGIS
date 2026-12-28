@@ -75,7 +75,8 @@ pub(in crate::cmd::layout) fn say(s: &mut Session, li: usize, id: u32, check: El
     }
     // On this thread, which is the interface's for a command of the desktop's while it draws no
     // page off it: the notices are this command's answer, and no drawing is coming to give them.
-    let said = check_elements(layout, &mut s.project.maps, &[(id, check)]);
+    let layout = layout.clone();
+    let said = s.on_page(&layout, |layout, maps| check_elements(layout, maps, &[(id, check)]));
     s.say_element_checks(said);
 }
 

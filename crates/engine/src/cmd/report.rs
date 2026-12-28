@@ -1437,9 +1437,25 @@ fn drawn_bytes(
             .max()
             .unwrap_or_default()
     };
-    let before = revision(s);
-    let result = super::share::saying_shadows(s, "The report", |s| report_pages_bytes(s, &doc, &pages, dpi, pdf, download));
-    before.finish_revision(revision(s), Some(result), "could not draw the report")?
+    s.on_pages(&page_layouts(&pages), |s| {
+        let before = revision(s);
+        let result = super::share::saying_shadows(s, "The report", |s| report_pages_bytes(s, &doc, &pages, dpi, pdf, download));
+        before.finish_revision(revision(s), Some(result), "could not draw the report")?
+    })
+}
+
+/// The layouts `pages` draw, each once, for [`Session::on_pages`].
+pub fn page_layouts(pages: &[rustgis_render::report::Page]) -> Vec<usize> {
+    let mut drawn: Vec<usize> = pages
+        .iter()
+        .filter_map(|page| match page {
+            rustgis_render::report::Page::Layout(li) => Some(*li),
+            _ => None,
+        })
+        .collect();
+    drawn.sort_unstable();
+    drawn.dedup();
+    drawn
 }
 
 fn report_pages_bytes(

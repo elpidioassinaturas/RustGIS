@@ -113,8 +113,7 @@ pub(in crate::cmd::layout) fn raster_key_notices(map: &Map, exclude: &[String], 
 pub(in crate::cmd::layout) fn say_raster_keys(s: &mut Session, li: usize, id: u32) {
     let Some(l) = s.project.layouts.get(li) else { return };
     let Some(ElementKind::Legend { frame, exclude, all_classes, .. }) = l.element(id).map(|e| &e.kind) else { return };
-    let Some(ElementKind::MapFrame { map, .. }) = l.element(*frame).map(|f| &f.kind) else { return };
-    let said = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).map(|m| raster_key_notices(m, exclude, *all_classes));
+    let said = l.frame_shows(&s.project.maps, *frame).map(|m| raster_key_notices(&m, exclude, *all_classes));
     for said in said.unwrap_or_default() {
         s.warn(said);
     }
@@ -281,8 +280,7 @@ fn check_legend_held(l: &Layout, maps: &mut [Map], id: u32, whole: bool, say: &m
     let wrap = *wrap_width;
     let one_row = *one_row;
     let (headings, class_details) = (headings.list.clone(), class_details.clone());
-    let found =
-        shown.and_then(|(name, center, scale)| Some((maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
+    let found = shown.and_then(|(name, center, scale)| Some((maps.iter_mut().find(|m| m.is_called(&name))?, center, scale)));
     let Some((map, center, scale)) = found else {
         if whole {
             say.warn("the legend's frame shows no map of this project, so the legend lists nothing");
@@ -675,9 +673,8 @@ pub(crate) fn legend_counts_param(p: &Value) -> Result<Option<bool>, String> {
 /// otherwise. Said when the colorbar is added, or set back to no layer.
 pub(in crate::cmd::layout) fn colorbar_without_raster(s: &Session, li: usize, frame: u32) -> Option<String> {
     let l = s.project.layouts.get(li)?;
-    let Some(ElementKind::MapFrame { map, .. }) = l.element(frame).map(|f| &f.kind) else { return None };
-    let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map))?;
-    if rustgis_map::layout::colorbar_layer(m, None).is_some() {
+    let m = l.frame_shows(&s.project.maps, frame)?;
+    if rustgis_map::layout::colorbar_layer(&m, None).is_some() {
         return None;
     }
     // Those the legend lists, and colour tables over more values than it can list, which nothing keys.
@@ -735,7 +732,7 @@ pub(in crate::cmd::layout) fn colorbar_layer(
                 (None, None) => Err(format!("no layer '{n}' in {map}: {}", rustgis_map::layout::COLORBAR_SHOWS)),
             }
         }
-        None => Ok(rustgis_map::layout::colorbar_layer(m, None).map(|l| l.name.clone())),
+        None => Ok(rustgis_map::layout::colorbar_layer(&*frame_shown(input, l, frame)?, None).map(|l| l.name.clone())),
     }
 }
 

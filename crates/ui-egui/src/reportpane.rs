@@ -356,8 +356,10 @@ fn preview(app: &mut RustGisApp, ui: &mut Ui, i: usize, t: &Tokens) {
         let (drawn, said) = rustgis_engine::render::shadows_said(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
                 let page = page.min(pages.len().saturating_sub(1));
-                let (pm, _, _) =
-                    rustgis_engine::render::report::draw_page(doc, pages, page, 60.0, &s.project.layouts, &mut s.project.maps)?;
+                let drawn = rustgis_engine::cmd::report::page_layouts(pages.get(page).map_or(&[], std::slice::from_ref));
+                let (pm, _, _) = s.on_pages(&drawn, |s| {
+                    rustgis_engine::render::report::draw_page(doc, pages, page, 60.0, &s.project.layouts, &mut s.project.maps)
+                })?;
                 Ok((pm, page, pages.len()))
             }))
             .unwrap_or_else(|payload| Err(crate::bug("the preview", payload.as_ref())))

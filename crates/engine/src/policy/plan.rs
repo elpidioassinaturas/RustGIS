@@ -933,7 +933,7 @@ impl<'a> Builder<'a> {
             .maps
             .iter()
             .filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id))
-            .fold(Effects::NONE, |reach, map| reach.union(crate::cmd::tiles::render_reach(map)));
+            .fold(inputs.reach, |reach, map| reach.union(crate::cmd::tiles::render_reach(map)));
         n.effects = n.effects.union(render);
         if n.id() == "snapshot"
             && let Some(path) = super::snapshot_save_path(params)

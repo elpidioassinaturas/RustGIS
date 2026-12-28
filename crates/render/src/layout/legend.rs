@@ -1014,10 +1014,11 @@ pub fn legends_pending(layout: &Layout, maps: &[Map]) -> bool {
     let layout = &*super::anchored_page(layout, maps);
     layout.elements.iter().filter(|e| e.visible && on_page(layout, e)).any(|e| {
         let ElementKind::Legend { frame, exclude, .. } = &e.kind else { return false };
-        let Some(ElementKind::MapFrame { map, center, scale, bearing, pitch, .. }) = layout.element(*frame).map(|f| &f.kind) else {
+        let Some(ElementKind::MapFrame { center, scale, bearing, pitch, .. }) = layout.element(*frame).map(|f| &f.kind) else {
             return false;
         };
-        let Some(m) = maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)) else { return false };
+        let Some(m) = layout.frame_shows(maps, *frame) else { return false };
+        let m = &*m;
         let cam = frame_camera(m, *center, *scale, *bearing, *pitch);
         tile_legends_pending(m, m.ground_res_at(&cam) / rustgis_geom::PIXEL_M, exclude)
     })

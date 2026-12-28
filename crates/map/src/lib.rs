@@ -4039,6 +4039,10 @@ pub struct Map {
     /// ([`Map::leave_reads`]).
     #[serde(skip)]
     reads_left: bool,
+    /// What the frames of a page being drawn call it, when it is a copy showing a map theme
+    /// ([`Map::is_called`]). None for the project's own maps.
+    #[serde(skip)]
+    drawn_as: Option<String>,
 }
 
 fn earth() -> String {
@@ -4145,6 +4149,7 @@ impl Map {
             instance_id: _,
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = self;
         layers.iter().any(|l| l.any_saved_crs(pred))
     }
@@ -4197,6 +4202,7 @@ impl Map {
             instance_id: next_layer_instance(),
             group_instances: Default::default(),
             reads_left: false,
+            drawn_as: None,
         }
     }
 
@@ -6773,6 +6779,7 @@ impl Map {
             instance_id: _,
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = self;
         let mut out = Vec::new();
         for (group, g) in service_groups.iter().enumerate() {

@@ -69,7 +69,7 @@ pub(in crate::cmd::layout) fn say_frame_shape(s: &mut Session, li: usize, id: u3
 pub(in crate::cmd::layout) fn check_frame_shape(layout: &Layout, maps: &[Map], id: u32, say: &mut Said) {
     let Some(e) = layout.element(id) else { return };
     let ElementKind::MapFrame { map, shape: FrameShape::Layer { .. }, .. } = &e.kind else { return };
-    let Some(m) = maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)) else { return };
+    let Some(m) = maps.iter().find(|m| m.is_called(map)) else { return };
     let name = if e.name.trim().is_empty() { "Map Frame" } else { e.name.as_str() };
     let Some(said) = rustgis_render::layout::frame_shape_lost(m, e) else { return };
     let (code, said) = match said {
@@ -91,17 +91,31 @@ pub(in crate::cmd::layout) fn map_graticule_off(p: &Value) -> Result<Option<bool
     }
 }
 
+/// `"theme"`: the theme of `map` a frame follows (#4887), as the map spells it; `null` for none.
+/// None when not given.
+pub(in crate::cmd::layout) fn frame_theme(map: &Map, p: &Value) -> Result<Option<Option<String>>, String> {
+    let name = match p.get("theme") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(v) => v.as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or("theme is a map theme's name, or null for none")?,
+    };
+    let theme = map.theme_index(name).and_then(|i| map.themes.get(i));
+    theme.map(|t| Some(Some(t.name.clone()))).ok_or_else(|| format!("no map theme '{name}'"))
+}
+
 pub(in crate::cmd::layout) fn add_frame(s: &mut Session, p: &Value) -> CmdResult {
     let shape = frame_shape(p)?;
     let hide = map_graticule_off(p)?.unwrap_or(false);
-    let map = added_frame_map(s, p)?.name.clone();
+    let shown = added_frame_map(s, p)?;
+    let (map, follows) = (shown.name.clone(), frame_theme(shown, p)?.flatten());
     let i = index(s, p)?;
     let l = s.project.layouts.get(i).ok_or("no layout")?;
     let n = l.elements.len() as f64;
     let rect = place(p, l, (15.0 + n * 5.0, 25.0 + n * 5.0, l.width * 0.5, l.height * 0.5))?;
     let mut kind = frame_kind(s, &map, rect.2, shape);
-    if let ElementKind::MapFrame { hide_graticule, .. } = &mut kind {
+    if let ElementKind::MapFrame { hide_graticule, theme, .. } = &mut kind {
         *hide_graticule = hide;
+        *theme = follows;
     }
     let l = s.project.layouts.get_mut(i).ok_or("no layout")?;
     let first = l.first_frame();
@@ -109,6 +123,7 @@ pub(in crate::cmd::layout) fn add_frame(s: &mut Session, p: &Value) -> CmdResult
     // Placed past the page's edge, it is said (#3389).
     say_off_page(s, i, id);
     say_frame_shape(s, i, id);
+    crate::cmd::themes::say_frame_theme(s, i, id);
     // The first frame decides the figures of the texts (#2853): a layout that had none reads them
     // from this one now, and what its map lacks is said.
     if first.is_none() {
@@ -649,7 +664,10 @@ pub(crate) fn frame_zoom_layers(s: &Session, p: &Value) -> Option<(usize, Vec<u3
     unlocked(l, frame).ok()?;
     let m = frame_map(s, l, frame).ok()?;
     let ids = match ps(p, "to").unwrap_or("view") {
-        "full" => m.layers.iter().filter(|x| m.shows(x)).map(|x| x.id).collect(),
+        "full" => {
+            let shown = frame_shown(s, l, frame).ok()?;
+            shown.layers.iter().filter(|x| shown.shows(x)).map(|x| x.id).collect()
+        }
         "layer" => vec![crate::cmd::given_layer(m, p, "layer")?.ok()?.id],
         _ => return None,
     };
@@ -676,7 +694,7 @@ pub(crate) fn frame_zoom_target(s: &Session, p: &Value) -> Result<(usize, u32), 
 pub(crate) fn frame_for_labels(s: &Session, p: &Value) -> Result<(Layout, rustgis_map::layout::Element, rustgis_map::Map), String> {
     let (li, frame) = frame_zoom_target(s, p)?;
     let l = s.project.layouts.get(li).ok_or("no layout")?;
-    let map = frame_map(s, l, frame)?.detached();
+    let map = frame_shown(s, l, frame)?.detached();
     let e = l.element(frame).ok_or("no such frame")?.clone();
     Ok((l.clone(), e, map))
 }
@@ -710,7 +728,7 @@ pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResul
             }
         }
         "full" => {
-            let e = m.shown_extent();
+            let e = frame_shown(s, l, frame)?.shown_extent();
             set_frame(s, li, frame, &e)?;
         }
         "selection" => {

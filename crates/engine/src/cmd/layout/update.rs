@@ -509,6 +509,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         if hidden.is_some() && !matches!(kind, ElementKind::MapFrame { .. }) {
             return Err("only map frames take mapGraticule".into());
         }
+        // The map theme it follows is read with its map, below (#4887).
+        if gives(p, "theme") && !matches!(kind, ElementKind::MapFrame { .. }) {
+            return Err("only map frames follow a theme".into());
+        }
         // `"border": null` gives the frame the default border back; an object changes the colour
         // and width it names, a width of 0 drawing none (#2557).
         let border = match (kind, p.get("border")) {
@@ -676,6 +680,15 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         None => None,
     };
     let kind_now = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
+    // The theme the frame follows, one of the map it will show (#4887).
+    let new_theme = match kind_now {
+        Some(ElementKind::MapFrame { .. }) if gives(p, "theme") => {
+            let l = s.project.layouts.get(li).ok_or("no layout")?;
+            frame_theme(if map_name.is_some() { added_frame_map(s, p)? } else { frame_map(s, l, id)? }, p)?
+        }
+        // Null for none, though its map is gone.
+        _ => p.get("theme").map(|_| None),
+    };
     if gives(p, "color") && matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
         return Err(NORTH_ARROW_NO_COLOR.into());
     }
@@ -1411,9 +1424,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 key.clone_from(new);
             }
         }
-        ElementKind::MapFrame { map, center, scale, bearing, pitch, border_color, border_width, sections, shape, .. } => {
+        ElementKind::MapFrame { map, theme, center, scale, bearing, pitch, border_color, border_width, sections, shape, .. } => {
             if let Some(v) = new_shape {
                 *shape = v;
+            }
+            if let Some(v) = new_theme {
+                *theme = v;
             }
             if let Some((new, _)) = &new_sections {
                 sections.clone_from(new);
@@ -1727,6 +1743,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     // it (#3457).
     if gives(p, "shape") || gives(p, "map") {
         super::frame::say_frame_shape(s, li, id);
+    }
+    if gives(p, "theme") {
+        crate::cmd::themes::say_frame_theme(s, li, id);
     }
     say_text_fits(s, li, &anchored_ids, false);
     say_held(s, "Element Properties", held);

@@ -385,6 +385,11 @@ fn theme_notices_can_be_translated() {
     s.run("map.addTiles", &json!({"url": "https://other.example.com/{z}/{x}/{y}.png", "name": "Relief", "overlay": true})).unwrap();
     s.run("layer.remove", &json!({"layer": "Rivers"})).unwrap();
     assert_eq!(keys(&mut s, "map.theme.apply", json!({"name": "a"})), [true, true]);
+    s.run("layout.new", &json!({"template": "blank"})).unwrap();
+    s.run("group.add", &json!({"name": "New"})).unwrap();
+    assert_eq!(keys(&mut s, "layout.addFrame", json!({"theme": "a"})), [true, true]);
+    assert_eq!(keys(&mut s, "map.theme.remove", json!({"name": "a"})), [true]);
+    s.run("map.theme.add", &json!({"name": "a"})).unwrap();
     #[cfg(not(target_arch = "wasm32"))]
     {
         let path = std::env::temp_dir().join(format!("rustgis-theme-notice-{}.rgismpk", std::process::id()));
@@ -517,4 +522,35 @@ fn importing_a_standalone_map_repairs_themes_before_converting_cog_tiles() {
     into3.run("map.import", &json!({"path": path3.to_str().unwrap()})).unwrap();
     assert!(into3.map().themes[0].layers.iter().all(|e| e.id != into3.map().layer_by_name("Image").unwrap().id));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A frame shows the web tile layers of its theme, told apart by name, and exporting its page needs
+/// the network for one the map view hides.
+#[test]
+fn a_frame_s_theme_shows_its_web_tiles_and_their_reach_is_reviewed() {
+    use crate::policy::{AgentAccess, Call, Effect, Effects, Outcome, Revocation, Scope};
+    struct LocalOnly;
+    impl Revocation for LocalOnly {
+        fn allows(&self, effects: Effects) -> bool {
+            !effects.contains(Effect::Network)
+        }
+    }
+    let scope = Scope::agent(AgentAccess::Allow, false, "frame-theme-network", None, std::sync::Arc::new(LocalOnly));
+    let export = Call::command("layout.export", json!({"path": std::env::temp_dir().join("rustgis-4887-never.png")}));
+    let mut s = stacked();
+    show_tiles(&mut s, "Satellite", false);
+    s.run("map.theme.add", &json!({"name": "Relief"})).unwrap();
+    show_tiles(&mut s, "Relief", false);
+    s.run("layout.new", &json!({"name": "Page", "template": "blank"})).unwrap();
+    s.run("layout.addFrame", &json!({})).unwrap();
+    let tiles = |s: &Session| -> Vec<String> {
+        let map = s.project.layouts[0].frame_shows(&s.project.maps, 1).unwrap();
+        map.tiles.iter().filter(|t| t.visible).map(|t| t.name.clone()).collect()
+    };
+    assert!(tiles(&s).is_empty());
+    assert!(!matches!(s.review(&scope, &export), Outcome::Refused(_)), "nothing of the web is drawn");
+    s.run("layout.update", &json!({"element": 1, "theme": "Relief"})).unwrap();
+    assert_eq!(tiles(&s), ["Relief"]);
+    assert!(matches!(s.review(&scope, &export), Outcome::Refused(_)), "the theme's tiles are drawn");
+    assert!(s.map().tiles.iter().all(|t| !t.visible));
 }
