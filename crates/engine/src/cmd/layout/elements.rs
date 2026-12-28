@@ -1212,6 +1212,14 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let held = held_width(p, "section width", rustgis_map::layout::SECTION_WIDTHS).into_iter().chain(held_ticks(p)).collect();
             say_held(s, "Add Element", held);
             say_section_not_drawn(s, i, frame, &name);
+            // The profiles of a line removed before follow the one that takes its name (#5194).
+            let mut unscaled = Vec::new();
+            if let Some(l) = s.project.layouts.get_mut(i) {
+                unscaled = drop_frame_scales(l, frame, &name);
+                l.fit_profiles();
+            }
+            say_held(s, "Add Element", unscaled);
+            say_profiles_unscaled(s, i, frame);
             return Ok(json!({"element": frame, "section": name}));
         }
         o => return Err(format!("unknown element kind '{o}'")),

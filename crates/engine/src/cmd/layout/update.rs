@@ -1710,9 +1710,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         }
         l.fit_profiles();
     }
-    for name in unscaled {
-        s.warn(format!("Element Properties: '{name}': {SCALE_DROPPED}"));
-    }
+    say_held(s, "Element Properties", unscaled);
     if frame_view || new_sections.is_some() {
         say_profiles_unscaled(s, li, id);
     }

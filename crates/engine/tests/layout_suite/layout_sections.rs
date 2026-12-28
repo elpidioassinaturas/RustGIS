@@ -933,6 +933,22 @@ fn a_profile_at_its_frames_scale_is_as_wide_as_its_section_at_one_to_n() {
     assert!(!scaled(&s));
     s.run("edit.undo", &json!({})).unwrap();
     assert!(scaled(&s));
+    // Its section removed, it keeps the scale, a change of its own included, for the line over the
+    // ground that takes the name; one beside the frame drops it, and says so.
+    let line = json!({"kind": "section", "name": "A", "direction": "line", "from": [9, 49], "to": [11, 50.2]});
+    for (again, keeps) in [(line, true), (json!({"kind": "section", "name": "A"}), false)] {
+        s.run("layout.update", &json!({"element": frame, "section": {"name": "A", "remove": true}})).unwrap();
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": id, "title": "T"})).unwrap();
+        assert!(scaled(&s) && said(&s, mark).iter().all(|t| !t.contains("scale dropped")), "{:?}", said(&s, mark));
+        let mark = s.notice_mark();
+        s.run("layout.addElement", &again).unwrap();
+        assert_eq!(scaled(&s), keeps);
+        assert_eq!(said(&s, mark).iter().any(|t| t.contains("scale dropped")), !keeps, "{:?}", said(&s, mark));
+        if keeps {
+            assert!((width(&s, id) - ground / 1e7 * 1000.0).abs() < 1e-9, "{}", width(&s, id));
+        }
+    }
     // Another kind takes no scale.
     let err = s.run("layout.addElement", &json!({"kind": "text", "text": "T", "scale": "frame"})).unwrap_err();
     assert!(err.contains("takes no \"scale\""), "{err}");

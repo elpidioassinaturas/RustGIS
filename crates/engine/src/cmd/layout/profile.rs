@@ -178,8 +178,9 @@ fn profile_params(s: &Session, l: &Layout, p: &Value, mut base: Profile) -> Resu
     let free = line.is_some_and(|line| line.path().is_some());
     match p.get("scale") {
         None => {
-            // Moved beside its frame, it is at the map's scale as that is.
-            if base.frame_scale && !free {
+            // Moved beside its frame, it is at the map's scale as that is. (One whose section is
+            // gone keeps it for the line that takes its place.)
+            if base.frame_scale && line.is_some() && !free {
                 base.frame_scale = false;
                 held.push(SCALE_DROPPED.to_string());
             }
@@ -499,8 +500,8 @@ pub(in crate::cmd::layout) fn check_profile(layout: &Layout, maps: &[Map], id: u
 pub(in crate::cmd::layout) const SCALE_DROPPED: &str = "scale dropped: beside its frame a profile is already at the map's scale";
 
 /// Takes the frame's scale from the profiles of section line `name` of frame `frame` when the line
-/// isn't over the ground (#5194): turned so, it has no ground length to be as wide as. Gives the
-/// names of those it was taken from.
+/// isn't over the ground (#5194): turned so, it has no ground length to be as wide as. Gives what
+/// to say of each.
 pub(in crate::cmd::layout) fn drop_frame_scales(l: &mut Layout, frame: u32, name: &str) -> Vec<String> {
     let free = match l.element(frame).map(|e| &e.kind) {
         Some(ElementKind::MapFrame { sections, .. }) => {
@@ -519,7 +520,7 @@ pub(in crate::cmd::layout) fn drop_frame_scales(l: &mut Layout, frame: u32, name
             && p.section.trim().to_lowercase() == name.trim().to_lowercase()
         {
             p.frame_scale = false;
-            dropped.push(e.name.clone());
+            dropped.push(format!("'{}': {SCALE_DROPPED}", e.name));
         }
     }
     dropped
