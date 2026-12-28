@@ -790,11 +790,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     are the same in every export. A line can be wider than the width by up to 0.01 mm, and a single
     character wider than the width is never split: it has a line of its own. A name that would take
     more than 200 lines stays on one. A block of nested sizes and the subtitle stay as they are. A
-    class's text (below) is broken at the same width. In
-    the Format pane, the Wrap names box turns it on at the room a class label has in its column
-    (the box less the patch, the label's indent and the gaps between columns), and Wrap width
-    sets it. The start counts a column for each class in one row and one more than the column
-    breaks; a fit that adds columns picks its own count, which it doesn't know.
+    class's text (below) is broken at the same width. In the Format pane, the Wrap names box turns
+    it on at the room a class label has in its column (the box less the patch, the label's indent
+    and the gaps between columns), and Wrap width sets it. The start counts a column for each class
+    in one row and one more than the column breaks; a fit that adds columns picks its own count,
+    which it doesn't know.
   - **Area patch shape** (`"patchShape"`: `"rectangle"`, `"rounded"` or `"circle"`; a rectangle
     unless set; **Area patch** in the Format pane): the shape of the patch of a polygon row, a
     classified raster's class or a layer without geometry. `"rounded"` rounds its corners by a
@@ -962,12 +962,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **Class texts** (`"text"` in `"classDetails"`, set by commands): a paragraph that describes the
     class, under its title or label:
     `layout.update {"element": 3, "wrapWidth": 60, "classDetails": {"Geology": {"Qa": {"title": "Alluvium", "text": "Sand and gravel of the present rivers."}}}}`.
-    It is written in the labels' font and colour at nine tenths of their size, and the rows
-    below move down by its height. It is broken into lines at `"wrapWidth"`; without one, only at its
-    own line breaks and past 500 characters, so a long text needs a width. At most 1000 characters, and 200 lines: the rest is
-    left out, and said when the legend is drawn. Like a name's lines, a text stays whole with
-    its row: a row the box has no height for is left out, and said. Sizes drawn one inside
-    another have no room for one.
+    It is written in the labels' font and colour at nine tenths of their size, and the rows below
+    move down by its height. It is broken into lines at `"wrapWidth"`; without one, only at its own
+    line breaks and past 500 characters, so a long text needs a width. At most 1000 characters and
+    200 lines: the rest is left out, and said when the legend is drawn. Under a fit with very long
+    texts (over 10,000 characters together), the search between sizes steps wider than a quarter
+    point so fitting stays bounded. Like a name's lines, a text stays whole with its row: a row the
+    box has no height for is left out, and said. Sizes drawn one inside another have no room for
+    one.
   - **Patches** (`"patches"`, or the colour button beside a class in the Layers section): a patch
     of the legend's own for a layer or a class, drawn in place of its symbol's colours while the map
     keeps the symbol, a white outline on white paper say:

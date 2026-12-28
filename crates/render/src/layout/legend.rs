@@ -548,7 +548,7 @@ impl LegendRow<'_> {
             return drawn_pieces(shown.lines()).take(MAX_TEXT_LINES + 1).map(str::to_string).collect();
         };
         let width = (width + COLORBAR_TITLE_SLACK_MM) * PT_PER_MM;
-        let lines = crate::report::wrap_lines(shown, width, |t| f64::from(text::measure_in(t, pt, face)), MAX_TEXT_LINES);
+        let lines = crate::report::wrap_lines(shown, width, |t| measure_all(t, pt, face), MAX_TEXT_LINES);
         drawn_pieces(lines.iter().map(String::as_str)).take(MAX_TEXT_LINES + 1).map(str::to_string).collect()
     }
 
@@ -1379,13 +1379,34 @@ fn fit_measured(
         LegendFit::AdjustColumnsAndSize => largest_fitting(text_size, |pt| trials.columns_at(n, pt)),
     };
     let fitted = match fit.kept() {
-        LegendFit::AdjustSize | LegendFit::AdjustColumnsAndSize if look.wrap.is_some() && !fitted.fits() => {
+        LegendFit::AdjustSize | LegendFit::AdjustColumnsAndSize if look.wrap.is_some() && !fitted.fits() && !fit_cancelled() => {
             trials.between(n, fit.kept(), text_size).unwrap_or(fitted)
         }
         _ => fitted,
     };
     let sizes = trials.take(fitted.size);
     (fitted, sizes)
+}
+
+/// Whether the layout view or export running this fit has been cancelled.
+fn fit_cancelled() -> bool {
+    crate::cancel::requested() || rustgis_data::progress::check().is_err()
+}
+
+/// How wide `text` is in `face` at `pt` points, measured in chunks of [`text::MAX_LINE_CHARS`] so
+/// a candidate line past a single shaper call's limit isn't under-measured while wrapping.
+fn measure_all(text: &str, pt: f32, face: text::Face) -> f64 {
+    if text.len() <= text::MAX_LINE_CHARS {
+        return f64::from(text::measure_in(text, pt, face));
+    }
+    let mut rest = text;
+    let mut total = 0.0;
+    while !rest.is_empty() {
+        let end = rest.char_indices().nth(text::MAX_LINE_CHARS).map_or(rest.len(), |(i, _)| i);
+        total += f64::from(text::measure_in(&rest[..end], pt, face));
+        rest = &rest[end..];
+    }
+    total
 }
 
 /// How many characters the texts under a legend's classes hold for [`Trials::between`] to skip one
@@ -1475,7 +1496,7 @@ impl Trials<'_, '_> {
         let stride = u32::try_from(1 + held / BETWEEN_TEXT_CHARS).unwrap_or(u32::MAX);
         let mut step = 1_u32;
         loop {
-            if crate::cancel::requested() {
+            if fit_cancelled() {
                 return None;
             }
             let pt = text_size - LEGEND_FIT_STEP_PT * f64::from(step);
@@ -1529,20 +1550,20 @@ impl Trials<'_, '_> {
 /// by a rounding; then it can be a smaller size that fits, never one that doesn't. The list holds
 /// at most 385 sizes, `text_size` being in range, so `try_at` is asked at most 11 times here, where
 /// trying each size in turn would ask up to 385. Each answer is one `try_at` measured, so a size
-/// called fitting fits.
+/// called fitting fits. Stops early when the drawing is cancelled.
 fn largest_fitting(text_size: f64, mut try_at: impl FnMut(f64) -> (Fitted, bool)) -> Fitted {
     let least = *LAYOUT_TEXT_SIZE.start();
     let most_steps = ((*LAYOUT_TEXT_SIZE.end() - least) / LEGEND_FIT_STEP_PT).ceil();
     let first = try_at(text_size);
     let steps = ((text_size - least) / LEGEND_FIT_STEP_PT).ceil().clamp(0.0, most_steps) as usize;
-    if first.1 || steps == 0 {
+    if first.1 || steps == 0 || fit_cancelled() {
         return first.0;
     }
     let (last, last_fits) = try_at(least);
     // The size `low` steps down doesn't fit; `high` steps down, the best so far, does.
     let (mut low, mut high, mut best) = (0, steps, last);
     if last_fits {
-        while high - low > 1 {
+        while high - low > 1 && !fit_cancelled() {
             let middle = low + (high - low) / 2;
             let (f, fits) = try_at((text_size - LEGEND_FIT_STEP_PT * middle as f64).max(least));
             if fits {

@@ -184,7 +184,7 @@ fn a_fit_finds_a_middle_size_for_a_broken_text() {
 }
 
 /// A text's line longer than a line draws goes on in the next, parted at a space when it has one, with
-/// a wrap width or without: none of it is lost.
+/// a wrap width or without: none of it is lost, and wrapping still measures past 500 characters.
 #[test]
 fn a_line_past_500_characters_is_drawn_whole() {
     let map = classed(GeometryType::Polygon, &[NAVY]);
@@ -198,6 +198,25 @@ fn a_line_past_500_characters_is_drawn_whole() {
             assert_eq!((got, said), (want.clone(), vec![]), "{wrap:?}");
             assert!(lines.last().unwrap().0.ends_with('Z'));
         }
+    }
+    // A wide word past the 500th character still wraps to `wrapWidth` instead of being ignored
+    // by a single 500-character shaper call.
+    let narrow_prefix = "i".repeat(500);
+    let wide_tail = "W".repeat(300);
+    let long = format!("{narrow_prefix} {wide_tail}");
+    let given = details("shapes", &[("a", ["", "", &long])]);
+    let o = LegendOptions { wrap: Some(165.0), size: legend_size(4.0), text_size: 4.0, ..own(opts(false)) };
+    let (_, (lines, said)) = drawn(&map, Some(&given), o, (600.0, 300.0, 1), WHITE);
+    assert_eq!(said, []);
+    let para: Vec<&str> = lines[1..].iter().map(|l| l.0.as_str()).collect();
+    let pt = LEGEND_LABEL_PT * o.size * 0.9;
+    let prefix_w = text::measure_in(&narrow_prefix, pt, o.face);
+    let limit = (165.0 + COLORBAR_TITLE_SLACK_MM) * PT_PER_MM;
+    assert!(f64::from(prefix_w) < limit, "prefix should fit inside wrapWidth: {prefix_w} vs {limit}");
+    assert!(para.len() > 2, "wide tail past 500 chars must wrap: {para:?}");
+    for line in &para {
+        let w = f64::from(text::measure_in(line, pt, o.face));
+        assert!(w <= limit + 1e-3, "wrapped line exceeds wrapWidth ({w} > {limit}): len={}", line.len());
     }
 }
 
