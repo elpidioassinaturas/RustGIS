@@ -1116,6 +1116,7 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
         out.push(columns.clone());
     }
     for &row in &rows {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         // Group values compare as the sort does: numbers by value (1 and 1.0 are one group).
         let norm = |g: Option<usize>| match g.and_then(|g| ds.value(row, g).as_f64()) {
             Some(x) => format!("{x}"),
@@ -1217,6 +1218,7 @@ fn blocks(s: &Session, i: usize, out: &mut Vec<Block>, seen: &mut Vec<usize>, de
         let vi = c.value.as_deref().and_then(|v| ds.field_index(v));
         let mut sums: BTreeMap<String, f64> = BTreeMap::new();
         for &row in &rows {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let k = cell(ds, row, Some(ci));
             let v = match vi {
                 Some(vi) => ds.value(row, vi).as_f64().unwrap_or(0.0),
@@ -1304,7 +1306,8 @@ pub fn preview(s: &mut Session, i: usize, page: usize, built: Option<std::sync::
         Some(built) => built,
         None => std::sync::Arc::new(pages(s, i)?),
     };
-    // Told to stop while it was built: its page isn't drawn.
+    // The build looks at the stop at each record; its totals and its layout in pages don't, and are
+    // made to the end. Told to stop meanwhile, no page is drawn.
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     let (doc, pages) = &*built;
     let page = page.min(pages.len().saturating_sub(1));

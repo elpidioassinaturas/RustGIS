@@ -323,14 +323,13 @@ pub fn report(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     });
 }
 
-/// The project ([`rustgis_engine::Session::opened`]) and report a page is of. The report by name too,
-/// as another takes its number once it is deleted.
-type Of = (u64, usize, String);
+/// The project ([`rustgis_engine::Session::opened`]) and report a page is of: the report by its
+/// instance, as another can take its number and its name once it is deleted.
+type Of = (u64, Option<u64>);
 
 /// Report `i` of the project open now.
 fn of(app: &RustGisApp, i: usize) -> Of {
-    let name = app.session.project.reports.get(i).map(|r| r.name.clone()).unwrap_or_default();
-    (app.session.opened, i, name)
+    (app.session.opened, app.session.project.reports.get(i).map(|r| r.instance_id()))
 }
 
 /// The page the preview shows.
@@ -381,8 +380,8 @@ impl ReportState {
 
 /// What a page is drawn for: the report, the page and the project's revision. Any change to the
 /// report, its data or the selection runs a command, which moves the revision on.
-fn key_of(((opened, i, name), revision): &BuiltFor, page: usize) -> String {
-    format!("{opened}#{i}#{page}#{revision}#{name}")
+fn key_of(((opened, report), revision): &BuiltFor, page: usize) -> String {
+    format!("{opened}#{report:?}#{page}#{revision}")
 }
 
 /// What the preview shows now ([`key_of`]).
@@ -467,7 +466,7 @@ fn show(app: &mut RustGisApp, ctx: &egui::Context, key: &str, built_for: BuiltFo
     let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
     let texture = ctx.load_texture("report_preview", img, egui::TextureOptions::LINEAR);
     let key = crate::layoutview::preview_key(&key_of(&built_for, made.page), &made.shadows, drawn_at);
-    app.reports.preview = Some(Shown { of: built_for.0.clone(), key, texture, pages: made.built.1.len() });
+    app.reports.preview = Some(Shown { of: built_for.0, key, texture, pages: made.built.1.len() });
     app.reports.built = Some((built_for, made.built));
 }
 
@@ -567,9 +566,18 @@ fn preview(app: &mut RustGisApp, ui: &mut Ui, i: usize, t: &Tokens) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     let Some(shown) = &app.reports.preview else {
-        if drawing {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(300.0), 40.0), egui::Sense::hover());
-            busy(ui, rect.center());
+        if drawing && let Some(r) = app.session.project.reports.get(i) {
+            // The room its page and buttons take, so the boxes below keep their place as it lands.
+            let w = ui.available_width().min(300.0);
+            let h = w * (r.height / r.width.max(1.0)) as f32;
+            let frame = egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.border)).show(ui, |ui| {
+                ui.allocate_exact_size(vec2(w, h), egui::Sense::hover());
+            });
+            busy(ui, frame.response.rect.center());
+            ui.horizontal(|ui| {
+                ui.add_enabled(false, egui::Button::new("◀"));
+                ui.add_enabled(false, egui::Button::new("▶"));
+            });
         }
         return;
     };
@@ -718,10 +726,15 @@ mod tests {
         use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable;
         let (mut h, go) = held_pane();
+        let title = |h: &egui_kittest::Harness<'static, RustGisApp>| h.get_by_role_and_label(Role::TextInput, "Title").rect();
+        h.step();
+        h.step();
+        let first = title(&h);
         go.send(()).unwrap();
         settle(&mut h);
-        let title = |h: &egui_kittest::Harness<'static, RustGisApp>| h.get_by_role_and_label(Role::TextInput, "Title").rect();
         let at = title(&h);
+        // Within a point: the page drawn is whole pixels.
+        assert!((first.top() - at.top()).abs() <= 1.0, "the first page lands in the room kept for it: {first} {at}");
         let go = hold_next(&mut h);
         h.state_mut().run("report.update", json!({"report": 0, "where": "pop_max > 1000000"})).unwrap();
         h.step();
@@ -787,9 +800,10 @@ mod tests {
         settle(&mut h);
         assert!(h.state().reports.preview.is_some());
         let app = h.state_mut();
-        app.run("report.new", json!({"layer": "Cities"})).unwrap();
+        let name = app.session.project.reports[0].name.clone();
         app.run("report.remove", json!({"report": 0})).unwrap();
-        assert_eq!(app.session.project.reports.len(), 1);
+        app.run("report.new", json!({"layer": "Cities", "name": name})).unwrap();
+        assert_eq!(app.session.project.reports.iter().map(|r| &r.name).collect::<Vec<_>>(), [&name]);
         let go = hold_next(&mut h);
         h.step();
         assert!(h.state().reports.preview.is_none(), "the page of the report deleted");
