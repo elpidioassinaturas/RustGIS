@@ -95,7 +95,12 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
     if band >= r.bands.len() {
         return Err(format!("its layer '{}' has no band {} (it has {})", layer.name, p.band, r.bands.len()));
     }
-    let split = |line: &[(Coord, f64)]| p.fills.as_ref().map(|f| profile_fills::split(map, f, line, (*scale, layout.decimal_comma)));
+    let base_env = p.fills.as_ref().map(|_| series_env(layout, maps).unwrap_or_default());
+    let split = |line: &[(Coord, f64)]| {
+        p.fills
+            .as_ref()
+            .map(|f| profile_fills::split(map, f, line, (*scale, layout.decimal_comma), base_env.as_ref().unwrap_or(&Env::default())))
+    };
     if let Some(path) = path {
         let mut out = path_samples(r, band, path);
         if p.fills.is_some() {
@@ -244,6 +249,12 @@ pub struct ProfileNote {
     pub unpatterned: bool,
     /// Drawn, its parts' labels left out for want of room, and all the labels its parts have.
     pub unlabelled: (usize, usize),
+    /// Drawn, the `fills.field` name missing when `labels` is on (fell back to class labels).
+    pub missing_field: Option<String>,
+    /// Drawn, its parts' labels cut to the maximum length.
+    pub cut_labels: usize,
+    /// Drawn, control characters replaced by spaces in its parts' labels.
+    pub cleaned_chars: usize,
 }
 
 /// What `layout`'s visible profiles say as the page is now: those not drawn, and why, those read
@@ -255,6 +266,14 @@ pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
         _ => None,
     });
     profiles.filter_map(|(e, p)| profile_note(e, &profile_samples(layout, maps, p))).collect()
+}
+
+/// What one visible profile (`id`) of `layout` says as the page is now, without reading other
+/// profiles on the page.
+pub fn profile_not_drawn(layout: &Layout, maps: &[Map], id: u32) -> Option<ProfileNote> {
+    let e = layout.element(id).filter(|e| e.visible)?;
+    let ElementKind::Profile(p) = &e.kind else { return None };
+    profile_note(e, &profile_samples(layout, maps, p))
 }
 
 /// What profile `e` says of what it read ([`profiles_not_drawn`]), if anything.
@@ -275,6 +294,9 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
         unfilled: None,
         unpatterned: false,
         unlabelled: (0, 0),
+        missing_field: None,
+        cut_labels: 0,
+        cleaned_chars: 0,
     };
     match read {
         Err(why) => Some(ProfileNote { why: Some(why.clone()), ..none }),
@@ -308,10 +330,35 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
             let cut = s.values.iter().flatten().filter(|v| min.is_some_and(|m| **v < m) || max.is_some_and(|m| **v > m)).count();
             let unfilled = s.fills.as_ref().and_then(|f| f.why.clone());
             let unpatterned = s.fills.as_ref().is_some_and(|f| f.patterns);
-            if s.cells.is_none() && blank.0 == 0 && cut == 0 && over == 0 && unfilled.is_none() && !unpatterned && unlabelled.0 == 0 {
+            let missing_field = s.fills.as_ref().and_then(|f| f.missing_field.clone());
+            let cut_labels = s.fills.as_ref().map_or(0, |f| f.cut_labels);
+            let cleaned_chars = s.fills.as_ref().map_or(0, |f| f.cleaned_chars);
+            if s.cells.is_none()
+                && blank.0 == 0
+                && cut == 0
+                && over == 0
+                && unfilled.is_none()
+                && !unpatterned
+                && unlabelled.0 == 0
+                && missing_field.is_none()
+                && cut_labels == 0
+                && cleaned_chars == 0
+            {
                 return None;
             }
-            Some(ProfileNote { cells: s.cells.unwrap_or(0), blank, cut, over, unfilled, unpatterned, unlabelled, ..none })
+            Some(ProfileNote {
+                cells: s.cells.unwrap_or(0),
+                blank,
+                cut,
+                over,
+                unfilled,
+                unpatterned,
+                unlabelled,
+                missing_field,
+                cut_labels,
+                cleaned_chars,
+                ..none
+            })
         }
     }
 }
@@ -341,6 +388,9 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
     let mut unfilled: BTreeMap<(&str, u32, &str), Vec<String>> = BTreeMap::new();
     let mut unpatterned: BTreeMap<(&str, u32, &str), usize> = BTreeMap::new();
     let mut unlabelled: BTreeMap<(&str, u32, &str), ((usize, usize), usize)> = BTreeMap::new();
+    let mut missing_field: BTreeMap<(&str, u32, &str), Vec<String>> = BTreeMap::new();
+    let mut cut_labels: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
+    let mut cleaned_chars: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
     for (n, count) in notes {
         let key = (n.layout.as_str(), n.element, n.name.as_str());
         match &n.why {
@@ -371,6 +421,17 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
                 if n.unlabelled.0 > 0 {
                     let (most, on) = unlabelled.entry(key).or_default();
                     (*most, *on) = ((*most).max(n.unlabelled), *on + count);
+                }
+                if let Some(field) = &n.missing_field {
+                    missing_field.entry(key).or_default().push(format!("{}: no field '{field}'", on(*count)));
+                }
+                if n.cut_labels > 0 {
+                    let (most, on) = cut_labels.entry(key).or_default();
+                    (*most, *on) = ((*most).max(n.cut_labels), *on + count);
+                }
+                if n.cleaned_chars > 0 {
+                    let (most, on) = cleaned_chars.entry(key).or_default();
+                    (*most, *on) = ((*most).max(n.cleaned_chars), *on + count);
                 }
             }
         }
@@ -424,6 +485,21 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
         let items =
             unlabelled.into_iter().map(|(key, ((left, all), n))| format!("{}, {left} of {all} labels{}", named(key), on(n))).collect();
         out.push(format!("{count} profile(s) with labels left out, their parts too small to hold them: {}", list(items)));
+    }
+    if !missing_field.is_empty() {
+        let count = missing_field.len();
+        let items = missing_field.into_iter().map(|(key, why)| format!("{}{}", named(key), why.join(","))).collect();
+        out.push(format!("{count} profile(s) labelling parts by their legend classes, their fill field missing: {}", list(items)));
+    }
+    if !cut_labels.is_empty() {
+        let count = cut_labels.len();
+        let items = cut_labels.into_iter().map(|(key, (most, n))| format!("{}, {most} label(s){}", named(key), on(n))).collect();
+        out.push(format!("{count} profile(s) with fill labels cut to 100 characters: {}", list(items)));
+    }
+    if !cleaned_chars.is_empty() {
+        let count = cleaned_chars.len();
+        let items = cleaned_chars.into_iter().map(|(key, (most, n))| format!("{}, {most} character(s){}", named(key), on(n))).collect();
+        out.push(format!("{count} profile(s) with control characters replaced by spaces in their fill labels: {}", list(items)));
     }
     out
 }
@@ -650,11 +726,16 @@ fn lowest(run: &[(f32, f32)], u0: f32, u1: f32) -> Option<f32> {
     (first.0 <= u0 && last.0 >= u1).then(|| clipped(run, u0, u1).iter().map(|p| p.1).fold(f32::INFINITY, f32::min))
 }
 
-/// The ink of a label on a part of `colour`: dark on what looks light over the page, which shows
-/// through a transparent layer, else white.
-fn label_ink(colour: Rgba) -> Rgba {
+/// The ink of a label on a part of `colour` over `paper`: dark on what looks light over the
+/// effective background, which shows through a transparent layer, else white.
+fn label_ink(colour: Rgba, paper: Rgba) -> Rgba {
     let [r, g, b, a] = colour.0.map(f32::from);
-    let seen = (0.299 * r + 0.587 * g + 0.114 * b) * a / 255.0 + (255.0 - a);
+    let [pr, pg, pb, _] = paper.0.map(f32::from);
+    let alpha = a / 255.0;
+    let rr = r * alpha + pr * (1.0 - alpha);
+    let gg = g * alpha + pg * (1.0 - alpha);
+    let bb = b * alpha + pb * (1.0 - alpha);
+    let seen = 0.299 * rr + 0.587 * gg + 0.114 * bb;
     if seen > 150.0 { INK } else { Rgba::rgb(255, 255, 255) }
 }
 
@@ -664,7 +745,15 @@ fn label_ink(colour: Rgba) -> Rgba {
 /// the frame. The distance axis runs under the curve (beside it, on the frame's side, for a
 /// vertical one), the section's names at its ends over it, and the value axis' numbers on its
 /// guide lines at the start (at the end for a vertical one).
-pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, section): (&ProfileSamples, &Section), comma: bool, ppp: f64) {
+pub(super) fn draw_profile(
+    pm: &mut Canvas,
+    r: Rect,
+    p: &Profile,
+    (samples, section): (&ProfileSamples, &Section),
+    comma: bool,
+    paper: Rgba,
+    ppp: f64,
+) {
     let k = ppp as f32;
     let ink = p.color.unwrap_or(INK);
     let label_px = PROFILE_LABEL_PT * 1.33 * k;
@@ -763,7 +852,7 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
     }
     if p.fills.as_ref().is_some_and(|f| f.labels) {
         for (u, v, label, colour) in curve.labels(p, samples, k).0 {
-            let on = label_ink(colour);
+            let on = label_ink(colour, paper);
             let (x, y) = page(u, v);
             text::text_at(pm, &label, x, y, label_px, on, false, text::Align::Center, false);
         }

@@ -703,3 +703,165 @@ fn profile_fills_capability_follows_saved_layouts_and_commands() {
         assert_eq!(needs, required, "{command} {params}");
     }
 }
+
+#[test]
+fn fills_only_update_succeeds_under_strict_planning_when_dem_is_removed() {
+    struct Live;
+    impl rustgis_engine::policy::Revocation for Live {
+        fn allows(&self, _: rustgis_engine::policy::Effects) -> bool {
+            true
+        }
+    }
+    let (mut s, _) = with_ground();
+    geology(&mut s, 10.0);
+    s.run("layout.addElement", &json!({"kind": "section", "at": [10, 50]})).unwrap();
+    let id = s.run("layout.addElement", &json!({"kind": "profile", "layer": "DEM", "fills": {"layer": "Geology"}})).unwrap()["element"]
+        .as_u64()
+        .unwrap() as u32;
+    s.map_mut().layers.retain(|l| l.name != "DEM");
+    let scope = rustgis_engine::policy::Scope::assistant(6124, std::sync::Arc::new(Live));
+    let call = rustgis_engine::policy::Call::command("layout.update", json!({"element": id, "fills": {"labels": true}}));
+    match s.review(&scope, &call) {
+        rustgis_engine::policy::Outcome::NeedsApproval(pending) => {
+            s.run_permitted(scope, pending.allow(), &call).unwrap();
+        }
+        rustgis_engine::policy::Outcome::Allowed => {
+            s.run_scoped(scope, &call).unwrap();
+        }
+        rustgis_engine::policy::Outcome::Refused(err) => panic!("fills-only update refused under strict planning: {err}"),
+    }
+    let Some(ElementKind::Profile(p)) = s.project.layouts[0].element(id).map(|e| &e.kind) else { panic!("a profile") };
+    assert!(p.fills.as_ref().is_some_and(|f| f.labels));
+}
+
+#[test]
+fn missing_fill_field_keeps_colours_and_reports_fallback_when_labelled() {
+    let (mut s, _) = with_ground();
+    let c = Coord::new;
+    let mut ds =
+        Dataset::new("Geology", GeometryType::Polygon, vec![Field::new("rock", FieldType::Text), Field::new("note", FieldType::Text)]);
+    for (rock, note, west, east) in [("Gneiss", "Gn", -60.0, 10.0), ("Granite", "Gr", 10.0, 80.0)] {
+        let ring = vec![c(west, 40.0), c(east, 40.0), c(east, 60.0), c(west, 60.0), c(west, 40.0)];
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Data::Text(rock.into()), Data::Text(note.into())]);
+    }
+    s.map_mut().add_dataset(ds);
+    s.run("layer.symbology", &json!({"layer": "Geology", "type": "unique", "field": "rock"})).unwrap();
+    s.run("layout.addElement", &json!({"kind": "section", "at": [10, 50]})).unwrap();
+    // Clean case: field present gives no loss notice.
+    let mark = s.notice_mark();
+    let id = s
+        .run(
+            "layout.addElement",
+            &json!({"kind": "profile", "layer": "DEM", "fills": {"layer": "Geology", "field": "note", "labels": false}}),
+        )
+        .unwrap()["element"]
+        .as_u64()
+        .unwrap() as u32;
+    assert!(
+        !said(&s, mark).iter().any(|t| t.contains("fill field missing") || t.contains("without their polygons")),
+        "{:?}",
+        said(&s, mark)
+    );
+    // Delete the label field while keeping the symbology field: polygon colours remain intact,
+    // and with labels off there is no missing-field notice.
+    s.run("edit.deleteField", &json!({"layer": "Geology", "field": "note"})).unwrap();
+    let split = |s: &Session| {
+        let l = &s.project.layouts[0];
+        let Some(ElementKind::Profile(p)) = l.element(id).map(|e| &e.kind) else { panic!("a profile") };
+        profile_samples(l, &s.project.maps, p).unwrap().0.fills.unwrap()
+    };
+    let unlabelled = split(&s);
+    assert!(unlabelled.why.is_none() && unlabelled.bands.len() == 2 && unlabelled.missing_field.is_none(), "{unlabelled:?}");
+    // Turning labels on reports the missing field while keeping the polygon colours and falling back to class labels.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fills": {"labels": true}})).unwrap();
+    assert!(said(&s, mark).iter().any(|t| t.contains("fill field missing") && t.contains("no field 'note'")), "{:?}", said(&s, mark));
+    let labelled = split(&s);
+    assert!(labelled.why.is_none() && labelled.bands.len() == 2 && labelled.bands[0].label == "Gneiss", "{labelled:?}");
+}
+
+#[test]
+fn fill_patterns_long_labels_control_chars_and_axis_updates_report_notices() {
+    use rustgis_map::fills::{FillLayer, FillPattern};
+    let (mut s, _) = with_ground();
+    let c = Coord::new;
+    let mut ds = Dataset::new("Geology", GeometryType::Polygon, vec![Field::new("rock", FieldType::Text)]);
+    let ring_w = vec![c(-60.0, 40.0), c(10.0, 40.0), c(10.0, 60.0), c(-60.0, 60.0), c(-60.0, 40.0)];
+    let ring_e = vec![c(10.0, 40.0), c(80.0, 40.0), c(80.0, 60.0), c(10.0, 60.0), c(10.0, 40.0)];
+    ds.push(Some(Geometry::Polygon(vec![vec![ring_w]])), vec![Data::Text("Gneiss".into())]);
+    ds.push(Some(Geometry::Polygon(vec![vec![ring_e]])), vec![Data::Text("Granite".into())]);
+    s.map_mut().add_dataset(ds);
+    s.run("layout.addElement", &json!({"kind": "section", "at": [10, 50]})).unwrap();
+    // Clean solid fills with short clean labels produce no fill notices.
+    let mark = s.notice_mark();
+    let id = s
+        .run(
+            "layout.addElement",
+            &json!({"kind": "profile", "layer": "DEM", "fills": {"layer": "Geology", "field": "rock", "labels": true}}),
+        )
+        .unwrap()["element"]
+        .as_u64()
+        .unwrap() as u32;
+    let clean_notes = said(&s, mark);
+    assert!(
+        !clean_notes.iter().any(|t| {
+            t.contains("without their patterns")
+                || t.contains("labels left out")
+                || t.contains("cut to 100 characters")
+                || t.contains("control characters replaced")
+                || t.contains("fill field missing")
+        }),
+        "{clean_notes:?}"
+    );
+    // Raising min above the DEM elevation (~5000) moves the curve to the base and rechecks label omission.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "min": 6000, "max": 7000})).unwrap();
+    assert!(said(&s, mark).iter().any(|t| t.contains("labels left out")), "{:?}", said(&s, mark));
+    // Restoring min removes the omission notice.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "min": null, "max": null})).unwrap();
+    assert!(!said(&s, mark).iter().any(|t| t.contains("labels left out")), "{:?}", said(&s, mark));
+    // Adding a hatch pattern fill reports the unpatterned notice.
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Geology").unwrap().fill_layers = vec![
+        FillLayer { pattern: FillPattern::Solid, color: Some(rustgis_map::Rgba::rgb(200, 100, 50)), level: None },
+        FillLayer {
+            pattern: FillPattern::Hatch { angle: 45.0, spacing: 6.0, width: 1.0, offset: 0.0 },
+            color: Some(rustgis_map::Rgba::rgb(0, 0, 0)),
+            level: None,
+        },
+    ];
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fills": {"labels": true}})).unwrap();
+    assert!(said(&s, mark).iter().any(|t| t.contains("without their patterns")), "{:?}", said(&s, mark));
+    // Long label (> 100 chars) and control character report cut_labels and cleaned_chars.
+    let long_with_ctrl = format!("A\tB\n{}", "x".repeat(120));
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Geology").unwrap().dataset.features.set_value(0, 0, Data::Text(long_with_ctrl));
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fills": {"labels": true}})).unwrap();
+    let notes = said(&s, mark);
+    assert!(notes.iter().any(|t| t.contains("cut to 100 characters") && t.contains("1 label(s)")), "{notes:?}");
+    assert!(notes.iter().any(|t| t.contains("control characters replaced") && t.contains("2 character(s)")), "{notes:?}");
+}
+
+#[test]
+fn profile_fills_use_the_current_series_page_environment() {
+    let (mut s, frame) = with_ground();
+    geology(&mut s, 10.0);
+    s.run("layout.addElement", &json!({"kind": "section", "at": [10, 50]})).unwrap();
+    let id = s.run("layout.addElement", &json!({"kind": "profile", "layer": "DEM", "fills": {"layer": "Geology"}})).unwrap()["element"]
+        .as_u64()
+        .unwrap() as u32;
+    s.run("layout.series", &json!({"layer": "Geology", "nameField": "rock", "frame": frame})).unwrap();
+    // Filter polygons using @page_number: page 1 matches Gneiss, page 2 matches Granite.
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Geology").unwrap().definition_query =
+        Some("(rock = 'Gneiss' AND @page_number = 1) OR (rock = 'Granite' AND @page_number = 2)".into());
+    let first_band = |s: &Session| {
+        let l = &s.project.layouts[0];
+        let Some(ElementKind::Profile(p)) = l.element(id).map(|e| &e.kind) else { panic!("a profile") };
+        profile_samples(l, &s.project.maps, p).unwrap().0.fills.unwrap().bands[0].label.clone()
+    };
+    s.run("layout.seriesPage", &json!({"page": 0})).unwrap();
+    assert_eq!(first_band(&s), "Gneiss");
+    s.run("layout.seriesPage", &json!({"page": 1})).unwrap();
+    assert_eq!(first_band(&s), "Granite");
+}

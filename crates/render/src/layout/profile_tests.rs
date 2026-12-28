@@ -340,6 +340,9 @@ fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
         unfilled: None,
         unpatterned: false,
         unlabelled: (0, 0),
+        missing_field: None,
+        cut_labels: 0,
+        cleaned_chars: 0,
     };
     let notes: BTreeMap<ProfileNote, usize> = [(note(12_000, (0, 10_000)), 2), (note(0, (133, 1242)), 1)].into_iter().collect();
     assert_eq!(
@@ -452,7 +455,15 @@ fn a_lone_sample_between_gaps_is_drawn() {
     let ppp = 2.0;
     let (w, h) = ((400.0 * ppp) as u32, (120.0 * ppp) as u32);
     let mut pm = Canvas::new(w, h).unwrap();
-    draw_profile(&mut pm, Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &p, (&samples, &section), false, ppp);
+    draw_profile(
+        &mut pm,
+        Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(),
+        &p,
+        (&samples, &section),
+        false,
+        Rgba::rgb(255, 255, 255),
+        ppp,
+    );
     let pm = pm.into_pixmap();
     // Around the lone sample's place, 200 points along.
     let x = (200.0 * ppp) as u32;
@@ -502,7 +513,15 @@ fn a_horizontal_profiles_long_title_stops_short_of_its_second_name() {
     let drawn = |title: &str| {
         let p = Profile { title: title.into(), ..Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom) };
         let mut pm = Canvas::new(w, h).unwrap();
-        draw_profile(&mut pm, Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &p, (&samples, &section), false, ppp);
+        draw_profile(
+            &mut pm,
+            Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(),
+            &p,
+            (&samples, &section),
+            false,
+            Rgba::rgb(255, 255, 255),
+            ppp,
+        );
         pm.into_pixmap()
     };
     let (long, none) = (drawn(title), drawn(""));
@@ -609,7 +628,15 @@ fn the_area_under_the_curve_is_filled_part_by_part() {
     };
     let (w, h) = (400, 120);
     let mut pm = Canvas::new(w, h).unwrap();
-    draw_profile(&mut pm, Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &p, (&samples, &section), false, 1.0);
+    draw_profile(
+        &mut pm,
+        Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(),
+        &p,
+        (&samples, &section),
+        false,
+        Rgba::rgb(255, 255, 255),
+        1.0,
+    );
     let pm = pm.into_pixmap();
     let at = |x: u32| pm.pixel(x, h - 30).map(|c| (c.red(), c.green(), c.blue())).unwrap();
     for (x, colour) in [(20, (20, 200, 20)), (60, (220, 20, 20)), (198, (220, 20, 20)), (202, (20, 20, 220)), (380, (20, 200, 20))] {
@@ -627,8 +654,46 @@ fn the_area_under_the_curve_is_filled_part_by_part() {
 #[test]
 fn a_labels_ink_follows_the_colour_as_the_page_shows_it() {
     let white = Rgba::rgb(255, 255, 255);
+    let black = Rgba::rgb(0, 0, 0);
     let blue = Rgba::rgb(60, 130, 220);
-    assert_eq!(label_ink(blue), white);
-    assert_eq!(label_ink(blue.with_alpha(170)), INK);
-    assert_eq!(label_ink(Rgba::rgb(0, 0, 0).with_alpha(40)), INK);
+    assert_eq!(label_ink(blue, white), white);
+    assert_eq!(label_ink(blue.with_alpha(170), white), INK);
+    assert_eq!(label_ink(black.with_alpha(40), white), INK);
+    // On a black page, a translucent black fill stays dark so white ink keeps contrast.
+    assert_eq!(label_ink(black.with_alpha(40), black), white);
+    assert_eq!(label_ink(white.with_alpha(200), black), INK);
+}
+
+/// Lossy fill notices (`unpatterned`, `unlabelled`, `missing_field`, `cut_labels`, `cleaned_chars`)
+/// are reported when present and absent when clean.
+#[test]
+fn fill_loss_notices_say_each_loss_and_none_when_clean() {
+    let clean = ProfileNote {
+        layout: String::new(),
+        element: 2,
+        name: "Profile".into(),
+        why: None,
+        cells: 0,
+        blank: (0, 0),
+        cut: 0,
+        over: 0,
+        unfilled: None,
+        unpatterned: false,
+        unlabelled: (0, 0),
+        missing_field: None,
+        cut_labels: 0,
+        cleaned_chars: 0,
+    };
+    let clean_notes: BTreeMap<ProfileNote, usize> = [(clean.clone(), 1)].into_iter().collect();
+    assert!(profiles_notice(&clean_notes, 1).is_empty());
+
+    let lossy =
+        ProfileNote { unpatterned: true, unlabelled: (1, 3), missing_field: Some("rock".into()), cut_labels: 2, cleaned_chars: 4, ..clean };
+    let lossy_notes: BTreeMap<ProfileNote, usize> = [(lossy, 1)].into_iter().collect();
+    let said = profiles_notice(&lossy_notes, 1);
+    assert!(said.iter().any(|s| s.contains("without their patterns")), "{said:?}");
+    assert!(said.iter().any(|s| s.contains("1 of 3 labels")), "{said:?}");
+    assert!(said.iter().any(|s| s.contains("fill field missing") && s.contains("no field 'rock'")), "{said:?}");
+    assert!(said.iter().any(|s| s.contains("cut to 100 characters") && s.contains("2 label(s)")), "{said:?}");
+    assert!(said.iter().any(|s| s.contains("control characters replaced") && s.contains("4 character(s)")), "{said:?}");
 }

@@ -1413,7 +1413,9 @@ fn draw_page(
                 let read = profile_samples(layout, maps, p);
                 pending.profiles.extend(profile_note(e, &read));
                 match read {
-                    Ok((samples, section)) => draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, ppp),
+                    Ok((samples, section)) => {
+                        draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, paper_under(layout, e), ppp)
+                    }
                     Err(_) => placeholder(&mut pm, r, "Profile", ppp),
                 }
             }

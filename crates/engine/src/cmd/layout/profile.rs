@@ -399,7 +399,8 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
         // (Null too, which gives a `max` kept beside it back its reading.)
         || p.get("exaggeration").is_some()
         || (new.exaggeration.is_some() && (boxed || gives(p, "thickness") || p.get("min").is_some()))
-        || (new.fills.as_ref().is_some_and(|f| f.labels) && (boxed || gives(p, "thickness")))
+        || (new.fills.as_ref().is_some_and(|f| f.labels)
+            && (boxed || gives(p, "thickness") || p.get("min").is_some() || p.get("max").is_some() || p.get("unit").is_some()))
         || (placed.is_some() && (gives(p, "w") || gives(p, "h")));
     let off_before = off_page(s, li, id);
     let l = s.project.layouts.get_mut(li).ok_or("no layout")?;
@@ -438,11 +439,16 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
 }
 
 /// Says that profile `id` of layout `li` isn't drawn, and why, or that it is read at fewer samples
-/// than its raster's cells along its section line, when it is.
+/// than its raster's cells along its section line, or what its `fills` left out, when it is.
+///
+/// Runs on the UI thread within the `layout.addElement` or `layout.update` that changed the
+/// profile, as `say_legend_fit` and `say_frame_shape` do: the notice belongs to that command's
+/// synchronous run (CLI, Python, Assistant and UI callers all expect it on return). Only profile
+/// `id` is sampled, and `profile_fills::split` still checks `cancel` / `progress` when called from
+/// background layout renders and exports.
 pub(in crate::cmd::layout) fn say_profile_drawn(s: &mut Session, li: usize, id: u32) {
     let Some(l) = s.project.layouts.get(li) else { return };
-    let notes = rustgis_render::layout::profiles_not_drawn(l, &s.project.maps);
-    let notes = notes.into_iter().filter(|n| n.element == id).map(|n| (n, 1)).collect();
+    let notes = rustgis_render::layout::profile_not_drawn(l, &s.project.maps, id).into_iter().map(|n| (n, 1)).collect();
     for note in rustgis_render::layout::profiles_notice(&notes, 1) {
         s.warn(note);
     }

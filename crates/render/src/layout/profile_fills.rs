@@ -32,6 +32,13 @@ pub struct Split {
     pub why: Option<String>,
     /// A polygon crossed is drawn with stacked patterns, which its colour alone stands for.
     pub patterns: bool,
+    /// The `field` named in `fills` was missing while `labels` is on, so labels fell back to the
+    /// legend's class labels.
+    pub missing_field: Option<String>,
+    /// Drawn parts whose label was cut to [`MAX_LABEL`] characters (when `labels` is on).
+    pub cut_labels: usize,
+    /// Control characters replaced by spaces in drawn parts' labels (when `labels` is on).
+    pub cleaned_chars: usize,
 }
 
 /// The layer `fills` names in `map`, when a profile can be filled by it; `Err` says why not.
@@ -43,10 +50,19 @@ fn fills_layer<'a>(map: &'a Map, fills: &ProfileFills) -> Result<&'a rustgis_map
     if layer.source.as_ref().is_some_and(|s| s.chunk_source().is_some()) {
         return Err(format!("'{}' is read in place, a part at a time, not held whole", layer.name));
     }
-    if let Some(field) = fills.field.as_ref().filter(|f| layer.dataset.field_index(f).is_none()) {
-        return Err(format!("'{}' has no field '{field}'", layer.name));
-    }
     Ok(layer)
+}
+
+/// Porter-Duff source-over: `src` drawn over `dst`.
+fn over(dst: Rgba, src: Rgba) -> Rgba {
+    let sa = f32::from(src.a()) / 255.0;
+    let da = f32::from(dst.a()) / 255.0;
+    let oa = sa + da * (1.0 - sa);
+    if oa <= 0.0 {
+        return Rgba::new(0, 0, 0, 0);
+    }
+    let mix = |d: u8, s: u8| ((f32::from(s) * sa + f32::from(d) * da * (1.0 - sa)) / oa).round().clamp(0.0, 255.0) as u8;
+    Rgba::new(mix(dst.r(), src.r()), mix(dst.g(), src.g()), mix(dst.b(), src.b()), (oa * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
 /// A box, as its least and most of x and y.
@@ -75,20 +91,44 @@ fn crosses(a: Coord, b: Coord, c: Coord, d: Coord) -> bool {
     (cross(a, b, c) > 0.0) != (cross(a, b, d) > 0.0) && (cross(c, d, a) > 0.0) != (cross(c, d, b) > 0.0)
 }
 
-/// Whether the polygon of `rings` holds `at`, by the even-odd rule: the sides crossed on the way
-/// there from a place outside, counted as the line's own are, so a line that starts on a side
-/// agrees with them.
-fn holds(rings: &[Vec<Coord>], at: Coord) -> bool {
-    let [x, y, ..] = Around::of(rings.iter().flatten().copied()).0;
-    let out = Coord::new(x - 1.234_567, y - 0.765_432);
-    let sides = rings.iter().flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)));
-    sides.filter(|(c, d)| crosses(out, at, **c, **d)).count() % 2 == 1
+/// Whether `rings` hold `p`, by the even-odd horizontal ray rule.
+fn point_in_rings(rings: &[Vec<Coord>], boxes: &[Around], p: Coord) -> bool {
+    let mut inside = false;
+    for (ring, box_) in rings.iter().zip(boxes) {
+        let [x0, y0, x1, y1] = box_.0;
+        if p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1 {
+            continue;
+        }
+        for (&c, &d) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            if (c.y > p.y) != (d.y > p.y) && p.x < c.x + (p.y - c.y) * (d.x - c.x) / (d.y - c.y) {
+                inside = !inside;
+            }
+        }
+    }
+    inside
 }
+
+/// The coordinate on `line` at distance `m` from A.
+fn point_at(line: &[(Coord, f64)], m: f64) -> Coord {
+    let j = line.partition_point(|(_, d)| *d < m).clamp(1, line.len().saturating_sub(1).max(1));
+    let (Some(&(a, m0)), Some(&(b, m1))) = (line.get(j - 1), line.get(j)) else {
+        return line.first().map_or(Coord::new(0.0, 0.0), |&(c, _)| c);
+    };
+    let t = if m1 > m0 { ((m - m0) / (m1 - m0)).clamp(0.0, 1.0) } else { 0.0 };
+    Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+/// Maximum edge evaluations when classifying every split interval by its midpoint; past this,
+/// parity toggling from the first interval's midpoint bounds worst-case work.
+const MAX_MIDPOINT_CHECKS: usize = 200_000;
 
 /// The stretches of `line` (places and metres from A, longitudes running on) inside the polygon of
 /// `rings`, added to `out` as `(from, to)`; `false` once it has crossed too many sides.
 fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossings: &mut usize, out: &mut Vec<(f64, f64)>) -> bool {
     let (Some(first), Some(last)) = (line.first(), line.last()) else { return true };
+    if last.1 <= first.1 {
+        return true;
+    }
     let mut at: Vec<f64> = Vec::new();
     for ring in rings {
         for (&c, &d) in ring.iter().zip(ring.iter().cycle().skip(1)) {
@@ -100,7 +140,14 @@ fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossi
                         continue;
                     }
                     let (ex, ey) = (d.x - c.x, d.y - c.y);
-                    let t = ((c.x - a.x) * ey - (c.y - a.y) * ex) / ((b.x - a.x) * ey - (b.y - a.y) * ex);
+                    let denom = (b.x - a.x) * ey - (b.y - a.y) * ex;
+                    if denom == 0.0 {
+                        continue;
+                    }
+                    let t = ((c.x - a.x) * ey - (c.y - a.y) * ex) / denom;
+                    if !t.is_finite() {
+                        continue;
+                    }
                     at.push(m0 + (m1 - m0) * t.clamp(0.0, 1.0));
                     *crossings += 1;
                     if *crossings > MAX_CROSSINGS {
@@ -111,21 +158,51 @@ fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossi
         }
     }
     at.sort_by(f64::total_cmp);
-    let mut from = holds(rings, first.0).then_some(first.1);
-    for m in at {
-        match from.take() {
-            Some(from) => out.push((from, m)),
-            None => from = Some(m),
+    let eps = ((last.1 - first.1) * 1e-12).max(1e-12);
+    let mut splits = Vec::with_capacity(at.len() + 2);
+    splits.push(first.1);
+    for &m in &at {
+        if m > first.1 + eps && m < last.1 - eps && splits.last().is_none_or(|&prev| m - prev > eps) {
+            splits.push(m);
         }
     }
-    out.extend(from.map(|from| (from, last.1)));
+    splits.push(last.1);
+    let ring_boxes: Vec<Around> = rings.iter().map(|r| Around::of(r.iter().copied())).collect();
+    let edge_count: usize = rings.iter().map(Vec::len).sum();
+    if (splits.len() - 1).saturating_mul(edge_count) <= MAX_MIDPOINT_CHECKS {
+        let mut open: Option<(f64, f64)> = None;
+        for w in splits.windows(2) {
+            let (m0, m1) = (w[0], w[1]);
+            if point_in_rings(rings, &ring_boxes, point_at(line, 0.5 * (m0 + m1))) {
+                match &mut open {
+                    Some((_, end)) => *end = m1,
+                    None => open = Some((m0, m1)),
+                }
+            } else if let Some(span) = open.take() {
+                out.push(span);
+            }
+        }
+        if let Some(span) = open {
+            out.push(span);
+        }
+    } else {
+        let first_mid = point_at(line, 0.5 * (splits[0] + splits[1]));
+        let mut from = point_in_rings(rings, &ring_boxes, first_mid).then_some(first.1);
+        for m in at.into_iter().filter(|&m| m > first.1 + eps && m < last.1 - eps) {
+            match from.take() {
+                Some(from) => out.push((from, m)),
+                None => from = Some(m),
+            }
+        }
+        out.extend(from.map(|from| (from, last.1)));
+    }
     true
 }
 
 /// What `fills` give along `line` on a frame of `map` at 1:`scale`: the polygons the map draws
 /// there (its definition query, time and display filters, and classes switched off, leaving theirs
 /// out), a later one over an earlier one as they are drawn; with a decimal comma when `comma`.
-pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (scale, comma): (f64, bool)) -> Split {
+pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (scale, comma): (f64, bool), base_env: &Env) -> Split {
     let none = |why: String| Split { why: Some(why), ..Split::default() };
     let layer = match fills_layer(map, fills) {
         Ok(layer) => layer,
@@ -134,22 +211,25 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
     let Ok(to) = layer.dataset.shown_conversion() else {
         return none(format!("'{}' can't be given in longitude and latitude", layer.name));
     };
-    let env = Env::default().at_scale(Some(scale));
-    let drawn = layer.drawn_rows_with(scale, &env);
+    let env = base_env.at_scale(Some(scale));
+    let Ok(drawn) = layer.drawn_rows_with_checked(scale, &env) else {
+        return none("cancelled".into());
+    };
     let styler = layer.styler_with(env.clone());
     let classer = layer.renderer.classer_with(&layer.dataset, env);
     let field = fills.field.as_ref().and_then(|f| layer.dataset.field_index(f));
+    let missing_field = (fills.labels && field.is_none()).then(|| fills.field.clone()).flatten();
     let opacity = map.layer_opacity(layer);
     let whole = Around::of(line.iter().map(|p| p.0));
     let chunks: Vec<Around> =
         (0..line.len().saturating_sub(1)).step_by(CHUNK).map(|i| Around::of(line.iter().skip(i).take(CHUNK + 1).map(|p| p.0))).collect();
-    // Each row's stretches, and its colour and label.
+    // Each row's stretches, and its colour, label, truncation flag, and replaced control chars.
     let mut spans: Vec<(f64, f64, usize)> = Vec::new();
-    let mut looks: Vec<(Rgba, String)> = Vec::new();
+    let mut looks: Vec<(Rgba, String, bool, usize)> = Vec::new();
     let (mut crossings, mut patterns) = (0, false);
     for (row, feature) in layer.dataset.features.rows().enumerate() {
-        if row % 4096 == 0 && rustgis_data::progress::check().is_err() {
-            break;
+        if row.is_multiple_of(4096) && (crate::cancel::requested() || rustgis_data::progress::check().is_err()) {
+            return none("cancelled".into());
         }
         if !drawn.get(row).copied().unwrap_or(false) || styler.switched_off(row) {
             continue;
@@ -176,9 +256,20 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
         }
         let (symbol, _, stacked) = styler.style_and_fills(row);
         let stacked = if stacked.is_empty() { layer.fill_layers.as_slice() } else { stacked };
-        let solid = |f: &&rustgis_map::fills::FillLayer| f.pattern == rustgis_map::fills::FillPattern::Solid;
-        patterns |= stacked.iter().any(|f| !solid(&f));
-        let colour = stacked.iter().rfind(solid).and_then(|f| f.color).unwrap_or(symbol.fill);
+        let drawn_fills = layer.fills_as_drawn(stacked);
+        let mut has_solid = false;
+        let mut composited = Rgba::new(0, 0, 0, 0);
+        for f in drawn_fills.iter() {
+            if f.pattern == rustgis_map::fills::FillPattern::Solid {
+                has_solid = true;
+                if f.draws(symbol.fill) {
+                    composited = over(composited, f.color.unwrap_or(symbol.fill));
+                }
+            } else if f.draws(symbol.fill) {
+                patterns = true;
+            }
+        }
+        let colour = if has_solid { composited } else { symbol.fill };
         let colour = colour.with_alpha((f32::from(colour.a()) * opacity).round() as u8);
         let label = match field {
             Some(fi) => match layer.dataset.value(row, fi) {
@@ -191,36 +282,68 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
                 None => layer.name.clone(),
             },
         };
-        let mut chars = label.chars().map(|c| if c.is_control() { ' ' } else { c });
-        let mut label: String = chars.by_ref().take(MAX_LABEL).collect();
-        // Cut, it says so where it is written.
-        if chars.next().is_some() {
+        let mut raw = label.chars();
+        let mut cleaned = 0usize;
+        let mut label: String = raw
+            .by_ref()
+            .take(MAX_LABEL)
+            .map(|c| {
+                if c.is_control() {
+                    cleaned += 1;
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let was_cut = raw.next().is_some();
+        if was_cut {
             label.push('…');
         }
         spans.extend(found.into_iter().map(|(a, b)| (a, b, looks.len())));
-        looks.push((colour, label));
+        looks.push((colour, label, was_cut, cleaned));
     }
-    let bands = bands(&spans, &looks);
+    let (bands, cut_labels, cleaned_chars) = bands(&spans, &looks);
     let why = bands.is_empty().then(|| format!("no polygon of '{}' lies along its section line", layer.name));
-    Split { bands, why, patterns }
+    if why.is_some() {
+        return Split { bands, why, ..Split::default() };
+    }
+    Split {
+        bands,
+        why,
+        patterns,
+        missing_field,
+        cut_labels: if fills.labels { cut_labels } else { 0 },
+        cleaned_chars: if fills.labels { cleaned_chars } else { 0 },
+    }
 }
 
 /// The stretches `(from, to, look)` as bands in order: where two overlap, the later look's; those
-/// that meet with one colour and label, as one.
-fn bands(spans: &[(f64, f64, usize)], looks: &[(Rgba, String)]) -> Vec<Band> {
-    let mut edges: Vec<(f64, bool, usize)> = spans.iter().flat_map(|&(a, b, n)| [(a, true, n), (b, false, n)]).collect();
+/// that meet with one colour and label, as one. Also counts emitted bands whose label was cut and
+/// control characters replaced in emitted bands.
+fn bands(spans: &[(f64, f64, usize)], looks: &[(Rgba, String, bool, usize)]) -> (Vec<Band>, usize, usize) {
+    let mut edges: Vec<(f64, bool, usize)> =
+        spans.iter().copied().filter(|&(a, b, _)| b > a).flat_map(|(a, b, n)| [(a, true, n), (b, false, n)]).collect();
     edges.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut open: BTreeMap<usize, usize> = BTreeMap::new();
     let mut out: Vec<Band> = Vec::new();
+    let mut meta: Vec<(bool, usize)> = Vec::new();
     let mut before = 0.0;
     for (at, opens, n) in edges {
         // (A stretch under a millimetre on the ground is a corner.)
-        if let Some((colour, label)) = open.keys().next_back().and_then(|n| looks.get(*n))
+        if let Some((colour, label, was_cut, cleaned)) = open.keys().next_back().and_then(|n| looks.get(*n))
             && at - before > 1e-3
         {
-            match out.last_mut() {
-                Some(last) if before - last.to <= 1e-3 && last.colour == *colour && last.label == *label => last.to = at,
-                _ => out.push(Band { from: before, to: at, colour: *colour, label: label.clone() }),
+            match (out.last_mut(), meta.last_mut()) {
+                (Some(last), Some((m_cut, m_clean))) if before - last.to <= 1e-3 && last.colour == *colour && last.label == *label => {
+                    last.to = at;
+                    *m_cut |= *was_cut;
+                    *m_clean = (*m_clean).max(*cleaned);
+                }
+                _ => {
+                    out.push(Band { from: before, to: at, colour: *colour, label: label.clone() });
+                    meta.push((*was_cut, *cleaned));
+                }
             }
         }
         before = at;
@@ -234,7 +357,9 @@ fn bands(spans: &[(f64, f64, usize)], looks: &[(Rgba, String)]) -> Vec<Band> {
             }
         }
     }
-    out
+    let cut_labels = meta.iter().filter(|(cut, _)| *cut).count();
+    let cleaned_chars = meta.iter().map(|(_, c)| *c).sum();
+    (out, cut_labels, cleaned_chars)
 }
 
 #[cfg(test)]
@@ -269,5 +394,163 @@ mod tests {
                 assert_eq!(out, expected.into_iter().collect::<Vec<_>>(), "from {x0} to {x1}, turned {turned}");
             }
         }
+    }
+
+    /// A section starting at a corner or collinear with an edge, or bending at a corner outside,
+    /// does not treat the boundary touch as entry; a corner-to-interior section keeps its stretch.
+    #[test]
+    fn corner_and_collinear_starts_match_the_outgoing_section() {
+        let square = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]
+            .into_iter()
+            .map(|(x, y)| Coord::new(x, y))
+            .collect::<Vec<_>>();
+        let rings = std::slice::from_ref(&square);
+        let run = |pts: &[(f64, f64)]| {
+            let mut total = 0.0;
+            let mut line = Vec::new();
+            for (i, &(x, y)) in pts.iter().enumerate() {
+                if i > 0 {
+                    let (px, py) = pts[i - 1];
+                    total += (x - px).hypot(y - py);
+                }
+                line.push((Coord::new(x, y), total));
+            }
+            let chunks = [Around::of(line.iter().map(|p| p.0))];
+            let (mut crossings, mut out) = (0, Vec::new());
+            assert!(inside(&line, &chunks, rings, &mut crossings, &mut out));
+            out
+        };
+        // Corner going outside: no span.
+        assert!(run(&[(0.0, 0.0), (5.0, -5.0)]).is_empty());
+        // Corner going collinear outside: no span.
+        assert!(run(&[(0.0, 0.0), (-5.0, 0.0)]).is_empty());
+        // Polyline touching corner from outside and bending outside: no span.
+        assert!(run(&[(-5.0, 5.0), (0.0, 0.0), (0.0, -5.0)]).is_empty());
+        // Corner going into the interior: keeps the whole interior stretch.
+        let into = run(&[(0.0, 0.0), (5.0, 5.0)]);
+        assert_eq!(into.len(), 1);
+        assert!(into[0].0.abs() < 1e-9 && (into[0].1 - 50f64.sqrt()).abs() < 1e-9, "{into:?}");
+    }
+
+    /// A zero-length span from a tangent touch does not leave its polygon active in the sweep.
+    #[test]
+    fn zero_length_span_is_discarded_before_sweep() {
+        let red = Rgba::rgb(220, 20, 20);
+        let blue = Rgba::rgb(20, 20, 220);
+        let looks = [(red, "A".into(), false, 0), (blue, "B".into(), false, 0)];
+        let (got, cut, cleaned) = bands(&[(0.0, 20.0, 0), (5.0, 5.0, 1)], &looks);
+        assert_eq!(got, vec![Band { from: 0.0, to: 20.0, colour: red, label: "A".into() }]);
+        assert_eq!((cut, cleaned), (0, 0));
+    }
+
+    /// Crossing a polygon's outlines more than `MAX_CROSSINGS` times stops and returns an unfilled
+    /// notice; under the cap it succeeds cleanly with no notice.
+    #[test]
+    fn crossing_cap_reports_loss_and_under_cap_succeeds() {
+        // A comb polygon with `teeth` vertical fingers across y in [0, 10]; a horizontal line at
+        // y = 5 crosses 2 * teeth vertical sides.
+        let comb = |teeth: usize| {
+            let mut ring = Vec::with_capacity(teeth * 4 + 3);
+            ring.push(Coord::new(0.0, 0.0));
+            for i in 0..teeth {
+                let x0 = i as f64 * 2.0 / teeth as f64;
+                let x1 = (i as f64 * 2.0 + 1.0) / teeth as f64;
+                ring.push(Coord::new(x0, 10.0));
+                ring.push(Coord::new(x1, 10.0));
+                ring.push(Coord::new(x1, 1.0));
+                ring.push(Coord::new((i as f64 * 2.0 + 1.5) / teeth as f64, 1.0));
+            }
+            ring.push(Coord::new(2.0, 0.0));
+            ring.push(Coord::new(0.0, 0.0));
+            ring
+        };
+        let line = [(Coord::new(-1.0, 5.0), 0.0), (Coord::new(3.0, 5.0), 400_000.0)];
+        let make_map = |teeth: usize| {
+            let mut ds = rustgis_data::Dataset::new("Comb", GeometryType::Polygon, Vec::new());
+            ds.push(Some(Geometry::Polygon(vec![vec![comb(teeth)]])), Vec::new());
+            let mut map = Map::new("M");
+            map.add_dataset(ds);
+            map
+        };
+        let fills = ProfileFills { layer: "Comb".into(), field: None, labels: false };
+        let clean = split(&make_map(10), &fills, &line, (100_000.0, false), &Env::default());
+        assert!(clean.why.is_none() && !clean.bands.is_empty(), "{clean:?}");
+        // 50,001 teeth => 100,002 crossings > MAX_CROSSINGS (100,000).
+        let over = split(&make_map(50_001), &fills, &line, (100_000.0, false), &Env::default());
+        assert!(over.bands.is_empty());
+        assert!(over.why.as_deref().is_some_and(|w| w.contains("more than 100000 times")), "{over:?}");
+    }
+
+    /// Cancelling during `split` returns a cancelled notice with no bands instead of partial fills.
+    #[test]
+    fn cancelled_split_returns_no_partial_bands() {
+        struct AlwaysCancel;
+        impl rustgis_data::progress::Probe for AlwaysCancel {
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+            fn cancelled(&self) -> bool {
+                true
+            }
+        }
+        let mut ds = rustgis_data::Dataset::new("G", GeometryType::Polygon, Vec::new());
+        let ring = vec![Coord::new(0.0, 0.0), Coord::new(10.0, 0.0), Coord::new(10.0, 10.0), Coord::new(0.0, 10.0), Coord::new(0.0, 0.0)];
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+        let mut map = Map::new("M");
+        map.add_dataset(ds);
+        let fills = ProfileFills { layer: "G".into(), field: None, labels: false };
+        let line = [(Coord::new(-1.0, 5.0), 0.0), (Coord::new(11.0, 5.0), 10_000.0)];
+        let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(AlwaysCancel)));
+        let res = split(&map, &fills, &line, (100_000.0, false), &Env::default());
+        assert!(res.bands.is_empty() && res.why.as_deref() == Some("cancelled"), "{res:?}");
+    }
+
+    /// Stacked solid fills follow drawing order (symbol levels) and composite bottom to top before
+    /// applying layer opacity once.
+    #[test]
+    fn stacked_solid_fills_follow_drawing_order_and_composite() {
+        use rustgis_map::fills::{FillLayer, FillPattern};
+        let mut ds = rustgis_data::Dataset::new("G", GeometryType::Polygon, Vec::new());
+        let ring = vec![Coord::new(0.0, 0.0), Coord::new(10.0, 0.0), Coord::new(10.0, 10.0), Coord::new(0.0, 10.0), Coord::new(0.0, 0.0)];
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+        let mut map = Map::new("M");
+        map.add_dataset(ds);
+        let line = [(Coord::new(1.0, 5.0), 0.0), (Coord::new(9.0, 5.0), 8_000.0)];
+        let fills = ProfileFills { layer: "G".into(), field: None, labels: false };
+        let red = Rgba::rgb(200, 0, 0);
+        let blue = Rgba::rgb(0, 0, 200);
+        // Symbol levels: red at level 1 over blue at level 0 => red wins.
+        {
+            let layer = map.layers.first_mut().unwrap();
+            layer.stroke_levels = true;
+            layer.fill_layers = vec![
+                FillLayer { pattern: FillPattern::Solid, color: Some(red), level: Some(1) },
+                FillLayer { pattern: FillPattern::Solid, color: Some(blue), level: Some(0) },
+            ];
+        }
+        let leveled = split(&map, &fills, &line, (100_000.0, false), &Env::default());
+        assert_eq!(leveled.bands[0].colour, red);
+        assert!(!leveled.patterns);
+        // Opaque red followed by transparent blue => stays red.
+        {
+            let layer = map.layers.first_mut().unwrap();
+            layer.stroke_levels = false;
+            layer.fill_layers = vec![
+                FillLayer { pattern: FillPattern::Solid, color: Some(red), level: None },
+                FillLayer { pattern: FillPattern::Solid, color: Some(blue.with_alpha(0)), level: None },
+            ];
+        }
+        let clear_top = split(&map, &fills, &line, (100_000.0, false), &Env::default());
+        assert_eq!(clear_top.bands[0].colour, red);
+        // Opaque red followed by 50% transparent blue => composited purple, opaque.
+        {
+            let layer = map.layers.first_mut().unwrap();
+            layer.fill_layers = vec![
+                FillLayer { pattern: FillPattern::Solid, color: Some(red), level: None },
+                FillLayer { pattern: FillPattern::Solid, color: Some(blue.with_alpha(128)), level: None },
+            ];
+        }
+        let blended = split(&map, &fills, &line, (100_000.0, false), &Env::default());
+        let c = blended.bands[0].colour;
+        assert!(c.a() == 255 && c.r() > 80 && c.r() < 120 && c.b() > 80 && c.b() < 120, "{c:?}");
     }
 }

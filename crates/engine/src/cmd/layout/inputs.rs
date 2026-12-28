@@ -392,8 +392,9 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
         // A profile's new raster (#2863 part 2), and the polygons that fill it (#5194).
         Some(ElementKind::Profile(profile)) if gives_layer(p) || p.get("fills").is_some_and(Value::is_object) => {
             let map = frame_map(input, l, profile.frame)?;
-            let name = if gives_layer(p) { added_profile_layer(map, p)? } else { profile.layer.clone() };
-            let names = std::iter::once(name.as_str()).chain(added_fills_layer(map, p, profile.fills.as_ref())?);
+            let raster = if gives_layer(p) { Some(added_profile_layer(map, p)?) } else { None };
+            let fills = added_fills_layer(map, p, profile.fills.as_ref())?;
+            let names = raster.as_deref().into_iter().chain(fills);
             inputs.extend(crate::cmd::Inputs::named(map, names)?);
         }
         Some(ElementKind::Legend { frame, hidden_classes, headings, patches, .. }) => {
