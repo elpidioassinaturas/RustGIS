@@ -349,9 +349,11 @@ fn a_line_section_reads_the_ground_from_a_to_b_and_places_its_profile_freely() {
     s.run("layout.update", &json!({"element": id, "x": 11, "y": 12, "w": 90, "h": 33})).unwrap();
     s.run("layout.update", &json!({"element": frame, "x": 20})).unwrap();
     assert_eq!(box_of(&s), (11.0, 12.0, 90.0, 33.0));
-    // Its copy takes the offset, as any element's does.
+    // Its copy takes the offset, as any element's does, and no notice says otherwise.
+    let mark = s.notice_mark();
     let copy = s.run("layout.duplicateElement", &json!({"element": id, "dx": 20, "dy": 0})).unwrap()["element"].as_u64().unwrap();
     assert_eq!(s.project.layouts[0].element(copy as u32).map(|e| e.x), Some(31.0));
+    assert!(said(&s, mark).iter().all(|t| !t.contains("takes no offset")), "{:?}", said(&s, mark));
     for bad in [json!({"gap": 4}), json!({"thickness": 40}), json!({"side": "top"})] {
         let mut p = bad.clone();
         p["element"] = json!(id);
@@ -456,4 +458,28 @@ fn section_line_capability_follows_saved_layouts_and_commands() {
         let needs = saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-section-line")));
         assert_eq!(needs, required, "{command} {params}");
     }
+}
+
+#[test]
+fn a_path_over_the_antimeridian_joins_and_one_outside_longitude_latitude_is_refused() {
+    let (mut s, frame) = with_ground();
+    let c = Coord::new;
+    let mut ds = Dataset::new("Odd", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
+    // Split at 180°, as data often is; metres read as degrees; one place under both its names.
+    ds.push(Some(Geometry::Line(vec![vec![c(179.0, 0.0), c(180.0, 0.0)], vec![c(-180.0, 0.0), c(-179.0, 0.0)]])), vec![Data::Int(1)]);
+    ds.push(Some(Geometry::Line(vec![vec![c(500_000.0, 7_500_000.0), c(501_000.0, 7_500_000.0)]])), vec![Data::Int(2)]);
+    ds.push(Some(Geometry::Line(vec![vec![c(180.0, 0.0), c(-180.0, 0.0)]])), vec![Data::Int(3)]);
+    s.map_mut().add_dataset(ds);
+    let path = |n: u8| json!({"kind": "section", "direction": "path", "layer": "Odd", "where": format!("n = {n}")});
+    s.run("layout.addElement", &path(1)).unwrap();
+    assert_eq!(sections(&s, frame)[0].line, SectionLine::Path(vec![c(179.0, 0.0), c(180.0, 0.0), c(-179.0, 0.0)]));
+    for (params, key) in [
+        (path(2), "aren't all longitude/latitude"),
+        (path(3), "no length"),
+        (json!({"kind": "section", "direction": "line", "from": [180, 0], "to": [-180, 0]}), "same place"),
+    ] {
+        let err = s.run("layout.addElement", &params).unwrap_err();
+        assert!(err.contains(key), "{params}: {err}");
+    }
+    assert_eq!(sections(&s, frame).len(), 1);
 }

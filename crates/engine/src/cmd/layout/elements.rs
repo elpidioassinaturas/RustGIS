@@ -14,7 +14,8 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
     let l = active(s, p)?;
     let e = l.element(id).cloned().ok_or_else(|| format!("no element {id}"))?;
     let name = numbered(&e.name, |n| l.named(n).next().is_some());
-    let profile = e.kind.is_profile();
+    // One along a section over the ground has a box of its own, as any element's (#5194).
+    let attached = matches!(&e.kind, ElementKind::Profile(p) if !l.is_free_profile(p));
     let copy = l.add(name.clone(), (e.x + dx, e.y + dy, e.w, e.h), e.kind);
     if let Some(c) = l.element_mut(copy) {
         c.visible = e.visible;
@@ -25,7 +26,7 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
     }
     // A profile's copy keeps beside the same frame: its box is the frame's side.
     l.fit_profiles();
-    if profile {
+    if attached {
         let why = "Duplicate Element: a profile's copy is put beside its frame, over the original";
         s.notify(format!("{why}: its box is the frame's side, so it takes no offset"), false);
     }
@@ -1420,6 +1421,11 @@ fn place_given(p: &Value, key: &str) -> Result<Option<Coord>, String> {
     Ok(Some(Coord::new(x, y)))
 }
 
+/// Whether two longitude/latitude places are one, ±180° being the same meridian.
+fn same_place(a: &Coord, b: &Coord) -> bool {
+    rustgis_geom::fold_lon(b.x - a.x).abs() <= 1e-9 && (b.y - a.y).abs() <= 1e-9
+}
+
 /// The vertices, in longitude/latitude, of the one feature of a line layer of the frame's map
 /// that `where` matches among those drawn (#5194): its parts in order, each starting where the
 /// last ended.
@@ -1458,7 +1464,7 @@ fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, Str
     let mut path: Vec<Coord> = Vec::with_capacity(vertices);
     for part in parts.iter().filter(|part| !part.is_empty()) {
         let joins = match (path.last(), part.first()) {
-            (Some(a), Some(b)) if (a.x - b.x).abs() > 1e-9 || (a.y - b.y).abs() > 1e-9 => {
+            (Some(a), Some(b)) if !same_place(a, b) => {
                 return Err("that feature's parts don't join end to end in order, so it isn't one line: split it first".into());
             }
             (Some(_), Some(_)) => 1,
@@ -1466,7 +1472,11 @@ fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, Str
         };
         path.extend(part.iter().skip(joins).copied());
     }
-    if path.iter().any(|c| !c.is_finite()) || path.windows(2).all(|w| w.first() == w.get(1)) {
+    // (Past these, a reopened project would bring them into range, moving the line.)
+    if path.iter().any(|c| !c.is_finite() || c.x.abs() > 540.0 || c.y.abs() > 90.0) {
+        return Err(format!("that feature's vertices aren't all longitude/latitude: check the coordinate system of {}", l.name));
+    }
+    if path.windows(2).all(|w| matches!(w, [a, b] if same_place(a, b))) {
         return Err("that feature has no length".into());
     }
     Ok(path)
@@ -1513,7 +1523,7 @@ fn section_params(
             let (Some(from), Some(to)) = (from, to) else {
                 return Err("a section of direction line needs from and to, each [longitude, latitude]".into());
             };
-            if from == to {
+            if same_place(&from, &to) {
                 return Err("from and to are the same place".into());
             }
             new.line = SectionLine::Line([from, to]);
