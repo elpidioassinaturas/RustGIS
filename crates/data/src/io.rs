@@ -514,6 +514,10 @@ fn unwritable(ext: &str, crs: Crs) -> &'static str {
 /// [`default_export_note`] for a dataset with a system of its own, or in a project without one. A
 /// dataset with none of its own, in longitude/latitude, is written in the project's where the
 /// format can say it, and that is said; in WGS 84, said, when the format can't hold that system.
+/// Where the project's names the vertical system of its heights too (`EPSG:7415`), and those of the
+/// dataset aren't known to be in it, it is written in the horizontal part alone (`EPSG:28992`), said:
+/// the file would otherwise give heights that aren't converted a system they aren't in. A dataset
+/// without rows, as a layer read in place describes its own, may have heights.
 /// Places that system can't hold are written as any export into it writes them (at 85.05° in Web
 /// Mercator, said).
 pub fn default_export_in(ds: &Dataset, path: &str, project: Option<Crs>) -> (Crs, Option<String>) {
@@ -537,6 +541,21 @@ pub fn default_export_in(ds: &Dataset, path: &str, project: Option<Crs>) -> (Crs
     };
     if check_projected(&ext, p).is_err() {
         return in_wgs84(format!("that {}", unwritable(&ext, p)));
+    }
+    let may_have_heights = || ds.features.is_empty() || ds.features.rows().any(crate::has_height);
+    if crate::names_other_heights(ds, p)
+        && may_have_heights()
+        && let Some(flat) = p.without_heights().filter(|&flat| check_projected(&ext, flat).is_ok())
+    {
+        return (
+            flat,
+            Some(format!(
+                "{path}: written in {}, the project's coordinate system ({}) without its vertical part, as {} has no system of its own and its heights aren't known to be in that part; give a \"crs\" to write another",
+                flat.label(),
+                p.label(),
+                ds.name
+            )),
+        );
     }
     (p, Some(format!("{path}: written in {}, the project's coordinate system, as {} has none of its own", p.label(), ds.name)))
 }
@@ -7873,6 +7892,8 @@ const SHAPEFILE_SIDECARS: [&str; 4] = ["dbf", "shx", "prj", "cpg"];
 /// `.dbf`, pass through as they came. A standalone `.dbf` with a `.cpg` or `.cst` is zipped with it too.
 /// Extra spellings of a Shapefile sidecar become zero-byte entries so the ZIP reader can
 /// refuse competing matches unless an explicit override replaces that sidecar.
+/// A gathered Shapefile's spatial indexes and metadata ([`crate::formats::unread_shapefile_part`])
+/// are left out, as they aren't read.
 /// Files whose parts are too large to read together (more than [`max_bytes`], or the zip
 /// reader's limit) are left out, with an explanation in the messages returned with the files.
 pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
@@ -7919,6 +7940,13 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         let Some(&i) = shapefile_zips.get(&stem(name)) else { continue };
         if let Some(parts) = zips.get_mut(i).and_then(Option::as_mut) {
             parts.extend(file.take().map(|(name, _)| (name, Vec::new())));
+        }
+    }
+    // A gathered Shapefile's indexes and metadata go with it, unread, as when it is read from disk.
+    for file in &mut files {
+        let base = file.as_ref().and_then(|(name, _)| crate::formats::unread_shapefile_part(name));
+        if base.is_some_and(|base| shapefile_zips.contains_key(&base.to_ascii_lowercase())) {
+            *file = None;
         }
     }
     // A standalone DBF's .cpg travels through the browser's Services inbox in the same zip.
@@ -8532,13 +8560,14 @@ fn read_zip_budget(file_name: &str, bytes: &[u8], crs: Option<Crs>, budget: &mut
         .collect())
 }
 
-/// A layer of a zip on this computer ([`read_zip_layers_file_in_place`]): read whole, or a
-/// Shapefile unpacked into a private folder to be read in place.
-#[cfg(not(target_arch = "wasm32"))]
+/// A layer of a zip: read whole, a Shapefile unpacked into a private folder to be read in place
+/// ([`read_zip_layers_file_in_place`], desktop builds), or one only named.
 pub enum ZipLayerRead {
     Whole(Box<LayerRead>),
+    #[cfg(not(target_arch = "wasm32"))]
     Streamed(Box<ZipStreamedLayer>),
-    /// A Shapefile that isn't the layer picked ([`ZipStreamOptions::pick`]): its members checked,
+    /// A Shapefile that isn't the layer picked ([`ZipStreamOptions::pick`],
+    /// [`read_zip_layers_picked`]): its members checked,
     /// never unpacked or read. Its name, and what the zip says of itself when this is its first
     /// layer.
     Unpicked {
@@ -8590,11 +8619,6 @@ impl ZipStreamOptions<'_> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-enum ZipLayerRead {
-    Whole(Box<LayerRead>),
-}
-
 impl ZipLayerRead {
     fn whole(layer: LayerRead) -> Self {
         Self::Whole(Box::new(layer))
@@ -8604,7 +8628,8 @@ impl ZipLayerRead {
         match self {
             Self::Whole(layer) => Some(*layer),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Streamed(_) | Self::Unpicked { .. } => None,
+            Self::Streamed(_) => None,
+            Self::Unpicked { .. } => None,
         }
     }
 
@@ -8612,16 +8637,18 @@ impl ZipLayerRead {
         match self {
             Self::Whole(layer) => layer.dataset.dbf_encoding.is_some(),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Streamed(_) | Self::Unpicked { .. } => true,
+            Self::Streamed(_) => true,
+            Self::Unpicked { .. } => true,
         }
     }
 
-    fn messages_mut(&mut self) -> &mut crate::loss::Notes {
+    /// What it says: the layer's notes, or what the zip says of itself on an unpacked or unpicked
+    /// first layer.
+    pub fn messages_mut(&mut self) -> &mut crate::loss::Notes {
         match self {
             Self::Whole(layer) => &mut layer.report.messages,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Streamed(streamed) => &mut streamed.extra_notes,
-            #[cfg(not(target_arch = "wasm32"))]
             Self::Unpicked { notes, .. } => notes,
         }
     }
@@ -8658,6 +8685,23 @@ fn read_zip_layers_budget(
         return Err(DataError::Format(file_too_large(file_name, bytes.len() as u64, max)));
     }
     read_zip_source(file_name, bytes, opts, budget, encoding, &mut ZipRows::reserve())
+}
+
+/// [`read_zip_layers_with_encoding`] with the layer `pick` wanted ([`picks_layer`]): a Shapefile
+/// that isn't it is never read, only named ([`ZipLayerRead::Unpicked`]), its members checked.
+pub fn read_zip_layers_picked(
+    file_name: &str,
+    bytes: &[u8],
+    opts: &CsvOptions,
+    encoding: Option<&str>,
+    pick: &str,
+) -> Result<Vec<ZipLayerRead>> {
+    let max = max_bytes();
+    if bytes.len() as u64 > max {
+        return Err(DataError::Format(file_too_large(file_name, bytes.len() as u64, max)));
+    }
+    let shapefiles = ZipShapefiles { in_place: None, pick: Some(pick) };
+    read_zip_source_with(file_name, bytes, opts, &mut csv_memory_budget(), encoding, &mut ZipRows::reserve(), shapefiles)
 }
 
 /// [`read_zip_layers_with_encoding`] of the zip `file` on this computer, read from the file a member
@@ -8723,7 +8767,8 @@ fn read_zip_in_place(
     let zip_stamp = crate::source::shp::Stamp::of_metadata(&start);
     let (_, zip_fingerprints) = crate::provenance::snapshot(|| crate::provenance::opened(zip_path, file));
     let in_place = ZipInPlace { zip_path, zip_stamp: zip_stamp.clone(), zip_fingerprints, stream_opts, reopening, only };
-    let reads = read_zip_source_with(&file_name, file, opts, &mut csv_memory_budget(), encoding, &mut ZipRows::reserve(), Some(&in_place))?;
+    let shapefiles = ZipShapefiles { in_place: Some(&in_place), pick: in_place.stream_opts.pick };
+    let reads = read_zip_source_with(&file_name, file, opts, &mut csv_memory_budget(), encoding, &mut ZipRows::reserve(), shapefiles)?;
     // Dropped (their unpacked copies with them) when the archive changed meanwhile.
     if stamp() != before || crate::source::shp::Stamp::of(zip_path) != zip_stamp {
         return Err(DataError::Format(format!(
@@ -8795,7 +8840,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     encoding: Option<&str>,
     rows: &mut ZipRows,
 ) -> Result<Vec<LayerRead>> {
-    Ok(read_zip_source_with(file_name, archive, opts, budget, encoding, rows, None)?
+    Ok(read_zip_source_with(file_name, archive, opts, budget, encoding, rows, ZipShapefiles::default())?
         .into_iter()
         .filter_map(ZipLayerRead::into_whole)
         .collect())
@@ -8819,9 +8864,17 @@ fn zip_budget() -> usize {
     }
 }
 
+/// How [`read_zip_source_with`] reads a zip's Shapefiles: unpacked to be read in place (desktop
+/// builds), and only the one layer picked ([`picks_layer`]), the others named.
+#[derive(Clone, Copy, Default)]
+struct ZipShapefiles<'a, 'b> {
+    in_place: Option<&'a ZipInPlace<'b>>,
+    pick: Option<&'a str>,
+}
+
 /// The layers of the zip `archive` ([`read_zip_layers_budget`]). A Shapefile's `.shp` and `.dbf`
 /// are read as they inflate ([`read_zip_shapefile`]), never whole, and its rows are held to
-/// `rows`, with what it holds to read them. When `in_place` is supplied on desktop builds,
+/// `rows`, with what it holds to read them. When `shapefiles` reads in place on desktop builds,
 /// qualifying Shapefiles are unpacked once into a private cache workspace and opened through
 /// [`crate::source::shp::ShpSource`]. The other members are inflated whole. What every member
 /// expands to stays within [`crate::zip::MAX_TOTAL`] together, as when they were all inflated
@@ -8833,8 +8886,9 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     budget: &mut usize,
     encoding: Option<&str>,
     rows: &mut ZipRows,
-    in_place: Option<&ZipInPlace<'_>>,
+    shapefiles: ZipShapefiles<'_, '_>,
 ) -> Result<Vec<ZipLayerRead>> {
+    let ZipShapefiles { in_place, pick } = shapefiles;
     #[cfg(target_arch = "wasm32")]
     let _ = in_place;
     let crs = opts.crs;
@@ -8991,10 +9045,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     let mut out = Vec::new();
     // The layers that count toward [`MAX_ZIP_LAYERS`]: a Shapefile another layer is picked over is
     // only named, so it hides no picked layer behind it.
-    #[cfg(not(target_arch = "wasm32"))]
     let held = |out: &[ZipLayerRead]| out.iter().filter(|r| !matches!(r, ZipLayerRead::Unpicked { .. })).count();
-    #[cfg(target_arch = "wasm32")]
-    let held = |out: &[ZipLayerRead]| out.len();
     // Members that couldn't be read are skipped, and said in the first layer's report.
     let mut skipped: Vec<String> = left_inside.into_inner();
     // Shapefiles picked to be read in place but read from the archive, each with why.
@@ -9067,10 +9118,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         // One that isn't the layer picked is never unpacked or read, only named, for the error a
         // pick that matches none gives. Its members are checked after the layers are read, so they
         // take none of the archive's allowance from the layer picked.
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ctx) = in_place
-            && ctx.stream_opts.pick.is_some_and(|want| !picks_layer(&name, want))
-        {
+        if pick.is_some_and(|want| !picks_layer(&name, want)) {
             deferred_checks.extend([Some(shp), Some(dbf), shx, prj_entry, cpg_entry].into_iter().flatten());
             out.push(ZipLayerRead::Unpicked { name, notes: crate::loss::Notes::new() });
             continue;
@@ -10024,7 +10072,7 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
     // read. A header the member cut short comes here too; `dbase` then says the `.dbf` is cut short.
     if header_len >= head.len() && record_len == count.row_len as u64 && record_len > 0 {
         notes.extend(crate::dbf::not_utf8_names_note(count.names(), encoding.name()));
-        let (date_columns, decimals) = patch_dbf_header(&mut head);
+        let (text_columns, decimals) = patch_dbf_header(&mut head);
         let whole = dbf.size().saturating_sub(header_len as u64).checked_div(record_len).unwrap_or(0);
         let whole_records = records.min(whole);
         let rows = Records::new(count.row_len, count.rows);
@@ -10046,7 +10094,7 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
             (|| {
                 let source =
                     PatchedDbf { inner: &dbf_cell, scan: &scan, head, records: (header_len as u64, record_len, whole_records), at: 0 };
-                let dbf_read = dbf_open(source, encoding, notes, Vec::new(), Vec::new(), &date_columns, decimals, name)?;
+                let dbf_read = dbf_open(source, encoding, notes, Vec::new(), Vec::new(), &text_columns, decimals, name)?;
                 let fmt = |e: shapefile::Error| DataError::Format(format!("Shapefile: {e}"));
                 let mut shp_head = read_upto(shp, 100)?;
                 let orig_header: Option<[u8; 100]> = shp_head.get(..100).and_then(|h| h.try_into().ok());
@@ -10124,7 +10172,7 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
     }
     let (names, not_utf8) = count.finish();
     notes.extend(crate::dbf::not_utf8_names_note(&names, encoding.name()));
-    let (date_columns, decimals) = patch_dbf_header(&mut head);
+    let (text_columns, decimals) = patch_dbf_header(&mut head);
     // The second pass, from the start.
     let read = (|| {
         dbf.start_again();
@@ -10134,7 +10182,7 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
         // The positions of the records marked deleted are held while the rows are read.
         let left = left.saturating_sub(deleted.capacity().saturating_mul(size_of::<usize>()));
         let source = Patched { inner: &mut *dbf, head, records, at: 0 };
-        let dbf_read = dbf_open(source, encoding, notes, not_utf8, deleted, &date_columns, decimals, name)?;
+        let dbf_read = dbf_open(source, encoding, notes, not_utf8, deleted, &text_columns, decimals, name)?;
         let fmt = |e: shapefile::Error| DataError::Format(format!("Shapefile: {e}"));
         let mut shp_head = read_upto(shp, 100)?;
         let orig_header: Option<[u8; 100]> = shp_head.get(..100).and_then(|h| h.try_into().ok());
@@ -10195,8 +10243,8 @@ fn dbf_reader_slice<'a>(bytes: &'a [u8], cpg: Option<&[u8]>, name: &str, overrid
         usize::from(u16::from_le_bytes([bytes.get(8).copied().unwrap_or(0), bytes.get(9).copied().unwrap_or(0)])).min(bytes.len());
     let mut prefix = bytes.get(..header_len).unwrap_or(bytes).to_vec();
     let tail = bytes.get(header_len..).unwrap_or(&[]);
-    let (date_columns, decimals) = patch_dbf_header(&mut prefix);
-    dbf_open(PatchedSlice::new(prefix, tail), encoding, notes, not_utf8, Vec::new(), &date_columns, decimals, name)
+    let (text_columns, decimals) = patch_dbf_header(&mut prefix);
+    dbf_open(PatchedSlice::new(prefix, tail), encoding, notes, not_utf8, Vec::new(), &text_columns, decimals, name)
 }
 
 /// Opens dBASE attributes with the Shapefile reader's code-page and date/number handling.
@@ -10215,8 +10263,8 @@ fn dbf_reader(
     notes.extend(crate::dbf::not_utf8_names_note(&names, encoding.name()));
     let remaining = deleted_allowance.saturating_sub(allocation_block(not_utf8.capacity().saturating_mul(size_of::<usize>())));
     let deleted = crate::dbf::take_deleted(&mut bytes, remaining, too_large)?;
-    let (date_columns, decimals) = patch_dbf_header(&mut bytes);
-    dbf_open(std::io::Cursor::new(bytes), encoding, notes, not_utf8, deleted, &date_columns, decimals, name)
+    let (text_columns, decimals) = patch_dbf_header(&mut bytes);
+    dbf_open(std::io::Cursor::new(bytes), encoding, notes, not_utf8, deleted, &text_columns, decimals, name)
 }
 
 /// The encoding a `.dbf` is read in: the one named (`override_name`), else its `.cpg`'s, else its
@@ -10230,14 +10278,19 @@ fn dbf_encoding_of(head: &[u8], cpg: Option<&[u8]>, override_name: Option<&str>)
     Ok((encoding, declared))
 }
 
-/// Patches a `.dbf`'s header (`head`, the file's start) as the reader reads it: a readable date,
-/// date columns read as text and floating point ones as numbers; the positions of the date columns
-/// and each column's decimals.
-fn patch_dbf_header(head: &mut [u8]) -> (Vec<usize>, Vec<u8>) {
+/// The columns of a `.dbf` the reader is given as text ([`patch_dbf_header`]), by position:
+/// [`dbf_attrs`] reads their values.
+struct TextColumns {
+    dates: Vec<usize>,
+    numbers: Vec<usize>,
+}
+
+/// Patches a `.dbf`'s header (`head`, the file's start) as the reader reads it: a readable date, and
+/// date and number columns read as text; those columns and each column's decimals.
+fn patch_dbf_header(head: &mut [u8]) -> (TextColumns, Vec<u8>) {
     crate::dbf::readable_header_date(head);
-    let date_columns = crate::dbf::dates_as_text(head);
-    crate::dbf::floats_as_numeric(head);
-    (date_columns, crate::dbf::field_decimals(head))
+    let columns = TextColumns { dates: crate::dbf::dates_as_text(head), numbers: crate::dbf::numbers_as_text(head) };
+    (columns, crate::dbf::field_decimals(head))
 }
 
 /// Opens the dBASE reader on `source`, its header patched ([`patch_dbf_header`]), with what was
@@ -10250,7 +10303,7 @@ fn dbf_open<R: std::io::Read + std::io::Seek>(
     notes: crate::loss::Notes,
     not_utf8: Vec<usize>,
     deleted: Vec<usize>,
-    date_columns: &[usize],
+    text_columns: &TextColumns,
     decimals: Vec<u8>,
     name: &str,
 ) -> Result<DbfRead<R>> {
@@ -10269,7 +10322,8 @@ fn dbf_open<R: std::io::Read + std::io::Seek>(
         .map(|(k, f)| {
             use shapefile::dbase::FieldType as D;
             let ty = match f.field_type() {
-                _ if date_columns.contains(&k) => FieldType::Date,
+                _ if text_columns.dates.contains(&k) => FieldType::Date,
+                _ if text_columns.numbers.contains(&k) => FieldType::Double,
                 D::Numeric | D::Float | D::Double | D::Currency => FieldType::Double,
                 D::Integer => FieldType::Integer,
                 D::Logical => FieldType::Boolean,
@@ -10421,7 +10475,7 @@ fn dbf_attr_bytes(record: &shapefile::dbase::Record, fields: &[Field]) -> usize 
     use shapefile::dbase::FieldValue;
     fields.iter().fold(allocation_block(fields.len().saturating_mul(size_of::<Value>())), |n, field| {
         let text = match record.get(&field.name) {
-            Some(FieldValue::Character(Some(s))) if field.ty != FieldType::Date && !Value::is_null_marker(s) => allocation_block(s.len()),
+            Some(FieldValue::Character(Some(s))) if field.ty == FieldType::Text && !Value::is_null_marker(s) => allocation_block(s.len()),
             Some(FieldValue::Memo(s)) => allocation_block(s.len()),
             _ => 0,
         };
@@ -10438,7 +10492,7 @@ fn dbf_attrs(record: &mut shapefile::dbase::Record, fields: &[Field], counts: &m
     attrs.try_reserve_exact(fields.len()).map_err(no_memory)?;
     for ((k, f), (unread, nonfinite)) in fields.iter().enumerate().zip(unread_dates.iter_mut().zip(nonfinite.iter_mut())) {
         let value = match record.get_mut(&f.name) {
-            // `<Null>` is a missing value's marker, in a date column too; other text keeps its
+            // `<Null>` is a missing value's marker, in a date or number column too; other text keeps its
             // leading spaces (the reader drops only the padding after it).
             Some(FieldValue::Character(Some(s))) if Value::is_null_marker(s) => {
                 crate::source::null_text_at(null_text, k);
@@ -10451,11 +10505,18 @@ fn dbf_attrs(record: &mut shapefile::dbase::Record, fields: &[Field], counts: &m
                     Value::Null
                 }
             },
-            Some(FieldValue::Numeric(Some(n))) if n.is_finite() => Value::Float(*n),
-            Some(FieldValue::Numeric(Some(_))) => {
-                *nonfinite += 1;
-                Value::Null
-            }
+            Some(FieldValue::Character(Some(s))) if f.ty == FieldType::Double => match crate::dbf::number(s) {
+                Ok(Some(n)) if n.is_finite() => Value::Float(n),
+                Ok(Some(_)) => {
+                    *nonfinite += 1;
+                    Value::Null
+                }
+                Ok(None) => Value::Null,
+                Err(()) => {
+                    *unread += 1;
+                    Value::Null
+                }
+            },
             Some(FieldValue::Integer(i)) => Value::Int(i64::from(*i)),
             Some(FieldValue::Double(d)) => Value::Float(*d),
             Some(FieldValue::Currency(d)) => Value::Float(*d),
@@ -10474,9 +10535,10 @@ fn dbf_attrs(record: &mut shapefile::dbase::Record, fields: &[Field], counts: &m
     Ok(attrs)
 }
 
-/// Values a `.dbf` read changed, counted for each field by its position: dates that weren't
-/// ones, numbers that weren't finite, and text `<Null>`, all read as null; and text that wasn't
-/// valid in the table's encoding, counted before the read ([`crate::dbf::not_utf8`]).
+/// Values a `.dbf` read changed, counted for each field by its position: dates and numbers that
+/// weren't ones (`unread_dates`), numbers that weren't finite, and text `<Null>`, all read as null;
+/// and text that wasn't valid in the table's encoding, counted before the read
+/// ([`crate::dbf::not_utf8`]).
 struct DbfCounts {
     unread_dates: Vec<usize>,
     nonfinite: Vec<usize>,
@@ -10763,8 +10825,8 @@ where
         }),
     };
     let vertical = prj.filter(|_| crs.is_none()).and_then(|prj| {
-        let vertical = crate::raster::wkt::vertical_recorded(prj, &mut report.messages)?;
         let own = crate::raster::wkt::read_wkt_noted(prj).ok().map(|(crs, _)| crs);
+        let vertical = crate::raster::wkt::vertical_recorded(prj, own, &mut report.messages)?;
         crate::raster::heights::recordable(Some(vertical), own, &mut report.messages)
     });
     let (mut not_numbers, mut infinite_zm) = (0usize, 0u64);
@@ -19530,6 +19592,36 @@ mod tests {
         assert!(notes.is_empty());
     }
 
+    /// The spatial indexes and metadata beside a gathered Shapefile go with it, unread; another
+    /// file's, a style and a plain `.xml` pass through, as does everything without the `.dbf`.
+    #[test]
+    fn gathering_leaves_a_shapefiles_unread_parts_to_it() {
+        let files: Vec<(String, Vec<u8>)> = [
+            "rivers.shp",
+            "rivers.dbf",
+            "rivers.sbn",
+            "RIVERS.SBX",
+            "rivers.qix",
+            "rivers.qpj",
+            "rivers.qmd",
+            "rivers.shp.xml",
+            "rivers.shp.iso.xml",
+            "rivers.shp.ea.iso.xml",
+            "lakes.sbn",
+            "rivers.xml",
+            "rivers.qml",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), Vec::new()))
+        .collect();
+        let names = |files: &[(String, Vec<u8>)]| files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        let (out, problems) = gather_shapefiles(files.clone());
+        assert_eq!(names(&out), ["rivers.zip", "lakes.sbn", "rivers.xml", "rivers.qml"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let no_dbf: Vec<_> = files.into_iter().filter(|(n, _)| n != "rivers.dbf").collect();
+        assert_eq!(names(&gather_shapefiles(no_dbf.clone()).0), names(&no_dbf));
+    }
+
     /// A Shapefile's loose files picked or dropped together are zipped into one, which reads as a
     /// layer; parts of different Shapefiles stay apart, and other files pass through.
     #[test]
@@ -20260,18 +20352,17 @@ mod tests {
         }
     }
 
-    /// A standalone table: a record marked deleted is left out and counted, and one dBASE can't
-    /// read (a number that isn't one) is left out and said, with the rows on both sides kept.
-    /// Clean input says neither.
+    /// A standalone table: a record marked deleted is left out and counted, and one with a number
+    /// that isn't one is kept without it, said. Clean input says neither.
     #[test]
-    fn a_dbf_table_counts_deleted_and_unreadable_records() {
+    fn a_dbf_table_counts_deleted_records_and_unread_numbers() {
         let dir = tempfile::tempdir().unwrap();
         let path = three_named_points(dir.path());
         let clean = std::fs::read(path.with_extension("dbf")).unwrap();
         let notes = |r: &ReadReport| {
             r.messages
                 .iter()
-                .filter(|m| m.contains("marked deleted") || m.contains("unreadable"))
+                .filter(|m| m.contains("marked deleted") || m.contains("unreadable") || m.contains("isn't a number"))
                 .map(|m| m.as_str().to_string())
                 .collect::<Vec<_>>()
         };
@@ -20290,9 +20381,14 @@ mod tests {
         let at = dbf_record_at(&unreadable, 1) + 1 + name_len;
         let n_len = usize::from(unreadable[64 + 16]);
         unreadable[at..at + n_len].fill(b'x');
+        let (was, _) = read_bytes("t.dbf", &clean).unwrap();
         let (ds, report) = read_bytes("t.dbf", &unreadable).unwrap();
-        assert_eq!(ds.features.iter().map(|f| f.attrs[0].clone()).collect::<Vec<_>>(), [Value::Text("a".into()), Value::Text("c".into())]);
-        assert_eq!(notes(&report), ["t: 1 dBASE record was unreadable and left out"]);
+        let rows = |ds: &Dataset| ds.features.iter().map(|f| f.attrs.to_vec()).collect::<Vec<_>>();
+        let mut want = rows(&was);
+        assert_ne!(want[1][1], Value::Null);
+        want[1][1] = Value::Null;
+        assert_eq!(rows(&ds), want);
+        assert_eq!(notes(&report), ["t: 1 value isn't a number and was read as empty, in 'n'"]);
     }
 
     /// Builds a 5-point Shapefile whose `.shp` header declares `header_words` 16-bit words

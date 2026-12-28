@@ -611,6 +611,18 @@ loss_codes! {
         "A map frame shaped by a layer's polygons was drawn as its rectangle, because the polygons couldn't shape it: its map has no polygon layer of that name (or more than one), the layer is read in place, the filter doesn't read or picks none of its polygons, they lie wholly outside the frame, an inward buffer leaves nothing of them in the frame, a buffer is too much to work out round so many corners, the frame's map can't place all of them (a tilted frame whose polygons reach past its horizon, or a polygon across the edge of a world projection's map), or the frame is on a globe.",
         "Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.",
     ),
+    ApproximatedRockHachures => (
+        "approximated.rock-hachures",
+        Approximated,
+        "A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one drawing tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.",
+        "For the spacing set, use a smaller map frame or page, or wider spacing; for vector strokes, take the layer's mask and tone curve away.",
+    ),
+    DroppedRockHachures => (
+        "dropped.rock-hachures",
+        Dropped,
+        "A Shaded Relief's rock hachures weren't drawn, as its raster is read in place or memory ran short.",
+        "Add the raster as a file read whole, or draw a smaller map frame or page.",
+    ),
     ApproximatedFrameShape => (
         "approximated.frame-shape",
         Approximated,
@@ -698,8 +710,8 @@ loss_codes! {
     ApproximatedTravelTime => (
         "approximated.travel-time",
         Approximated,
-        "A travel time was worked out with something assumed: a line with no usable speed was travelled at the tool's configured Speed.",
-        "Add the missing speeds to the network layer's speed field, or set Speed to the value you want for lines without one.",
+        "A travel time used a fallback speed, an estimated stop or station time, or a timetable with unknown clock changes.",
+        "Supply missing speeds or set Speed. For transit, check missing stop times, station paths and the timetable on days the clocks change.",
     ),
     ApproximatedAreaGrid => (
         "approximated.area-grid",
@@ -766,6 +778,12 @@ loss_codes! {
         Approximated,
         "A polygon layer set to be filled outside its polygons drew them filled instead: it is read in place from its file, whose features are read a batch and a view at a time; it was drawn on the globe; its features are styled one by one (symbols by expression, sizes by field, Proportional Symbols) or it is extruded, the setting kept; or the rings it cuts out of the view have more vertices than memory allows copying. An imported style's inverted polygon renderer was left out where the layer can't take it: on a layer of lines or points it draws with the renderer inside it, on a graphics layer each graphic with its own symbol; one with no renderer inside it, or none RustGIS reads, or a heat map, draws without it.",
         "Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features. Apply a style with an inverted polygon renderer to a polygon layer, with a renderer inside it.",
+    ),
+    ApproximatedKeptStyle => (
+        "approximated.kept-style",
+        Approximated,
+        "A service refresh got an answer cut short that lacks a field the layer's symbology, marker sizes or labels read, or gives no numbers in one they need numbers from. They were kept, as what was left out may supply them, and may draw as unset until an answer does.",
+        "Refresh again with a filter or limit that returns the whole answer, or set the symbology, sizes or labels to fields the layer has.",
     ),
     ApproximatedMergedFeatures => (
         "approximated.merged-features",

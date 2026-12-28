@@ -156,7 +156,7 @@ A calculation gave no result for some rows, or for some points along a line over
 
 Z (height) or M (measure) values were not kept.
 
-**Where you see it:** reading KML, CSV, WKT or DXF, GeoJSON or TopoJSON positions with more numbers than a height, the irregular lines of LandXML, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet or PostGIS table, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table holds both, GeoJSON and GeoParquet 1.1 heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, Merge, Split, Explode, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
+**Where you see it:** reading KML, CSV, WKT or DXF, GeoJSON or TopoJSON positions with more numbers than a height, the irregular lines of LandXML, infinite values in a GeoPackage, Shapefile, FlatGeobuf, GeoParquet or PostGIS table, the measures of an ArcGIS layer read in GeoJSON (its server leaves them out), or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table holds both, GeoJSON and GeoParquet 1.1 heights only), or can't be told from no data there (below -1e38 in a Shapefile); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, a Merge of polygons or with a feature that has none, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
 
 **What to do:** Keep the source file where heights or measures matter: only those of a GeoPackage, Shapefile, FlatGeobuf, GeoParquet, PostGIS table or an ArcGIS layer, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0 or PostGIS table, or GeoJSON or GeoParquet 1.1 for heights alone.
 
@@ -182,7 +182,7 @@ A **Reproject Vector** output kept in WGS 84 is not one with an unknown system: 
 
 A vertical system for heights is not kept: one a coordinate system gives, so heights are read as they are, without it, or a layer's own, which an exported file does not say.
 
-**Where you see it:** exporting a layer whose heights are in a known vertical system to GeoJSON, whose heights are above the WGS 84 ellipsoid, to a Shapefile or a PostGIS table, whose `.prj` or SRID gives the horizontal system alone, or to a GeoPackage, FlatGeobuf or GeoParquet in a coordinate system it can't be written beside, such as a local one (otherwise these three are written with it, and GeoParquet refuses a horizontal system with no EPSG code); exporting heights to a coordinate system that names another vertical system than theirs, such as `EPSG:7415`, since they are written as they are, not converted; reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, or in a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), into a layer that keeps no heights, a raster, or when it is not one EPSG has (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced; adding an ArcGIS layer whose description names a vertical system that isn't one EPSG has, or names one when the layer is read in GeoJSON, which has no place for it. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
+**Where you see it:** exporting a layer whose heights are in a known vertical system to GeoJSON, whose heights are above the WGS 84 ellipsoid, to a Shapefile or a PostGIS table, whose `.prj` or SRID gives the horizontal system alone, or to a GeoPackage, FlatGeobuf or GeoParquet in a coordinate system it can't be written beside, such as a local one (otherwise these three are written with it, and GeoParquet refuses a horizontal system with no EPSG code); exporting heights to a coordinate system that names another vertical system than theirs, such as `EPSG:7415`, since they are written as they are, not converted; reading a `.prj` or other coordinate system text that gives a vertical system after its horizontal one, `,VERTCS[...]`, or in a compound system (`COMPD_CS[...]`, `COMPOUNDCRS[...]`), into a layer that keeps no heights, a raster, or when it is not one EPSG has (not every reader says it yet: see [Coordinate Systems and Accuracy](coordinates.md)); publishing a layer in another system back to a Shapefile with such a `.prj`, which is replaced; adding an ArcGIS layer whose description names a vertical system that isn't one EPSG has, or names one when the layer is read in GeoJSON, which has no place for it. Reading heights above the ellipsoid, from a file or a plugin (`"ellipsoidal"`), gives it when they can't be recorded so: when they are in another unit than metres or on another datum than the coordinates, when RustGIS has no conversion from that datum to WGS 84, when the system is only read as longitude/latitude, such as another body's, and for an ArcGIS layer. They are recorded as in an unknown vertical system. An edit published in the file's own system keeps its `.prj` as it is. A tool that reads several layers, such as Merge, gives it when their heights are in different vertical systems, or one's isn't known: the heights are as they were in each layer, and the result's vertical system is recorded as unknown.
 
 **What to do:** Nothing changes in x and y. Where heights matter, note the vertical system the message names, and compare heights only with data in the same one. A layer with heights is never published over a `.prj` that names their vertical system in this way: the publish is refused, so export a copy instead.
 
@@ -817,6 +817,14 @@ Tables or views of a database file were left out because they have no geometry c
 
 **What to do:** Join the table to one with a geometry column in an SQL query (`layer.addSql`), or export it to CSV and add that as a table.
 
+### `dropped.rock-hachures` { #dropped.rock-hachures }
+
+A Shaded Relief's rock hachures weren't drawn, as its raster is read in place or memory ran short.
+
+**Where you see it:** drawing or exporting a map with a raster read in place that has rock hachures, or when the row buffer for tracing them couldn't be allocated. The notice names the layer.
+
+**What to do:** Add the raster as a file read whole, or draw a smaller map frame or page.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
@@ -937,6 +945,14 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 
 **What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.
 
+### `approximated.rock-hachures` { #approximated.rock-hachures }
+
+A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one drawing tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.
+
+**Where you see it:** drawing the map or exporting it (PNG, PDF or SVG) with rock hachures (`raster.symbology` `"rockHachures"`). The notice names the layer, and the spacing drawn or the reason for the picture.
+
+**What to do:** For the spacing set, use a smaller map frame or page, or wider spacing; for vector strokes, take the layer's mask and tone curve away.
+
 ### `approximated.frame-shape` { #approximated.frame-shape }
 
 A map frame shaped by a layer's polygons was cut to a thinned outline of them. The notice says what that lost: rings narrower than the outline's spacing; corners merged to stay under 65535 sides; detail finer than the whole layer's outline, where a polygon that can't be placed on the frame's map, or crosses its edge, keeps the frame from having its own; or holes no wider than 0.3 mm on the page, which an inward buffer closed instead of widening.
@@ -1021,11 +1037,11 @@ Approximated means data was kept as a close stand-in for the original.
 
 ### `approximated.travel-time` { #approximated.travel-time }
 
-A travel time was worked out with something assumed: a line with no usable speed was travelled at the tool's configured Speed.
+A travel time used a fallback speed, an estimated stop or station time, or a timetable with unknown clock changes.
 
-**Where you see it:** Service Area and OD Cost Matrix in Minutes with a Speed Field where some lines give no usable speed.
+**Where you see it:** Service Area and OD Cost Matrix with missing speeds, Streets From OpenStreetMap and the transit tools.
 
-**What to do:** Add the missing speeds to the network layer's speed field, or set Speed to the value you want for lines without one.
+**What to do:** Supply missing speeds or set Speed. For transit, check missing stop times, station paths and the timetable on days the clocks change.
 
 ### `approximated.area-grid` { #approximated.area-grid }
 
@@ -1055,7 +1071,7 @@ A more accurate datum transformation, usually a grid shift, wasn't available or 
 
 A Z (height) or M (measure) value was worked out between the values of the vertices beside it, not read from the data, or a new vertex was left without one where they have none.
 
-**Where you see it:** inserting a vertex on an edge of a feature that has Z or M values (`edit.vertex`): the new vertex gets the value as far along the edge as it lies, or none when an end of the edge has none or the vertex follows a line's last. Points Along Lines gives it for the points it places between two vertices, with those left without a value beside one that has none counted too.
+**Where you see it:** inserting a vertex on an edge of a feature that has Z or M values (`edit.vertex`): the new vertex gets the value as far along the edge as it lies, or none when an end of the edge has none or the vertex follows a line's last. Split gives it where it cuts a line between two vertices (`edit.split`), for the vertex both pieces get there. Points Along Lines gives it for the points it places between two vertices, with those left without a value beside one that has none counted too.
 
 **What to do:** Give the vertex its measured height or measure where it matters: a value worked out is the one a straight edge between its neighbours has there.
 
@@ -1110,6 +1126,14 @@ A polygon layer set to be filled outside its polygons drew them filled instead: 
 **Where you see it:** drawing a map or exporting it with **Fill outside** on (`layer.invertPolygons`) for a layer read in place from its file, styled feature by feature, extruded or with too many vertices in view, or on the globe. Also importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`) whose inverted polygon renderer the layer can't draw so.
 
 **What to do:** Load the whole layer (Load All Features, `layer.loadAll`) to fill outside it; on the globe, switch to a flat map; style the layer by class, not feature by feature, and without extrusion; zoom in, or filter or clip the layer to fewer features. Apply a style with an inverted polygon renderer to a polygon layer, with a renderer inside it.
+
+### `approximated.kept-style` { #approximated.kept-style }
+
+A service refresh got an answer cut short that lacks a field the layer's symbology, marker sizes or labels read, or gives no numbers in one they need numbers from. They were kept, as what was left out may supply them, and may draw as unset until an answer does.
+
+**Where you see it:** refreshing a service layer or group (`service.refresh`) whose service answers with only part of its features.
+
+**What to do:** Refresh again with a filter or limit that returns the whole answer, or set the symbology, sizes or labels to fields the layer has.
 
 ### `approximated.merged-features` { #approximated.merged-features }
 

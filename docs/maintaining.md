@@ -138,6 +138,9 @@ given as `mask` by a saved `layer.tone` step),
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
 `layer.addLayerFile`, `map.import` or `project.openText` step whose inline text has it),
 `shaded-relief-effects` (cast shadows, sky visibility, fill light or rock colour),
+`shaded-relief-rock-hachures` (a Shaded Relief's rock hachures, stored as `rock_hachures`, left out
+when none, or set by a saved step's `"rockHachures"` object on a Shaded Relief or in a recorded
+relief preset's settings, where `false` and `null` are none),
 `shaded-relief-light` (a Shaded Relief's ambient or balanced light),
 `shaded-relief-shadow-softness` (a softness stored for a Shaded Relief's cast shadows, or set by a saved step;
 `raster.symbology` stores the default as none),
@@ -403,6 +406,13 @@ saving it again without it. Saved `layout.addElement` and `layout.update` comman
 `"markup": true` require it too, since an older reader ignores the key; `false` and `null` need
 nothing. A saved `layout.import` whose `text` has such a text requires it as well, and a layout
 file (`.rgislayout`) with one lists it in its header.
+
+Projects with a layout text drawn as typed (`literal` on a text element, #5303) require
+`layout-text-literal`, so an older reader refuses them instead of filling in its dynamic text and
+saving it again without the setting. Saved `layout.addElement` and `layout.update` commands with
+`"literal": true` require it too; `false` and `null` need nothing. A saved `layout.import` whose
+`text` has such a text requires it as well, and a layout file (`.rgislayout`) with one lists it in
+its header.
 
 Projects with a layout line or arrow curved through points (`points` on a line element, #5199)
 require `layout-curved-lines`, so an older reader refuses them instead of drawing the line straight

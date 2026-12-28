@@ -690,11 +690,14 @@ back to it. In **Home › Add › Add Data › Database…**, give a PostgreSQL 
 
 - **Edit › Manage Edits › Save to PostGIS…** (`pg.saveEdits`), there while a layer is loaded for
   editing, shows how many of the layer's rows are new, changed and deleted, and writes them to its
-  table in one transaction. RustGIS reads back the rows it inserts or updates before committing. If
+  table in one transaction. RustGIS reads back the rows it inserts or updates before committing, and
+  again after it the rows that a deferred constraint trigger changed at commit. If
   the database changes a value, for example when a trigger rounds a coordinate, the layer shows the
-  stored value and a message counts the affected features (deferred constraint triggers that run
-  only at commit are loaded by Discard PostGIS Edits). If a written row can no longer be read back,
-  the transaction is refused. **Discard PostGIS Edits…** (`pg.discardEdits`)
+  stored value and a message counts the affected features. If a written row can no longer be read
+  back before the commit, the transaction is refused. A row the database changed or deleted at
+  commit that can't be read back is counted in a message, and editing it again gives a conflict
+  until Discard PostGIS Edits loads it. The same goes for every row written when the check after
+  the commit can't be made, for example because the connection dropped. **Discard PostGIS Edits…** (`pg.discardEdits`)
   loads the rows again as they are in the database, dropping the edits (Undo brings them back).
 
 A table needs a single-column integer primary key to be added this way. The key becomes each
@@ -2328,6 +2331,21 @@ with its foot, so its walls come out gentler than they are: 25° to 40° suits i
 can start higher. Missing keys keep the current rock's (or those defaults), and `"rock": false`
 removes it; it is off by default and saved with the project only when set.
 
+**Rock hachures**, on a Shaded Relief layer (`raster.symbology`
+`"rockHachures": {"from": 35, "spacing": 1.2, "length": 3, "width": 0.25, "color": "#4A4440"}`),
+draw short strokes running downhill on rock and cliffs. Seeds sit on a jittered grid `spacing`
+millimetres apart on the page (default 1.2), so their density stays the same at any scale, and each
+stroke is followed down the gradient until it is `length` millimetres long (default 3) or the slope
+falls below `from` degrees (the ground's own, without the Z factor; left out or `null`: the rock
+colour's **To**, or else 40). `width` is in points (default 0.25) and `color` the strokes' colour.
+Allowed: `from` 0 to 89, `spacing` 0.5 to 50, `length` 0.2 to 50, `width` 0.05 to 10. Missing keys
+keep the current hachures' (or the defaults), and `false` removes them. The strokes are the same on
+lit and shaded faces. They are drawn over the relief and under the layers above, as vectors in a PDF
+or SVG (part of the layer's picture when it has a mask or a tone curve), and follow the smoothed
+heights of a generalised relief. A raster read in place draws none, and web tiles refuse a layer
+that has them. A layer tries at most 250,000 seeds in a drawing: past that the spacing is widened
+by a whole factor, and said.
+
 **Ambient** and **Balanced light**, on a Shaded Relief layer (`raster.symbology` `"ambient"`, 0 to
 1, and `"balanced"`, true or false), set how the sun's light shades the colour. Each cell is drawn
 at `ambient × sky + (1 − ambient) × h × direct` of its colour, where `h` is how squarely it faces
@@ -2443,7 +2461,7 @@ RustGIS that draws it.
 in one click with a saved set of its light: the sun's azimuth and altitude, Z factor, cast shadows
 and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
 terrain type, flat-area detail, generalisation, texture shading, light adapted to the landforms,
-coloured light (the sun and shadow colours) and rock. A setting a preset
+coloured light (the sun and shadow colours), rock and rock hachures. A setting a preset
 leaves out goes to its default, as does one set to `null` (an object's keys too). The colour ramp, band, stretch and
 resampling of a Shaded Relief stay: they belong to the data and the map, the light to the terrain.
 A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or grey when it has none (an

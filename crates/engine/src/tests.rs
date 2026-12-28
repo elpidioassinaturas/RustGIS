@@ -295,6 +295,9 @@ mod layout_page_scale;
 mod layout_publication_sources;
 #[path = "tests/map_credits.rs"]
 mod map_credits;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/transit_tools.rs"]
+mod transit_tools;
 #[path = "tests/transparent_export.rs"]
 mod transparent_export;
 
@@ -10328,6 +10331,30 @@ fn a_publication_scale_box_follows_a_detailed_bar() {
     assert!((boxed(&s) - hand).abs() < 1e-9, "set by hand, kept plain again: {} vs {hand}", boxed(&s));
 }
 
+/// In a map series the box keeps its width for a text that differs by page (`{page}`), and follows
+/// one drawn as typed, which is the same on every page (#5303).
+#[test]
+fn a_series_scale_box_follows_a_scale_text_drawn_as_typed() {
+    for literal in [false, true] {
+        let mut s = world();
+        s.run("layout.publication", &json!({"profile": "thesis-half", "extent": [-46.8, -11.6, -38.5, -2.2]})).unwrap();
+        let li = s.project.layouts.len() - 1;
+        let named = |s: &Session, n: &str| s.project.layouts[li].elements.iter().find(|e| e.name == n).unwrap().clone();
+        s.run("layout.series", &json!({"layout": li, "layer": "Lakes"})).unwrap();
+        let text = named(&s, "Scale").id;
+        s.run("layout.update", &json!({"layout": li, "element": text, "text": "Sheet {page}", "literal": literal})).unwrap();
+        // (The series gave the frame another scale: the box as a publication would make it there.)
+        let before = crate::cmd::layout::scale_box_auto(&s, li).unwrap();
+        for n in ["Scale Box", "Scale Bar", "Scale"] {
+            s.run("layout.update", &json!({"layout": li, "element": named(&s, n).id, "w": before})).unwrap();
+        }
+        let bar = named(&s, "Scale Bar").id;
+        s.run("layout.update", &json!({"layout": li, "element": bar, "unitLabel": "Kilometres", "unitLabelPosition": "afterBar"})).unwrap();
+        let moved = (named(&s, "Scale Box").w - before).abs() > 0.5;
+        assert_eq!(moved, literal, "literal {literal}: {before} to {}", named(&s, "Scale Box").w);
+    }
+}
+
 /// A publication's scale bar box is measured from the text under its bar in the case it is drawn
 /// in: upper case, which widens the line, widens the box, and the box goes back with the case.
 #[test]
@@ -13892,6 +13919,146 @@ fn a_script_takes_its_simulation_and_what_reads_its_points() {
     crate::cmd::reads::read_land(&mut s, read).unwrap();
     assert_eq!(s.map().layers.len(), layers + 2);
     assert!(s.map().layer_by_name("Dots").unwrap().selection.len() > 1, "Find Similar selected on the points added");
+}
+
+/// The two lines a task's or a notebook's run ahead is tested with: a Simulation, and a Find
+/// Similar on the points it adds, which is refused on the window's thread unless its own answer is
+/// taken too.
+#[cfg(not(target_arch = "wasm32"))]
+fn simulate_then_similar() -> [(&'static str, Value); 2] {
+    [
+        ("analysis.simulate", json!({"layer": "Countries", "count": 1, "name": "Dots"})),
+        ("data.similar", json!({"layer": "Dots", "row": 0, "count": 2})),
+    ]
+}
+
+/// The world with a task and a notebook of the user's own that each run [`simulate_then_similar`].
+#[cfg(not(target_arch = "wasm32"))]
+fn world_with_items() -> Session {
+    let mut s = world();
+    let steps: Vec<Value> =
+        simulate_then_similar().iter().map(|(command, params)| json!({"title": command, "command": command, "params": params})).collect();
+    s.run("task.new", &json!({"name": "Dots", "steps": steps})).unwrap();
+    s.run("notebook.new", &json!({"name": "Dots"})).unwrap();
+    let source = simulate_then_similar().map(|(command, params)| format!("{command} {params}")).join("\n");
+    s.run("notebook.addCell", &json!({"source": source})).unwrap();
+    s
+}
+
+/// `command` run ahead on a thread of its own, then landed with the window's thread refusing what
+/// it wasn't given, as the desktop does: the Simulation and what reads its points are taken (#5670).
+/// The points are made once, on that thread: the Simulation's own read ahead (#5622) isn't started
+/// inside the run's, and its points aren't made again when the run lands.
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_its_simulation(command: &str, p: &Value) {
+    use rustgis_analysis::control::Control;
+    let mut s = world_with_items();
+    let (layers, depth) = (s.map().layers.len(), s.undo_depth());
+    let read = crate::cmd::reads::read_ahead(&mut s, command, p).unwrap();
+    assert!(read.reads(), "{command} has work for a thread of its own");
+    let made = || crate::cmd::workflows::POINTS_MADE.with(std::cell::Cell::get);
+    let (read, made_ahead) = std::thread::spawn(move || (read.run(&Control::new()), made())).join().unwrap();
+    let read = read.unwrap();
+    assert_eq!(made_ahead, 1, "{command}: the points are made on the thread of its own");
+    assert_eq!(s.map().layers.len(), layers, "nothing is added before it lands");
+    crate::cmd::layer::add_dataset(&mut s, rustgis_data::Dataset::new("other", rustgis_data::GeometryType::Point, vec![]));
+    s.statistics_need_read_ahead(true);
+    let made_before = made();
+    let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(answer.get("error").is_none(), "{answer}");
+    assert_eq!(made(), made_before, "{command}: the points aren't made again as it lands");
+    assert_eq!(s.map().layers.len(), layers + 2);
+    assert!(s.map().layer_by_name("Dots").unwrap().selection.len() > 1, "Find Similar selected on the points added: {answer}");
+    assert_eq!(s.undo_depth(), depth + 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_task_takes_its_simulation_and_what_reads_its_points() {
+    takes_its_simulation("task.run", &json!({"task": "Dots"}));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_notebook_takes_its_simulation_and_what_reads_its_points() {
+    takes_its_simulation("notebook.run", &Value::Null);
+}
+
+/// A task or notebook changed while its run was worked out is refused, and a cancelled one is an
+/// error: neither adds anything.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_task_or_notebook_changed_or_cancelled_while_worked_out_adds_nothing() {
+    use rustgis_analysis::control::Control;
+    for (command, p, change, edit) in [
+        ("task.run", json!({"task": "Dots"}), "task.removeStep", json!({"task": "Dots", "step": 1})),
+        ("notebook.run", Value::Null, "notebook.editCell", json!({"notebook": "Dots", "cell": 2, "source": "# nothing"})),
+    ] {
+        let mut s = world_with_items();
+        let layers = s.map().layers.len();
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&Control::stoppable()).unwrap();
+        s.run(change, &edit).unwrap();
+        let depth = s.undo_depth();
+        let e = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+        assert!(e.contains("changed since it was prepared: run it again"), "{command}: {e}");
+        assert_eq!((s.map().layers.len(), s.undo_depth()), (layers, depth), "{command}");
+
+        let control = Control::cancelled_once_started();
+        let e = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&control).err().expect("cancelled");
+        assert!(e.contains("cancelled"), "{command}: {e}");
+        assert_eq!((s.map().layers.len(), s.undo_depth()), (layers, depth), "{command}");
+    }
+}
+
+/// The copy knows a task or notebook is the user's own: a step that reads a file runs there too,
+/// and the run here takes its tool's result.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_task_and_a_notebook_of_the_users_own_read_files_on_the_copy() {
+    use rustgis_analysis::control::Control;
+    let path = std::env::temp_dir().join(format!("rustgis-item-ahead-{}.geojson", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [10.0, 45.0]}}]}"#,
+    )
+    .unwrap();
+    let batch = json!({"tool": "buffer", "inputs": [path.display().to_string()], "params": {"distance": 1000}});
+    let mut s = Session::new(Project::default());
+    s.run("task.new", &json!({"name": "Rings", "steps": [{"title": "Rings", "command": "gp.batch", "params": batch}]})).unwrap();
+    s.run("notebook.new", &json!({"name": "Rings"})).unwrap();
+    s.run("notebook.addCell", &json!({"source": format!("gp.batch {batch}")})).unwrap();
+    for (command, p) in [("task.run", json!({"task": "Rings"})), ("notebook.run", Value::Null)] {
+        let taken = s.tools_taken;
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&Control::stoppable()).unwrap();
+        let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert_eq!(s.tools_taken, taken + 1, "{command}: {answer}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A step or line that can't run on the copy stops it there: the tools before it are taken, and
+/// the rest of the run happens here, as a script's does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_task_and_a_notebook_run_here_what_the_copy_cannot() {
+    use rustgis_analysis::control::Control;
+    let lines = [
+        ("gp.run", json!({"tool": "buffer", "params": {"input": "Cities", "distance": 1000, "output": "near"}})),
+        ("layer.template", json!({"template": "points", "name": "Seed"})),
+        ("gp.run", json!({"tool": "buffer", "params": {"input": "Cities", "distance": 2000, "output": "far"}})),
+    ];
+    let mut s = world();
+    let steps: Vec<Value> = lines.iter().map(|(command, params)| json!({"title": command, "command": command, "params": params})).collect();
+    s.run("task.new", &json!({"name": "Rings", "steps": steps})).unwrap();
+    s.run("notebook.new", &json!({"name": "Rings"})).unwrap();
+    s.run("notebook.addCell", &json!({"source": lines.map(|(command, params)| format!("{command} {params}")).join("\n")})).unwrap();
+    for (command, p) in [("task.run", json!({"task": "Rings"})), ("notebook.run", Value::Null)] {
+        let (layers, taken) = (s.map().layers.len(), s.tools_taken);
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&Control::stoppable()).unwrap();
+        let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert!(answer.get("error").is_none(), "{command}: {answer}");
+        assert_eq!((s.map().layers.len(), s.tools_taken), (layers + 3, taken + 1), "{command}: {answer}");
+    }
 }
 
 /// A script that updates a layer held in Web Mercator and then simulates points in it takes the
@@ -19455,6 +19622,104 @@ fn a_streamed_active_layer_does_not_stop_a_delete_in_another() {
     assert_eq!(s.run("edit.delete", &Value::Null), Ok(json!({"deleted": 1})));
     assert!(s.map().layer(other).unwrap().dataset.features.is_empty());
     let _ = std::fs::remove_file(path);
+}
+
+/// Cut and Move edit the selection, so an active layer read in place with nothing selected in it
+/// doesn't stop them, and a selected one does though it isn't active (#6053).
+#[test]
+fn cut_and_move_are_judged_by_the_layers_they_edit() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = grid_fgb("cut-move", 20);
+    let mut s = Session::new(Project::default());
+    let mut d = Dataset::new("other", GeometryType::Point, vec![]);
+    d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    let other = s.map_mut().add_dataset(d);
+    let r = s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let streamed = r["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    // Its rows, as the map reads them.
+    let v = view_of(&mut s, rustgis_geom::Extent::new(-180.0, -80.0, 180.0, 80.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    s.active_layer = Some(streamed);
+    s.map_mut().layer_mut(other).unwrap().selection = vec![0];
+    for (id, p) in [("edit.move", json!({"dx": 10, "dy": 0})), ("edit.cut", Value::Null)] {
+        let ran = s.run(id, &p);
+        assert!(ran.is_ok(), "{id}: {ran:?}");
+        s.active_layer = Some(streamed);
+    }
+    assert!(s.map().layer(other).unwrap().dataset.features.is_empty());
+
+    // The others are let past the check too, to say what they need of the selection.
+    s.run("edit.undo", &Value::Null).unwrap();
+    s.map_mut().layer_mut(other).unwrap().selection = vec![0];
+    for id in ["edit.flip", "edit.merge", "edit.explode"] {
+        s.active_layer = Some(streamed);
+        let ran = s.run(id, &Value::Null);
+        assert!(!format!("{ran:?}").contains("read in place"), "{id}: {ran:?}");
+    }
+    s.run("edit.cut", &Value::Null).unwrap();
+
+    // Selected in the layer read in place too: refused before anything changes.
+    s.run("edit.undo", &Value::Null).unwrap();
+    s.map_mut().layer_mut(other).unwrap().selection = vec![0];
+    s.map_mut().layer_mut(streamed).unwrap().selection = vec![0];
+    s.active_layer = Some(other);
+    let before = s.map().layer(other).unwrap().dataset.features.geometry(0).cloned();
+    let line = json!({"line": {"type": "LineString", "coordinates": [[0, -1], [0, 1]]}});
+    for (id, p) in [
+        ("edit.move", json!({"dx": 10, "dy": 0})),
+        ("edit.merge", Value::Null),
+        ("edit.explode", Value::Null),
+        ("edit.split", json!({"lon": 0, "lat": 0})),
+        ("edit.cutPolygon", line.clone()),
+        ("edit.reshape", line.clone()),
+    ] {
+        let e = s.run(id, &p).unwrap_err();
+        assert!(e.contains("read in place"), "{id}: {e}");
+    }
+    assert_eq!(s.map().layer(other).unwrap().dataset.features.geometry(0).cloned(), before);
+
+    // A script's Cut that names the layer is judged by it, as its step runs on it.
+    s.active_layer = Some(streamed);
+    let ran = s.run("script.run", &json!({"script": "edit.cut {\"layer\": \"other\"}"}));
+    assert!(ran.is_ok(), "{ran:?}");
+    assert!(s.map().layer(other).unwrap().dataset.features.is_empty());
+    let _ = std::fs::remove_file(path);
+}
+
+/// Rotate, Scale and Flip leave points as they are, so points selected in a layer read in place
+/// don't stop them, and lines selected there do (#6053).
+#[test]
+fn rotate_scale_and_flip_are_judged_by_what_they_change() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let line = || Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]]);
+    let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+    lines.push(Some(line()), vec![]);
+    let line_path = std::env::temp_dir().join(format!("rustgis-engine-{}-lines.fgb", std::process::id()));
+    rustgis_data::io::write_path(&lines, &line_path).unwrap();
+    let points = grid_fgb("rotate-points", 20);
+    let commands = [("edit.rotate", json!({"angle": 9})), ("edit.scale", json!({"factor": 2})), ("edit.flip", Value::Null)];
+    for (path, stops) in [(&points, false), (&line_path, true)] {
+        let mut s = Session::new(Project::default());
+        let other = s.map_mut().add_dataset(lines.clone());
+        let r = s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+        let streamed = r["layer"].as_u64().unwrap() as u32;
+        s.map_mut().editing.settings.enabled = true;
+        // Its rows, as the map reads them.
+        let v = view_of(&mut s, rustgis_geom::Extent::new(-180.0, -80.0, 180.0, 80.0));
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+        assert!(!s.map().layer(streamed).unwrap().dataset.features.is_empty());
+        for (id, p) in &commands {
+            s.map_mut().layer_mut(other).unwrap().selection = vec![0];
+            s.map_mut().layer_mut(streamed).unwrap().selection = vec![0];
+            s.active_layer = Some(other);
+            let ran = s.run(id, p);
+            assert_eq!(ran.as_ref().is_err_and(|e| e.contains("read in place")), stops, "{id}: {ran:?}");
+            assert_eq!(ran.is_ok(), !stops, "{id}: {ran:?}");
+        }
+    }
+    let _ = std::fs::remove_file(points);
+    let _ = std::fs::remove_file(line_path);
 }
 
 #[test]
@@ -50518,6 +50783,7 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
     use rustgis_map::layout::{ElementKind, FontFamily, TextAlign};
     let text = |t: &str, size: f64| ElementKind::Text {
         text: t.into(),
+        literal: false,
         size,
         color: rustgis_map::Rgba::rgb(0, 0, 0),
         bold: false,
@@ -58285,4 +58551,81 @@ fn save_edits_counts_the_rows_a_trigger_removed() {
     s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
     assert_eq!(s.map().layer_by_name("streamed").unwrap().feature_count(), Some(3));
     let _ = std::fs::remove_file(&path);
+}
+
+/// Rock hachures (#5195): set with their defaults, keep the keys not given, refuse what can't be
+/// drawn (`shade` is left for later), travel in presets, are saved by name of capability and
+/// refused by web tiles.
+#[test]
+fn rock_hachures_are_set_saved_and_refused_where_they_cant_be_drawn() {
+    use rustgis_map::raster::{RasterRenderer, RockHachures};
+    let mut s = with_raster();
+    let hachures = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| r.style.renderer.clone()) {
+        Some(RasterRenderer::ShadedRelief { rock_hachures, .. }) => rock_hachures,
+        other => panic!("not a relief: {other:?}"),
+    };
+    let set = |s: &mut Session, v: Value| s.run("raster.symbology", &json!({"type": "shadedRelief", "rockHachures": v}));
+    set(&mut s, json!({})).unwrap();
+    assert_eq!(hachures(&s), Some(RockHachures::DEFAULT));
+    set(&mut s, json!({"from": 35, "width": 0.5, "color": "#102030"})).unwrap();
+    set(&mut s, json!({"length": 5})).unwrap();
+    let h = hachures(&s).unwrap();
+    assert_eq!((h.from, h.width, h.length, h.spacing, h.color.hex()), (Some(35.0), 0.5, 5.0, 1.2, "#102030".to_string()));
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 300})).unwrap();
+    assert_eq!(hachures(&s), Some(h), "left out, kept");
+    set(&mut s, json!({"from": null})).unwrap();
+    assert_eq!(hachures(&s).unwrap().from, None, "null follows the rock");
+    for (bad, said) in [
+        (json!({"shade": 0.7}), "rockHachures' shade isn't available yet: the strokes are even on lit and shaded faces"),
+        (json!({"spacng": 2}), "rockHachures has no \"spacng\": its keys are from, spacing, length, width and color"),
+        (json!({"spacing": 0.1}), "rockHachures' spacing must be from 0.5 to 50"),
+        (json!({"length": 1e9}), "rockHachures' length must be from 0.2 to 50"),
+        (json!({"width": 0}), "rockHachures' width must be from 0.05 to 10"),
+        (json!({"from": 90}), "rockHachures' from must be from 0 to 89"),
+        (json!({"spacing": "2"}), "rockHachures' spacing must be a number"),
+        (json!(3), "rockHachures must be an object with from, spacing, length, width and color, or false"),
+    ] {
+        assert_eq!(set(&mut s, bad).unwrap_err(), said);
+    }
+
+    // A preset applied holds them, or none.
+    set(&mut s, json!({"spacing": 2})).unwrap();
+    let kept = hachures(&s);
+    let saved =
+        crate::cmd::relief_presets::preset_of(&s.map().layers.iter().find_map(|l| l.raster.as_ref()).unwrap().style.renderer).unwrap();
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(hachures(&s), None);
+    s.notices.clear();
+    s.run("raster.reliefPreset", &json!({"preset": "x", "settings": Value::Object(saved)})).unwrap();
+    assert_eq!(hachures(&s), kept);
+    assert!(s.notices.is_empty(), "{:?}", s.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+
+    let text = serde_json::to_string(&s.project).unwrap();
+    assert!(text.contains("shaded-relief-rock-hachures") && text.contains("\"rock_hachures\""), "{text}");
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_rock_hachures.rgis")).unwrap();
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-rock-hachures"]));
+    assert_eq!(hachures(&Session::new(fixture)), Some(RockHachures::DEFAULT));
+    // A file's value out of range refuses the file.
+    let bad = include_str!("../../../schema/fixtures/shaded_relief_rock_hachures.rgis").replace("\"spacing\":1.2", "\"spacing\":0.001");
+    assert!(Project::from_json(&bad).unwrap_err().contains("spacing must be from"));
+
+    let map = s.map();
+    let layer = map.layers.iter().find(|l| l.raster.is_some()).unwrap();
+    let e = crate::cmd::effects::whole_for_tiles(map, layer).unwrap_err();
+    assert!(e.contains("has rock hachures, which web tiles can't take"), "{e}");
+    set(&mut s, json!(false)).unwrap();
+    assert_eq!(hachures(&s), None);
+    assert!(!serde_json::to_string(&s.project).unwrap().contains("rock_hachures"), "none saves nothing new");
+
+    // On another renderer, rockHachures isn't dropped silently; null and false stay quiet.
+    s.notices.clear();
+    s.run("raster.symbology", &json!({"type": "stretch", "rockHachures": false})).unwrap();
+    s.run("raster.symbology", &json!({"type": "stretch", "rockHachures": null})).unwrap();
+    assert!(s.notices.is_empty(), "{:?}", s.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+    s.run("raster.symbology", &json!({"type": "stretch", "rockHachures": {}})).unwrap();
+    assert!(
+        s.notices.iter().any(|n| n.text.contains("rockHachures ignored")),
+        "{:?}",
+        s.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+    );
 }

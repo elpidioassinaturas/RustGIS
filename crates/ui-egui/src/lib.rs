@@ -582,6 +582,9 @@ pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_
 /// Starts the name of a file the web shell's tool file picker put in the inbox: it goes to the
 /// Tools pane's file parameter, not onto the map.
 pub const TOOL_FILE_PICK: &str = "\u{1}toolfile:";
+/// A browser file handle, scoped to one form parameter.
+#[cfg(target_arch = "wasm32")]
+pub const WORKER_PICK: &str = "\u{1}workerfile:";
 
 // The options of a GeoParquet export (`share.exportLayer`) that Export Features passes on.
 use rustgis_engine::cmd::share::PARQUET_KEYS;
@@ -1116,6 +1119,14 @@ pub struct Services {
     /// …and runs one tool in its in-memory `/work` folder, putting the new files and printed
     /// lines in the slot. The desktop app runs tools through the `geolibre` program instead.
     pub geolibre_run: Option<Box<dyn Fn(rustgis_engine::cmd::gp::ExternalRun, Slot<rustgis_engine::cmd::gp::ExternalOutput>)>>,
+    /// Dispatch a packet and file handles to a dedicated analysis worker.
+    #[cfg(target_arch = "wasm32")]
+    pub analysis_run: Option<fn(Vec<u8>, Vec<(&'static str, u32)>, Slot<Result<Vec<u8>, String>>, Slot<String>)>,
+    #[cfg(target_arch = "wasm32")]
+    pub analysis_cancel: Option<fn()>,
+    /// Release a browser file selection when the tool form drops it.
+    #[cfg(target_arch = "wasm32")]
+    pub analysis_release: Option<fn(u32)>,
     /// Downloads a URL into the slot (the browser's fetch; the desktop downloads on a thread).
     pub fetch: Option<Box<dyn Fn(&str, Slot<Result<Vec<u8>, String>>)>>,
     /// Makes an HTTP request (the AI assistant's calls to its model) and puts the response, of any
@@ -3833,6 +3844,22 @@ impl RustGisApp {
                 _ => Ok(Value::Null),
             };
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(name) = name.strip_prefix(WORKER_PICK) {
+            // Even a late answer that no longer has a form must release its file.
+            let Ok(token) = <[u8; 4]>::try_from(bytes) else { return Ok(Value::Null) };
+            let handle = panes::WorkerFile { id: u32::from_le_bytes(token), release: self.services.analysis_release };
+            if let Some((request, name)) = name.split_once('/')
+                && let Some((serial, param)) = request.split_once(':')
+                && let Some((&key, &expected)) = self.gp.requests.get_key_value(param)
+                && serial.parse::<u64>().ok() == Some(expected)
+            {
+                self.gp.requests.remove(key);
+                self.gp.handles.insert(key, handle);
+                self.gp.values.insert(key, name.to_string());
+            }
+            return Ok(Value::Null);
+        }
         if let Some(name) = name.strip_prefix(TOOL_FILE_PICK) {
             panes::received_file(self, name, bytes);
             return Ok(Value::Null);
@@ -4056,6 +4083,8 @@ impl RustGisApp {
             || rustgis_engine::data::io::is_multi_layer_name(name)
             || rustgis_engine::data::sheets::is_sheet_name(name)
             || lower.ends_with(".dbf")
+            || lower.ends_with(".shp")
+            || lower.ends_with(".shx")
             || lower.ends_with(".gz")
             || (lower.ends_with(".dat") && std::str::from_utf8(bytes).is_err())
         {
@@ -5627,9 +5656,12 @@ impl RustGisApp {
             if id == "layer.addSql" && params.get("ran").is_none_or(Value::is_null) {
                 return readjob::run(self, "layer.addSql", params);
             }
-            // Tasks containing `layer.addSql` prepare their SQL queries off the frame (#4846).
+            // Tasks and notebooks work out their tools and queries off the frame (#4846, #5670).
             if id == "task.run" && rustgis_engine::cmd::items::task_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "task.run", params);
+            }
+            if id == "notebook.run" && rustgis_engine::cmd::notebook::notebook_reads_ahead(&self.session, &params) {
+                return readjob::run(self, "notebook.run", params);
             }
             // Parquet files and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
@@ -6463,7 +6495,7 @@ impl RustGisApp {
         let here = (self.gp.tool_run.as_ref().filter(|job| own(job.recording) && !job.control.is_cancelled()).map(|job| name(job.tool)))
             .or_else(|| self.workflow.job.as_ref().and_then(|job| job.recorded_name(self)));
         #[cfg(target_arch = "wasm32")]
-        let here = None;
+        let here = self.gp.worker.as_ref().filter(|job| own(job.recording)).map(|job| name(job.tool));
         here.or(plugin)
     }
 
@@ -17145,6 +17177,20 @@ mod peer_output_tests {
             app.open_bytes_with(file_name, bytes, None).unwrap_or_else(|e| panic!("{file_name}: {e}"));
             assert_eq!(app.session.project.maps.len(), maps_before + 1, "{file_name} must import a new map");
             assert_eq!(app.session.map().name, "Browser QGIS", "{file_name}");
+        }
+    }
+
+    /// A Shapefile's `.shp` or `.shx` picked by itself in the browser says what to add it with (#1414).
+    #[test]
+    fn open_bytes_says_what_a_lone_shapefile_part_needs() {
+        // The start of a .shp or .shx header: file code 9994, then version 1000, which isn't UTF-8.
+        let mut header = vec![0u8; 100];
+        header[2..4].copy_from_slice(&[0x27, 0x0a]);
+        header[28..30].copy_from_slice(&[0xe8, 0x03]);
+        for (file_name, said) in [("roads.shp", "together with its .dbf"), ("ROADS.SHX", "together with its .shp")] {
+            let mut app = RustGisApp::new(Session::new(Project::default()));
+            let error = app.open_bytes(file_name, &header).unwrap_err();
+            assert!(error.contains(file_name) && error.contains(said), "{error}");
         }
     }
 }
