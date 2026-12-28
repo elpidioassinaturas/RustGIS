@@ -47,9 +47,15 @@ impl Hachures {
     /// recording. A large frame draws them in bands on several threads ([`crate::bands`]), as
     /// stroking them on one takes about a second when they fill it.
     pub(crate) fn draw(&self, pm: &mut Canvas, ppp: f32) {
+        if crate::cancel::requested() {
+            return;
+        }
         let (paint, stroke) = self.paint();
         pm.begin_bands();
         for path in &self.paths {
+            if crate::cancel::requested() {
+                break;
+            }
             pm.stroke_path(path, &paint, &stroke, Transform::from_scale(ppp, ppp), None);
         }
         pm.end_bands();
@@ -57,10 +63,16 @@ impl Hachures {
 
     /// [`Hachures::draw`] on a picture of the layer's own.
     pub(crate) fn draw_pixels(&self, pm: &mut Pixmap, ppp: f32) {
+        if crate::cancel::requested() {
+            return;
+        }
         let (paint, stroke) = self.paint();
         let ts = Transform::from_scale(ppp, ppp);
         let mut bands = crate::bands::applies(pm.width(), pm.height()).then(Bands::default);
         for path in &self.paths {
+            if crate::cancel::requested() {
+                return;
+            }
             if let Some(b) = &mut bands
                 && b.stroke(path, &paint, &stroke, ts)
             {
@@ -75,7 +87,9 @@ impl Hachures {
             }
             pm.stroke_path(path, &paint, &stroke, ts, None);
         }
-        if let Some(mut b) = bands {
+        if let Some(mut b) = bands
+            && !crate::cancel::requested()
+        {
             b.draw(pm);
         }
     }
@@ -284,7 +298,15 @@ pub(crate) fn hachures(
                 break;
             }
             let t = each / span;
-            let (mut nc, nr) = (c + dc * t, row + dr * t);
+            let (nsx, nsy) = (sx + dx * t, sy + dy * t);
+            // On a globe or tilted view, screen and raster coordinates diverge: reproject the
+            // candidate screen point so a stroke never steps off the globe or past the horizon.
+            let (mut nc, nr) = if grid.world {
+                (c + dc * t, row + dr * t)
+            } else {
+                let Some((rc, rr)) = at(nsx, nsy) else { break };
+                (r.wrap_col(rc), rr)
+            };
             if let Some(w) = wrap {
                 let w = w as f64;
                 nc = nc.rem_euclid(w);
@@ -295,13 +317,38 @@ pub(crate) fn hachures(
             if !inside(nc, nr) {
                 break;
             }
+            if let Some(w) = &water {
+                let dc_seg = across(nc - c);
+                let dr_seg = nr - row;
+                let n = (dc_seg.abs().max(dr_seg.abs()).ceil() as usize).min(256);
+                let mut wet = false;
+                for s in 1..n {
+                    let frac = s as f64 / n as f64;
+                    let mut sc = c + dc_seg * frac;
+                    if let Some(ww) = wrap {
+                        let ww = ww as f64;
+                        sc = sc.rem_euclid(ww);
+                        if sc >= ww {
+                            sc = 0.0;
+                        }
+                    }
+                    let sr = row + dr_seg * frac;
+                    if w.level(r, (sc.floor() as i64, sr.floor() as i64)).is_some() {
+                        wet = true;
+                        break;
+                    }
+                }
+                if wet {
+                    break;
+                }
+            }
             // Past a valley's floor, or under the slope strokes start from, it ends.
             let Some(next) = steep(nc, nr).filter(|n| n.0 < height) else { break };
             if !begun {
                 pb.move_to(sx as f32, sy as f32);
                 begun = true;
             }
-            (c, row, sx, sy) = (nc, nr, sx + dx * t, sy + dy * t);
+            (c, row, sx, sy) = (nc, nr, nsx, nsy);
             (height, gx, gy) = next;
             pb.line_to(sx as f32, sy as f32);
         }
@@ -536,12 +583,62 @@ mod tests {
     fn a_cancelled_frame_stops_tracing_on_every_thread() {
         let r = plane(50.0);
         let style = style(&r, None, Some(TWO_MM), 0.0);
+        let ready = drawn(&r, &style, &view(1000.0, 1.0), 1, MAX_SEEDS).unwrap();
+        assert!(!ready.strokes().is_empty());
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let _stop = crate::cancel::install(flag);
         for threads in [1, 4] {
             let h = drawn(&r, &style, &view(1000.0, 1.0), threads, MAX_SEEDS).unwrap();
             assert!(h.strokes().is_empty(), "on {threads} threads");
         }
+        let mut canvas = Canvas::new(400, 400).unwrap();
+        ready.draw(&mut canvas, 1.0);
+        assert!(canvas.into_pixmap().data().iter().all(|&b| b == 0), "draw kept running when cancelled");
+        let mut pm = Pixmap::new(400, 400).unwrap();
+        ready.draw_pixels(&mut pm, 1.0);
+        assert!(pm.data().iter().all(|&b| b == 0), "draw_pixels kept running when cancelled");
+    }
+
+    #[test]
+    fn globe_strokes_stay_on_the_globe() {
+        let gt = GeoTransform { origin_x: -180.0, origin_y: 90.0, pixel_width: 1.0, pixel_height: -1.0 };
+        // Steep terrain rising west so strokes run east toward the globe's right limb.
+        let row: Vec<f32> = (0..360).map(|c| (-2e7 * (f64::from(c) - 180.0).to_radians().sin()) as f32).collect();
+        let r = Raster::new("world", 360, 180, vec![row.repeat(180)], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 30_000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 400.0, height: 400.0, pixels_per_point: 1.0, camera, sky: false };
+        let globe = rustgis_map::Globe::new(&view.camera, view.width, view.height);
+        let h = hachures(&r, &style(&r, None, Some(RockHachures::DEFAULT), 0.0), &view, Place::Globe(&globe), None, 1, MAX_SEEDS).unwrap();
+        let strokes = h.strokes();
+        assert!(!strokes.is_empty());
+        for p in strokes.iter().flatten() {
+            assert!(globe.inverse(f64::from(p.0), f64::from(p.1)).is_some(), "stroke point left the globe: {p:?}");
+        }
+    }
+
+    #[test]
+    fn strokes_do_not_bridge_a_narrow_water_strip() {
+        let r = plane(50.0);
+        // 10 m wide water strip at x = 990..1000 (col 99), narrower than one 42 m step at res = 30.
+        let strip = [(990.0, 0.0), (1000.0, 0.0), (1000.0, 2000.0), (990.0, 2000.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+        let water = Water::levelled(r.clone(), vec![(vec![strip], 0.0)]);
+        let h = hachures(
+            &r,
+            &style(&r, None, Some(RockHachures::DEFAULT), 0.0),
+            &view(1000.0, 30.0),
+            Place::Flat(&Flat::Mercator, "mercator"),
+            Some(&water),
+            1,
+            MAX_SEEDS,
+        )
+        .unwrap();
+        let strokes = h.strokes();
+        assert!(!strokes.is_empty());
+        // Screen x for map x = 995 (middle of col 99) is 200 - 5/30 = 199.83.
+        assert!(
+            strokes.iter().all(|s| !(s.first().unwrap().0 > 200.0 && s.last().unwrap().0 < 199.5)),
+            "a stroke bridged the narrow water strip"
+        );
     }
 
     #[test]
