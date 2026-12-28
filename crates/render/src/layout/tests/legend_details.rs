@@ -202,16 +202,18 @@ fn a_line_past_500_characters_is_drawn_whole() {
     // A wide word past the 500th character still wraps to `wrapWidth` instead of being ignored
     // by a single 500-character shaper call.
     let narrow_prefix = "i".repeat(500);
-    let wide_tail = "W".repeat(300);
+    let wide_tail = "W".repeat(400);
     let long = format!("{narrow_prefix} {wide_tail}");
     let given = details("shapes", &[("a", ["", "", &long])]);
-    let o = LegendOptions { wrap: Some(165.0), size: legend_size(4.0), text_size: 4.0, ..own(opts(false)) };
+    let base = LegendOptions { size: legend_size(4.0), text_size: 4.0, ..own(opts(false)) };
+    let pt = LEGEND_LABEL_PT * base.size * 0.9;
+    let prefix_w = text::measure_in(&narrow_prefix, pt, base.face);
+    let wrap_mm = (f64::from(prefix_w) / PT_PER_MM).ceil() + 5.0;
+    let o = LegendOptions { wrap: Some(wrap_mm), ..base };
     let (_, (lines, said)) = drawn(&map, Some(&given), o, (600.0, 300.0, 1), WHITE);
     assert_eq!(said, []);
     let para: Vec<&str> = lines[1..].iter().map(|l| l.0.as_str()).collect();
-    let pt = LEGEND_LABEL_PT * o.size * 0.9;
-    let prefix_w = text::measure_in(&narrow_prefix, pt, o.face);
-    let limit = (165.0 + COLORBAR_TITLE_SLACK_MM) * PT_PER_MM;
+    let limit = (wrap_mm + COLORBAR_TITLE_SLACK_MM) * PT_PER_MM;
     assert!(f64::from(prefix_w) < limit, "prefix should fit inside wrapWidth: {prefix_w} vs {limit}");
     assert!(para.len() > 2, "wide tail past 500 chars must wrap: {para:?}");
     for line in &para {
