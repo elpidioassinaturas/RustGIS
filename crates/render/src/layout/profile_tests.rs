@@ -623,3 +623,12 @@ fn the_area_under_the_curve_is_filled_part_by_part() {
     narrow.fills = Some(Split { bands: vec![band(1000.0, 1200.0, red, "Gneiss")], ..Split::default() });
     assert_eq!(curve.labels(&p, &narrow, 1.0), (Vec::new(), 1));
 }
+
+#[test]
+fn a_labels_ink_follows_the_colour_as_the_page_shows_it() {
+    let white = Rgba::rgb(255, 255, 255);
+    let blue = Rgba::rgb(60, 130, 220);
+    assert_eq!(label_ink(blue), white);
+    assert_eq!(label_ink(blue.with_alpha(170)), INK);
+    assert_eq!(label_ink(Rgba::rgb(0, 0, 0).with_alpha(40)), INK);
+}

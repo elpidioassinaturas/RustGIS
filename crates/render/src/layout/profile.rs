@@ -568,12 +568,13 @@ impl Curve {
         (((value - self.lo) / (self.hi - self.lo)) as f32 * self.plot).clamp(0.0, self.plot)
     }
 
-    /// The parts its polygons fill, their ends at whole pixels of the page (`start`, where the
-    /// profile starts on it) so that no seam shows between two that meet.
-    fn parts<'a>(&self, samples: &'a ProfileSamples, k: f32, start: f32) -> Vec<Part<'a>> {
+    /// The parts its polygons fill; with `start` (where the profile starts on the page), their
+    /// ends at whole pixels so that no seam shows between two that meet.
+    fn parts<'a>(&self, samples: &'a ProfileSamples, k: f32, start: Option<f32>) -> Vec<Part<'a>> {
         let Some(split) = &samples.fills else { return Vec::new() };
         let total = samples.metres.last().copied().unwrap_or(0.0);
-        let u = |metres: f64| along_at(samples, metres.clamp(0.0, total)).map(|a| (start + a as f32 * k).round() - start);
+        let whole = |u: f32| start.map_or(u, |start| (start + u).round() - start);
+        let u = |metres: f64| along_at(samples, metres.clamp(0.0, total)).map(|a| whole(a as f32 * k));
         split
             .bands
             .iter()
@@ -597,7 +598,7 @@ impl Curve {
             (0.0, self.length - px * 1.3)
         };
         let (mut out, mut left_out) = (Vec::new(), 0);
-        for part in self.parts(samples, k, 0.0) {
+        for part in self.parts(samples, k, None) {
             if part.label.is_empty() {
                 continue;
             }
@@ -647,6 +648,14 @@ fn clipped(run: &[(f32, f32)], u0: f32, u1: f32) -> Vec<(f32, f32)> {
 fn lowest(run: &[(f32, f32)], u0: f32, u1: f32) -> Option<f32> {
     let (first, last) = (run.first()?, run.last()?);
     (first.0 <= u0 && last.0 >= u1).then(|| clipped(run, u0, u1).iter().map(|p| p.1).fold(f32::INFINITY, f32::min))
+}
+
+/// The ink of a label on a part of `colour`: dark on what looks light over the page, which shows
+/// through a transparent layer, else white.
+fn label_ink(colour: Rgba) -> Rgba {
+    let [r, g, b, a] = colour.0.map(f32::from);
+    let seen = (0.299 * r + 0.587 * g + 0.114 * b) * a / 255.0 + (255.0 - a);
+    if seen > 150.0 { INK } else { Rgba::rgb(255, 255, 255) }
 }
 
 /// A profile in `r` (pixels, at `ppp` pixels a point): the frame's side along its length, so a
@@ -706,7 +715,7 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
     }
     // The curve, a run between gaps in the data at a time, filled down to the base or not: by
     // its polygons' colours where it has them, `fill` elsewhere.
-    let parts = curve.parts(samples, k, start);
+    let parts = curve.parts(samples, k, Some(start));
     for run in &curve.runs {
         let mut area = |u0: f32, u1: f32, colour: Rgba| {
             let top = clipped(run, u0, u1);
@@ -754,9 +763,7 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
     }
     if p.fills.as_ref().is_some_and(|f| f.labels) {
         for (u, v, label, colour) in curve.labels(p, samples, k).0 {
-            // Dark on a light colour, or one the page shows through, else white.
-            let [r, g, b, a] = colour.0.map(f32::from);
-            let on = if a < 128.0 || 0.299 * r + 0.587 * g + 0.114 * b > 150.0 { INK } else { Rgba::rgb(255, 255, 255) };
+            let on = label_ink(colour);
             let (x, y) = page(u, v);
             text::text_at(pm, &label, x, y, label_px, on, false, text::Align::Center, false);
         }
@@ -862,7 +869,8 @@ pub(super) fn profile_title_cut(layout: &Layout, maps: &[Map], p: &Profile, r: R
     if title.is_empty() || !(p.side.is_horizontal() || layout.is_free_profile(p)) || p.color.unwrap_or(INK).a() == 0 {
         return false;
     }
-    let Ok((samples, section)) = profile_samples(layout, maps, p) else { return false };
+    // (The title has no use for the fills, which walk a layer.)
+    let Ok((samples, section)) = profile_samples(layout, maps, &Profile { fills: None, ..p.clone() }) else { return false };
     // (A section over the ground runs along the box's width whatever side is saved.)
     let samples = samples.fitted(f64::from(r.width() / ppp));
     let (_, _, (_, _, plot)) = profile_strips(p, (&samples, &section), r.height(), ppp, false);

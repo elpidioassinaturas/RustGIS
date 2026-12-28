@@ -69,10 +69,20 @@ fn cross(o: Coord, a: Coord, b: Coord) -> f64 {
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
 }
 
-/// Whether the polygon of `rings` holds `at`, by the even-odd rule.
+/// Whether the sides `a b` and `c d` cross: half-open both ways, so a corner or a place of the line
+/// on a side counts once.
+fn crosses(a: Coord, b: Coord, c: Coord, d: Coord) -> bool {
+    (cross(a, b, c) > 0.0) != (cross(a, b, d) > 0.0) && (cross(c, d, a) > 0.0) != (cross(c, d, b) > 0.0)
+}
+
+/// Whether the polygon of `rings` holds `at`, by the even-odd rule: the sides crossed on the way
+/// there from a place outside, counted as the line's own are, so a line that starts on a side
+/// agrees with them.
 fn holds(rings: &[Vec<Coord>], at: Coord) -> bool {
+    let [x, y, ..] = Around::of(rings.iter().flatten().copied()).0;
+    let out = Coord::new(x - 1.234_567, y - 0.765_432);
     let sides = rings.iter().flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)));
-    sides.filter(|(a, b)| (a.y > at.y) != (b.y > at.y) && a.x + (at.y - a.y) / (b.y - a.y) * (b.x - a.x) > at.x).count() % 2 == 1
+    sides.filter(|(c, d)| crosses(out, at, **c, **d)).count() % 2 == 1
 }
 
 /// The stretches of `line` (places and metres from A, longitudes running on) inside the polygon of
@@ -86,8 +96,7 @@ fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossi
             for (n, _) in chunks.iter().enumerate().filter(|(_, chunk)| chunk.meets(&side)) {
                 let piece = line.iter().skip(n * CHUNK).take(CHUNK + 1);
                 for ((a, m0), (b, m1)) in piece.clone().zip(piece.skip(1)) {
-                    // Half-open both ways, so a corner or a place of the line on a side counts once.
-                    if (cross(*a, *b, c) > 0.0) == (cross(*a, *b, d) > 0.0) || (cross(c, d, *a) > 0.0) == (cross(c, d, *b) > 0.0) {
+                    if !crosses(*a, *b, c, d) {
                         continue;
                     }
                     let (ex, ey) = (d.x - c.x, d.y - c.y);
@@ -226,4 +235,39 @@ fn bands(spans: &[(f64, f64, usize)], looks: &[(Rgba, String)]) -> Vec<Band> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A section that starts or ends on a polygon's side, as one drawn from a boundary does.
+    #[test]
+    fn a_section_from_or_to_a_side_keeps_its_stretch() {
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)].map(|(x, y)| Coord::new(x, y));
+        let cases = [
+            ((0.0, 15.0), Some((0.0, 10.0))),
+            ((0.0, 5.0), Some((0.0, 5.0))),
+            ((10.0, 0.0), Some((0.0, 10.0))),
+            ((5.0, 10.0), Some((0.0, 5.0))),
+            ((5.0, 0.0), Some((0.0, 5.0))),
+            ((-5.0, 10.0), Some((5.0, 15.0))),
+            ((10.0, 15.0), None),
+            ((-5.0, 0.0), None),
+        ];
+        for turned in [false, true] {
+            let mut ring = square.to_vec();
+            if turned {
+                ring.reverse();
+            }
+            for ((x0, x1), expected) in cases {
+                let line = [(Coord::new(x0, 5.0), 0.0), (Coord::new(x1, 5.0), f64::abs(x1 - x0))];
+                let chunks = [Around::of(line.map(|p| p.0))];
+                let (mut crossings, mut out) = (0, Vec::new());
+                assert!(inside(&line, &chunks, std::slice::from_ref(&ring), &mut crossings, &mut out));
+                out.retain(|(a, b)| b - a > 1e-9);
+                assert_eq!(out, expected.into_iter().collect::<Vec<_>>(), "from {x0} to {x1}, turned {turned}");
+            }
+        }
+    }
 }
