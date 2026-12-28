@@ -58180,4 +58180,16 @@ fn rock_hachures_are_set_saved_and_refused_where_they_cant_be_drawn() {
     set(&mut s, json!(false)).unwrap();
     assert_eq!(hachures(&s), None);
     assert!(!serde_json::to_string(&s.project).unwrap().contains("rock_hachures"), "none saves nothing new");
+
+    // On another renderer, rockHachures isn't dropped silently; null and false stay quiet.
+    s.notices.clear();
+    s.run("raster.symbology", &json!({"type": "stretch", "rockHachures": false})).unwrap();
+    s.run("raster.symbology", &json!({"type": "stretch", "rockHachures": null})).unwrap();
+    assert!(s.notices.is_empty(), "{:?}", s.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+    s.run("raster.symbology", &json!({"type": "stretch", "rockHachures": {}})).unwrap();
+    assert!(
+        s.notices.iter().any(|n| n.text.contains("rockHachures ignored")),
+        "{:?}",
+        s.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+    );
 }

@@ -20099,8 +20099,101 @@ mod tests {
         let curve = serde_json::from_value(serde_json::json!({"contrast": 0.3})).unwrap();
         m.layer_mut(id).unwrap().tone = Some(curve);
         assert_eq!(strokes(&render_drawing(&mut m, &view).unwrap().finish().2), others);
-        let said: Vec<String> = approximations::take().into_iter().map(|n| n.text).collect();
-        assert!(said.iter().any(|t| t.contains("rock hachures are part of the layer's picture")), "{said:?}");
+        let said = approximations::take();
+        assert!(
+            said.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::ApproximatedRockHachures)
+                && n.text.contains("rock hachures are part of the layer's picture")),
+            "{said:?}"
+        );
+    }
+
+    /// A raster read in place drops rock hachures with `dropped.rock-hachures`; without them it
+    /// emits no notice (Never silent, both ways).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rock_hachures_on_an_in_place_raster_are_dropped_with_a_notice() {
+        use rustgis_data::loss::LossCode;
+        use rustgis_data::raster::cog::{Example, example_with};
+        use rustgis_tiles::cog::raster::overview_blocking;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        std::fs::write(&path, example_with(&Example { size: 512, bands: 1, photometric: 1, ..Example::default() })).unwrap();
+        let address = path.to_str().unwrap();
+        let overview = overview_blocking(address).unwrap();
+        let mut rl = rustgis_map::RasterLayer::from_path(overview, address);
+        rl.in_place = true;
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let id = m.add_raster("dem", rl);
+        let view = View {
+            width: 64.0,
+            height: 64.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(lonlat_to_merc(Coord::new(10.15, 45.85)), 50.0),
+            sky: false,
+        };
+        let set = |m: &mut Map, hachures| {
+            let style = &mut m.layer_mut(id).unwrap().raster.as_mut().unwrap().style;
+            let value = serde_json::json!({
+                "ShadedRelief": {
+                    "band": 0, "ramp": null, "azimuth": 315.0, "altitude": 45.0, "z_factor": 1.0,
+                    "rock_hachures": hachures,
+                }
+            });
+            style.renderer = serde_json::from_value(value).unwrap();
+        };
+        set(&mut m, None);
+        let _ = approximations::take();
+        render(&mut m, &view).unwrap();
+        assert!(approximations::take().iter().all(|n| n.loss != Some(LossCode::DroppedRockHachures)));
+
+        set(&mut m, Some(rustgis_map::raster::RockHachures::DEFAULT));
+        render(&mut m, &view).unwrap();
+        let notes = approximations::take();
+        assert!(notes.iter().any(|n| n.loss == Some(LossCode::DroppedRockHachures) && n.text.contains("read in place")), "{notes:?}");
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
+    /// A frame whose view exceeds the seed cap widens the spacing and emits
+    /// `approximated.rock-hachures`; a sparser spacing emits no notice.
+    #[test]
+    fn rock_hachures_widened_spacing_is_reported_by_the_frame() {
+        use rustgis_data::loss::LossCode;
+
+        let mut m = hill_map();
+        let id = m.layers.iter().find(|l| l.raster.is_some()).unwrap().id;
+        m.layer_mut(id).unwrap().visible = true;
+        let view = View {
+            width: 1100.0,
+            height: 1100.0,
+            pixels_per_point: 0.25,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 100.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let set = |m: &mut Map, spacing| {
+            let h = rustgis_map::raster::RockHachures { spacing, ..rustgis_map::raster::RockHachures::DEFAULT };
+            let style = &mut m.layer_mut(id).unwrap().raster.as_mut().unwrap().style;
+            let value = serde_json::json!({
+                "ShadedRelief": {
+                    "band": 0, "ramp": null, "azimuth": 315.0, "altitude": 45.0, "z_factor": 1.0,
+                    "rock_hachures": h,
+                }
+            });
+            style.renderer = serde_json::from_value(value).unwrap();
+        };
+        set(&mut m, 5.0);
+        let _ = approximations::take();
+        render(&mut m, &view).unwrap();
+        assert!(approximations::take().iter().all(|n| n.loss != Some(LossCode::ApproximatedRockHachures)));
+
+        set(&mut m, 0.5);
+        render(&mut m, &view).unwrap();
+        let notes = approximations::take();
+        assert!(
+            notes.iter().any(|n| n.loss == Some(LossCode::ApproximatedRockHachures) && n.text.contains("seeded 1 mm apart, not 0.5 mm")),
+            "{notes:?}"
+        );
     }
 
     /// A hill of a DEM 3000 m high in the middle of a 2° square around (0, 0).

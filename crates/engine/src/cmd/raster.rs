@@ -3007,6 +3007,7 @@ pub(crate) fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     say_unused_light_colours(s, p);
     say_unused_z_scaling(s, p);
     say_unused_tones(s, p);
+    say_unused_rock_hachures(s, p);
     say_clamped_relief_lights(s, p);
     Ok(done)
 }
@@ -3063,6 +3064,15 @@ fn say_unused_light_colours(s: &mut Session, p: &Value) {
 fn say_unused_tones(s: &mut Session, p: &Value) {
     if p.get("tones").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))) && !symbology_is_relief(p) {
         s.notify_text(NoticeText::term("tones ignored: they color only a grey Shaded Relief"), false);
+    }
+}
+
+/// The rock hachures (#5195) given to a renderer other than a Shaded Relief, which passes them
+/// over: said once the command has done what it was asked. `null` and `false` ask nothing of
+/// another renderer: not said.
+fn say_unused_rock_hachures(s: &mut Session, p: &Value) {
+    if p.get("rockHachures").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))) && !symbology_is_relief(p) {
+        s.notify_text(NoticeText::term("rockHachures ignored: they draw only a Shaded Relief's hachures"), false);
     }
 }
 

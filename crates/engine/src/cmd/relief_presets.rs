@@ -1,7 +1,8 @@
 //! Shaded Relief presets (#3150): a saved set of a relief's lighting settings, applied in one click.
 //! A preset holds only the light (sun, Z factor, cast shadows and their softness, sky, fill light,
 //! ambient, balanced light, aerial perspective, terrain type, flat-area detail, generalisation,
-//! texture shading, adapted light, coloured light, rock and rock hachures), not the colour ramp, stretch or resampling: the ramp belongs to the
+//! texture shading, adapted light, coloured light, rock and rock hachures), not the colour ramp,
+//! stretch or resampling: the ramp belongs to the
 //! data and the map's purpose, the light to the terrain, so one preset serves many maps. A few come
 //! built in ([`BUILT_IN`]); those the user saves are kept with the app's preferences
 //! (`Session::relief_presets`), not the project, which holds only the values applied. A preset is

@@ -61,7 +61,12 @@ impl Hachures {
         let ts = Transform::from_scale(ppp, ppp);
         let mut bands = crate::bands::applies(pm.width(), pm.height()).then(Bands::default);
         for path in &self.paths {
-            if bands.as_mut().is_some_and(|b| b.stroke(path, &paint, &stroke, ts)) {
+            if let Some(b) = &mut bands
+                && b.stroke(path, &paint, &stroke, ts)
+            {
+                if b.full() {
+                    b.draw(pm);
+                }
                 continue;
             }
             // What waits goes first, to keep the order.
@@ -111,25 +116,46 @@ struct Ground<'a> {
     r: &'a Raster,
     style: &'a RasterStyle,
     band: usize,
+    alpha_band: Option<usize>,
+    alpha_max: f32,
     wrap: Option<i64>,
     smoothed: Option<Smoothed>,
     cell: (f64, f64),
 }
 
 impl Ground<'_> {
+    /// Whether the relief leaves the cell at `(c, row)` transparent through its alpha band.
+    fn transparent(&self, c: f64, row: f64) -> bool {
+        let Some(ab) = self.alpha_band else { return false };
+        let col = c.floor() as i64;
+        let col = self.wrap.map_or(col, |w| col.rem_euclid(w));
+        let a =
+            self.r.value(ab, col, row.floor() as i64).map(|v| ((v / self.alpha_max).clamp(0.0, 1.0) * 255.0).round() as u8).unwrap_or(0);
+        a == 0
+    }
+
     /// The height at the raster position `(c, row)`, blended between cell centres.
     fn height(&self, c: f64, row: f64) -> Option<f64> {
         let Some(smoothed) = &self.smoothed else {
             let v = sample(self.r, &self.style.mask, self.band, c, row, Resampling::Bilinear, self.wrap);
             return v.is_finite().then_some(f64::from(v));
         };
+        let at = |ci: i64, rj: i64| {
+            super::value(self.r, &self.style.mask, self.band, ci, rj, self.wrap)?;
+            smoothed.height((ci, rj), self.wrap)
+        };
         let (x, y) = (c - 0.5, row - 0.5);
         let (i, j) = (x.floor(), y.floor());
         let (fx, fy) = (x - i, y - j);
-        let v = |di: i64, dj: i64| smoothed.height((i as i64 + di, j as i64 + dj), self.wrap);
-        let top = v(0, 0)? * (1.0 - fx) + v(1, 0)? * fx;
-        let bottom = v(0, 1)? * (1.0 - fx) + v(1, 1)? * fx;
-        Some(top * (1.0 - fy) + bottom * fy)
+        let (i, j) = (i as i64, j as i64);
+        match (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1)) {
+            (Some(a), Some(b), Some(cc), Some(d)) => {
+                let top = a + (b - a) * fx;
+                let bottom = cc + (d - cc) * fx;
+                Some(top + (bottom - top) * fy)
+            }
+            _ => at(c.floor() as i64, row.floor() as i64),
+        }
     }
 
     /// The height at `(c, row)` and the gradient there per unit of ground along the columns and
@@ -172,11 +198,25 @@ pub(crate) fn hachures(
     let direct = direct_of(r, place);
     let direct = direct.as_ref();
     let k = view.pixels_per_point;
-    let at = |sx: f64, sy: f64| source(r, view, place, direct, k, sx, sy);
+    let rot = style.rotation.rem_euclid(360.0);
+    let rotated = if rot.abs() > 1e-6 && super::place_is_flat(&place) {
+        let ((ax, ay), (bx, by)) = super::screen_bounds(r, view, place, direct)?;
+        let (sin, cos) = (-rot.to_radians()).sin_cos();
+        Some((((ax + bx) / 2.0, (ay + by) / 2.0), sin, cos))
+    } else {
+        None
+    };
+    let at = |sx: f64, sy: f64| match rotated {
+        Some((centre, sin, cos)) => {
+            let (ddx, ddy) = (sx - centre.0, sy - centre.1);
+            source(r, view, place, direct, k, centre.0 + ddx * cos - ddy * sin, centre.1 + ddx * sin + ddy * cos)
+        }
+        None => source(r, view, place, direct, k, sx, sy),
+    };
     let wrap = full_turn_width(r);
     let turn = r.crs.is_geographic().then(|| 360.0 / r.transform.pixel_width.abs());
     // The view's points the raster is under, with room for strokes that start just off it.
-    let (lo, hi) = region(r, view, place, direct, length)?;
+    let (lo, hi) = region(r, view, place, direct, rotated, length)?;
     let (grid, factor) = seed_grid(view, place, h.spacing * PT_PER_MM, lo, hi, max_seeds)?;
 
     // The cells the view reaches, for the water and the smoothed heights.
@@ -191,6 +231,8 @@ pub(crate) fn hachures(
         r,
         style,
         band,
+        alpha_band: super::renderer_alpha(r, &style.renderer),
+        alpha_max: rustgis_data::raster::alpha_max(&r.data_type),
         wrap,
         smoothed: generalisation(&style.renderer).map(|m| Smoothed::new(m, r, &style.mask, band, wrap, &reach, threads)),
         cell: r.cell_size_m(),
@@ -199,6 +241,9 @@ pub(crate) fn hachures(
 
     let inside = |c: f64, row: f64| c >= 0.0 && row >= 0.0 && c < f64::from(r.width) && row < f64::from(r.height);
     let steep = |c: f64, row: f64| {
+        if ground.transparent(c, row) {
+            return None;
+        }
         let (height, gx, gy) = ground.gradient(c, row)?;
         let flat_water = water.as_ref().is_some_and(|w| w.level(r, (c as i64, row as i64)).is_some());
         (!flat_water && gx.hypot(gy) > 0.0 && gx.hypot(gy).atan().to_degrees() >= from).then_some((height, gx, gy))
@@ -239,7 +284,14 @@ pub(crate) fn hachures(
                 break;
             }
             let t = each / span;
-            let (nc, nr) = (c + dc * t, row + dr * t);
+            let (mut nc, nr) = (c + dc * t, row + dr * t);
+            if let Some(w) = wrap {
+                let w = w as f64;
+                nc = nc.rem_euclid(w);
+                if nc >= w {
+                    nc = 0.0;
+                }
+            }
             if !inside(nc, nr) {
                 break;
             }
@@ -291,15 +343,34 @@ pub(crate) fn hachures(
 }
 
 /// The box of the view's points (with `margin` round it) that the raster lies under.
-fn region(r: &Raster, view: &View, place: Place, direct: Option<&Reprojection>, margin: f64) -> Option<((f64, f64), (f64, f64))> {
+fn region(
+    r: &Raster,
+    view: &View,
+    place: Place,
+    direct: Option<&Reprojection>,
+    rotated: Option<((f64, f64), f64, f64)>,
+    margin: f64,
+) -> Option<((f64, f64), (f64, f64))> {
     let (mut lo, mut hi) = ((-margin, -margin), (view.width + margin, view.height + margin));
     // Tilted, the corners of the raster's box may lie past the horizon: the whole view.
     if view.camera.pitch == 0.0 {
         let (a, b) = super::screen_bounds(r, view, place, direct)?;
         // Turned, the two corners don't bound the other two.
         if view.camera.bearing == 0.0 {
-            lo = (lo.0.max(a.0.min(b.0) - margin), lo.1.max(a.1.min(b.1) - margin));
-            hi = (hi.0.min(a.0.max(b.0) + margin), hi.1.min(a.1.max(b.1) + margin));
+            let (x0, x1, y0, y1) = match rotated {
+                Some((centre, sin, cos)) => {
+                    let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                    for (cx, cy) in [(a.0, a.1), (b.0, a.1), (a.0, b.1), (b.0, b.1)] {
+                        let (dx, dy) = (cx - centre.0, cy - centre.1);
+                        let (rx, ry) = (centre.0 + dx * cos + dy * sin, centre.1 - dx * sin + dy * cos);
+                        (x0, x1, y0, y1) = (x0.min(rx), x1.max(rx), y0.min(ry), y1.max(ry));
+                    }
+                    (x0, x1, y0, y1)
+                }
+                None => (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1)),
+            };
+            lo = (lo.0.max(x0 - margin), lo.1.max(y0 - margin));
+            hi = (hi.0.min(x1 + margin), hi.1.min(y1 + margin));
         }
     }
     (lo.0 < hi.0 && lo.1 < hi.1).then_some((lo, hi))
@@ -474,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn strokes_start_beside_a_world_rasters_seam() {
+    fn strokes_start_beside_and_cross_a_world_rasters_seam() {
         // A degree to a cell, steep and rising east across 180°.
         let gt = GeoTransform { origin_x: -180.0, origin_y: 90.0, pixel_width: 1.0, pixel_height: -1.0 };
         let row: Vec<f32> = (0..360).map(|c| (-1e7 * (f64::from(c) - 179.5).to_radians().sin()) as f32).collect();
@@ -482,8 +553,78 @@ mod tests {
         let camera = Camera { center: Coord::new(20_037_508.342_789_244, 0.0), res: 1000.0, bearing: 0.0, pitch: 0.0 };
         let view = View { width: 400.0, height: 400.0, pixels_per_point: 1.0, camera, sky: false };
         let h = drawn(&r, &style(&r, None, Some(TWO_MM), 0.0), &view, 1, MAX_SEEDS).unwrap();
-        // The seam is at x = 200: seeds within a point of it look a point right across it.
+        // The seam is at x = 200: seeds within a point of it look a point right across it,
+        // and strokes starting just east of it cross to the west side without stopping at col 0.
         assert!(h.strokes().iter().any(|s| s[0].0 >= 199.0 && s[0].0 < 200.0 && s[1].0 < s[0].0), "none beside the seam");
+        assert!(h.strokes().iter().any(|s| s.first().unwrap().0 > 200.0 && s.last().unwrap().0 < 200.0), "no stroke crossed the seam");
+    }
+
+    #[test]
+    fn transparent_alpha_cells_get_no_strokes() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2000.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let tan50 = 50f64.to_radians().tan();
+        let hrow: Vec<f32> = (0..200).map(|c| ((f64::from(c) * 10.0 + 5.0) * tan50) as f32).collect();
+        // Transparent west of x = 1000 (col < 100), opaque east of it; strokes run downhill west.
+        let arow: Vec<f32> = (0..200).map(|c| if c < 100 { 0.0 } else { 1.0 }).collect();
+        let r = Raster::new(
+            "ga",
+            200,
+            200,
+            vec![hrow.repeat(200), arow.repeat(200)],
+            gt,
+            Crs::WebMercator,
+            None,
+            ColorHint::GrayAlpha,
+            "Float32",
+        )
+        .unwrap();
+        let h = RockHachures { length: 20.0, spacing: 4.0, ..RockHachures::DEFAULT };
+        let strokes = drawn(&r, &style(&r, None, Some(h), 0.0), &view(1000.0, 1.0), 1, MAX_SEEDS).unwrap().strokes();
+        assert!(!strokes.is_empty());
+        assert!(strokes.iter().flatten().all(|p| p.0 >= 199.0), "stroke entered transparent area");
+    }
+
+    #[test]
+    fn generalised_relief_draws_no_strokes_in_no_data_strip() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2000.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let tan50 = 50f64.to_radians().tan();
+        // A 4-cell no-data gap at cols 98..102 (x = 980..1020, screen x = 180..220).
+        let row: Vec<f32> =
+            (0..200).map(|c| if (98..102).contains(&c) { -9999.0 } else { ((f64::from(c) * 10.0 + 5.0) * tan50) as f32 }).collect();
+        let r =
+            Raster::new("dem", 200, 200, vec![row.repeat(200)], gt, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        let strokes = drawn(&r, &style(&r, None, Some(TWO_MM), 40.0), &view(1000.0, 1.0), 1, MAX_SEEDS).unwrap().strokes();
+        assert!(!strokes.is_empty());
+        assert!(strokes.iter().flatten().all(|p| !(185.0..=215.0).contains(&p.0)), "stroke fell inside the no-data strip");
+    }
+
+    #[test]
+    fn rotated_nonsquare_relief_turns_strokes_and_bounds() {
+        // 200 × 60 cells (2000 m wide, 600 m tall), rising east; rotated 90° clockwise it becomes
+        // 600 m wide and 2000 m tall, rising south, so downhill strokes run north (decreasing y).
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 600.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let tan50 = 50f64.to_radians().tan();
+        let row: Vec<f32> = (0..200).map(|c| ((f64::from(c) * 10.0 + 5.0) * tan50) as f32).collect();
+        let r = Raster::new("rect", 200, 60, vec![row.repeat(60)], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let mut s = style(&r, None, Some(TWO_MM), 0.0);
+        s.rotation = 90.0;
+        let camera = Camera { center: Coord::new(1000.0, 300.0), res: 6.0, bearing: 0.0, pitch: 0.0 };
+        let v = View { width: 400.0, height: 400.0, pixels_per_point: 1.0, camera, sky: false };
+        let strokes = on_view(&drawn(&r, &s, &v, 1, MAX_SEEDS).unwrap());
+        assert!(!strokes.is_empty());
+        // Strokes run north (b.1 < a.1), vertical away from the 1-cell border, and reach outside
+        // the unrotated 100-pt height (150..250).
+        let mut interior = 0;
+        for st in &strokes {
+            let (a, b) = (st.first().unwrap(), st.last().unwrap());
+            assert!(b.1 < a.1, "{a:?} {b:?}");
+            if (165.0..235.0).contains(&a.0) && (60.0..340.0).contains(&a.1) {
+                assert!((a.0 - b.0).abs() < 0.05, "{a:?} {b:?}");
+                interior += 1;
+            }
+        }
+        assert!(interior > 0);
+        assert!(strokes.iter().any(|st| st[0].1 < 120.0) && strokes.iter().any(|st| st[0].1 > 280.0), "bounds not rotated");
     }
 
     /// Drawn in bands, a large frame's strokes look as drawn in one go: a hairline's coverage may

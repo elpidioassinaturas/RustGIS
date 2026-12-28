@@ -609,7 +609,7 @@ loss_codes! {
         "approximated.rock-hachures",
         Approximated,
         "A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one drawing tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.",
-        "For the spacing set, zoom in or use a smaller page; for vector strokes, take the layer's mask and tone curve away.",
+        "For the spacing set, use a smaller map frame or page, or wider spacing; for vector strokes, take the layer's mask and tone curve away.",
     ),
     DroppedRockHachures => (
         "dropped.rock-hachures",

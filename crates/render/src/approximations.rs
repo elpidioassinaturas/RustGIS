@@ -770,7 +770,7 @@ pub(crate) fn hachures_widened(name: &str, asked: f64, drawn: f64) {
     // To a hundredth: 1.2 mm three times over isn't 3.5999999999999996 mm.
     let drawn = (drawn * 100.0).round() / 100.0;
     let text = format!(
-        "{name}: its rock hachures are seeded {drawn} mm apart, not {asked} mm, as a layer tries at most {} seeds a drawing; zoom in, or draw a smaller page",
+        "{name}: its rock hachures are seeded {drawn} mm apart, not {asked} mm, as a layer tries at most {} seeds a drawing; draw a smaller map frame or page, or use wider spacing",
         crate::raster::MAX_SEEDS
     );
     note_loss(format!("{name} hachures spacing"), LossCode::ApproximatedRockHachures, text);

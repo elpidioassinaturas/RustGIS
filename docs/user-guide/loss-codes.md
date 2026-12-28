@@ -943,7 +943,7 @@ A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther ap
 
 **Where you see it:** drawing the map or exporting it (PNG, PDF or SVG) with rock hachures (`raster.symbology` `"rockHachures"`). The notice names the layer, and the spacing drawn or the reason for the picture.
 
-**What to do:** For the spacing set, zoom in or use a smaller page; for vector strokes, take the layer's mask and tone curve away.
+**What to do:** For the spacing set, use a smaller map frame or page, or wider spacing; for vector strokes, take the layer's mask and tone curve away.
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 
