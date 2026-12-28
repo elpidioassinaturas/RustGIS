@@ -675,6 +675,8 @@ impl Curve {
         };
         let (mut out, mut left_out) = (Vec::new(), 0);
         for part in self.parts(samples, k, None) {
+            // Parts with no label (such as a null field value or an empty class name) have
+            // nothing to write, so they are skipped rather than counted as omitted for space.
             if part.label.is_empty() {
                 continue;
             }
