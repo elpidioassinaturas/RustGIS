@@ -1504,7 +1504,7 @@ fn say_sections_not_drawn(s: &mut Session, pages: &[rustgis_render::report::Page
             gaps.insert(gap, 1);
         }
     }
-    if let Some(note) = rustgis_render::layout::sections_notice(&gaps, 1) {
+    for note in rustgis_render::layout::sections_notice(&gaps, 1) {
         s.warn(format!("The report: {note}"));
     }
     say_profiles_not_drawn(s, pages, n);

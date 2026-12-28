@@ -344,6 +344,8 @@ fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
         cut_labels: 0,
         cleaned_chars: 0,
         unprojected: 0,
+        unscaled: None,
+        unticked: 0,
     };
     let notes: BTreeMap<ProfileNote, usize> = [(note(12_000, (0, 10_000)), 2), (note(0, (133, 1242)), 1)].into_iter().collect();
     assert_eq!(
@@ -451,6 +453,7 @@ fn a_lone_sample_between_gaps_is_drawn() {
         values: values.collect(),
         cells: None,
         fills: None,
+        unscaled: None,
     };
     let section = Section::new("A".into(), SectionLine::Horizontal(CENTER));
     let ppp = 2.0;
@@ -507,6 +510,7 @@ fn a_horizontal_profiles_long_title_stops_short_of_its_second_name() {
         values: (0..n).map(|i| Some(f64::from(i))).collect(),
         cells: None,
         fills: None,
+        unscaled: None,
     };
     let section = Section::new("A".into(), SectionLine::Horizontal(CENTER));
     let ppp = 2.0;
@@ -616,6 +620,7 @@ fn the_area_under_the_curve_is_filled_part_by_part() {
         metres: (0..n).map(|i| f64::from(i) * 100.0).collect(),
         values: (0..n).map(|i| Some(if i < 50 { 100.0 } else { 101.0 })).collect(),
         cells: None,
+        unscaled: None,
         fills: Some(Split { bands: vec![band(1000.0, 5000.0, red, "Gneiss"), band(5000.0, 9000.0, blue, "")], ..Split::default() }),
     };
     let section = Section::new("A".into(), SectionLine::Horizontal(CENTER));
@@ -685,6 +690,8 @@ fn fill_loss_notices_say_each_loss_and_none_when_clean() {
         cut_labels: 0,
         cleaned_chars: 0,
         unprojected: 0,
+        unscaled: None,
+        unticked: 0,
     };
     let clean_notes: BTreeMap<ProfileNote, usize> = [(clean.clone(), 1)].into_iter().collect();
     assert!(profiles_notice(&clean_notes, 1).is_empty());
@@ -696,6 +703,7 @@ fn fill_loss_notices_say_each_loss_and_none_when_clean() {
         cut_labels: 2,
         cleaned_chars: 4,
         unprojected: 3,
+        unscaled: None,
         ..clean
     };
     let lossy_notes: BTreeMap<ProfileNote, usize> = [(lossy, 1)].into_iter().collect();

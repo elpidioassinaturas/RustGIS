@@ -748,6 +748,9 @@ pub(super) fn finish_frame(
     }
     // So are the section lines (#2863).
     pm.layer((!sections.is_empty()).then_some("Section lines"));
+    if let Some((view, _)) = fills {
+        draw_section_ticks(&mut pm, map, view, sections, ppp);
+    }
     kept_clear.extend(draw_sections(&mut pm, sections, ppp));
     pm.layer(None);
     // Before the attribution, so an opaque fill hides no credit.

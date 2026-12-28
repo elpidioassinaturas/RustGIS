@@ -90,7 +90,7 @@ fn section_rows(
                 range: least..=most,
             };
             outline_rows(app, ui, "section_look", line, None, &set);
-            if let Some(gap) = gaps.iter().find(|g| g.frame == id && g.section == s.name) {
+            if let Some(gap) = gaps.iter().find(|g| g.frame == id && g.section == s.name && g.ticks.is_none()) {
                 let why = crate::i18n::fmt("Not drawn: {why}", &[("why", tl_raw!(gap.why))]);
                 ui.label(egui::RichText::new(why).size(11.5).color(ui.visuals().warn_fg_color));
             }

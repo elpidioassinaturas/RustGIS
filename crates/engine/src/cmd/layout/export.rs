@@ -156,7 +156,7 @@ pub(super) fn layout_page(
     if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);
     }
-    if let Some(note) = rustgis_render::layout::sections_notice(&gaps, 1) {
+    for note in rustgis_render::layout::sections_notice(&gaps, 1) {
         s.warn(note);
     }
     say_pictures_not_drawn(s, &grey, "");
@@ -447,7 +447,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     off.extend(anchored_off);
     say_off_page_elements(s, &off);
     say_anchored_hidden(s, &anchored_out);
-    if let Some(note) = rustgis_render::layout::sections_notice(&gaps, pages.len()) {
+    for note in rustgis_render::layout::sections_notice(&gaps, pages.len()) {
         s.warn(note);
     }
     // A series' pages move its frame only: its pictures are the same on every page.
@@ -757,7 +757,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     for note in crate::cmd::share::shadow_warnings("The layout", said) {
         s.say_warning(note);
     }
-    for note in [note, rustgis_render::layout::sections_notice(&gaps, 1)].into_iter().flatten() {
+    for note in note.into_iter().chain(rustgis_render::layout::sections_notice(&gaps, 1)) {
         s.warn(note);
     }
     say_off_page_elements(s, &off);

@@ -77,29 +77,6 @@ const NOT_SHOWN: &str = "its place isn't one the frame's map shows";
 const TOO_SHORT: &str = "it has fewer than two places";
 const TORN: &str = "it crosses the edge where the frame's map is cut";
 
-/// About how many pieces a section over the ground is cut into, so that it bends with the frame's
-/// projection, besides its own vertices.
-const PATH_PIECES: f64 = 256.0;
-
-/// A section's places over the ground, with points between them, evenly in longitude/latitude
-/// (as `profile.create` runs a line): each leg the short way round, its longitudes running on
-/// from the one before.
-pub(super) fn path_points(path: &[Coord]) -> Vec<Coord> {
-    let step = |a: Coord, b: Coord| Coord::new(rustgis_geom::fold_lon(b.x - a.x), b.y - a.y);
-    let total: f64 = path.windows(2).filter_map(|w| if let [a, b] = w { Some(step(*a, *b)) } else { None }).map(|d| d.x.hypot(d.y)).sum();
-    let mut out: Vec<Coord> = path.first().copied().into_iter().collect();
-    for w in path.windows(2) {
-        let ([a, b], Some(from)) = (w, out.last().copied()) else { continue };
-        let d = step(*a, *b);
-        let pieces = if total > 0.0 { (d.x.hypot(d.y) / total * PATH_PIECES).ceil().max(1.0) as usize } else { 1 };
-        out.extend((1..=pieces).map(|i| {
-            let t = i as f64 / pieces as f64;
-            Coord::new(from.x + d.x * t, from.y + d.y * t)
-        }));
-    }
-    out
-}
-
 /// A frame's outline as drawn, in its points, its sides listed by the rows of the frame they reach,
 /// so that a long section is checked against a layer's polygons without reading every side each time.
 struct Bounds {
@@ -334,13 +311,103 @@ fn same_place(back: Coord, at: Coord) -> bool {
     (back.y - at.y).abs() < 1e-6 && (at.y.abs() > 90.0 - 1e-6 || (back.x - turns - at.x).abs() < 1e-6)
 }
 
-/// A section line its frame doesn't draw ([`section_ends`]).
+/// How many samples of a line straight on the page its ticks' ground distances are measured by.
+const TICK_SAMPLES: usize = 256;
+
+/// The tick marks of a section (#5194): each mark's place on the frame and the unit vector across
+/// the line there, and how many past [`MAX_SECTION_TICKS`] are left out.
+pub(super) type SectionTicks = (Vec<((f64, f64), (f64, f64))>, usize);
+
+/// Where the ticks of `section` go on its `trace` ([`section_trace`]): every so many km of ground
+/// from its A end, on the WGS 84 ellipsoid; none for a section without them. `Err` says why they
+/// can't be placed.
+pub(super) fn section_ticks(
+    map: &Map,
+    cam: &rustgis_map::Camera,
+    (w, h): (f64, f64),
+    section: &Section,
+    trace: &[(f64, f64)],
+) -> Result<SectionTicks, &'static str> {
+    const OFF_GROUND: &str = "it runs off the ground of the frame's projection";
+    let Some(step) = section.ticks.map(|km| km * 1000.0).filter(|s| s.is_finite() && *s > 0.0) else { return Ok((Vec::new(), 0)) };
+    // The places along the line, and where each is drawn.
+    let (places, drawn): (Vec<Coord>, Vec<(f64, f64)>) = match section.line.path() {
+        Some(path) => (path_points(path), trace.to_vec()),
+        None => {
+            let (Some(a), Some(b)) = (trace.first(), trace.last()) else { return Ok((Vec::new(), 0)) };
+            let globe = section_globe(map, cam, (w, h));
+            let at = |i: usize| {
+                let t = i as f64 / TICK_SAMPLES as f64;
+                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+            };
+            let ground = |(x, y): (f64, f64)| match &globe {
+                Some(g) => g.inverse(x, y),
+                None => cam.try_to_map(x, y, w, h).and_then(|m| map.to_lonlat(m)).filter(|c| c.x.is_finite() && c.y.is_finite()),
+            };
+            let drawn: Vec<(f64, f64)> = (0..=TICK_SAMPLES).map(at).collect();
+            (drawn.iter().map(|&p| ground(p)).collect::<Option<_>>().ok_or(OFF_GROUND)?, drawn)
+        }
+    };
+    let mut total = 0.0;
+    let mut metres = vec![0.0];
+    for (p, q) in places.iter().zip(places.iter().skip(1)) {
+        total += rustgis_geom::wgs84_distance_m(*p, *q);
+        metres.push(total);
+    }
+    // (A tick the line ends on counts.)
+    let all = (total / step * (1.0 + 1e-9)).floor().max(0.0) as usize;
+    let marks = (1..=all.min(MAX_SECTION_TICKS)).filter_map(|i| {
+        let d = i as f64 * step;
+        let j = metres.partition_point(|m| *m < d).clamp(1, metres.len().saturating_sub(1).max(1));
+        let (from, to, a, b) = (metres.get(j - 1)?, metres.get(j)?, drawn.get(j - 1)?, drawn.get(j)?);
+        let t = if to > from { ((d - from) / (to - from)).clamp(0.0, 1.0) } else { 0.0 };
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let long = dx.hypot(dy);
+        let across = if long > 0.0 { (-dy / long, dx / long) } else { (0.0, 1.0) };
+        Some(((a.0 + dx * t, a.1 + dy * t), across))
+    });
+    Ok((marks.collect(), all.saturating_sub(MAX_SECTION_TICKS)))
+}
+
+/// Half a tick mark's length across its section line, in points.
+const TICK_HALF_PT: f64 = 3.0;
+
+/// The sections' tick marks, in their lines' colours; drawn under their names.
+pub(super) fn draw_section_ticks(pm: &mut Canvas, map: &Map, view: &View, sections: &[(&Section, Vec<(f64, f64)>)], ppp: f64) {
+    let size = (view.width, view.height);
+    for (s, trace) in sections {
+        // (What can't be placed is said by `sections_not_drawn`.)
+        let Ok((marks, _)) = section_ticks(map, &view.camera, size, s, trace) else { continue };
+        let mut pb = PathBuilder::new();
+        for ((x, y), (nx, ny)) in marks {
+            pb.move_to(((x - nx * TICK_HALF_PT) * ppp) as f32, ((y - ny * TICK_HALF_PT) * ppp) as f32);
+            pb.line_to(((x + nx * TICK_HALF_PT) * ppp) as f32, ((y + ny * TICK_HALF_PT) * ppp) as f32);
+        }
+        if let Some(path) = pb.finish() {
+            let stroke = Stroke { width: (s.width.max(0.75) * ppp) as f32, ..Stroke::default() };
+            pm.stroke_path(&path, &paint(s.color, 1.0), &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+/// What of a section's ticks ([`Section::ticks`]) its frame leaves out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TickGap {
+    /// So many past [`MAX_SECTION_TICKS`].
+    Past(usize),
+    /// All of them, for [`SectionGap::why`].
+    All,
+}
+
+/// A section line its frame doesn't draw ([`section_ends`]), or draws with ticks left out.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SectionGap {
     pub frame: u32,
     pub frame_name: String,
     pub section: String,
     pub why: &'static str,
+    /// Drawn, what is left out of its ticks; `None` for a line not drawn.
+    pub ticks: Option<TickGap>,
 }
 
 /// The section lines of `layout`'s visible frames they don't draw, as the page is now: those
@@ -363,36 +430,56 @@ pub fn sections_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<SectionGap> {
             (None, FrameShape::Layer { .. }) => Drawn::Shape(&FrameShape::Rectangle),
             (None, shape) => Drawn::Shape(shape),
         };
-        let whys: Vec<Option<&'static str>> = match &shown {
-            Some((m, cam)) => section_traces(m, cam, size, drawn, sections.iter().map(|s| &s.line)).into_iter().map(Result::err).collect(),
-            None => vec![Some("its frame's map is missing"); sections.len()],
+        let whys: Vec<Option<(&'static str, Option<TickGap>)>> = match &shown {
+            Some((m, cam)) => section_traces(m, cam, size, drawn, sections.iter().map(|s| &s.line))
+                .into_iter()
+                .zip(sections)
+                .map(|(trace, s)| match trace {
+                    Err(why) => Some((why, None)),
+                    Ok(trace) => match section_ticks(m, cam, size, s, &trace) {
+                        Err(why) => Some((why, Some(TickGap::All))),
+                        Ok((_, past)) => (past > 0).then_some(("", Some(TickGap::Past(past)))),
+                    },
+                })
+                .collect(),
+            None => vec![Some(("its frame's map is missing", None)); sections.len()],
         };
         gaps.extend(sections.iter().zip(whys).filter_map(|(s, why)| {
-            let why = why?;
-            Some(SectionGap { frame: e.id, frame_name: e.name.clone(), section: s.name.clone(), why })
+            let (why, ticks) = why?;
+            Some(SectionGap { frame: e.id, frame_name: e.name.clone(), section: s.name.clone(), why, ticks })
         }));
     }
     gaps
 }
 
-/// What an export of `pages` pages says of the section lines not drawn, each with the pages it is
-/// missing from, by reason: one notice, the lines counted, the first ten named; `None` for none.
-pub fn sections_notice(gaps: &BTreeMap<SectionGap, usize>, pages: usize) -> Option<String> {
-    if gaps.is_empty() {
-        return None;
-    }
+/// What an export of `pages` pages says of the section lines not drawn, and of those drawn with
+/// ticks left out, each with the pages it is so on: a notice for each of the two, the lines counted,
+/// the first ten named.
+pub fn sections_notice(gaps: &BTreeMap<SectionGap, usize>, pages: usize) -> Vec<String> {
     // A line can be missing for one reason on some pages and another on others: one line still.
-    let mut lines: BTreeMap<(u32, &str, &str), Vec<String>> = BTreeMap::new();
+    type Lines<'a> = BTreeMap<(u32, &'a str, &'a str), Vec<String>>;
+    let (mut missing, mut ticks) = (Lines::new(), Lines::new());
     for (g, on) in gaps {
         let on = if pages > 1 { format!(" on {on} of {pages} pages") } else { String::new() };
-        lines.entry((g.frame, &g.frame_name, &g.section)).or_default().push(format!("{on}: {}", g.why));
+        let key = (g.frame, g.frame_name.as_str(), g.section.as_str());
+        match g.ticks {
+            None => missing.entry(key).or_default().push(format!("{on}: {}", g.why)),
+            Some(TickGap::All) => ticks.entry(key).or_default().push(format!("{on}: all, {}", g.why)),
+            Some(TickGap::Past(n)) => ticks.entry(key).or_default().push(format!("{on}: {n} past the first {MAX_SECTION_TICKS}")),
+        }
     }
-    let named = lines.iter().take(10).map(|((frame, name, section), why)| format!("'{section}' of {name} ({frame}){}", why.join(",")));
-    let mut named = named.collect::<Vec<_>>().join("; ");
-    if lines.len() > 10 {
-        named.push_str(&format!("; and {} more", lines.len() - 10));
-    }
-    Some(format!("{} section line(s) not drawn: {named}", lines.len()))
+    let said = |lines: Lines, what: &str| {
+        if lines.is_empty() {
+            return None;
+        }
+        let named = lines.iter().take(10).map(|((frame, name, section), why)| format!("'{section}' of {name} ({frame}){}", why.join(",")));
+        let mut named = named.collect::<Vec<_>>().join("; ");
+        if lines.len() > 10 {
+            named.push_str(&format!("; and {} more", lines.len() - 10));
+        }
+        Some(format!("{} section line(s) {what}: {named}", lines.len()))
+    };
+    [said(missing, "not drawn"), said(ticks, "drawn with ticks left out")].into_iter().flatten().collect()
 }
 
 /// The size of a section's name at its ends, in points.

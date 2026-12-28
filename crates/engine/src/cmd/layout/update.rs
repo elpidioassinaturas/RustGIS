@@ -556,6 +556,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         }
         if let (Some((_, Some(_))), Some(v)) = (&sections, p.get("section")) {
             said.extend(held_width(v, "section width", rustgis_map::layout::SECTION_WIDTHS));
+            said.extend(held_ticks(v));
         }
         if let (ElementKind::MapFrame { .. }, Some(v @ Value::Object(_))) = (kind, p.get("extentIndicator"))
             && v.get("remove") != Some(&Value::Bool(true))

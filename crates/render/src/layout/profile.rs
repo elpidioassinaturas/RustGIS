@@ -25,6 +25,9 @@ pub struct ProfileSamples {
     pub cells: Option<usize>,
     /// The parts its polygons fill under the curve (#5194), when it has `fills`.
     pub fills: Option<Split>,
+    /// Why its box isn't as wide as its section at its frame's scale (#5194), when it is meant to
+    /// be and an element can't.
+    pub unscaled: Option<String>,
 }
 
 impl ProfileSamples {
@@ -106,6 +109,10 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
         if p.fills.is_some() {
             out.fills = split(&path_line(path));
         }
+        out.unscaled = layout
+            .frame_scale_width(p)
+            .filter(|(kept, natural)| kept != natural)
+            .map(|(kept, natural)| format!("its section is {natural:.2} mm long at 1:{scale:.0}, and the box is held to {kept} mm"));
         if out.values.iter().all(Option::is_none) {
             return Err(format!("its layer '{}' has no data along section line '{}'", layer.name, section.name));
         }
@@ -257,6 +264,10 @@ pub struct ProfileNote {
     pub cleaned_chars: usize,
     /// Drawn, polygon rows skipped because their coordinates could not be converted to lon/lat.
     pub unprojected: usize,
+    /// Drawn, why it isn't at its frame's scale.
+    pub unscaled: Option<String>,
+    /// Drawn, its section's ticks left off the curve, past [`MAX_SECTION_TICKS`].
+    pub unticked: usize,
 }
 
 /// What `layout`'s visible profiles say as the page is now: those not drawn, and why, those read
@@ -300,6 +311,8 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
         cut_labels: 0,
         cleaned_chars: 0,
         unprojected: 0,
+        unscaled: None,
+        unticked: 0,
     };
     match read {
         Err(why) => Some(ProfileNote { why: Some(why.clone()), ..none }),
@@ -337,6 +350,10 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
             let cut_labels = s.fills.as_ref().map_or(0, |f| f.cut_labels);
             let cleaned_chars = s.fills.as_ref().map_or(0, |f| f.cleaned_chars);
             let unprojected = s.fills.as_ref().map_or(0, |f| f.unprojected);
+            let step = section.ticks.map(|km| km * 1000.0).filter(|s| *s > 0.0);
+            let total = s.metres.last().copied().unwrap_or(0.0);
+            // (Counted as the frame's marks are: `section_ticks`.)
+            let unticked = step.map_or(0, |step| ((total / step * (1.0 + 1e-9)) as usize).saturating_sub(MAX_SECTION_TICKS));
             if s.cells.is_none()
                 && blank.0 == 0
                 && cut == 0
@@ -348,6 +365,8 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
                 && cut_labels == 0
                 && cleaned_chars == 0
                 && unprojected == 0
+                && s.unscaled.is_none()
+                && unticked == 0
             {
                 return None;
             }
@@ -363,6 +382,8 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
                 cut_labels,
                 cleaned_chars,
                 unprojected,
+                unscaled: s.unscaled.clone(),
+                unticked,
                 ..none
             })
         }
@@ -398,6 +419,8 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
     let mut cut_labels: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
     let mut cleaned_chars: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
     let mut unprojected: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
+    let mut unscaled: BTreeMap<(&str, u32, &str), Vec<String>> = BTreeMap::new();
+    let mut unticked: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
     for (n, count) in notes {
         let key = (n.layout.as_str(), n.element, n.name.as_str());
         match &n.why {
@@ -439,6 +462,13 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
                 if n.cleaned_chars > 0 {
                     let (most, on) = cleaned_chars.entry(key).or_default();
                     (*most, *on) = ((*most).max(n.cleaned_chars), *on + count);
+                }
+                if let Some(why) = &n.unscaled {
+                    unscaled.entry(key).or_default().push(format!("{}: {why}", on(*count)));
+                }
+                if n.unticked > 0 {
+                    let (most, on) = unticked.entry(key).or_default();
+                    (*most, *on) = ((*most).max(n.unticked), *on + count);
                 }
                 if n.unprojected > 0 {
                     let (most, on) = unprojected.entry(key).or_default();
@@ -511,6 +541,16 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
         let count = cleaned_chars.len();
         let items = cleaned_chars.into_iter().map(|(key, (most, n))| format!("{}, {most} character(s){}", named(key), on(n))).collect();
         out.push(format!("{count} profile(s) with control characters replaced by spaces in their fill labels: {}", list(items)));
+    }
+    if !unscaled.is_empty() {
+        let count = unscaled.len();
+        let items = unscaled.into_iter().map(|(key, why)| format!("{}{}", named(key), why.join(","))).collect();
+        out.push(format!("{count} profile(s) not at their map's scale: {}", list(items)));
+    }
+    if !unticked.is_empty() {
+        let count = unticked.len();
+        let items = unticked.into_iter().map(|(key, (most, n))| format!("{}, {most} tick(s){}", named(key), on(n))).collect();
+        out.push(format!("{count} profile(s) with section ticks past the first {MAX_SECTION_TICKS} left off their curve: {}", list(items)));
     }
     if !unprojected.is_empty() {
         let count = unprojected.len();
@@ -869,6 +909,20 @@ pub(super) fn draw_profile(
                 ..Stroke::default()
             };
             pm.stroke_path(&path, &paint(p.line_color, 1.0), &stroke, Transform::identity(), None);
+        }
+    }
+    // The section's ticks on the curve too (#5194), at the same distances from A.
+    if let Some(step) = section.ticks.map(|km| km * 1000.0).filter(|s| s.is_finite() && *s > 0.0) {
+        let colour = section.color.with_alpha(255);
+        for i in 1..=MAX_SECTION_TICKS {
+            let d = i as f64 * step;
+            if d > samples.metres.last().copied().unwrap_or(0.0) * (1.0 + 1e-9) {
+                break;
+            }
+            let Some(u) = along_at(samples, d).map(|a| a as f32 * k) else { continue };
+            // Over a gap in the data there is no curve to mark.
+            let Some(v) = curve.runs.iter().find_map(|run| lowest(run, u, u)).filter(|v| v.is_finite()) else { continue };
+            thin(pm, &[(u, (v - tick).max(0.0)), (u, (v + tick).min(plot))], colour, 1.0 * k);
         }
     }
     if p.fills.as_ref().is_some_and(|f| f.labels) {

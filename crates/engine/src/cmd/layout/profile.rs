@@ -28,6 +28,7 @@ const PROFILE_KEYS: &[&str] = &[
     "guides",
     "color",
     "exaggeration",
+    "scale",
 ];
 /// What places a profile beside its frame, which one along a section over the ground has not.
 const ATTACHED_KEYS: [&str; 3] = ["side", "gap", "thickness"];
@@ -174,6 +175,24 @@ fn profile_params(s: &Session, l: &Layout, p: &Value, mut base: Profile) -> Resu
             }
         }
     }
+    let free = line.is_some_and(|line| line.path().is_some());
+    match p.get("scale") {
+        None => {
+            // Moved beside its frame, it is at the map's scale as that is.
+            if base.frame_scale && !free {
+                base.frame_scale = false;
+                held.push("scale dropped: beside its frame a profile is already at the map's scale".to_string());
+            }
+        }
+        Some(Value::Null) => base.frame_scale = false,
+        Some(Value::String(v)) if v.trim().eq_ignore_ascii_case("frame") => {
+            if !free {
+                return Err("\"scale\": \"frame\" is for a profile of a line or path section: beside its frame a profile is already at the map's scale".into());
+            }
+            base.frame_scale = true;
+        }
+        Some(_) => return Err("scale is \"frame\", or null".into()),
+    }
     if let Some(n) = given_layer_in(map, p, "a raster layer's name")? {
         base.layer = profile_layer(map, n)?;
     }
@@ -294,9 +313,16 @@ pub(in crate::cmd::layout) fn add_profile(s: &mut Session, p: &Value) -> CmdResu
     }
     let boxed = ["x", "y", "w", "h"].iter().any(|k| gives(p, k));
     let rect = if l.is_free_profile(&new) {
-        // Under its frame, as wide, unless placed.
+        // Under its frame, as wide, unless placed; at its frame's scale, as wide as that says.
         let (fx, fy, fw, fh) = frame_box;
-        own_box(p, (fx, fy + fh + PROFILE_GAP, fw, PROFILE_THICKNESS), &mut held)?
+        let mut rect = own_box(p, (fx, fy + fh + PROFILE_GAP, fw, PROFILE_THICKNESS), &mut held)?;
+        if let Some((w, _)) = l.frame_scale_width(&new) {
+            if gives(p, "w") {
+                held.push(width_not_used(rect.2, w));
+            }
+            rect.2 = w;
+        }
+        rect
     } else if boxed {
         return Err("a profile's box is its frame's side: give it a gap and a thickness (mm), not x, y, w or h".into());
     } else {
@@ -316,6 +342,11 @@ pub(in crate::cmd::layout) fn add_profile(s: &mut Session, p: &Value) -> CmdResu
     // Along a frame near the page's edge, it can lie past it (#3389).
     say_off_page(s, li, id);
     Ok(json!({"element": id}))
+}
+
+/// What a width given to a profile at its frame's scale is told.
+fn width_not_used(given: f64, kept: f64) -> String {
+    format!("w {given} not used: at its frame's scale the profile is {kept:.2} mm wide")
 }
 
 /// The box of a profile placed by its own `x`, `y`, `w` and `h` (mm), over `now`, held to an
@@ -376,7 +407,14 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
     let (_, _, frame_box) = frame_parts(s, l, new.frame)?;
     let mut placed = None;
     if boxed && l.is_free_profile(&new) {
-        placed = Some(own_box(p, (e.x, e.y, e.w, e.h), &mut held)?);
+        let mut rect = own_box(p, (e.x, e.y, e.w, e.h), &mut held)?;
+        if let Some((w, _)) = l.frame_scale_width(&new) {
+            if given_num(p, "w", "a number of mm")?.is_some_and(|v| (v - w).abs() > 1e-9) {
+                held.push(width_not_used(rect.2, w));
+            }
+            rect.2 = w;
+        }
+        placed = Some(rect);
     } else if boxed {
         // What isn't given is where it would sit now, on its side after this change.
         let (x, y, w, h) = new.rect(frame_box);
@@ -395,7 +433,7 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
         }
     }
     // A change of its box or its base can cut a profile at its exaggeration's top.
-    let reread = ["section", "layer", "band", "side", "fills"].iter().any(|k| gives(p, k))
+    let reread = ["section", "layer", "band", "side", "fills", "scale"].iter().any(|k| gives(p, k))
         // (Null too, which gives a `max` kept beside it back its reading.)
         || p.get("exaggeration").is_some()
         || (new.exaggeration.is_some() && (boxed || gives(p, "thickness") || p.get("min").is_some()))

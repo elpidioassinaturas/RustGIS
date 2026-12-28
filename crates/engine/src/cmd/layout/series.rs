@@ -219,6 +219,10 @@ pub(in crate::cmd::layout) fn series_step(s: &mut Session, p: &Value) -> Result<
         *center = c;
         *scale = sc;
     }
+    // A profile at the frame's scale is as wide as this page's says (#5194).
+    if let Some(l) = s.project.layouts.get_mut(li) {
+        l.fit_scale_widths();
+    }
     if let Some(sr) = s.project.layouts.get_mut(li).and_then(|l| l.series.as_mut()) {
         sr.page = page;
     }
