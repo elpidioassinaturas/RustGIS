@@ -297,7 +297,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     font (the title and headings bold, as drawn) and wrapped to their box, so none runs past it,
     and each box grows to hold them. `{projection}`, `{datum}` and
     `{grid}` are filled from the map when the layout is made. `{date}` and the other dynamic text
-    tokens stay live. The reference defaults to the projection, datum and grid (the
+    tokens stay live, except in the credits that **Sources** fills in by itself, which are drawn as
+    written. The reference defaults to the projection, datum and grid (the
     projection and datum alone with `"grid": "none"`), and the authorship to
     "Made with RustGIS · {date}" (`"author": ""` leaves it out). `headings` renames the two columns.
   - **The locator** (at the frame's top left unless the data is there): `"locator": "globe"` (a
@@ -1350,6 +1351,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `layout.addElement` and `layout.update` say which marks in braces are drawn as typed. PDF and
     SVG keep each part as text. It is off by default. Scripts set `"markup": true`. A project with
     such a text needs this release or a later one to open.
+    **Fill in dynamic text**, turned off, draws `{date}`, `{map}` and the like as typed, as in a
+    credit someone else wrote. Scripts set `"literal": true`. A project with such a text needs this
+    release or a later one to open.
 
   Scripts give the family's name: `"font": "Garamond"`, with `"fallback": "serif"` if wanted;
   `labels.fonts` lists the installed families. The project keeps the name, never a file. A PDF
@@ -1965,7 +1969,10 @@ previews, edits and plays it.
 **Analyze › New Notebook** starts a notebook of text and command cells; **Add and Open** opens a
 RustGIS (`.rgisnb`) or Jupyter (`.ipynb`) notebook. A command cell runs one command per line
 (`id {json}` or `id={json}`, as in scripts) and shows each command's result beneath it. Notebooks save in
-either format. The Notebook pane opens beside the map, on half of the room right of the left
+either format. On the desktop, a run's tools, routes, simulations and queries are worked out in the
+background first, as a script's are: the status bar shows **Run Cells** and **Cancel**, and a
+cancelled run adds nothing. From the first command of any other kind, the rest holds the window until
+it finishes. The Notebook pane opens beside the map, on half of the room right of the left
 pane (at least 320 points where the window allows); drag its edge to give the notebook or the
 map more room.
 The cells of a RustGIS notebook contain RustGIS commands, not Python, even in an `.ipynb` file.
