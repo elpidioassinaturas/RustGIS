@@ -1024,15 +1024,19 @@ pub(crate) fn cog_tile_is_raster(t: &TileLayer) -> bool {
 /// plain GeoTIFF is one kind of layer, however it was added; what a tile layer had that a raster
 /// layer hasn't is said once, see `Session::notice_landed_rasters`). A dated series, a data cube's
 /// files and AlphaEarth's embeddings stay tile layers.
-pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut(String)) {
+pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut(String)) -> usize {
     use rustgis_map::raster::RasterLayer;
+    // Capture unambiguous theme matches before removing any tile so removing one cannot make a
+    // shared tile name look unique for another.
+    let mut themed = m.all_theme_tile_records();
+    let mut dropped_theme_entries = 0usize;
     let mut i = 0;
     while let Some(t) = m.tiles.get(i) {
         if !cog_tile_is_raster(t) {
             i += 1;
             continue;
         }
-        let themed = m.theme_tile_records(i);
+        let records = if i < themed.len() { themed.remove(i) } else { Vec::new() };
         let t = m.tiles.remove(i);
         // The later scan covers only the layers that stay tiles.
         if let Some(text) = ignored_tms(&t) {
@@ -1072,7 +1076,7 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut
         }
         let id = m.add_raster(name, rl);
         // Map themes record it as the layer it now is.
-        m.follow_tile_to_layer(&t.name, &themed, id);
+        dropped_theme_entries += m.follow_tile_to_layer(&t.name, &records, id);
         if let Some(l) = m.layer_mut(id) {
             l.visible = t.visible;
             l.transparency = (1.0 - t.opacity.clamp(0.0, 1.0)) * 100.0;
@@ -1097,6 +1101,7 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut
             let _ = m.place_layer(id, None, None);
         }
     }
+    dropped_theme_entries
 }
 
 /// The look a COG tile layer's address keeps (see [`Look`]) as a raster layer's: its bands, one

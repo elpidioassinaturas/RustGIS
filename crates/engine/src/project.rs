@@ -2401,7 +2401,8 @@ impl Project {
             // so they don't count toward the tile layers kept. As the project opens only: a tile
             // layer added this session stays one until the project is opened again.
             if opened {
-                crate::cmd::tiles::cog_tiles_to_rasters(m, |text| notices.push((ReadPart::Maps, text.into())));
+                let dropped = crate::cmd::tiles::cog_tiles_to_rasters(m, |text| notices.push((ReadPart::Maps, text.into())));
+                done.theme_entries_removed.add(dropped, &m.name);
                 // A raster layer whose path is a plain web address, from no saved connection, is
                 // read in place, the one way such a path is read (a login or S3 wrapper is
                 // downloaded whole, as is a connection's address, plain here until its login is
@@ -4375,6 +4376,18 @@ impl Repaired {
         }
         notices
     }
+}
+
+/// Read notices with loss codes for map theme repairs made while importing a standalone map file.
+pub(crate) fn theme_repair_notices(
+    project_name: &str,
+    map_name: &str,
+    when: &'static str,
+    repairs: rustgis_map::themes::ThemeRepairs,
+) -> Vec<ReadNotice> {
+    let mut done = Repaired::default();
+    done.themes(repairs, map_name);
+    done.notices(project_name, when).into_iter().map(|(_, n)| n).collect()
 }
 
 /// The raster layers of `maps` whose shared embedded file the read couldn't find

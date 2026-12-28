@@ -97,7 +97,7 @@ impl Map {
     /// The visibility of the map's layers, web tile layers and groups now, as a theme. Refused
     /// past [`MAX_THEME_ENTRIES`], never recorded in part.
     pub fn record_theme(&self, name: String) -> Result<MapTheme, String> {
-        if self.layers.len() > MAX_THEME_ENTRIES || self.tiles.len() > MAX_THEME_ENTRIES {
+        if self.layers.len() > MAX_THEME_ENTRIES || self.groups.len() > MAX_THEME_ENTRIES || self.tiles.len() > MAX_THEME_ENTRIES {
             return Err(format!("a map theme records at most {MAX_THEME_ENTRIES} layers"));
         }
         Ok(MapTheme {
@@ -179,29 +179,50 @@ impl Map {
             return;
         }
         for theme in &mut self.themes {
-            let mut records = theme.tiles.iter_mut().filter(|t| t.name == old);
-            let Some(first) = records.next() else { continue };
-            if records.all(|t| t.visible == first.visible) {
-                first.name.clone_from(&new);
+            let mut records: Vec<&mut ThemeTile> = theme.tiles.iter_mut().filter(|t| t.name == old).collect();
+            let Some(visible) = records.first().map(|t| t.visible) else { continue };
+            if records.iter().all(|t| t.visible == visible) {
+                for t in &mut records {
+                    t.name.clone_from(&new);
+                }
             }
         }
     }
 
-    /// What each theme records for tile layer `index`, taken before it turns into a raster layer
-    /// (see [`Map::follow_tile_to_layer`]).
-    pub fn theme_tile_records(&self, index: usize) -> Vec<Option<bool>> {
-        (0..self.themes.len()).map(|i| self.theme_state(i).and_then(|s| s.tiles.get(index).copied().flatten())).collect()
+    /// What each theme records for every tile layer in `self.tiles`, taken together before any
+    /// tile layer turns into a raster layer (see [`Map::follow_tile_to_layer`]), so removing one
+    /// tile layer cannot make an initially shared name unambiguous for another.
+    pub fn all_theme_tile_records(&self) -> Vec<Vec<Option<bool>>> {
+        let mut per_tile = vec![vec![None; self.themes.len()]; self.tiles.len()];
+        for ti in 0..self.themes.len() {
+            if let Some(state) = self.theme_state(ti) {
+                for (tile_idx, rec) in state.tiles.into_iter().enumerate() {
+                    if let Some(slot) = per_tile.get_mut(tile_idx).and_then(|v| v.get_mut(ti)) {
+                        *slot = rec;
+                    }
+                }
+            }
+        }
+        per_tile
     }
 
     /// Moves each theme's record of the tile layer `name`, now raster layer `id`, to its layers.
-    pub fn follow_tile_to_layer(&mut self, name: &str, records: &[Option<bool>], id: u32) {
+    /// Returns how many records could not be added because the theme already held
+    /// [`MAX_THEME_ENTRIES`] layer records.
+    pub fn follow_tile_to_layer(&mut self, name: &str, records: &[Option<bool>], id: u32) -> usize {
+        let mut dropped = 0usize;
         for (theme, visible) in self.themes.iter_mut().zip(records) {
             let Some(visible) = *visible else { continue };
             if let Some(at) = theme.tiles.iter().position(|t| t.name == name) {
                 theme.tiles.remove(at);
-                theme.layers.push(ThemeItem { id, visible });
+                if theme.layers.len() < MAX_THEME_ENTRIES {
+                    theme.layers.push(ThemeItem { id, visible });
+                } else {
+                    dropped += 1;
+                }
             }
         }
+        dropped
     }
 
     /// Bounds a file's themes and gives each a name of its own.
@@ -315,6 +336,15 @@ mod tests {
         m.follow_tile_rename(0, "A");
         assert_eq!(m.themes[0].tiles, [ThemeTile { name: "A".into(), visible: false }]);
         assert_eq!(applied(&mut m), (done(0, 1, 0, 0), vec![true, false]));
+
+        // Two agreeing records under the old name (one tile removed since): renaming the remaining
+        // tile moves every agreeing record so none stay behind under the old name.
+        let mut m = themed(&[("A", false), ("A", false)]);
+        m.tiles.pop();
+        m.tiles[0].name = "C".into();
+        m.follow_tile_rename(0, "A");
+        assert!(m.themes[0].tiles.iter().all(|t| t.name == "C"), "{:?}", m.themes[0].tiles);
+        assert_eq!(applied(&mut m), (done(1, 0, 0, 1), vec![false]));
     }
 
     #[test]
@@ -326,6 +356,23 @@ mod tests {
         assert_eq!(m.record_theme("t".into()).unwrap_err(), "a map theme records at most 10000 layers");
         m.layers.pop();
         assert_eq!(m.record_theme("t".into()).unwrap().layers.len(), MAX_THEME_ENTRIES);
+
+        let mut g = Map::new("Map");
+        g.groups = vec![LayerGroup::new("g"); MAX_THEME_ENTRIES + 1];
+        assert_eq!(g.record_theme("t".into()).unwrap_err(), "a map theme records at most 10000 layers");
+        g.groups.pop();
+        assert_eq!(g.record_theme("t".into()).unwrap().groups.len(), MAX_THEME_ENTRIES);
+    }
+
+    #[test]
+    fn converting_a_tile_keeps_theme_layers_within_the_limit() {
+        let mut m = themed(&[("Image", false)]);
+        m.themes[0].layers = (1..=MAX_THEME_ENTRIES as u32).map(|id| ThemeItem { id, visible: true }).collect();
+        let records = m.all_theme_tile_records();
+        let dropped = m.follow_tile_to_layer("Image", &records[0], MAX_THEME_ENTRIES as u32 + 1);
+        assert_eq!(dropped, 1);
+        assert_eq!(m.themes[0].layers.len(), MAX_THEME_ENTRIES);
+        assert!(m.themes[0].tiles.is_empty());
     }
 
     #[test]

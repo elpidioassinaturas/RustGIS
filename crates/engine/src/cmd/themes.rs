@@ -57,15 +57,38 @@ fn map_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Input
     Ok(inputs)
 }
 
-/// As [`map_inputs`], and the theme named: what it records and what that would reach, so a change
-/// to either after a review asks for a new one.
+/// As [`map_inputs`], and the theme named: freezes its recorded visibility choices plus the map's
+/// groups and web tile layer instances so a change to any of them after a review asks for a new
+/// one.
 fn theme_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
     let (mi, ti) = theme_at(input, p)?;
     let mut inputs = map_inputs(input, p)?;
     let map = input.project.maps.get(mi).ok_or("no map")?;
-    let groups: Vec<u32> = map.groups.iter().map(|g| g.id).collect();
-    let tiles: Vec<&str> = map.tiles.iter().map(|t| t.name.as_str()).collect();
-    inputs.state = json!({"theme": ti, "records": map.themes.get(ti), "groups": groups, "tiles": tiles});
+    let theme = map.themes.get(ti).ok_or("no map theme")?;
+    let mut digest = DefaultHasher::new();
+    theme.name.hash(&mut digest);
+    theme.layers.len().hash(&mut digest);
+    for e in &theme.layers {
+        (e.id, e.visible).hash(&mut digest);
+    }
+    theme.groups.len().hash(&mut digest);
+    for e in &theme.groups {
+        (e.id, e.visible).hash(&mut digest);
+    }
+    theme.tiles.len().hash(&mut digest);
+    for t in &theme.tiles {
+        (&t.name, t.visible).hash(&mut digest);
+    }
+    map.groups.len().hash(&mut digest);
+    for g in &map.groups {
+        g.id.hash(&mut digest);
+    }
+    map.tiles.len().hash(&mut digest);
+    for t in &map.tiles {
+        (&t.id, &t.name, &t.url, &t.connection, t.anonymous).hash(&mut digest);
+    }
+    inputs.state = json!({"theme": ti, "name": theme.name, "digest": digest.finish()});
     Ok(inputs)
 }
 

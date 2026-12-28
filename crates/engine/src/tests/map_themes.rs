@@ -348,7 +348,7 @@ fn a_theme_changed_after_a_review_needs_a_new_one() {
             true
         }
     }
-    for change in ["record", "group", "tile"] {
+    for change in ["record", "group", "tile", "tile_url"] {
         let mut s = stacked();
         s.run("map.theme.add", &json!({"name": "a"})).unwrap();
         let call = Call::script("map.theme.apply {\"name\": \"a\"}\nproject.connections {}");
@@ -362,7 +362,8 @@ fn a_theme_changed_after_a_review_needs_a_new_one() {
             "group" => {
                 s.map_mut().add_group(rustgis_map::LayerGroup::new("Later"));
             }
-            _ => s.map_mut().tiles[0].name = "Renamed".into(),
+            "tile" => s.map_mut().tiles[0].name = "Renamed".into(),
+            _ => s.map_mut().tiles[0].url = "https://replaced.example.com/{z}/{x}/{y}.png".into(),
         }
         let Outcome::NeedsApproval(changed) = s.review(&scope, &call) else { panic!("needs review") };
         assert!(!changed.covered_by(&remembered), "{change}");
@@ -403,4 +404,81 @@ fn a_file_s_spaced_tile_name_still_matches_its_theme() {
     let mut read = Session::new(Project::from_json(&file.to_string()).unwrap());
     let r = read.run("map.theme.apply", &json!({"name": "a"})).unwrap();
     assert_eq!((r["uncovered"].clone(), r["missing"].clone()), (json!(0), json!(0)));
+}
+
+#[test]
+fn two_same_named_cog_tiles_stay_ambiguous_through_conversion() {
+    for recorded_first in [true, false] {
+        let mut s = stacked();
+        let mut recorded = rustgis_map::TileLayer::new("Image", rustgis_map::TileKind::Cog, "https://example.com/a.tif");
+        recorded.visible = false;
+        s.map_mut().tiles.push(recorded);
+        s.run("map.theme.add", &json!({"name": "Hidden"})).unwrap();
+        show_tiles(&mut s, "Image", true);
+        let added = rustgis_map::TileLayer::new("Image", rustgis_map::TileKind::Cog, "https://example.com/b.tif");
+        if recorded_first {
+            s.map_mut().tiles.push(added);
+        } else {
+            let pos = s.map().tiles.iter().position(|t| t.name == "Image").unwrap();
+            s.map_mut().tiles.insert(pos, added);
+        }
+        let saved = serde_json::to_string(&s.project).unwrap();
+        let mut read = Session::new(Project::from_json(&saved).unwrap());
+        let r = read.run("map.theme.apply", &json!({"name": "Hidden"})).unwrap();
+        assert_eq!(r["changed"], 0, "recorded_first={recorded_first}: {r}");
+        assert_eq!(r["missing"], 1, "recorded_first={recorded_first}: {r}");
+        assert!(read.map().layer_by_name("Image").is_some_and(|l| l.visible));
+        assert!(read.map().layer_by_name("Image (2)").is_some_and(|l| l.visible));
+    }
+}
+
+#[test]
+fn a_cog_tile_past_the_theme_layer_limit_reports_loss_on_open() {
+    use rustgis_data::loss::LossCode;
+    use rustgis_map::themes::{MAX_THEME_ENTRIES, ThemeItem};
+    let mut s = stacked();
+    let mut image = rustgis_map::TileLayer::new("Image", rustgis_map::TileKind::Cog, "https://example.com/a.tif");
+    image.visible = false;
+    s.map_mut().tiles.push(image);
+    s.run("map.theme.add", &json!({"name": "Full"})).unwrap();
+    s.map_mut().themes[0].layers = (100..100 + MAX_THEME_ENTRIES as u32).map(|id| ThemeItem { id, visible: true }).collect();
+    let saved = serde_json::to_string(&s.project).unwrap();
+    let mut read = Project::from_json(&saved).unwrap();
+    assert_eq!(read.maps[0].themes[0].layers.len(), MAX_THEME_ENTRIES);
+    let notices = read.take_read_notices(&crate::project::ALL_PARTS);
+    assert!(
+        notices.iter().any(|n| n.loss == Some(LossCode::DroppedOverLimit) && n.text.english().contains("1 map theme record(s)")),
+        "{notices:?}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn importing_a_standalone_map_repairs_themes_before_converting_cog_tiles() {
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-map-themes-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cog.rgismap");
+    let mut s = super::world();
+    let mut image = rustgis_map::TileLayer::new("Image", rustgis_map::TileKind::Cog, "https://example.com/a.tif");
+    image.visible = false;
+    s.map_mut().tiles.push(image);
+    s.run("map.theme.add", &json!({"name": "Hidden"})).unwrap();
+    show_tiles(&mut s, "Image", true);
+    s.run("map.save", &json!({"path": path.to_str().unwrap()})).unwrap();
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    file["tiles"][0]["name"] = json!(" Image ");
+    file["themes"][0]["tiles"][0]["name"] = json!(" Image ");
+    file["themes"].as_array_mut().unwrap().push(json!({"name": ""}));
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut into = super::world();
+    let mark = into.notice_mark();
+    into.run("map.import", &json!({"path": path.to_str().unwrap()})).unwrap();
+    let notices: Vec<_> = into.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss)).collect();
+    assert!(notices.iter().any(|(t, c)| *c == Some(LossCode::ChangedRepaired) && t.contains("1 map theme name(s)")), "{notices:?}");
+    let r = into.run("map.theme.apply", &json!({"name": "Hidden"})).unwrap();
+    assert_eq!((r["uncovered"].clone(), r["missing"].clone()), (json!(0), json!(0)), "{r}");
+    assert!(into.map().layer_by_name("Image").is_some_and(|l| !l.visible));
+    std::fs::remove_dir_all(&dir).ok();
 }

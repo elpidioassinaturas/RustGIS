@@ -648,9 +648,21 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             if let Some(d) = dir.as_deref().and_then(Path::to_str) {
                 crate::project::resolve_file_paths(d, m.file_paths_mut());
             }
+            // Bound and normalize themes (and plain COG tile names) before turning plain COG
+            // tile layers into raster layers, matching project loading so trimmed tile names still
+            // match and theme limits hold before conversion.
+            let mut theme_repairs = m.repair_themes();
+            for t in &mut m.tiles {
+                if super::tiles::cog_tile_is_raster(t) {
+                    t.name = t.name.trim().chars().take(120).collect();
+                }
+            }
             // An older map file's plain COG tile layers open as raster layers read in place, as a
             // project's do (a project imported had them opened as it was read).
-            super::tiles::cog_tiles_to_rasters(&mut m, |text| s.notify(text, false));
+            theme_repairs.entries_removed += super::tiles::cog_tiles_to_rasters(&mut m, |text| s.notify(text, false));
+            for notice in crate::project::theme_repair_notices(&s.project.name, &m.name, "while importing the map", theme_repairs) {
+                s.say_read(notice);
+            }
             for notice in crate::project::label_losses::map_notices(&text, &m, true, false) {
                 s.say_read(notice);
             }
