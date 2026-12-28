@@ -477,8 +477,10 @@ fn apply(layers: &mut [Layer], tables: &[Table], at: usize, said: &mut Vec<Strin
             join.applied.from = pieces;
             join.applied.from_fields = fields;
         } else {
-            // Nothing was read, so the same rows coming back must count as a change.
+            // Nothing was read, so the same rows coming back must count as a change; the fields too,
+            // as a source with no rows has nothing else to compare.
             join.applied.from.clear();
+            join.applied.from_fields.clear();
         }
         match made {
             Ok((features, fields, report)) => {
@@ -1380,6 +1382,28 @@ mod tests {
         assert_eq!(said(&s, mark), Vec::<String>::new(), "said once");
         s.run("data.attributeRule", &json!({"layer": "areas", "name": "copy", "remove": true})).unwrap();
         assert_eq!(people(&s).unwrap(), ["120", "45", ""]);
+    }
+
+    #[test]
+    fn a_join_to_a_layer_with_no_rows_comes_back_with_the_layer() {
+        let mut s = joined_session();
+        let sites = json!({"type": "FeatureCollection", "features": [
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [0, 0]}, "properties": {"code": 1, "use": "a"}}]});
+        s.run("layer.addDataText", &json!({"fileName": "sites.geojson", "text": sites.to_string(), "name": "sites"})).unwrap();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        let id = s.map().layer_by_name("sites").unwrap().id;
+        s.active_layer = Some(id);
+        s.map_mut().layer_mut(id).unwrap().selection = vec![0];
+        s.run("edit.delete", &json!({})).unwrap();
+        assert!(s.map().layer(id).unwrap().dataset.features.is_empty());
+        let added = |s: &Session| s.map().layer_by_name("areas").unwrap().dataset.fields.iter().any(|f| f.name == "sites.use");
+        s.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "sites"})).unwrap();
+        assert!(added(&s));
+        s.run("layer.copy", &json!({"layer": "sites"})).unwrap();
+        s.run("layer.remove", &json!({"layer": "sites"})).unwrap();
+        assert!(!added(&s));
+        s.run("layer.paste", &json!({})).unwrap();
+        assert!(added(&s));
     }
 
     #[test]
