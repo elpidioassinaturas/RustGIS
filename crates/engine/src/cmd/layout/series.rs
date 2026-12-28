@@ -120,6 +120,10 @@ pub(in crate::cmd::layout) fn series_page(s: &mut Session, p: &Value) -> CmdResu
     let (stepped, fit) = series_step(s, p)?;
     s.notify_counted(Some(LossCode::ChangedSeriesFrame), SERIES_FRAME_KEPT, u32::from(fit == SeriesFit::Kept));
     s.notify_counted(Some(LossCode::ApproximatedSeriesFit), SERIES_FIT_BOXED, u32::from(fit == SeriesFit::Boxed));
+    let li = index(s, p)?;
+    if let Some(frame) = s.project.layouts.get(li).and_then(|l| l.series.as_ref()).map(|sr| sr.frame) {
+        super::profile::say_profiles_unscaled(s, li, frame);
+    }
     Ok(stepped)
 }
 

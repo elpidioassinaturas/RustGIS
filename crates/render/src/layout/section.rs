@@ -347,38 +347,38 @@ pub(super) fn section_ticks(
 ) -> Result<SectionTicks, &'static str> {
     const OFF_GROUND: &str = "it runs off the ground of the frame's projection";
     let Some(step) = section.ticks.map(|km| km * 1000.0).filter(|s| s.is_finite() && *s > 0.0) else { return Ok((Vec::new(), 0)) };
-    // The places along the line, and where each is drawn.
-    let (places, drawn): (Vec<Coord>, Vec<(f64, f64)>) = match section.line.path() {
-        Some(path) => (path_points(path), trace.to_vec()),
-        None => {
-            let (Some(a), Some(b)) = (trace.first(), trace.last()) else { return Ok((Vec::new(), 0)) };
-            let globe = section_globe(map, cam, (w, h));
-            let at = |i: usize| {
-                let t = i as f64 / TICK_SAMPLES as f64;
-                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
-            };
-            let ground = |(x, y): (f64, f64)| match &globe {
-                Some(g) => g.inverse(x, y),
-                None => cam.try_to_map(x, y, w, h).and_then(|m| map.to_lonlat(m)).filter(|c| c.x.is_finite() && c.y.is_finite()),
-            };
-            let drawn: Vec<(f64, f64)> = (0..=TICK_SAMPLES).map(at).collect();
-            (drawn.iter().map(|&p| ground(p)).collect::<Option<_>>().ok_or(OFF_GROUND)?, drawn)
-        }
+    // (A line over the ground is drawn through its `path_points`, whose distances are kept.)
+    if let Some(path) = section.line.path() {
+        return Ok(ticks_along(&path_metres(path), trace, step));
+    }
+    let (Some(a), Some(b)) = (trace.first(), trace.last()) else { return Ok((Vec::new(), 0)) };
+    let globe = section_globe(map, cam, (w, h));
+    let at = |i: usize| {
+        let t = i as f64 / TICK_SAMPLES as f64;
+        (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
     };
-    // (The places of a line over the ground are its `path_points`, whose distances are kept.)
-    let metres = match section.line.path() {
-        Some(path) => path_metres(path),
-        None => {
-            let pieces = places.iter().zip(places.iter().skip(1)).scan(0.0, |total, (p, q)| {
-                *total += rustgis_geom::wgs84_distance_m(*p, *q);
-                Some(*total)
-            });
-            std::iter::once(0.0).chain(pieces).collect()
-        }
+    let ground = |(x, y): (f64, f64)| match &globe {
+        Some(g) => g.inverse(x, y),
+        None => cam.try_to_map(x, y, w, h).and_then(|m| map.to_lonlat(m)).filter(|c| c.x.is_finite() && c.y.is_finite()),
     };
-    let total = metres.last().copied().unwrap_or(0.0);
-    // (A tick the line ends on counts.)
-    let all = (total / step * (1.0 + 1e-9)).floor().max(0.0) as usize;
+    let drawn: Vec<(f64, f64)> = (0..=TICK_SAMPLES).map(at).collect();
+    let places: Vec<Coord> = drawn.iter().map(|&p| ground(p)).collect::<Option<_>>().ok_or(OFF_GROUND)?;
+    let pieces = places.iter().zip(places.iter().skip(1)).scan(0.0, |total, (p, q)| {
+        *total += rustgis_geom::wgs84_distance_m(*p, *q);
+        Some(*total)
+    });
+    let metres: Vec<f64> = std::iter::once(0.0).chain(pieces).collect();
+    Ok(ticks_along(&metres, &drawn, step))
+}
+
+/// How many ticks `step` metres apart a line `total` metres long has, one it ends on counted.
+pub(super) fn tick_count(total: f64, step: f64) -> usize {
+    (total / step * (1.0 + 1e-9)).floor().max(0.0) as usize
+}
+
+/// The marks every `step` metres along a line drawn through `drawn`, `metres` from A at each place.
+fn ticks_along(metres: &[f64], drawn: &[(f64, f64)], step: f64) -> SectionTicks {
+    let all = tick_count(metres.last().copied().unwrap_or(0.0), step);
     let marks = (1..=all.min(MAX_SECTION_TICKS)).filter_map(|i| {
         let d = i as f64 * step;
         let j = metres.partition_point(|m| *m < d).clamp(1, metres.len().saturating_sub(1).max(1));
@@ -389,7 +389,7 @@ pub(super) fn section_ticks(
         let across = if long > 0.0 { (-dy / long, dx / long) } else { (0.0, 1.0) };
         Some(((a.0 + dx * t, a.1 + dy * t), across))
     });
-    Ok((marks.collect(), all.saturating_sub(MAX_SECTION_TICKS)))
+    (marks.collect(), all.saturating_sub(MAX_SECTION_TICKS))
 }
 
 /// Half a tick mark's length across its section line, in points.

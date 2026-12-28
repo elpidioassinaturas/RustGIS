@@ -28,6 +28,12 @@ pub struct ProfileSamples {
     /// Why its box isn't as wide as its section at its frame's scale (#5194), when it is meant to
     /// be and an element can't.
     pub unscaled: Option<String>,
+    /// Where its section's ticks (#5194) go on the curve: in points along the frame's side, as
+    /// `along`, or for a section over the ground in metres from A until [`ProfileSamples::fitted`].
+    /// As the frame's own marks are placed, whatever the raster's cells.
+    pub ticks: Vec<f64>,
+    /// How many of its section's ticks are past [`MAX_SECTION_TICKS`], left out.
+    pub unticked: usize,
 }
 
 impl ProfileSamples {
@@ -39,7 +45,8 @@ impl ProfileSamples {
         }
         let total = self.metres.last().copied().filter(|t| *t > 0.0).unwrap_or(1.0);
         let along = self.metres.iter().map(|m| m / total * length).collect();
-        std::borrow::Cow::Owned(ProfileSamples { along, ..self.clone() })
+        let ticks = self.ticks.iter().map(|m| m / total * length).collect();
+        std::borrow::Cow::Owned(ProfileSamples { along, ticks, ..self.clone() })
     }
 
     /// The least and most of the values read, if any.
@@ -109,6 +116,12 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
         if p.fills.is_some() {
             out.fills = split(&path_line(path));
         }
+        if let Some(step) = section.ticks.map(|km| km * 1000.0).filter(|s| s.is_finite() && *s > 0.0) {
+            let total = path_metres(path).last().copied().unwrap_or(0.0);
+            let all = tick_count(total, step);
+            out.ticks = (1..=all.min(MAX_SECTION_TICKS)).map(|i| (i as f64 * step).min(total)).collect();
+            out.unticked = all.saturating_sub(MAX_SECTION_TICKS);
+        }
         out.unscaled = layout
             .frame_scale_width(p)
             .filter(|(kept, natural)| kept != natural)
@@ -150,6 +163,12 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
     }
     if out.values.iter().all(Option::is_none) {
         return Err(format!("its layer '{}' has no data along section line '{}'", layer.name, section.name));
+    }
+    // (Every place of the line was on the ground above: one off it between them has no marks, as on
+    // the frame, which says it.)
+    if let Ok((marks, past)) = section_ticks(map, &cam, (fw, fh), section, &[start, end]) {
+        out.ticks = marks.into_iter().map(|(at, _)| swap(at).0).collect();
+        out.unticked = past;
     }
     if p.fills.is_some() {
         // Between samples far apart, more places of the line, as it is straight on the page and
@@ -350,10 +369,7 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
             let cut_labels = s.fills.as_ref().map_or(0, |f| f.cut_labels);
             let cleaned_chars = s.fills.as_ref().map_or(0, |f| f.cleaned_chars);
             let unprojected = s.fills.as_ref().map_or(0, |f| f.unprojected);
-            let step = section.ticks.map(|km| km * 1000.0).filter(|s| *s > 0.0);
-            let total = s.metres.last().copied().unwrap_or(0.0);
-            // (Counted as the frame's marks are: `section_ticks`.)
-            let unticked = step.map_or(0, |step| ((total / step * (1.0 + 1e-9)) as usize).saturating_sub(MAX_SECTION_TICKS));
+            let unticked = s.unticked;
             if s.cells.is_none()
                 && blank.0 == 0
                 && cut == 0
@@ -911,19 +927,11 @@ pub(super) fn draw_profile(
             pm.stroke_path(&path, &paint(p.line_color, 1.0), &stroke, Transform::identity(), None);
         }
     }
-    // The section's ticks on the curve too (#5194), at the same distances from A.
-    if let Some(step) = section.ticks.map(|km| km * 1000.0).filter(|s| s.is_finite() && *s > 0.0) {
-        let colour = section.color.with_alpha(255);
-        for i in 1..=MAX_SECTION_TICKS {
-            let d = i as f64 * step;
-            if d > samples.metres.last().copied().unwrap_or(0.0) * (1.0 + 1e-9) {
-                break;
-            }
-            let Some(u) = along_at(samples, d).map(|a| a as f32 * k) else { continue };
-            // Over a gap in the data there is no curve to mark.
-            let Some(v) = curve.runs.iter().find_map(|run| lowest(run, u, u)).filter(|v| v.is_finite()) else { continue };
-            thin(pm, &[(u, (v - tick).max(0.0)), (u, (v + tick).min(plot))], colour, 1.0 * k);
-        }
+    // The section's ticks on the curve too (#5194), where the frame marks them, in the same colour.
+    for u in samples.ticks.iter().map(|a| *a as f32 * k) {
+        // Over a gap in the data there is no curve to mark.
+        let Some(v) = curve.runs.iter().find_map(|run| lowest(run, u, u)).filter(|v| v.is_finite()) else { continue };
+        thin(pm, &[(u, (v - tick).max(0.0)), (u, (v + tick).min(plot))], section.color, 1.0 * k);
     }
     if p.fills.as_ref().is_some_and(|f| f.labels) {
         for (u, v, label, colour) in curve.labels(p, samples, k).0 {

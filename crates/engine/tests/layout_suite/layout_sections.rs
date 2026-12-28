@@ -888,25 +888,51 @@ fn a_profile_at_its_frames_scale_is_as_wide_as_its_section_at_one_to_n() {
     assert!(said(&s, mark).iter().any(|t| t.contains("w 40 not used")), "{:?}", said(&s, mark));
     assert!((width(&s, id) - ground / 5e6 * 1000.0).abs() < 1e-9);
     // Past what an element holds: held, and said; within it again, nothing is.
+    let unscaled = |s: &Session, mark: u64| said(s, mark).iter().filter(|t| t.contains("not at their map's scale")).count();
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": frame, "scale": 1000})).unwrap();
-    s.run("layout.update", &json!({"element": id, "scale": "frame"})).unwrap();
     assert_eq!(width(&s, id), 5000.0);
-    assert!(said(&s, mark).iter().any(|t| t.contains("not at their map's scale")), "{:?}", said(&s, mark));
+    assert_eq!(unscaled(&s, mark), 1, "{:?}", said(&s, mark));
     s.run("layout.update", &json!({"element": frame, "scale": 1e7})).unwrap();
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "scale": "frame"})).unwrap();
     assert!(said(&s, mark).iter().all(|t| !t.contains("scale")), "{:?}", said(&s, mark));
+    // A map series' page that needs it wider is said too; one that doesn't says nothing.
+    s.run("layout.series", &json!({"layer": "Ridges", "nameField": "n", "frame": frame})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.seriesPage", &json!({"page": 0})).unwrap();
+    assert_eq!(unscaled(&s, mark), 0, "{:?}", said(&s, mark));
+    let c = Coord::new;
+    let tiny = Geometry::Line(vec![vec![c(10.0, 50.0), c(10.0001, 50.0001)]]);
+    let mut ds = Dataset::new("Spots", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
+    ds.push(Some(tiny), vec![Data::Int(1)]);
+    s.map_mut().add_dataset(ds);
+    s.run("layout.series", &json!({"layer": "Spots", "nameField": "n", "frame": frame})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.seriesPage", &json!({"page": 0})).unwrap();
+    assert_eq!((width(&s, id), unscaled(&s, mark)), (5000.0, 1), "{:?}", said(&s, mark));
+    s.run("layout.series", &json!({"off": true})).unwrap();
+    s.run("layout.update", &json!({"element": frame, "scale": 1e7, "center": [10, 50]})).unwrap();
+    // Locked, it keeps the scale until it is unlocked.
+    s.run("layout.update", &json!({"element": id, "locked": true})).unwrap();
+    let before = s.project.layouts[0].clone();
+    s.run("layout.update", &json!({"element": id, "scale": null})).unwrap_err();
+    assert_eq!(s.project.layouts[0], before);
     // Off: its box is the user's again.
-    s.run("layout.update", &json!({"element": id, "scale": null})).unwrap();
+    s.run("layout.update", &json!({"element": id, "scale": null, "locked": false})).unwrap();
     s.run("layout.update", &json!({"element": id, "w": 40})).unwrap();
     assert_eq!(width(&s, id), 40.0);
     // Its section turned to lie beside the frame: the scale is dropped, and said.
     s.run("layout.update", &json!({"element": id, "scale": "frame"})).unwrap();
-    s.run("layout.update", &json!({"element": frame, "section": {"name": "A", "direction": "horizontal"}})).unwrap();
+    let scaled =
+        |s: &Session| matches!(s.project.layouts[0].element(id as u32).map(|e| &e.kind), Some(ElementKind::Profile(p)) if p.frame_scale);
+    assert!(scaled(&s));
     let mark = s.notice_mark();
-    s.run("layout.update", &json!({"element": id, "title": "T"})).unwrap();
+    s.run("layout.update", &json!({"element": frame, "section": {"name": "A", "direction": "horizontal"}})).unwrap();
     assert!(said(&s, mark).iter().any(|t| t.contains("scale dropped")), "{:?}", said(&s, mark));
+    assert!(!scaled(&s));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(scaled(&s));
     // Another kind takes no scale.
     let err = s.run("layout.addElement", &json!({"kind": "text", "text": "T", "scale": "frame"})).unwrap_err();
     assert!(err.contains("takes no \"scale\""), "{err}");

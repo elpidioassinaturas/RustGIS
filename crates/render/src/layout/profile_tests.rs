@@ -454,6 +454,7 @@ fn a_lone_sample_between_gaps_is_drawn() {
         cells: None,
         fills: None,
         unscaled: None,
+        ..ProfileSamples::default()
     };
     let section = Section::new("A".into(), SectionLine::Horizontal(CENTER));
     let ppp = 2.0;
@@ -511,6 +512,7 @@ fn a_horizontal_profiles_long_title_stops_short_of_its_second_name() {
         cells: None,
         fills: None,
         unscaled: None,
+        ..ProfileSamples::default()
     };
     let section = Section::new("A".into(), SectionLine::Horizontal(CENTER));
     let ppp = 2.0;
@@ -620,8 +622,8 @@ fn the_area_under_the_curve_is_filled_part_by_part() {
         metres: (0..n).map(|i| f64::from(i) * 100.0).collect(),
         values: (0..n).map(|i| Some(if i < 50 { 100.0 } else { 101.0 })).collect(),
         cells: None,
-        unscaled: None,
         fills: Some(Split { bands: vec![band(1000.0, 5000.0, red, "Gneiss"), band(5000.0, 9000.0, blue, "")], ..Split::default() }),
+        ..ProfileSamples::default()
     };
     let section = Section::new("A".into(), SectionLine::Horizontal(CENTER));
     let p = Profile {
@@ -714,4 +716,31 @@ fn fill_loss_notices_say_each_loss_and_none_when_clean() {
     assert!(said.iter().any(|s| s.contains("cut to 100 characters") && s.contains("2 label(s)")), "{said:?}");
     assert!(said.iter().any(|s| s.contains("control characters replaced") && s.contains("4 character(s)")), "{said:?}");
     assert!(said.iter().any(|s| s.contains("could not be converted") && s.contains("3 polygon(s)")), "{said:?}");
+}
+
+/// A section's ticks go on the curve where the frame marks them, however few cells its raster has:
+/// along 60° N a raster of two columns is read at a few places, whose straight distances are far
+/// shorter than the line's (#5194).
+#[test]
+fn a_curves_ticks_are_the_frames_whatever_the_rasters_cells() {
+    let world = grid(Crs::LonLat, (-180.0, 90.0), 180.0, (2, 1), |_, _| 1.0).unwrap();
+    let mut map = Map::new("m");
+    map.projection = Projection::Custom("EPSG:3857".into());
+    map.add_raster("DEM", rustgis_map::RasterLayer::from_path(world, "w.tif"));
+    let maps = vec![map];
+    let at = Coord::new(0.0, 60.0);
+    let (mut l, id) = page(SectionLine::Horizontal(at), ProfileSide::Bottom, (0.0, 0.0));
+    let frame = profile_of(&l, id).frame;
+    if let Some(ElementKind::MapFrame { center, scale, sections, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
+        (*center, *scale) = (at, 40_000_000.0);
+        sections[0].ticks = Some(1000.0);
+    }
+    let (s, section) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
+    let ElementKind::MapFrame { center, scale, .. } = &l.element(frame).unwrap().kind else { panic!("a frame") };
+    let cam = frame_camera(&maps[0], *center, *scale, 0.0, 0.0);
+    let size = (FRAME_MM.2 * PT_PER_MM, FRAME_MM.3 * PT_PER_MM);
+    let trace = section_trace(&maps[0], &cam, size, Drawn::Shape(&FrameShape::Rectangle), &section.line).unwrap();
+    let (marks, past) = section_ticks(&maps[0], &cam, size, &section, &trace).unwrap();
+    assert!(marks.len() > 3 && s.values.len() < 10, "{} marks, {} samples", marks.len(), s.values.len());
+    assert_eq!((s.ticks, s.unticked), (marks.iter().map(|((x, _), _)| *x).collect::<Vec<_>>(), past));
 }

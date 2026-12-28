@@ -198,7 +198,8 @@ type Measured = (Vec<Coord>, Rc<[f64]>);
 
 /// The ground metres from a path's start to each of its [`path_points`], on the WGS 84 ellipsoid.
 /// The last paths asked are kept: a page asks on every screen frame, and a long path takes
-/// thousands of geodesics.
+/// thousands of geodesics. At most [`KEPT_PATHS`] on a thread, each up to `MAX_SECTION_VERTICES`
+/// places and about as many distances: 8 MB at worst, a few kB for usual lines.
 pub fn path_metres(path: &[Coord]) -> Rc<[f64]> {
     thread_local!(static KEPT: RefCell<Vec<Measured>> = const { RefCell::new(Vec::new()) });
     KEPT.with_borrow_mut(|kept| {

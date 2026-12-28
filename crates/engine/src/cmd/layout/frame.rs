@@ -728,6 +728,7 @@ pub(in crate::cmd::layout) fn frame_zoom(s: &mut Session, p: &Value) -> CmdResul
         o => return Err(format!("unknown zoom '{o}'")),
     }
     frame_view_changed(s, li, frame, basis.as_ref());
+    super::profile::say_profiles_unscaled(s, li, frame);
     Ok(json!({"element": frame}))
 }
 

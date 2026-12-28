@@ -181,7 +181,7 @@ fn profile_params(s: &Session, l: &Layout, p: &Value, mut base: Profile) -> Resu
             // Moved beside its frame, it is at the map's scale as that is.
             if base.frame_scale && !free {
                 base.frame_scale = false;
-                held.push("scale dropped: beside its frame a profile is already at the map's scale".to_string());
+                held.push(SCALE_DROPPED.to_string());
             }
         }
         Some(Value::Null) => base.frame_scale = false,
@@ -492,6 +492,50 @@ pub(in crate::cmd::layout) fn check_profile(layout: &Layout, maps: &[Map], id: u
     let notes = rustgis_render::layout::profile_not_drawn(layout, maps, id).into_iter().map(|n| (n, 1)).collect();
     for note in rustgis_render::layout::profiles_notice(&notes, 1) {
         say.warn(note);
+    }
+}
+
+/// Said of a profile at its frame's scale whose section line comes to lie beside the frame.
+pub(in crate::cmd::layout) const SCALE_DROPPED: &str = "scale dropped: beside its frame a profile is already at the map's scale";
+
+/// Takes the frame's scale from the profiles of section line `name` of frame `frame` when the line
+/// isn't over the ground (#5194): turned so, it has no ground length to be as wide as. Gives the
+/// names of those it was taken from.
+pub(in crate::cmd::layout) fn drop_frame_scales(l: &mut Layout, frame: u32, name: &str) -> Vec<String> {
+    let free = match l.element(frame).map(|e| &e.kind) {
+        Some(ElementKind::MapFrame { sections, .. }) => {
+            Section::find(sections, name).and_then(|i| sections.get(i)).is_none_or(|s| s.line.path().is_some())
+        }
+        _ => true,
+    };
+    if free {
+        return Vec::new();
+    }
+    let mut dropped = Vec::new();
+    for e in &mut l.elements {
+        if let ElementKind::Profile(p) = &mut e.kind
+            && p.frame == frame
+            && p.frame_scale
+            && p.section.trim().to_lowercase() == name.trim().to_lowercase()
+        {
+            p.frame_scale = false;
+            dropped.push(e.name.clone());
+        }
+    }
+    dropped
+}
+
+/// Says which profiles of frame `frame` can't be as wide as its scale asks (#5194), after its view
+/// or a section line changed.
+pub(in crate::cmd::layout) fn say_profiles_unscaled(s: &mut Session, li: usize, frame: u32) {
+    let Some(l) = s.project.layouts.get(li) else { return };
+    let held = l.elements.iter().filter(|e| {
+        matches!(&e.kind, ElementKind::Profile(p) if p.frame == frame
+            && l.frame_scale_width(p).is_some_and(|(kept, natural)| kept != natural))
+    });
+    let held: Vec<u32> = held.filter(|e| e.visible).map(|e| e.id).collect();
+    for id in held {
+        say_profile_drawn(s, li, id);
     }
 }
 
