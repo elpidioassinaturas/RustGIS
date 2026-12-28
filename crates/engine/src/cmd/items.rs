@@ -594,21 +594,17 @@ fn listed(names: &[&str]) -> String {
     listed
 }
 
-/// Whether `layers` holds a layer other than `layer` named `from`.
-pub(super) fn names_layer(layers: &[rustgis_map::Layer], layer: &rustgis_map::Layer, from: &str) -> bool {
-    layers.iter().any(|l| l.id != layer.id && l.name.eq_ignore_ascii_case(from))
-}
-
 /// Says the joins of `layers` whose table or layer the file doesn't hold, as `saved` tells
 /// (#4161): the file keeps such a join, not its values.
 pub(super) fn unsaved_joins<'a>(
     layers: impl Iterator<Item = &'a rustgis_map::Layer>,
-    saved: impl Fn(&rustgis_map::Layer, &str) -> bool,
-) -> Option<String> {
+    saved: impl Fn(&rustgis_map::Layer, &rustgis_map::join::Join) -> bool,
+) -> Option<rustgis_data::loss::Note> {
     let lost: Vec<String> =
-        layers.flat_map(|l| l.joins.iter().filter(|j| !saved(l, &j.from)).map(move |j| format!("{} ({})", l.name, j.from))).collect();
+        layers.flat_map(|l| l.joins.iter().filter(|j| !saved(l, j)).map(move |j| format!("{} ({})", l.name, j.from))).collect();
     let lost: Vec<&str> = lost.iter().map(String::as_str).collect();
-    (!lost.is_empty()).then(|| format!("Joins saved without their values, as what they read isn't saved with them: {}", listed(&lost)))
+    let said = || format!("Joins saved without their values, as what they read isn't saved with them: {}", listed(&lost));
+    (!lost.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedJoin, said()))
 }
 
 /// What [`left_linked`] says of the layers `names` left linked to files outside `holder` (the
@@ -1246,10 +1242,10 @@ fn package_project(s: &mut Session, notes: &mut rustgis_data::loss::Notes, out: 
     // Offline areas are maps too, and their copies keep a streamed layer's source and the tiles.
     let linked = left_linked("Package Project", p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)));
     let name = p.name.clone();
-    for m in &p.maps {
-        let held = |l: &rustgis_map::Layer, from: &str| {
-            names_layer(&m.layers, l, from) || p.tables.iter().any(|t| t.dataset.name.eq_ignore_ascii_case(from))
-        };
+    for m in p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)) {
+        // The package holds the tables, and every layer of the map.
+        let held =
+            |l: &rustgis_map::Layer, join: &rustgis_map::join::Join| super::join::reads_from(&m.layers, &p.tables, l, join).is_some();
         notes.extend(unsaved_joins(m.layers.iter(), held));
     }
     let readme = format!("{} — a RustGIS project package.\nOpen it with RustGIS (Project › Open), or unzip it for {}.rgis.\n", name, name);
@@ -1358,11 +1354,18 @@ fn package_map(
     out: Output<'_>,
 ) -> Result<Vec<u8>, String> {
     let mut m = embedded_map(s.map(), &mut MAX_EMBED.clone());
+    let themes = m.themes.len();
+    // Before the joins are said: a mobile package leaves hidden layers out, joins and all.
+    if mobile {
+        m = mobile_map(m);
+    }
     // A map package holds no standalone tables, so what was joined goes as fields (#4161).
     let baked: Vec<&str> =
         m.layers.iter().filter(|l| l.joins.iter().any(|j| !j.applied.fields.is_empty())).map(|l| l.name.as_str()).collect();
-    let baked =
-        (!baked.is_empty()).then(|| format!("{}: joined fields are packaged as fields of their own, without the join", listed(&baked)));
+    let baked = (!baked.is_empty()).then(|| {
+        let said = format!("{}: joined fields are packaged as fields of their own, without the join", listed(&baked));
+        rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedJoin, said)
+    });
     // A join with no fields now has nothing to bake: said, as its definition goes too.
     let gone: Vec<String> = m
         .layers
@@ -1370,12 +1373,11 @@ fn package_map(
         .flat_map(|l| l.joins.iter().filter(|j| j.applied.fields.is_empty()).map(move |j| format!("{} ({})", l.name, j.from)))
         .collect();
     let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
-    let gone = (!gone.is_empty()).then(|| format!("Joins with no fields now are left out of the package: {}", listed(&gone)));
+    let gone = (!gone.is_empty()).then(|| {
+        let said = format!("Joins with no fields now are left out of the package: {}", listed(&gone));
+        rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedJoin, said)
+    });
     m.layers.iter_mut().for_each(|l| l.joins.clear());
-    let themes = m.themes.len();
-    if mobile {
-        m = mobile_map(m);
-    }
     // What Simplify left alone or changed beyond simplifying (a latitude past a pole taken as the
     // pole, a one-vertex line part left out, a feature left as it was or too intricate, a valid
     // polygon made invalid, #4520), over all the layers: said once the package is made, one notice
@@ -1428,7 +1430,7 @@ fn package_map(
     parts.push("README.txt".into(), readme.into_bytes())?;
     let archive = parts.zip()?;
     for said in baked.into_iter().chain(gone) {
-        s.say(rustgis_data::loss::Note::plain(said));
+        s.say(said);
     }
     for said in notes.without_polar().notes("Mobile map package, simplifying") {
         s.say(said);
@@ -2728,7 +2730,11 @@ fn item_output_within(
             let map = saved_map(s, p)?;
             crate::project::ensure_map_imports_complete(map)?;
             let map = embedded_map(map, &mut MAX_EMBED.clone());
-            construction_notes.extend(unsaved_joins(map.layers.iter(), |l, from| names_layer(&map.layers, l, from)));
+            let held = |l: &rustgis_map::Layer, join: &rustgis_map::join::Join| {
+                let read = super::join::reads_from(&map.layers, &s.project.tables, l, join).flatten();
+                read.is_some_and(|id| map.layers.iter().any(|x| x.id == id))
+            };
+            construction_notes.extend(unsaved_joins(map.layers.iter(), held));
             let name = map.name.clone();
             (name, durable_bytes_with(s, map, |map| crate::project::map_file_within(map, out))?)
         }

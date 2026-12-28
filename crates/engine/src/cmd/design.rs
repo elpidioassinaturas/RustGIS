@@ -3136,6 +3136,8 @@ fn archive_restore(s: &mut Session, p: &Json) -> CmdResult {
     };
     let mut touched: Vec<(u64, Option<Feature>)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    // Judged with the joined fields there: a display expression may read one beside the area.
+    let display_area = has_area_display(l);
     // The archive holds the layer's own values (#4161): the joins are worked out again after.
     l.detach_joins();
     // Rows by feature id, kept up to date as features come back or go.
@@ -3169,7 +3171,7 @@ fn archive_restore(s: &mut Session, p: &Json) -> CmdResult {
             (None, None) => {}
         }
     }
-    if (has_area_display(l)
+    if (display_area
         || l.design.rules.iter().any(|rule| {
             rule.kind == RuleKind::Constraint
                 && rustgis_data::query::parse_fields(&rule.expression, &l.dataset).is_ok_and(|expr| rustgis_data::query::uses_area(&expr))

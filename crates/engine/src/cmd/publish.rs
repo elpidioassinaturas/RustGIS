@@ -107,7 +107,7 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
         // Without joined fields (#4161), which are never written to the file.
         let (synced, path, dataset, instance, name) =
             (synced.clone(), path.to_string(), l.own_dataset().into_owned(), l.instance_id(), l.name.clone());
-        let shown = l.dataset.clone();
+        let shown = dataset.clone();
         Ok(Box::new(move || {
             // The digests the record needs, before anything is written, so Cancel can't leave a
             // written file without its record, kept for the publish, which takes them for the
@@ -192,8 +192,7 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                         // value, whole numbers as integers). Edited, it keeps its edits, which
                         // the file then lacks.
                         if let Some(held) = held
-                            && l.dataset.features.shares(&shown.features)
-                            && l.dataset.fields == shown.fields
+                            && super::join::own_unchanged(l, &shown)
                             && l.dataset.crs == shown.crs
                             && l.dataset.held_in == shown.held_in
                         {

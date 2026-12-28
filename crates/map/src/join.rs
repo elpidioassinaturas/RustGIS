@@ -27,6 +27,10 @@ pub struct Join {
     pub field: String,
     /// The joined side's key field.
     pub from_field: String,
+    /// Whether `from` is a standalone table, else a layer: its name alone never picks the other
+    /// kind. `None` (not said) reads either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_table: Option<bool>,
     /// What the engine has worked out; not saved.
     #[serde(skip)]
     pub applied: Applied,
@@ -55,10 +59,9 @@ pub struct Applied {
     pub blocked: bool,
     /// The storage of the joined columns as attached: a write to one shows.
     pub columns: Vec<Piece>,
-    /// The joined table's or layer's runtime identity (and whether it is a table), which follows
-    /// it through a rename. 0: not found yet.
+    /// The joined table's or layer's runtime identity, which follows it through a rename. 0: not
+    /// found yet.
     pub from_instance: u64,
-    pub from_is_table: bool,
     /// Why the join's fields aren't there, as last said: said again only when it changes.
     pub failed: Option<String>,
     /// The repeated keys of the joined side, as last counted.
