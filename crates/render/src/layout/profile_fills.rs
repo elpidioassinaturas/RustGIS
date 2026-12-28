@@ -263,6 +263,17 @@ fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossi
     Inside::Done
 }
 
+/// Unwraps a ring's consecutive longitudes along shortest arcs so an antimeridian-crossing ring on
+/// a globe forms a continuous longitude span.
+fn unwrap_ring(ring: &[Coord]) -> Vec<Coord> {
+    let mut out = Vec::with_capacity(ring.len());
+    for &p in ring {
+        let x = out.last().map_or(p.x, |prev: &Coord| prev.x + rustgis_geom::fold_lon(p.x - prev.x));
+        out.push(Coord::new(x, p.y));
+    }
+    out
+}
+
 /// What `fills` give along `line` on a frame of `map` at 1:`scale`: the polygons the map draws
 /// there (its scale ranges, definition query, time and display filters, and classes switched off,
 /// leaving theirs out), a later one over an earlier one as they are drawn; with a decimal comma
@@ -310,8 +321,16 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
         let Geometry::Polygon(parts) = &*shape else { continue };
         let mut found = Vec::new();
         let [wx0, _, wx1, _] = whole.0;
+        let globe = map.projection.is_globe();
         for part in parts {
-            let own = Around::of(part.iter().flatten().copied());
+            let normalized: Vec<Vec<Coord>>;
+            let part_rings: &[Vec<Coord>] = if globe {
+                normalized = part.iter().map(|r| unwrap_ring(r)).collect();
+                &normalized
+            } else {
+                part.as_slice()
+            };
+            let own = Around::of(part_rings.iter().flatten().copied());
             let [a, b, c, d] = own.0;
             if !(a.is_finite() && c.is_finite() && wx0.is_finite() && wx1.is_finite()) {
                 continue;
@@ -331,7 +350,7 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
                 if !whole.meets(&Around([a + turn, b, c + turn, d])) {
                     continue;
                 }
-                let rings: Vec<Vec<Coord>> = part.iter().map(|r| r.iter().map(|p| Coord::new(p.x + turn, p.y)).collect()).collect();
+                let rings: Vec<Vec<Coord>> = part_rings.iter().map(|r| r.iter().map(|p| Coord::new(p.x + turn, p.y)).collect()).collect();
                 match inside(line, &chunks, &rings, &mut crossings, &mut found) {
                     Inside::Done => {}
                     Inside::TooManyCrossings => {
@@ -350,11 +369,9 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
         let (symbol, _, stacked) = styler.style_and_fills(row);
         let stacked = if stacked.is_empty() { layer.fill_layers.as_slice() } else { stacked };
         let drawn_fills = layer.fills_as_drawn(stacked);
-        let mut has_solid = false;
         let mut composited = Rgba::new(0, 0, 0, 0);
         for f in drawn_fills.iter() {
             if f.pattern == rustgis_map::fills::FillPattern::Solid {
-                has_solid = true;
                 if f.draws(symbol.fill) {
                     composited = over(composited, f.color.unwrap_or(symbol.fill));
                 }
@@ -362,7 +379,9 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
                 patterns = true;
             }
         }
-        let colour = if has_solid { composited } else { symbol.fill };
+        // The map draws a stack of fills without the feature's own colour, so a stack with no
+        // solid that draws gives a clear part.
+        let colour = if stacked.is_empty() { symbol.fill } else { composited };
         let colour = colour.with_alpha((f32::from(colour.a()) * opacity).round() as u8);
         let label = match field {
             Some(fi) => match layer.dataset.value(row, fi) {
@@ -820,5 +839,54 @@ mod tests {
         let res = split(&map, &fills, &line, (100_000.0, false), &Env::default());
         assert!(res.bands.is_empty());
         assert!(res.why.as_deref().is_some_and(|w| w.contains("too many world turns")), "{res:?}");
+    }
+
+    /// A hatch-only fill stack has no solid fill behind it on the map, so the profile band is
+    /// transparent and reports the patterns notice.
+    #[test]
+    fn hatch_only_stack_gives_clear_band_with_patterns_notice() {
+        use rustgis_map::fills::{FillLayer, FillPattern};
+        let mut ds = rustgis_data::Dataset::new("G", GeometryType::Polygon, Vec::new());
+        let ring = vec![Coord::new(0.0, 0.0), Coord::new(10.0, 0.0), Coord::new(10.0, 10.0), Coord::new(0.0, 10.0), Coord::new(0.0, 0.0)];
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+        let mut map = Map::new("M");
+        map.add_dataset(ds);
+        map.layers[0].fill_layers = vec![FillLayer {
+            pattern: FillPattern::Hatch { angle: 45.0, spacing: 6.0, width: 1.0, offset: 0.0 },
+            color: Some(Rgba::rgb(200, 0, 0)),
+            level: None,
+        }];
+        let line = [(Coord::new(1.0, 5.0), 0.0), (Coord::new(9.0, 5.0), 8_000.0)];
+        let fills = ProfileFills { layer: "G".into(), field: None, labels: false };
+        let res = split(&map, &fills, &line, (100_000.0, false), &Env::default());
+        assert!(res.why.is_none() && res.patterns && res.bands.len() == 1, "{res:?}");
+        assert_eq!(res.bands[0].colour.a(), 0);
+    }
+
+    /// On a globe map, an antimeridian-crossing ring written with -170 matches the equivalent ring
+    /// written with 190.
+    #[test]
+    fn globe_antimeridian_ring_matches_continuous_longitude_form() {
+        let make = |west_east: f64| {
+            let mut ds = rustgis_data::Dataset::new("G", GeometryType::Polygon, Vec::new());
+            let ring = vec![
+                Coord::new(170.0, -10.0),
+                Coord::new(west_east, -10.0),
+                Coord::new(west_east, 10.0),
+                Coord::new(170.0, 10.0),
+                Coord::new(170.0, -10.0),
+            ];
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+            let mut map = Map::new("M");
+            map.projection = rustgis_map::Projection::Globe;
+            map.add_dataset(ds);
+            let line = [(Coord::new(175.0, 0.0), 0.0), (Coord::new(179.0, 0.0), 400_000.0)];
+            let fills = ProfileFills { layer: "G".into(), field: None, labels: false };
+            split(&map, &fills, &line, (100_000.0, false), &Env::default())
+        };
+        let wrapped = make(-170.0);
+        let unwrapped = make(190.0);
+        assert!(wrapped.why.is_none() && wrapped.bands.len() == 1, "{wrapped:?}");
+        assert_eq!(wrapped.bands, unwrapped.bands);
     }
 }
