@@ -1341,6 +1341,7 @@ pub fn preview_work(
 fn pages_noting(s: &Session, i: usize) -> Result<(Doc, Vec<rustgis_render::report::Page>, Cut), String> {
     let (doc, cut) = build_noting(s, i)?;
     let pages = rustgis_render::report::paginate(&doc);
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
     Ok((doc, pages, cut))
 }
 
