@@ -1165,7 +1165,8 @@ pub(crate) struct LivePostgisLayer {
     pub(crate) instance_id: u64,
     pub(crate) name: String,
     pub(crate) origin: rustgis_map::source::PostgisOrigin,
-    pub(crate) server_id: Option<String>,
+    /// As [`rustgis_map::Layer::postgis_server_id`].
+    pub(crate) server_id: Option<Option<String>>,
     /// Live handle for streamed PostGIS layers so reconnect invalidation (`*slot = None`) is
     /// observed immediately by background `pg.exportLayer` workers.
     pub(crate) live_source: Option<std::sync::Arc<dyn rustgis_data::source::FeatureSource>>,
@@ -1175,10 +1176,10 @@ pub(crate) struct LivePostgisLayer {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LivePostgisLayer {
-    /// Current server identity, reading the live source handle when present so reconnect
-    /// invalidation is visible immediately without waiting for `sync_live_postgis`.
-    pub(crate) fn current_server_id(&self) -> Option<String> {
-        if let Some(src) = &self.live_source { src.postgis_server_id() } else { self.server_id.clone() }
+    /// The servers it reads, `None` for one not known, reading the live source handle when present
+    /// so reconnect invalidation is visible immediately without waiting for `sync_live_postgis`.
+    pub(crate) fn servers(&self) -> Vec<Option<String>> {
+        self.live_source.as_deref().map_or_else(|| vec![self.server_id.clone().flatten()], rustgis_map::source::postgis_servers)
     }
 }
 
@@ -1206,7 +1207,8 @@ impl LivePostgisReservation {
             instance_id: u64::MAX,
             name,
             origin,
-            server_id,
+            // One not known yet stays so until the load lands: no other connection's stands in.
+            server_id: Some(server_id),
             live_source: None,
             reservation_id: Some(id),
         });
@@ -1409,6 +1411,8 @@ pub struct Session {
     /// The coordinate systems a background export or a layout page used on its worker thread, as
     /// (definition, label), for [`Session::say_grid_notes`].
     pub crs_used_elsewhere: Vec<(String, String)>,
+    /// What layout commands left for the page's drawing to say of their elements.
+    pub(crate) element_checks: cmd::layout::ElementChecks,
     /// The coordinate systems a background tool's run converted through on its worker thread,
     /// taken by the command that applies it (`gp.finish`, a script's run taken ahead), for
     /// [`Session::note_grid_conversions`] after it, as (definition, label).
@@ -2089,7 +2093,7 @@ fn reconcile_layer_source_ids(
             id
         };
         if let Some(old) = la.dataset.features.row(i).map(rustgis_data::RowRef::id) {
-            constructions.rekey((scope.0, scope.1, scope.2, old), fresh, la.dataset.features.geometry(i))?;
+            constructions.rekey((scope.0, scope.1, scope.2, old), fresh, la.dataset.features.geometry(i).as_deref())?;
             la.dataset.features.set_id(i, fresh);
             // Pop the newest matching insertion record so an earlier insert/delete of the
             // same key within the archive window stays untouched.
@@ -2293,11 +2297,8 @@ impl Session {
                         instance_id: layer.instance_id(),
                         name: layer.name.clone(),
                         origin: origin.clone(),
-                        server_id: if let Some(src) = layer.source.as_ref() {
-                            src.postgis_server_id()
-                        } else {
-                            layer.postgis_server_id.clone()
-                        },
+                        // A source that is open says its servers itself; one not open yet has read nothing.
+                        server_id: layer.postgis_server_id.clone(),
                         live_source,
                         reservation_id: None,
                     });
@@ -2454,6 +2455,7 @@ impl Session {
             crs_notes_said: Vec::new(),
             grid_pairs: Vec::new(),
             crs_used_elsewhere: Vec::new(),
+            element_checks: Default::default(),
             crs_converted_elsewhere: Vec::new(),
             grid_approximated: Vec::new(),
             grid_again: Vec::new(),
@@ -3658,7 +3660,7 @@ impl Session {
     fn selection_edited<'a>(map: &'a rustgis_map::Map, id: &'a str) -> impl Iterator<Item = &'a rustgis_map::Layer> {
         map.layers.iter().filter(move |l| {
             !l.is_raster()
-                && l.selection.iter().any(|r| match (id, l.dataset.features.geometry(*r)) {
+                && l.selection.iter().any(|r| match (id, l.dataset.features.geometry(*r).as_deref()) {
                     ("edit.rotate" | "edit.scale", g) => !matches!(g, None | Some(rustgis_data::Geometry::Point(_))),
                     ("edit.flip", g) => matches!(g, Some(rustgis_data::Geometry::Line(_))),
                     // A row without a geometry has nowhere to move from.
@@ -4852,8 +4854,12 @@ impl Session {
         self.cog_headers_seen = landed;
         for m in &mut self.project.maps {
             for t in m.tiles.iter_mut().filter(|t| t.kind == rustgis_map::tiles::TileKind::Cog) {
+                // How each address is read, looked up before the layer is changed below.
+                let files = t.public_files();
+                let shown = t.headers_shown.iter().chain([&t.url]).filter(|u| files.contains(rustgis_map::tiles::file_of(u)));
+                let public: std::collections::HashSet<String> = shown.cloned().collect();
                 let anonymous = t.anonymous;
-                let fetch = |u: &str| crate::service_logins::fetch_url(anonymous, u);
+                let fetch = |u: &str| crate::service_logins::fetch_url(anonymous || public.contains(u), u);
                 // The address shown now, while its header is being read, is kept among those shown,
                 // whatever showed it (a dated series added, its project opened).
                 let dated = t.time_url.is_some() || !t.time_urls.is_empty();

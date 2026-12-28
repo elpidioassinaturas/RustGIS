@@ -74,7 +74,9 @@ pub fn commands() -> Vec<C> {
             r#"{"layer": polygon layer name|id (its selected or all features, less those its definition query hides; a later one over an earlier), "field"?: numeric field (its values) or text field (codes 1 to n in sorted order of its values, listed in a table named after the result with classes), "value"?: number every polygon gives when there is no field (default 1), "nodata"?: number of the cells under no polygon (default 0), "crs"?: EPSG code or "EPSG:n" of the output (default the projected system the layer holds its coordinates in, else the one it was read in; degrees for a layer in degrees with neither), "cellSize"?: number or [x, y] in the output's units (required without grid), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds, including any its definition query hides) | [west, south, east, north] in degrees | "view"; default the polygons' bounds, "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "name"?: new layer (default "<layer> raster"), "path"?: GeoTIFF to write it to, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         // A fit is a measurement of the points, not a project change: no undo step.
-        C::new("raster.gcpFit", "Control Point Fit", "Imagery › Alignment", gcp_fit).roles(&[]).effects(crate::policy::Effects::NONE).view().read_ahead("Control Point Fit", true, |s, p, _| gcp_fit_ahead(s, p).map(Into::into)).params(
+        C::new("raster.gcpFit", "Control Point Fit", "Imagery › Alignment", gcp_fit).roles(&[]).effects(crate::policy::Effects::NONE).view().read_ahead("Control Point Fit", true, |s, p, _| gcp_fit_ahead(s, p).map(Into::into))
+            // The Assistant and MCP ask for a fit on a thread too, as the pane does: it reads no layer and asks for nothing (#4735).
+            .scoped_read(crate::ScopedRead::Native).params(
             r#"{"points": [[column, row, x, y, on?], …] (column and row in the file's pixels; on: 1/0 or true/false, default on), "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (default: similarity under 3 points, else affine), "compare"?: bool (fit every transform and recommend one; transform and leaveOneOut are then ignored), "leaveOneOut"?: bool (default true)}"#,
         ),
         // Where a place on a fitted scan lies in its file: a reading of the layer's kept fit, no project change.
@@ -839,6 +841,16 @@ struct Warped {
     /// placed some less accurately): its own thread's, said by the command as it lands.
     crs_used: Vec<(String, String)>,
     crs_converted: Vec<(String, String)>,
+    /// A warp asked to write a file, made on a thread: the file staged beside its place (put there as the layer
+    /// lands, so a Cancel leaves what was there), what its writer says, and what it answers of the file.
+    written: Option<Staged>,
+}
+
+/// A file written beside its place, to be put there once the layer that reads it is added.
+struct Staged {
+    file: rustgis_data::io::StagedWrite,
+    notes: rustgis_data::loss::Notes,
+    cog: Value,
 }
 
 impl WarpPlan {
@@ -956,7 +968,7 @@ impl WarpPlan {
         } else {
             WarpOut::Raster(Box::new(out))
         };
-        Ok(Warped { out, used, info, crs_used: Vec::new(), crs_converted: Vec::new() })
+        Ok(Warped { out, used, info, crs_used: Vec::new(), crs_converted: Vec::new(), written: None })
     }
 }
 
@@ -1200,8 +1212,8 @@ fn warp_plan_of(p: &Value, r: &Arc<Raster>) -> Result<(WarpPlan, Option<String>,
 
 /// On desktop, prepare a warp, a shift or an extent placement on a
 /// worker with Cancel. The command accepts the result only while the source is
-/// current. The browser has no worker, and a request with `path` writes through
-/// `write_and_report`, which isn't ready to run off the window (#4735).
+/// current. A warp that writes a file stages it beside the file's place, and the command puts it in place as the
+/// layer lands (#4735). The browser has no worker.
 pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1210,7 +1222,8 @@ pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
         if let Ok(name) = raster_name(s.map(), p) {
             refuse_fitted(s, p, name)?;
         }
-        if asked("path") || (asked("extent") && asked("transform")) {
+        // A `path` with no transform is refused by the command.
+        if (asked("path") && !asked("transform")) || (asked("extent") && asked("transform")) {
             return Ok(None);
         }
         if !asked("transform") {
@@ -1226,16 +1239,26 @@ pub(crate) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
             })));
         }
         let r = raster(s, p, "warping the held grid and reporting overview loss")?;
-        let (plan, ..) = warp_plan(s, p, &r)?;
+        let (plan, path, ..) = warp_plan(s, p, &r)?;
         let source = plan.source.clone();
         Ok(Some(super::reads::ahead("Georeference", warp_key(p), move || {
             // The conversions this thread makes are its own: taken here, said by the command as it lands.
             let _ = rustgis_data::raster::crs::take_used();
             let _ = rustgis_data::raster::crs::take_approximated();
-            let mut done = rustgis_data::raster::crs::on_worker(|| plan.run(true));
+            // With a file to write the pixels are kept as they are warped, and written beside their place.
+            let mut done = rustgis_data::raster::crs::on_worker(|| plan.run(path.is_none()));
             if let Ok(warped) = &mut done {
                 warped.crs_used = rustgis_data::raster::crs::take_used();
                 warped.crs_converted = rustgis_data::raster::crs::take_approximated();
+                if let (Some(path), WarpOut::Raster(out)) = (&path, &warped.out) {
+                    match super::raster::write_cog_staged(out, 0, path, super::raster::RESULT_BAND) {
+                        Ok((wrote, file)) => {
+                            warped.written =
+                                Some(Staged { file, notes: wrote.notes, cog: wrote.answer.get("cog").cloned().unwrap_or(Value::Null) });
+                        }
+                        Err(e) => done = Err(e),
+                    }
+                }
             }
             (source, done)
         })))
@@ -1303,7 +1326,7 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         Some(_) => return Err(format!("{layer}: the layer changed while the warp ran; apply the control points again")),
         None => plan.run(path.is_none())?,
     };
-    let Warped { out, used, mut info, crs_used, crs_converted } = warped;
+    let Warped { out, used, mut info, crs_used, crs_converted, written } = warped;
     s.crs_used_elsewhere.extend(crs_used);
     s.crs_converted_elsewhere.extend(crs_converted);
     {
@@ -1342,9 +1365,26 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         // The plan makes no layer for a kept scan.
         (WarpOut::Layer(_), None) if keep => return Err("the warp was made for a layer; ask again".into()),
         (WarpOut::Raster(out), Some(path)) => {
-            let wrote = super::raster::write_and_report(s, &out, 0, path)?;
+            match written {
+                // A warp made ahead wrote its file beside its place: put there now, the source being the one it was made from.
+                // As the inline write does: the file renamed into place, with what its writer said joined to a failure.
+                Some(Staged { file, notes, cog }) => {
+                    let said: Vec<String> = notes.texts().map(str::to_string).collect();
+                    file.commit().map_err(|e| {
+                        let error = super::exports::io_error(&e, path);
+                        if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) }
+                    })?;
+                    for note in notes {
+                        s.say_written(note);
+                    }
+                    info["cog"] = cog;
+                }
+                None => {
+                    let wrote = super::raster::write_and_report(s, &out, 0, path)?;
+                    info["cog"] = wrote.get("cog").cloned().unwrap_or(Value::Null);
+                }
+            }
             info["path"] = json!(path);
-            info["cog"] = wrote.get("cog").cloned().unwrap_or(Value::Null);
             RasterLayer::from_path(*out, path.clone())
         }
         (WarpOut::Layer(rl), None) => *rl,
@@ -1551,7 +1591,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                     hidden += 1;
                     continue;
                 }
-                let parts = match feature.geometry() {
+                let parts = match feature.geometry().as_deref() {
                     Some(Geometry::Polygon(polys)) => rasterops::validated_polygon_parts(polys).ok(),
                     _ => None,
                 };
@@ -2919,7 +2959,7 @@ fn zone_rings(s: &Session, z: &str) -> Result<(Crs, Vec<Vec<Vec<Coord>>>), Strin
     let Some(g) = l.dataset.features.geometry(row) else {
         return Err("the zone has no polygon".into());
     };
-    let Geometry::Polygon(polys) = g else {
+    let Geometry::Polygon(polys) = &*g else {
         return Err("the zone has no polygon".into());
     };
     if polys.is_empty() {
@@ -3352,7 +3392,7 @@ pub(crate) fn process_work(s: &Session, p: &Value) -> Result<super::workflows::W
                         hidden = true;
                         continue;
                     }
-                    match f.geometry() {
+                    match f.geometry().as_deref() {
                         Some(Geometry::Polygon(polys)) => match rasterops::validated_polygon_parts(polys) {
                             Ok(transformed) => {
                                 polygons.extend(transformed);
@@ -4539,7 +4579,8 @@ fn training_polygons(ds: &rustgis_data::Dataset, fi: usize) -> Result<Vec<(Strin
         if row % 4096 == 0 {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
-        let Some(Geometry::Polygon(polys)) = ft.geometry() else { continue };
+        let Some(g) = ft.geometry() else { continue };
+        let Geometry::Polygon(polys) = &*g else { continue };
         let key = ds.value(row, fi).to_string();
         polygons.extend(polys.iter().map(|rings| (key.clone(), rings.clone())));
     }
