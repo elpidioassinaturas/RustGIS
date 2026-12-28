@@ -7106,6 +7106,7 @@ mod tests {
             ),
             (&["layout-profile", "layout-section-line"], "layout.addElement", json!({"kind": "profile", "exaggeration": 5})),
             (&["layout-profile", "layout-profile-fills"], "layout.addElement", json!({"kind": "profile", "fills": {"layer": "Geology"}})),
+            (&["layout-section-scale"], "layout.update", json!({"element": 2, "scale": "frame"})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
             // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone

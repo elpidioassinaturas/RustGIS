@@ -123,7 +123,7 @@ pub struct ViewPage {
     /// What is said of those texts; none when no text is cut off.
     pub text_note: Option<String>,
     /// The section lines its frames don't draw.
-    pub section_note: Option<String>,
+    pub section_note: Option<rustgis_data::loss::Note>,
     /// The pictures drawn as a grey box, when asked for.
     pub pictures: Option<Vec<rustgis_data::loss::Note>>,
     /// The profiles it doesn't draw, or draws from fewer samples than cells or with gaps.
@@ -156,7 +156,6 @@ pub fn draw_view_page(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageIn
     };
     let gaps = rustgis_render::layout::sections_not_drawn(layout, maps);
     let section_note = rustgis_render::layout::sections_notice(&gaps.into_iter().map(|g| (g, 1)).collect(), 1);
-    let section_note = (!section_note.is_empty()).then(|| section_note.join("; "));
     let pictures = pictures.then(|| rustgis_render::layout::pictures_notices(&rustgis_render::layout::pictures_not_drawn(layout, maps)));
     // From what the drawing read, not read again.
     let profiles = rustgis_render::layout::profiles_notice(&pending.profiles.into_iter().map(|n| (n, 1)).collect(), 1);

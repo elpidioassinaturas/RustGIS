@@ -5601,13 +5601,11 @@ impl RustGisApp {
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
-            // Add and reload use the same queue as their pickers. Georeferencing to a file
-            // still writes here because its read-ahead only prepares in-memory placement (#4735).
+            // Add and reload use the same queue as their pickers, and so does a georeference, one to a file too (#4735).
             // A scan turned by Move Scan makes new pixels from its file (#5932); a move with no turn copies none.
             if let Some(command) = ["layer.addData", "layer.reloadData", "raster.gcpFit", "raster.georeference", "raster.moveScan"]
                 .into_iter()
                 .find(|command| *command == id)
-                && (command != "raster.georeference" || params.get("path").is_none_or(Value::is_null))
                 // A move asked while a read is under way waits behind it too, so it isn't applied under a turn still running.
                 && (command != "raster.moveScan" || params.get("turn").is_some_and(|t| !t.is_null())
                         || rustgis_engine::cmd::imagery::move_scan_makes_pixels(&self.session, &params)
@@ -11491,9 +11489,9 @@ impl RustGisApp {
                     continue;
                 }
                 if p.to_ascii_lowercase().ends_with(".rgplugin") {
-                    match std::fs::read(f.path()) {
+                    match rustgis_engine::plugins::package::read_file(f.path()) {
                         Ok(bytes) => pluginsui::received(self, bytes, None),
-                        Err(e) => self.session.notify(format!("{p}: {e}"), true),
+                        Err(e) => self.session.notify(e, true),
                     }
                     continue;
                 }

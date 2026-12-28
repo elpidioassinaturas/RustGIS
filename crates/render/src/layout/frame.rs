@@ -751,7 +751,8 @@ pub(super) fn finish_frame(
     if let Some((view, _)) = fills {
         draw_section_ticks(&mut pm, map, view, sections, ppp);
     }
-    kept_clear.extend(draw_sections(&mut pm, sections, ppp));
+    let points = fills.map_or((f64::from(size.0) / ppp, f64::from(size.1) / ppp), |(view, _)| (view.width, view.height));
+    kept_clear.extend(draw_sections(&mut pm, sections, ppp, points, shape.unwrap_or(Drawn::Shape(&FrameShape::Rectangle))));
     pm.layer(None);
     // Before the attribution, so an opaque fill hides no credit.
     if let Some((view, fills)) = fills {
