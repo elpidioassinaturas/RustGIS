@@ -45,7 +45,9 @@ mod shared_projection;
 pub mod slots;
 pub mod source;
 pub mod texture_light;
+pub mod themes;
 pub use slots::{LayerRole, Slot, SlotPos, TileRole};
+pub use themes::MapTheme;
 pub mod symbol_by;
 pub mod symbology;
 pub mod tiles;
@@ -3978,6 +3980,9 @@ pub struct Map {
     pub camera: Camera,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
+    /// Saved sets of visible layers and groups (#4887).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<MapTheme>,
     #[serde(default = "yes")]
     pub graticule: bool,
     /// What the graticule draws: latitudes and longitudes, a measured grid, the UTM zones or MGRS.
@@ -4130,6 +4135,7 @@ impl Map {
             tiles: _,
             camera: _,
             bookmarks: _,
+            themes: _,
             graticule: _,
             graticule_type: _,
             graticule_crs: _,
@@ -4181,6 +4187,7 @@ impl Map {
             tiles: Vec::new(),
             camera: Camera::world(),
             bookmarks: Vec::new(),
+            themes: Vec::new(),
             graticule: true,
             graticule_type: graticule::GraticuleType::Degrees,
             graticule_crs: None,
@@ -4300,8 +4307,12 @@ impl Map {
     /// A nonzero id no layer, service group or layer group has: past the highest in use, or (when ids reach
     /// `u32::MAX`, as a project file may have them) the lowest free one.
     fn next_id(&mut self) -> u32 {
-        let used =
-            || self.layers.iter().map(|l| l.id).chain(self.service_groups.iter().map(|g| g.id)).chain(self.groups.iter().map(|g| g.id));
+        // A theme's ids too, so a new layer never takes a removed one's place in it (#4887).
+        let themed = || self.themes.iter().flat_map(|t| t.layers.iter().chain(&t.groups)).map(|e| e.id);
+        let used = || {
+            let layers = self.layers.iter().map(|l| l.id).chain(self.service_groups.iter().map(|g| g.id));
+            layers.chain(self.groups.iter().map(|g| g.id)).chain(themed())
+        };
         let preferred = self.next_layer_id.max(used().max().unwrap_or(0).saturating_add(1));
         let id = if preferred != 0 && !used().any(|id| id == preferred) {
             preferred
@@ -6752,6 +6763,7 @@ impl Map {
             tiles,
             camera: _,
             bookmarks: _,
+            themes: _,
             graticule: _,
             graticule_type: _,
             graticule_crs: _,

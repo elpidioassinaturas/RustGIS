@@ -1486,6 +1486,7 @@
           "layout-legend-hidden-classes",
           "layout-legend-headings",
           "layout-legend-class-titles",
+          "layout-legend-class-texts",
           "layout-legend-patches",
           "layout-legend-counts",
           "layout-legend-subtitle",
@@ -1588,6 +1589,7 @@
           "keyframe-turn",
           "shaded-relief-z-scaling",
           "empty-group-order",
+          "map-themes",
           "table-definition-query",
           "shaded-relief-tones",
           "layout-picture-clip"
@@ -1747,6 +1749,7 @@
     "layout-legend-hidden-classes",
     "layout-legend-headings",
     "layout-legend-class-titles",
+    "layout-legend-class-texts",
     "layout-legend-patches",
     "layout-legend-counts",
     "layout-legend-subtitle",
@@ -1849,6 +1852,7 @@
     "keyframe-turn",
     "shaded-relief-z-scaling",
     "empty-group-order",
+    "map-themes",
     "table-definition-query",
     "shaded-relief-tones",
     "layout-picture-clip"

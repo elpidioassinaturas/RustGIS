@@ -934,6 +934,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-hidden-classes", command_uses_legend_hidden_classes),
     ("layout-legend-headings", command_uses_legend_headings),
     ("layout-legend-class-titles", command_uses_legend_class_titles),
+    ("layout-legend-class-texts", command_uses_legend_class_texts),
     ("layout-legend-patches", command_uses_legend_patches),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
@@ -986,6 +987,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::LINE_ARROWS, command_draws_arrows),
     ("layer-glow", command_casts_glow),
     ("layer-joins", command_joins),
+    (super::MAP_THEMES, command_uses_themes),
     ("layer-tone", command_sets_tone),
     ("layer-tone-mask", command_masks_tone),
     ("tile-resampling", command_resamples_tiles),
@@ -1473,6 +1475,15 @@ fn command_casts_glow(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved step that records, applies or edits a map theme: an older reader has no such command.
+fn command_uses_themes(id: &str, params: &Value) -> bool {
+    match id {
+        "map.theme.add" | "map.theme.apply" | "map.theme.update" | "map.theme.rename" | "map.theme.remove" | "map.themes" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_themes)),
+        _ => false,
+    }
+}
+
 /// A saved `layer.tone` step, whatever it sets (a tone or none): an older reader has no such
 /// command, so the step would fail where it runs (#5200).
 fn command_sets_tone(id: &str, params: &Value) -> bool {
@@ -1947,15 +1958,36 @@ fn legend_has_headings(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_has_headings()
 }
 
-/// A layout command that gives a legend's class a code or a title (#5196): an older reader ignores
+/// Whether a command's `classDetails` gives a class one of the parts `keys`, not blank.
+fn gives_class_detail(params: &Value, keys: &[&str]) -> bool {
+    has_class_detail(params, |d| keys.iter().any(|k| d.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())))
+}
+
+/// Whether a command's `classDetails` has a class whose details `wanted` finds.
+fn has_class_detail(params: &Value, wanted: impl Fn(&Value) -> bool) -> bool {
+    params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
+        let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
+        classes.any(&wanted)
+    })
+}
+
+/// A layout command that names a `text` for a legend's class (#5196): a reader that knows codes and
+/// titles alone refuses the key, even one that takes a text off, though it keeps a saved legend's
+/// text and says it isn't drawn.
+fn command_uses_legend_class_texts(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => has_class_detail(params, |d| d.get("text").is_some()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_texts)),
+        _ => false,
+    }
+}
+
+/// A layout command that gives a legend's class a code, a title or a text (#5196): an older reader ignores
 /// `classDetails`, and a legend saved with them, writing the labels alone. `null`, a blank one and
 /// an empty object only take them off.
 fn command_uses_legend_class_titles(id: &str, params: &Value) -> bool {
     match id {
-        "layout.addElement" | "layout.update" => params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
-            let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
-            classes.any(|d| ["code", "title"].iter().any(|k| d.get(k).and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())))
-        }),
+        "layout.addElement" | "layout.update" => gives_class_detail(params, &["code", "title", "text"]),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"class_details\""], legend_details_classes),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_titles)),
         _ => false,
@@ -4489,7 +4521,10 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut keyframe_turn = false;
     let mut undef_kept = false;
     let mut empty_group_order = false;
+    let mut themes = false;
     for map in maps {
+        // Map themes (#4887), which an older reader would save the map without.
+        themes |= !map.themes.is_empty();
         // A keyframe keeping a bearing or pitch (#4497), 0 included: an older reader would play
         // and export it at the camera's own and save it without, so it would follow the camera.
         keyframe_turn |= map.animation.iter().any(rustgis_map::view::Keyframe::keeps_turn);
@@ -4697,6 +4732,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (undef_kept, "grads-undef-kept"),
         (keyframe_turn, super::KEYFRAME_TURN),
         (empty_group_order, super::EMPTY_GROUP_ORDER),
+        (themes, super::MAP_THEMES),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -4718,7 +4754,6 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         removed_shared: _,
         read_notices: _,
         styles_unread: _,
-        class_texts_undrawn: _,
         unread_rasters: _,
         halos_unread: _,
         turns_dropped: _,
@@ -6625,6 +6660,11 @@ mod tests {
             (&["layout-legend-hidden-classes"], "layout.update", json!({"element": 1, "hiddenClasses": {"a": ["x"]}})),
             (&["layout-legend-headings"], "layout.update", json!({"element": 1, "headings": [{"text": "H"}]})),
             (&["layout-legend-class-titles"], "layout.update", json!({"element": 1, "classDetails": {"a": {"x": {"title": "T"}}}})),
+            (
+                &["layout-legend-class-titles", "layout-legend-class-texts"],
+                "layout.update",
+                json!({"element": 1, "classDetails": {"a": {"x": {"text": "T"}}}}),
+            ),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"fill": "#8C8C8C"}}})),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"x": {"outline": "#FFFFFF"}}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
@@ -6863,6 +6903,8 @@ mod tests {
             (&["layer-glow"], "layer.glow", json!({"off": true})),
             (&["layer-joins"], "layer.addJoin", json!({"field": "id", "joinTable": "census"})),
             (&["layer-joins"], "layer.removeJoin", json!({})),
+            (&[crate::project::MAP_THEMES], "map.theme.add", json!({"name": "Day"})),
+            (&[crate::project::MAP_THEMES], "map.theme.apply", json!({"name": "Day"})),
             (&["layer-tone"], "layer.tone", json!({"saturation": -100})),
             (&["layer-tone"], "layer.tone", json!({"reset": true})),
             (&["layer-tone", "layer-tone-mask"], "layer.tone", json!({"saturation": -100, "mask": {"layer": "Area"}})),
@@ -7393,7 +7435,8 @@ mod tests {
         // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
         // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
         // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
-        const ONLY_FOR_COMMANDS: [&str; 6] = [
+        const ONLY_FOR_COMMANDS: [&str; 7] = [
+            "layout-legend-class-texts",
             "layout-publication-language",
             "layout-publication-scale",
             "layout-publication-locator-map",
