@@ -761,9 +761,11 @@ share, is kept; the run says how many vertices it kept. A shared border keeps it
 than being simplified once for both, and the vertices kept are the input's own (but for latitudes
 past a pole, taken as the pole). Borders whose vertices are only near each other aren't shared:
 they keep vertices where they would cross. Where parts or features already cross or overlap
-before simplifying, the vertices around that are kept and they still cross. The work grows with
-the square of a ring's kept vertices: in a script, the Assistant or the web app, a layer that needs
-more than those take is refused, and the desktop app shows its progress and can cancel it. Lines
+before simplifying, the vertices around that are kept and they still cross. Each simplified edge is
+checked against the kept vertices and edges near it, found through an index of each ring, so the
+work grows most where long edges have many vertices near them, or a polygon has very many rings or
+neighbours: in a script, the Assistant or the web app, a layer that needs more than those take is
+refused, and the desktop app shows its progress and can cancel it. Lines
 are simplified as without it. A polygon feature that was valid and is
 invalid after simplifying (a part now covering another, say) is counted in the run's messages
 under `changed.invalid-geometry`, with the kinds of problem as Check Geometry names them; Repair
@@ -1888,7 +1890,7 @@ network, as the Network Analysis workflow's route does: lines join [where their 
 line's length is measured on the WGS 84 ellipsoid, and a **Cost Field** multiplies it (a line with
 no number there costs its length, and one costing 0 or less is closed; each is counted in a
 notice). If multiplying by a positive cost overflows, the tool closes the line and reports
-`dropped.feature`. Every line can be travelled both ways. The network's selection is honoured, and the graph
+`dropped.feature`. Every line can be travelled both ways unless a [One-Way Field](#travel-times-and-one-way-lines) says otherwise. The network's selection is honoured, and the graph
 is reused while the lines don't change, shared with routes: a network held in a projected system
 is converted to longitude/latitude only to build it, not on every run.
 
@@ -1901,12 +1903,35 @@ within the largest. Each line is cut where it passes a break and where another f
 nearer, so each part keeps the line's attributes and adds `facility_fid` (the nearest facility),
 `from_break` and `to_break`. With several facilities, each part belongs to the nearest one only.
 
+With **Output** (`outputType`) set to `Polygons`, Service Area draws areas instead: one polygon for
+each break, covering everything within **Trim Distance** metres (`trimDistance`, 100 by default) of a
+line reached at that cost or less from any facility. The largest comes first, so the smaller ones draw
+over it. The edges follow a grid whose spacing the message gives; if memory forces a coarser grid than
+a quarter of Trim Distance, an `approximated.area-grid` notice reports the spacing used (and if even
+the coarsened grid cannot resolve Trim Distance, the run returns an error). Reached segments that cross
+the antimeridian or have no finite cost are left out of polygon output with a `dropped.geometry` notice.
+**Point** (`point`), a longitude and latitude, measures from a place on the map instead of a facilities
+layer.
+
 OD Cost Matrix makes a table with a row for each origin and destination the network connects:
 `origin_fid`, `destination_fid`, `rank` (1 for the cheapest from that origin), `cost` and
 `length` in **Units** (they differ only with a cost field). **Cutoff** leaves out destinations
 costing more, and **Destinations to Find** keeps only the cheapest few from each origin. Pairs the
 network doesn't connect have no row, and a notice counts them. The origins are searched on several
 threads on the desktop; a matrix may hold up to 10 million rows.
+
+#### Travel times and one-way lines
+
+Set **Units** to `Minutes` to count travel time. **Speed Field** (`speedField`) holds each line's speed
+in km/h, and **Speed** (`speed`) is that of lines that give none: 5 km/h, a walk, unless you change it.
+When **Speed Field** is empty, every line is travelled at that uniform **Speed** with no approximation
+notice. When **Speed Field** is set, lines that lack a usable speed fall back to **Speed** and are
+counted in an `approximated.travel-time` notice; a speed of 0 or less closes a line. A Cost Field
+still multiplies the time. OD Cost Matrix then gives `cost` in minutes and `length` in kilometres.
+
+**One-Way Field** (`onewayField`) says which way each line may be travelled: 1 or `yes` as it is drawn,
+−1 against that, 0, `no` or empty both ways. The codes `FT`, `TF`, `B` and `N` (closed) are read too.
+Another value leaves the line open both ways, with an `assumed.travel-direction` notice.
 
 #### Where lines join
 
@@ -2665,6 +2690,14 @@ It keeps the newest Undo step even if that step alone exceeds the memory budget.
 time each limit causes steps to be dropped in a project. Edits can still create a
 temporary full copy of a layer.
 
+A script or an agent can name a state to go back to: `project.checkpoint={"name": "before relief"}`
+keeps the project as it is, in memory until it closes, `project.checkpoints` lists what is kept, and
+`project.restore={"name": "before relief"}` brings it back as one Undo step, however many changes
+came since. It keeps the project's file and doesn't save. Files written and edits saved to a
+GeoPackage or PostGIS since then stay as they are, and an agent can't restore over changes you made.
+Up to 10 checkpoints are kept, within a budget of their own the size of `undoBytes`; the oldest are
+dropped, and a message names them.
+
 Before an edit of a layer's or table's features or fields, RustGIS checks that this copy fits
 beside what it already holds: the open layers, tables and rasters, what only Undo and Redo keep,
 and the copies of edits still running in the background, all within three quarters of the
@@ -3188,6 +3221,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   run it from the Script pane, the AI Assistant, the command line or Python. The result is a new
   layer (`name`, by default the layer's name with "projected"), and with `path` a cloud-optimised
   GeoTIFF too.
+  - **Exactness:** `nearest`, `bilinear` and `cubic` transform some cells of each row exactly and
+    interpolate the others, checking along the way that the two agree to about 0.0005 of a pixel of
+    the raster (gdalwarp allows 0.125 by default). A cell whose centre lies that near the edge of a
+    pixel can take the pixel beside it.
   - **The grid:** `crs` (by default the layer's), `cellSize` in its units (one number, or
     `[x, y]`; by default about the layer's pixel there), `origin`, a point a cell corner falls on
     (`[0, 0]` by default, so cell corners are whole multiples of the cell size and any two rasters
