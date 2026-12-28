@@ -388,6 +388,10 @@ fn a_path_section_keeps_the_feature_and_its_axis_is_the_lines_length() {
     // Parts that join end to end are one line.
     s.run("layout.addElement", &json!({"kind": "section", "direction": "path", "layer": "Ridges", "where": "n = 3"})).unwrap();
     assert_eq!(sections(&s, frame)[1].line, SectionLine::Path(vec![c(8.0, 50.0), c(9.0, 50.0), c(9.0, 51.0)]));
+    // Its layer by id too, as other elements take one.
+    let ridges = s.map().layer_by_name("Ridges").unwrap().id;
+    s.run("layout.addElement", &json!({"kind": "section", "direction": "path", "layer": ridges, "where": "n = 1"})).unwrap();
+    assert_eq!(sections(&s, frame)[2].line, SectionLine::Path(path));
     let before = s.project.layouts[0].clone();
     for (bad, key) in [
         (json!({"layer": "Ridges", "where": "n > 1"}), "matches 2"),
@@ -469,6 +473,7 @@ fn a_path_over_the_antimeridian_joins_and_one_outside_longitude_latitude_is_refu
     ds.push(Some(Geometry::Line(vec![vec![c(179.0, 0.0), c(180.0, 0.0)], vec![c(-180.0, 0.0), c(-179.0, 0.0)]])), vec![Data::Int(1)]);
     ds.push(Some(Geometry::Line(vec![vec![c(500_000.0, 7_500_000.0), c(501_000.0, 7_500_000.0)]])), vec![Data::Int(2)]);
     ds.push(Some(Geometry::Line(vec![vec![c(180.0, 0.0), c(-180.0, 0.0)]])), vec![Data::Int(3)]);
+    ds.push(Some(Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 0.0)], vec![c(721.0, 0.0), c(2.0, 0.0)]])), vec![Data::Int(4)]);
     s.map_mut().add_dataset(ds);
     let path = |n: u8| json!({"kind": "section", "direction": "path", "layer": "Odd", "where": format!("n = {n}")});
     s.run("layout.addElement", &path(1)).unwrap();
@@ -476,6 +481,7 @@ fn a_path_over_the_antimeridian_joins_and_one_outside_longitude_latitude_is_refu
     for (params, key) in [
         (path(2), "aren't all longitude/latitude"),
         (path(3), "no length"),
+        (path(4), "aren't all longitude/latitude"),
         (json!({"kind": "section", "direction": "line", "from": [180, 0], "to": [-180, 0]}), "same place"),
     ] {
         let err = s.run("layout.addElement", &params).unwrap_err();
@@ -558,4 +564,19 @@ fn a_thinner_exaggerated_profile_says_it_is_cut() {
         .find(|e| !cut(&mut s, json!({"element": id, "thickness": 200, "exaggeration": e})));
     assert!(most.is_some());
     assert!(cut(&mut s, json!({"element": id, "thickness": 40})));
+    // A max kept beside the exaggeration holds no min back, and cuts again once that is taken off.
+    s.run("layout.update", &json!({"element": id, "max": 100})).unwrap();
+    s.run("layout.update", &json!({"element": id, "min": 200})).unwrap();
+    let kept = |s: &Session| match s.project.layouts[0].element(id).map(|e| &e.kind) {
+        Some(ElementKind::Profile(p)) => (p.min, p.max),
+        _ => panic!("a profile"),
+    };
+    assert_eq!(kept(&s), (Some(200.0), Some(100.0)));
+    s.project.layouts[0].clamp();
+    assert_eq!(kept(&s), (Some(200.0), Some(100.0)), "reopened as it was");
+    assert!(s.run("layout.update", &json!({"element": id, "exaggeration": null})).unwrap_err().contains("min"));
+    s.run("layout.update", &json!({"element": id, "min": null})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "exaggeration": null})).unwrap();
+    assert!(said(&s, mark).iter().any(|t| t.contains("cut at their axis' given ends")), "{:?}", said(&s, mark));
 }

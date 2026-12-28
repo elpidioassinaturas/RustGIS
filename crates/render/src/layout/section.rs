@@ -122,6 +122,11 @@ impl Bounds {
             sides.extend(r.iter().zip(r.iter().cycle().skip(1)).map(|(a, b)| [place(a), place(b)]));
         };
         match shape {
+            // (Drawn as true curves: finer than `outline`'s corners, within a thousandth of a point.)
+            Drawn::Shape(FrameShape::Circle | FrameShape::Ellipse) => {
+                let turn = |i: usize| i as f64 / 1024.0 * std::f64::consts::TAU;
+                ring(&(0..1024).map(turn).map(|t| (0.5 + 0.5 * t.cos(), 0.5 + 0.5 * t.sin())).collect::<Vec<_>>());
+            }
             Drawn::Shape(s) => ring(&s.outline()),
             Drawn::Rings(rings) => rings.iter().for_each(|r| ring(r)),
         }
@@ -185,9 +190,34 @@ impl Bounds {
 pub(super) fn section_trace(
     map: &Map,
     cam: &rustgis_map::Camera,
+    size: (f64, f64),
+    shape: Drawn,
+    line: &SectionLine,
+) -> Result<Vec<(f64, f64)>, &'static str> {
+    section_traces(map, cam, size, shape, std::slice::from_ref(line)).pop().unwrap_or(Err(TOO_SHORT))
+}
+
+/// [`section_trace`] of each of a frame's section lines, its outline read once for them all, and only
+/// for one over the ground.
+pub(super) fn section_traces<'a>(
+    map: &Map,
+    cam: &rustgis_map::Camera,
+    size: (f64, f64),
+    shape: Drawn,
+    lines: impl IntoIterator<Item = &'a SectionLine>,
+) -> Vec<Result<Vec<(f64, f64)>, &'static str>> {
+    let bounds = std::cell::OnceCell::new();
+    let within = || bounds.get_or_init(|| Bounds::new(shape, size));
+    lines.into_iter().map(|line| trace_within(map, cam, size, shape, line, within)).collect()
+}
+
+fn trace_within<'b>(
+    map: &Map,
+    cam: &rustgis_map::Camera,
     (w, h): (f64, f64),
     shape: Drawn,
     line: &SectionLine,
+    within: impl Fn() -> &'b Bounds,
 ) -> Result<Vec<(f64, f64)>, &'static str> {
     let Some(path) = line.path() else {
         // (One straight on the page is cut by the mask of a frame shaped by a layer's polygons.)
@@ -226,7 +256,7 @@ pub(super) fn section_trace(
     if globe.is_none() && !points.iter().zip(points.iter().skip(1)).zip(trace.iter().zip(trace.iter().skip(1))).all(whole) {
         return Err(TORN);
     }
-    let bounds = Bounds::new(shape, (w, h));
+    let bounds = within();
     let pieces = trace.iter().zip(trace.iter().skip(1));
     if !trace.iter().all(|&p| bounds.holds(p)) || !pieces.into_iter().all(|(&p, &q)| bounds.holds_piece(p, q)) {
         return Err("it runs outside the frame");
@@ -333,11 +363,12 @@ pub fn sections_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<SectionGap> {
             (None, FrameShape::Layer { .. }) => Drawn::Shape(&FrameShape::Rectangle),
             (None, shape) => Drawn::Shape(shape),
         };
-        gaps.extend(sections.iter().filter_map(|s| {
-            let why = match &shown {
-                Some((m, cam)) => section_trace(m, cam, size, drawn, &s.line).err()?,
-                None => "its frame's map is missing",
-            };
+        let whys: Vec<Option<&'static str>> = match &shown {
+            Some((m, cam)) => section_traces(m, cam, size, drawn, sections.iter().map(|s| &s.line)).into_iter().map(Result::err).collect(),
+            None => vec![Some("its frame's map is missing"); sections.len()],
+        };
+        gaps.extend(sections.iter().zip(whys).filter_map(|(s, why)| {
+            let why = why?;
             Some(SectionGap { frame: e.id, frame_name: e.name.clone(), section: s.name.clone(), why })
         }));
     }

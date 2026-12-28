@@ -195,7 +195,9 @@ fn profile_params(s: &Session, l: &Layout, p: &Value, mut base: Profile) -> Resu
     if base.exaggeration.is_some() && base.max.is_some() && (gives(p, "max") || gives(p, "exaggeration")) {
         held.push("max not read: an exaggeration sets how high the value axis runs".to_string());
     }
+    // (A `max` kept beside an exaggeration isn't read, so it holds no `min` back.)
     if let (Some(lo), Some(hi)) = (base.min, base.max)
+        && base.exaggeration.is_none()
         && lo >= hi
     {
         return Err(format!("min ({lo}) isn't below max ({hi}): the value axis runs from min at its base up to max"));
@@ -344,7 +346,9 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
         }
     }
     // A change of its box or its base can cut a profile at its exaggeration's top.
-    let reread = ["section", "layer", "band", "side", "exaggeration"].iter().any(|k| gives(p, k))
+    let reread = ["section", "layer", "band", "side"].iter().any(|k| gives(p, k))
+        // (Null too, which gives a `max` kept beside it back its reading.)
+        || p.get("exaggeration").is_some()
         || (new.exaggeration.is_some() && (boxed || gives(p, "thickness") || p.get("min").is_some()))
         || (placed.is_some() && (gives(p, "w") || gives(p, "h")));
     let off_before = off_page(s, li, id);

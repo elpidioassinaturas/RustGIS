@@ -146,9 +146,10 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
             inputs.state["frame"] = json!(frame);
             // The line layer a path section copies its feature from (#5194).
             if kind == "section"
-                && let Some(layer) = ps(p, "layer")
+                && gives_layer(p)
+                && let Some(layer) = crate::cmd::Inputs::given(frame_map(input, layout, frame)?, p, "layer")?
             {
-                inputs.extend(crate::cmd::Inputs::named(frame_map(input, layout, frame)?, [layer])?);
+                inputs.extend(layer);
             }
         }
         return Ok(inputs);
@@ -366,10 +367,12 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
     }
     // The line layer a path section copies its feature from (#5194), in the same map.
     if let Some(ElementKind::MapFrame { .. }) = l.element(id).map(|e| &e.kind)
-        && let Some(layer) = p.get("section").and_then(|v| ps(v, "layer"))
+        && let Some(section) = p.get("section").filter(|v| gives_layer(v))
     {
         let map = if ps(p, "map").is_some() { added_frame_map(input, p)? } else { frame_map(input, l, id)? };
-        inputs.extend(crate::cmd::Inputs::named(map, [layer])?);
+        if let Some(layer) = crate::cmd::Inputs::given(map, section, "layer")? {
+            inputs.extend(layer);
+        }
     }
     match l.element(id).map(|e| &e.kind) {
         Some(ElementKind::MapFrame { .. }) if ps(p, "map").is_some() => inputs.maps.push(added_frame_map(input, p)?.instance_id()),

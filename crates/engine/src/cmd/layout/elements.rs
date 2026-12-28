@@ -1436,10 +1436,10 @@ fn same_place(a: &Coord, b: &Coord) -> bool {
 fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, String> {
     use rustgis_data::{Geometry, GeometryType};
     use rustgis_map::layout::MAX_SECTION_VERTICES;
-    let (Some(name), Some(clause)) = (ps(p, "layer"), ps(p, "where")) else {
+    let (map, scale) = frame.ok_or("its frame's map is missing")?;
+    let (Some(name), Some(clause)) = (given_layer_in(map, p, "a line layer's name")?, ps(p, "where")) else {
         return Err("a section of direction path needs layer (a line layer) and where (matching one feature)".into());
     };
-    let (map, scale) = frame.ok_or("its frame's map is missing")?;
     let l = map
         .layer_by_name(name)
         .filter(|l| l.geometry_type() == GeometryType::Polyline)
@@ -1465,6 +1465,10 @@ fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, Str
     }
     let lonlat = rustgis_data::Dataset::converted_to_lonlat(&to, geometry).ok_or("that feature can't be given in longitude/latitude")?;
     let Geometry::Line(parts) = &*lonlat else { return Err("that feature isn't a line".into()) };
+    // (Before parts are joined, which leaves out a vertex given twice.)
+    if parts.iter().flatten().any(|c| !c.is_finite() || c.x.abs() > 540.0 || c.y.abs() > 90.0) {
+        return Err(format!("that feature's vertices aren't all longitude/latitude: check the coordinate system of {}", l.name));
+    }
     let mut path: Vec<Coord> = Vec::with_capacity(vertices);
     for part in parts.iter().filter(|part| !part.is_empty()) {
         let joins = match (path.last(), part.first()) {
@@ -1475,9 +1479,6 @@ fn feature_path(p: &Value, frame: Option<(&Map, f64)>) -> Result<Vec<Coord>, Str
             _ => 0,
         };
         path.extend(part.iter().skip(joins).copied());
-    }
-    if path.iter().any(|c| !c.is_finite() || c.x.abs() > 540.0 || c.y.abs() > 90.0) {
-        return Err(format!("that feature's vertices aren't all longitude/latitude: check the coordinate system of {}", l.name));
     }
     if path.windows(2).all(|w| matches!(w, [a, b] if same_place(a, b))) {
         return Err("that feature has no length".into());

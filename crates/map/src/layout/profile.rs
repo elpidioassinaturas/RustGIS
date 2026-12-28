@@ -218,7 +218,9 @@ impl Profile {
         self.max = self.max.filter(|v| v.is_finite());
         self.exaggeration = self.exaggeration.filter(|v| v.is_finite()).map(|v| v.clamp(PROFILE_EXAGGERATIONS.0, PROFILE_EXAGGERATIONS.1));
         // Ends that cross can't be an axis: the samples' own range, counted as a repair.
-        (self.min, self.max) = self.given_range();
+        if self.exaggeration.is_none() {
+            (self.min, self.max) = self.given_range();
+        }
         let mut cut = false;
         for (text, most) in [(&mut self.title, MAX_PROFILE_TEXT), (&mut self.unit, MAX_PROFILE_TEXT), (&mut self.section, MAX_SECTION_NAME)]
         {
@@ -230,8 +232,12 @@ impl Profile {
         cut
     }
 
-    /// The value axis' ends given, when they make one (the least below the most).
+    /// The value axis' ends given, when they make one (the least below the most). An exaggeration
+    /// sets the most, so a `max` kept beside it is none.
     pub fn given_range(&self) -> (Option<f64>, Option<f64>) {
+        if self.exaggeration.is_some() {
+            return (self.min, None);
+        }
         match (self.min, self.max) {
             (Some(lo), Some(hi)) if lo >= hi => (None, None),
             given => given,

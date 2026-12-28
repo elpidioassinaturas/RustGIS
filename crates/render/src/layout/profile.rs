@@ -213,8 +213,6 @@ pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
 /// What profile `e` says of what it read ([`profiles_not_drawn`]), if anything.
 pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(ProfileSamples, Section), String>) -> Option<ProfileNote> {
     let (min, max) = match &e.kind {
-        // (An exaggeration sets the top: a `max` kept beside it cuts nothing.)
-        ElementKind::Profile(p) if p.exaggeration.is_some() => (p.given_range().0, None),
         ElementKind::Profile(p) => p.given_range(),
         _ => (None, None),
     };
