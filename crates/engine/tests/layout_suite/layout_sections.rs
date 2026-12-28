@@ -509,9 +509,16 @@ fn a_section_turned_takes_its_profile_to_a_side_it_can_lie_on() {
     let (mut s, frame) = with_ground();
     s.run("layout.addElement", &json!({"kind": "section", "direction": "line", "from": [9, 49], "to": [11, 50.2]})).unwrap();
     let (id, _) = profile_of(&mut s, "A");
-    for (direction, side) in [("vertical", ProfileSide::Right), ("horizontal", ProfileSide::Bottom)] {
+    let at = json!([10, 50]);
+    for (section, side) in [
+        (json!({"name": "A", "direction": "vertical", "at": at}), ProfileSide::Right),
+        (json!({"name": "A", "direction": "horizontal", "at": at}), ProfileSide::Bottom),
+        (json!({"name": "A", "direction": "vertical", "at": at}), ProfileSide::Right),
+        (json!({"name": "A", "direction": "line", "from": [9, 49], "to": [11, 50.2]}), ProfileSide::Bottom),
+    ] {
+        let direction = section["direction"].clone();
         let mark = s.notice_mark();
-        s.run("layout.update", &json!({"element": frame, "section": {"name": "A", "direction": direction, "at": [10, 50]}})).unwrap();
+        s.run("layout.update", &json!({"element": frame, "section": section})).unwrap();
         let l = &s.project.layouts[0];
         let Some(ElementKind::Profile(p)) = l.element(id).map(|e| &e.kind) else { panic!("a profile") };
         assert_eq!(p.side, side, "{direction}");

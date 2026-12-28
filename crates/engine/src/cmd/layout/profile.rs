@@ -396,12 +396,12 @@ pub(in crate::cmd::layout) fn say_profile_drawn(s: &mut Session, li: usize, id: 
 
 /// The profiles of section line `old` of frame `frame` named `new` instead, after the line was
 /// renamed: they follow it. One on a side the line, turned the other way, has no profile on goes to
-/// that line's own side, as one moved to such a line does.
+/// that line's own side, as one moved to such a line does; over the ground, to the bottom, as it
+/// is drawn.
 pub(in crate::cmd::layout) fn profiles_follow_section(l: &mut Layout, frame: u32, old: &str, new: &str) {
     let turned = match l.element(frame).map(|e| &e.kind) {
         Some(ElementKind::MapFrame { sections, .. }) => Section::find(sections, new)
             .and_then(|i| sections.get(i))
-            .filter(|s| s.line.path().is_none())
             .map(|s| (ProfileSide::default_for(&s.line), matches!(s.line, SectionLine::Vertical(_)))),
         _ => None,
     };

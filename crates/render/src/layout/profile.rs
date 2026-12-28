@@ -414,6 +414,8 @@ fn profile_strips(
     k: f32,
     comma: bool,
 ) -> (Vec<(f32, String)>, &'static str, (f32, f32, f32)) {
+    // A section over the ground runs along its own box, as it is drawn, whatever side is saved.
+    let horizontal = samples.free || p.side.is_horizontal();
     let (label_px, name_px, title_px) = (PROFILE_LABEL_PT * 1.33 * k, PROFILE_NAME_PT * 1.33 * k, PROFILE_TITLE_PT * 1.33 * k);
     let width = |s: &str, px: f32, bold: bool| text::measure(s, px / 1.33, bold);
     // The distance axis' numbers, in the unit that reads best over the whole line.
@@ -426,12 +428,11 @@ fn profile_strips(
         .filter_map(|d| along_at(samples, d * unit_m).map(|a| (a as f32 * k, number(d, step_d, comma))))
         .collect();
     let widest = ticks.iter().map(|(_, s)| width(&format!("{s} {abbr}"), label_px, false)).fold(0.0, f32::max);
-    let axis = if p.side.is_horizontal() { 3.0 * k + label_px * 1.3 } else { 3.0 * k + widest + 2.0 * k };
+    let axis = if horizontal { 3.0 * k + label_px * 1.3 } else { 3.0 * k + widest + 2.0 * k };
     // Across a vertical one the names and the title share a strip, the title taking at most half.
     let title = if p.title.trim().is_empty() { 0.0 } else { width(p.title.trim(), title_px, true).min((thick - axis) / 2.0) };
     let names = [section.name.clone(), format!("{}'", section.name)];
-    let head =
-        if p.side.is_horizontal() { name_px * 1.5 } else { names.iter().map(|n| width(n, name_px, true)).fold(title, f32::max) + 3.0 * k };
+    let head = if horizontal { name_px * 1.5 } else { names.iter().map(|n| width(n, name_px, true)).fold(title, f32::max) + 3.0 * k };
     (ticks, abbr, (axis, head, thick - axis - head))
 }
 

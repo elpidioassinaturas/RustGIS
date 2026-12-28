@@ -550,3 +550,22 @@ fn an_exaggerated_profile_is_not_said_cut_at_its_max() {
     let (lo, hi, _) = scaled_axis(profile_of(&l, id), (1e15, 1e15), 1e4, &samples, 100.0, 50.0);
     assert!(hi > lo, "{lo} {hi}");
 }
+
+/// A profile of a section over the ground is measured as it is drawn, along its box, whatever side
+/// is saved for it (#5194).
+#[test]
+fn a_ground_sections_profile_is_measured_as_drawn_whatever_side_is_saved() {
+    let section = Section::new("A".into(), SectionLine::Line([AGULHAS_NEGRAS, PEDRA_DA_MINA]));
+    let samples = ProfileSamples {
+        free: true,
+        along: vec![0.0, 100.0],
+        metres: vec![0.0, 20_000.0],
+        values: vec![Some(1.0), Some(2.0)],
+        ..ProfileSamples::default()
+    };
+    let strips = |side| {
+        let p = Profile { title: "A long title".into(), ..Profile::new(1, "A".into(), "DEM".into(), side) };
+        profile_strips(&p, (&samples, &section), 60.0, 1.0, false).2
+    };
+    assert_eq!(strips(ProfileSide::Right), strips(ProfileSide::Bottom));
+}
