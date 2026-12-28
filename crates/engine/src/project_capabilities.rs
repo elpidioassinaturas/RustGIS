@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use super::{FORMAT, ModelGraph, ModelNodeKind, ModelStep, Project};
 use crate::cmd::exports::Output;
+use crate::model::step_needs_layer_lists;
 
 impl Serialize for Project {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -926,6 +927,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
     ("layout-profile", command_uses_profile),
+    ("layout-section-line", command_uses_section_line),
     ("layout-bivariate", command_uses_bivariate),
     ("layout-bivariate-shares", command_uses_bivariate_shares),
     ("layout-text-size", command_uses_text_size),
@@ -2353,10 +2355,41 @@ fn command_uses_section(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A map frame with a section over the ground, or a profile with an exaggeration (#5194).
+fn uses_section_line(e: &rustgis_map::layout::Element) -> bool {
+    match &e.kind {
+        rustgis_map::layout::ElementKind::MapFrame { sections, .. } => sections.iter().any(|s| s.line.path().is_some()),
+        rustgis_map::layout::ElementKind::Profile(p) => p.exaggeration.is_some(),
+        _ => false,
+    }
+}
+
+/// A layout command that adds or changes a section over the ground (#5194), or gives a profile an
+/// `exaggeration`: an older reader refuses the direction and ignores the key.
+fn command_uses_section_line(id: &str, params: &Value) -> bool {
+    let over_ground = |p: &Value| {
+        p.get("direction").and_then(Value::as_str).is_some_and(|d| ["line", "path"].iter().any(|k| d.trim().eq_ignore_ascii_case(k)))
+            || ["from", "to", "where"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+    };
+    let exaggerated = params.get("exaggeration").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => params.get("kind").and_then(Value::as_str).is_some_and(|k| {
+            k.trim().eq_ignore_ascii_case("section") && over_ground(params) || k.trim().eq_ignore_ascii_case("profile") && exaggerated
+        }),
+        "layout.update" => exaggerated || params.get("section").is_some_and(over_ground),
+        // A layout file, read as each of these commands reads its own (`imported_layout_text`).
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(id, params, &["\"Line\"", "\"Path\"", "\"exaggeration\""], uses_section_line)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_section_line)),
+        _ => false,
+    }
+}
+
 /// The keys of `layout.update` only a profile reads (#2863 part 2), besides a `section` given as a
 /// name, which a map frame takes as an object. A chart drawn as a range takes `min` too (#5314):
 /// an update doesn't say which it changes, and a reader that knows the range knows the profile.
-const PROFILE_ONLY_KEYS: &[&str] = &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min"];
+const PROFILE_ONLY_KEYS: &[&str] = &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration"];
 
 /// A layout command that adds, changes or brings in a profile beside a map frame (#2863 part 2): an
 /// older reader refuses the kind `profile` of `layout.addElement`, the keys of `layout.update` only
@@ -3566,16 +3599,6 @@ fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<(Option<Strin
 
 const MODEL_LAYER_LISTS: &str = "model-layer-lists";
 
-/// Older graph runners join wired names with semicolons. An unavailable tool
-/// may also take a list, so keep the boundary until its ports can be checked.
-fn layer_port(tool: &str, port: &str, require_many: bool) -> bool {
-    let Some(resolved) = rustgis_analysis::resolve_published(tool) else {
-        // Command payloads such as a legend's layer order are not tool inputs.
-        return crate::cmd::spec(tool).is_none();
-    };
-    resolved.spec().params.iter().any(|p| p.name == port && crate::model::port_kind(p.kind).is_some_and(|(_, many)| !require_many || many))
-}
-
 fn wired_lists<'a>(
     inputs: impl Iterator<Item = (&'a str, &'a str)>,
     tools: impl Iterator<Item = (&'a str, &'a str)>,
@@ -3591,7 +3614,7 @@ fn wired_lists<'a>(
     }
     edges
         .filter(|(from, _, _)| names.contains(from) || by_id.contains_key(from))
-        .any(|(_, to, port)| by_id.get(to).is_some_and(|tool| layer_port(tool, port, true)))
+        .any(|(_, to, port)| by_id.get(to).is_some_and(|tool| crate::model::is_list_port(tool, port)))
 }
 
 fn graph_needs_layer_lists(graph: &ModelGraph) -> bool {
@@ -3615,21 +3638,6 @@ fn command_needs_layer_lists(id: &str, params: &Value) -> bool {
         return crate::model::graph_from_json(graph).is_ok_and(|g| graph_needs_layer_lists(&g));
     }
     false
-}
-
-fn step_needs_layer_lists(id: &str, params: &Value) -> bool {
-    params.as_object().is_some_and(|p| {
-        p.iter().any(|(key, value)| {
-            // Single references, padded references and semicolon lists containing
-            // a reference all differ from older readers on multi-layer ports.
-            let text_ref = value.as_str().is_some_and(|s| s.split(';').any(|part| crate::model::step_reference(part.trim()).is_some()));
-            let list = value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string));
-            // A single-layer port also used to trim before recognizing a
-            // reference. Only a padded literal changes meaning there.
-            let padded = value.as_str().is_some_and(|s| s != s.trim() && crate::model::step_reference(s.trim()).is_some());
-            (text_ref || list) && layer_port(id, key, !padded)
-        })
-    })
 }
 
 fn model_needs_layer_lists(steps: &[ModelStep], graph: Option<&ModelGraph>) -> bool {
@@ -4951,6 +4959,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
+        (elements().any(uses_section_line), "layout-section-line"),
         (elements().any(is_bivariate), "layout-bivariate"),
         (elements().any(has_bivariate_shares), "layout-bivariate-shares"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
@@ -6953,6 +6962,12 @@ mod tests {
                     "kind": {"Ellipse": {"fill": [255, 255, 255, 255], "outline": [0, 0, 0, 255], "width": 0.5}}, "shadow": {}}]}).to_string()}),
             ),
             (&["layout-grid-halo"], "layout.addElement", json!({"kind": "grid", "halo": false})),
+            (
+                &["layout-section", "layout-section-line"],
+                "layout.addElement",
+                json!({"kind": "section", "direction": "line", "from": [0, 0], "to": [1, 1]}),
+            ),
+            (&["layout-profile", "layout-section-line"], "layout.addElement", json!({"kind": "profile", "exaggeration": 5})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
             // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone
