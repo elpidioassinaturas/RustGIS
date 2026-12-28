@@ -764,6 +764,31 @@ fn note_capped_marks(name: Option<&str>, n: u32) {
     );
 }
 
+/// Layer `name`'s rock hachures (#5195) are seeded `drawn` mm apart, not the `asked`: the view
+/// would have held more seeds than one frame tries.
+pub(crate) fn hachures_widened(name: &str, asked: f64, drawn: f64) {
+    let text = format!(
+        "{name}: its rock hachures are seeded {drawn} mm apart, not {asked} mm, as a view tries at most {} seeds; zoom in, or draw a smaller page",
+        crate::raster::MAX_SEEDS
+    );
+    note_loss(format!("{name} hachures spacing"), LossCode::ApproximatedRockHachures, text);
+}
+
+/// Layer `name`'s rock hachures (#5195) aren't drawn, as its raster is read in place.
+pub(crate) fn hachures_left_out(name: &str) {
+    let text = format!("{name}: its rock hachures aren't drawn on a raster read in place; open the file whole to draw them");
+    note_loss(format!("{name} hachures left out"), LossCode::DroppedRockHachures, text);
+}
+
+/// Layer `name`'s rock hachures (#5195) are part of its picture in a PDF or SVG, under its mask or
+/// tone curve.
+pub(crate) fn hachures_in_picture(name: &str) {
+    let text = format!(
+        "{name}: its rock hachures are part of the layer's picture, not vectors, as it has a mask or a tone curve, or memory ran short"
+    );
+    note_loss(format!("{name} hachures picture"), LossCode::ApproximatedRockHachures, text);
+}
+
 /// Layer `name`'s drop shadow or outer glow (#3734), `what` ([`crate::shadow::Beneath::what`]),
 /// wasn't drawn: the pictures it is cast with couldn't be allocated. Said as a dropped effect
 /// (#4109), as are [`heat_shadow_short`] and [`shadow_not_stood_up`].

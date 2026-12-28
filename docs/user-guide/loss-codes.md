@@ -803,6 +803,14 @@ names up to ten omitted parts. The command result's `loss` field lists them all.
 
 **What to do:** Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there.
 
+### `dropped.rock-hachures` { #dropped.rock-hachures }
+
+A Shaded Relief's rock hachures weren't drawn, as its raster is read in place.
+
+**Where you see it:** drawing or exporting a map with a raster read in place that has rock hachures. The notice names the layer.
+
+**What to do:** Add the raster as a file read whole.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
@@ -914,6 +922,14 @@ A map frame shaped by a layer's polygons was drawn as its rectangle, because the
 **Where you see it:** adding a map frame shaped by a layer (`"shape": {"layer": …}`) or changing its shape or map (`layout.addFrame`, `layout.update`) says the reasons its map gives (no such polygon layer, one read in place, a filter that doesn't read or picks none, a globe); drawing or exporting its layout says those and the ones only placing the polygons shows (wholly outside the frame, a buffer that leaves nothing in it or is too much to work out, or that the frame's map can't place). The notice names the frame and the reason.
 
 **What to do:** Name one polygon layer of the frame's map, held whole, give a filter that picks some of its polygons, move or untilt the frame's map over them, or use a smaller buffer or a filter that takes fewer polygons.
+
+### `approximated.rock-hachures` { #approximated.rock-hachures }
+
+A Shaded Relief's rock hachures were drawn otherwise than set: seeded farther apart, as the view would hold more seeds than one frame tries, or as part of the layer's picture in a PDF or SVG, under its mask or tone curve or when memory ran short.
+
+**Where you see it:** drawing the map or exporting it (PNG, PDF or SVG) with rock hachures (`raster.symbology` `"rockHachures"`). The notice names the layer, and the spacing drawn or the reason for the picture.
+
+**What to do:** For the spacing set, zoom in or use a smaller page; for vector strokes, take the layer's mask and tone curve away.
 
 ### `approximated.frame-shape` { #approximated.frame-shape }
 
