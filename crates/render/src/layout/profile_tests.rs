@@ -343,6 +343,7 @@ fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
         missing_field: None,
         cut_labels: 0,
         cleaned_chars: 0,
+        unprojected: 0,
     };
     let notes: BTreeMap<ProfileNote, usize> = [(note(12_000, (0, 10_000)), 2), (note(0, (133, 1242)), 1)].into_iter().collect();
     assert_eq!(
@@ -683,12 +684,20 @@ fn fill_loss_notices_say_each_loss_and_none_when_clean() {
         missing_field: None,
         cut_labels: 0,
         cleaned_chars: 0,
+        unprojected: 0,
     };
     let clean_notes: BTreeMap<ProfileNote, usize> = [(clean.clone(), 1)].into_iter().collect();
     assert!(profiles_notice(&clean_notes, 1).is_empty());
 
-    let lossy =
-        ProfileNote { unpatterned: true, unlabelled: (1, 3), missing_field: Some("rock".into()), cut_labels: 2, cleaned_chars: 4, ..clean };
+    let lossy = ProfileNote {
+        unpatterned: true,
+        unlabelled: (1, 3),
+        missing_field: Some("rock".into()),
+        cut_labels: 2,
+        cleaned_chars: 4,
+        unprojected: 3,
+        ..clean
+    };
     let lossy_notes: BTreeMap<ProfileNote, usize> = [(lossy, 1)].into_iter().collect();
     let said = profiles_notice(&lossy_notes, 1);
     assert!(said.iter().any(|s| s.contains("without their patterns")), "{said:?}");
@@ -696,4 +705,5 @@ fn fill_loss_notices_say_each_loss_and_none_when_clean() {
     assert!(said.iter().any(|s| s.contains("fill field missing") && s.contains("no field 'rock'")), "{said:?}");
     assert!(said.iter().any(|s| s.contains("cut to 100 characters") && s.contains("2 label(s)")), "{said:?}");
     assert!(said.iter().any(|s| s.contains("control characters replaced") && s.contains("4 character(s)")), "{said:?}");
+    assert!(said.iter().any(|s| s.contains("could not be converted") && s.contains("3 polygon(s)")), "{said:?}");
 }

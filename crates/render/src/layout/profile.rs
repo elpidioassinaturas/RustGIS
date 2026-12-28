@@ -255,6 +255,8 @@ pub struct ProfileNote {
     pub cut_labels: usize,
     /// Drawn, control characters replaced by spaces in its parts' labels.
     pub cleaned_chars: usize,
+    /// Drawn, polygon rows skipped because their coordinates could not be converted to lon/lat.
+    pub unprojected: usize,
 }
 
 /// What `layout`'s visible profiles say as the page is now: those not drawn, and why, those read
@@ -297,6 +299,7 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
         missing_field: None,
         cut_labels: 0,
         cleaned_chars: 0,
+        unprojected: 0,
     };
     match read {
         Err(why) => Some(ProfileNote { why: Some(why.clone()), ..none }),
@@ -333,6 +336,7 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
             let missing_field = s.fills.as_ref().and_then(|f| f.missing_field.clone());
             let cut_labels = s.fills.as_ref().map_or(0, |f| f.cut_labels);
             let cleaned_chars = s.fills.as_ref().map_or(0, |f| f.cleaned_chars);
+            let unprojected = s.fills.as_ref().map_or(0, |f| f.unprojected);
             if s.cells.is_none()
                 && blank.0 == 0
                 && cut == 0
@@ -343,6 +347,7 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
                 && missing_field.is_none()
                 && cut_labels == 0
                 && cleaned_chars == 0
+                && unprojected == 0
             {
                 return None;
             }
@@ -357,6 +362,7 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
                 missing_field,
                 cut_labels,
                 cleaned_chars,
+                unprojected,
                 ..none
             })
         }
@@ -391,6 +397,7 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
     let mut missing_field: BTreeMap<(&str, u32, &str), Vec<String>> = BTreeMap::new();
     let mut cut_labels: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
     let mut cleaned_chars: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
+    let mut unprojected: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
     for (n, count) in notes {
         let key = (n.layout.as_str(), n.element, n.name.as_str());
         match &n.why {
@@ -432,6 +439,10 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
                 if n.cleaned_chars > 0 {
                     let (most, on) = cleaned_chars.entry(key).or_default();
                     (*most, *on) = ((*most).max(n.cleaned_chars), *on + count);
+                }
+                if n.unprojected > 0 {
+                    let (most, on) = unprojected.entry(key).or_default();
+                    (*most, *on) = ((*most).max(n.unprojected), *on + count);
                 }
             }
         }
@@ -500,6 +511,14 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
         let count = cleaned_chars.len();
         let items = cleaned_chars.into_iter().map(|(key, (most, n))| format!("{}, {most} character(s){}", named(key), on(n))).collect();
         out.push(format!("{count} profile(s) with control characters replaced by spaces in their fill labels: {}", list(items)));
+    }
+    if !unprojected.is_empty() {
+        let count = unprojected.len();
+        let items = unprojected.into_iter().map(|(key, (most, n))| format!("{}, {most} polygon(s){}", named(key), on(n))).collect();
+        out.push(format!(
+            "{count} profile(s) skipped polygons whose coordinates could not be converted to longitude and latitude: {}",
+            list(items)
+        ));
     }
     out
 }

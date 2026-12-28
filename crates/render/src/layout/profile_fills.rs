@@ -39,6 +39,8 @@ pub struct Split {
     pub cut_labels: usize,
     /// Control characters replaced by spaces in drawn parts' labels (when `labels` is on).
     pub cleaned_chars: usize,
+    /// Drawn polygon rows skipped because their geometry could not be converted to lon/lat.
+    pub unprojected: usize,
 }
 
 /// The layer `fills` names in `map`, when a profile can be filled by it; `Err` says why not.
@@ -91,21 +93,33 @@ fn crosses(a: Coord, b: Coord, c: Coord, d: Coord) -> bool {
     (cross(a, b, c) > 0.0) != (cross(a, b, d) > 0.0) && (cross(c, d, a) > 0.0) != (cross(c, d, b) > 0.0)
 }
 
-/// Whether `rings` hold `p`, by the even-odd horizontal ray rule.
-fn point_in_rings(rings: &[Vec<Coord>], boxes: &[Around], p: Coord) -> bool {
+/// Whether `edges` (ring sides whose y-span meets the test points' y-range) hold `p`, by the
+/// even-odd horizontal ray rule.
+fn point_in_edges(edges: &[(Coord, Coord)], p: Coord) -> bool {
     let mut inside = false;
-    for (ring, box_) in rings.iter().zip(boxes) {
-        let [x0, y0, x1, y1] = box_.0;
-        if p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1 {
-            continue;
-        }
-        for (&c, &d) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-            if (c.y > p.y) != (d.y > p.y) && p.x < c.x + (p.y - c.y) * (d.x - c.x) / (d.y - c.y) {
-                inside = !inside;
-            }
+    for &(c, d) in edges {
+        if (c.y > p.y) != (d.y > p.y) && p.x < c.x + (p.y - c.y) * (d.x - c.x) / (d.y - c.y) {
+            inside = !inside;
         }
     }
     inside
+}
+
+/// Whether `p` lies on the segment `c -> d` within a small tolerance.
+fn on_segment(c: Coord, d: Coord, p: Coord) -> bool {
+    const TOL: f64 = 1e-9;
+    let (x0, x1) = (c.x.min(d.x) - TOL, c.x.max(d.x) + TOL);
+    let (y0, y1) = (c.y.min(d.y) - TOL, c.y.max(d.y) + TOL);
+    if p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1 {
+        return false;
+    }
+    let (dx, dy) = (d.x - c.x, d.y - c.y);
+    let len2 = dx * dx + dy * dy;
+    if len2 <= TOL * TOL {
+        return (p.x - c.x).hypot(p.y - c.y) <= TOL;
+    }
+    let area = (p.x - c.x) * dy - (p.y - c.y) * dx;
+    area * area <= TOL * TOL * len2
 }
 
 /// The coordinate on `line` at distance `m` from A.
@@ -118,9 +132,10 @@ fn point_at(line: &[(Coord, f64)], m: f64) -> Coord {
     Coord::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
 }
 
-/// Maximum edge evaluations when classifying every split interval by its midpoint; past this,
-/// the profile draws without fills and reports the omission rather than risking a wrong span.
-const MAX_MIDPOINT_CHECKS: usize = 200_000;
+/// Maximum edge evaluations when classifying multi-interval splits by midpoint or checking
+/// interior vertices on ring boundaries; past this, the profile draws without fills and reports
+/// the omission rather than risking a wrong span.
+const MAX_MIDPOINT_CHECKS: usize = 2_000_000;
 
 /// Outcome of scanning a polygon against a section line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +157,10 @@ fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossi
     if last.1 <= first.1 {
         return Inside::Done;
     }
+    let [lx0, ly0, lx1, ly1] = Around::of(line.iter().map(|p| p.0)).0;
     let mut at: Vec<f64> = Vec::new();
+    let mut ray_edges: Vec<(Coord, Coord)> = Vec::new();
+    let mut bound_edges: Vec<(Coord, Coord)> = Vec::new();
     let mut sides_checked: usize = 0;
     for ring in rings {
         for (&c, &d) in ring.iter().zip(ring.iter().cycle().skip(1)) {
@@ -151,6 +169,15 @@ fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossi
             }
             sides_checked += 1;
             let side = Around::of([c, d]);
+            let [sx0, sy0, sx1, sy1] = side.0;
+            if sy1 >= ly0 && sy0 <= ly1 && sx1 >= lx0 {
+                ray_edges.push((c, d));
+                if sx0 <= lx1 {
+                    bound_edges.push((c, d));
+                }
+            } else if sy1 >= ly0 - 1e-9 && sy0 <= ly1 + 1e-9 && sx1 >= lx0 - 1e-9 && sx0 <= lx1 + 1e-9 {
+                bound_edges.push((c, d));
+            }
             for (n, _) in chunks.iter().enumerate().filter(|(_, chunk)| chunk.meets(&side)) {
                 let piece = line.iter().skip(n * CHUNK).take(CHUNK + 1);
                 for ((a, m0), (b, m1)) in piece.clone().zip(piece.skip(1)) {
@@ -175,8 +202,29 @@ fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossi
             }
         }
     }
-    at.sort_by(f64::total_cmp);
     let eps = ((last.1 - first.1) * 1e-12).max(1e-12);
+    // Interior vertices lying on a ring boundary split the interval so an outward turn cannot
+    // share one midpoint classification with an along-boundary leg.
+    if line.len() > 2 && !bound_edges.is_empty() {
+        let interior = &line[1..line.len() - 1];
+        if interior.len().saturating_mul(bound_edges.len()) > MAX_MIDPOINT_CHECKS {
+            return Inside::TooComplex;
+        }
+        let mut checks: usize = 0;
+        for &(p, m) in interior {
+            if checks >= 4096 {
+                checks = 0;
+                if is_cancelled() {
+                    return Inside::Cancelled;
+                }
+            }
+            checks = checks.saturating_add(bound_edges.len());
+            if m > first.1 + eps && m < last.1 - eps && bound_edges.iter().any(|&(c, d)| on_segment(c, d, p)) {
+                at.push(m);
+            }
+        }
+    }
+    at.sort_by(f64::total_cmp);
     let mut splits = Vec::with_capacity(at.len() + 2);
     splits.push(first.1);
     for &m in &at {
@@ -185,9 +233,8 @@ fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossi
         }
     }
     splits.push(last.1);
-    let ring_boxes: Vec<Around> = rings.iter().map(|r| Around::of(r.iter().copied())).collect();
-    let edge_count: usize = rings.iter().map(Vec::len).sum();
-    if (splits.len() - 1).saturating_mul(edge_count) > MAX_MIDPOINT_CHECKS {
+    // A single interval (no crossings) is one O(edges) point-in-polygon check, always cheap.
+    if splits.len() > 2 && (splits.len() - 1).saturating_mul(ray_edges.len()) > MAX_MIDPOINT_CHECKS {
         return Inside::TooComplex;
     }
     let mut open: Option<(f64, f64)> = None;
@@ -199,9 +246,9 @@ fn inside(line: &[(Coord, f64)], chunks: &[Around], rings: &[Vec<Coord>], crossi
                 return Inside::Cancelled;
             }
         }
-        checks = checks.saturating_add(edge_count);
+        checks = checks.saturating_add(ray_edges.len());
         let (m0, m1) = (w[0], w[1]);
-        if point_in_rings(rings, &ring_boxes, point_at(line, 0.5 * (m0 + m1))) {
+        if point_in_edges(&ray_edges, point_at(line, 0.5 * (m0 + m1))) {
             match &mut open {
                 Some((_, end)) => *end = m1,
                 None => open = Some((m0, m1)),
@@ -247,7 +294,7 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
     // Each row's stretches, and its colour, label, truncation flag, and replaced control chars.
     let mut spans: Vec<(f64, f64, usize)> = Vec::new();
     let mut looks: Vec<(Rgba, String, bool, usize)> = Vec::new();
-    let (mut crossings, mut patterns) = (0, false);
+    let (mut crossings, mut patterns, mut unprojected) = (0, false, 0usize);
     for (row, feature) in layer.dataset.features.rows().enumerate() {
         if row.is_multiple_of(4096) && is_cancelled() {
             return none("cancelled".into());
@@ -255,14 +302,28 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
         if !drawn.get(row).copied().unwrap_or(false) || styler.switched_off(row) {
             continue;
         }
-        let Some(shape) = feature.geometry().and_then(|g| rustgis_data::Dataset::converted_to_lonlat(&to, g)) else { continue };
+        let Some(geom) = feature.geometry() else { continue };
+        let Some(shape) = rustgis_data::Dataset::converted_to_lonlat(&to, geom) else {
+            unprojected += 1;
+            continue;
+        };
         let Geometry::Polygon(parts) = &*shape else { continue };
         let mut found = Vec::new();
+        let [wx0, _, wx1, _] = whole.0;
         for part in parts {
             let own = Around::of(part.iter().flatten().copied());
-            // The copy of it a turn away, where the line runs on past 180°.
-            for turn in [-360.0, 0.0, 360.0] {
-                let [a, b, c, d] = own.0;
+            let [a, b, c, d] = own.0;
+            if !(a.is_finite() && c.is_finite() && wx0.is_finite() && wx1.is_finite()) {
+                continue;
+            }
+            // Cover every 360-degree world copy that meets the unwrapped section extent.
+            let first_turn = ((wx0 - c) / 360.0).floor() as i64;
+            let last_turn = ((wx1 - a) / 360.0).ceil() as i64;
+            if first_turn > last_turn || last_turn - first_turn > 64 {
+                continue;
+            }
+            for k in first_turn..=last_turn {
+                let turn = k as f64 * 360.0;
                 if !whole.meets(&Around([a + turn, b, c + turn, d])) {
                     continue;
                 }
@@ -334,7 +395,7 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
     let (bands, cut_labels, cleaned_chars) = bands(&spans, &looks);
     let why = bands.is_empty().then(|| format!("no polygon of '{}' lies along its section line", layer.name));
     if why.is_some() {
-        return Split { bands, why, ..Split::default() };
+        return Split { bands, why, unprojected, ..Split::default() };
     }
     Split {
         bands,
@@ -343,6 +404,7 @@ pub(super) fn split(map: &Map, fills: &ProfileFills, line: &[(Coord, f64)], (sca
         missing_field,
         cut_labels: if fills.labels { cut_labels } else { 0 },
         cleaned_chars: if fills.labels { cleaned_chars } else { 0 },
+        unprojected,
     }
 }
 
@@ -614,27 +676,124 @@ mod tests {
     }
 
     /// A polygon past the midpoint classification budget returns an explicit omission notice
-    /// instead of emitting a potentially wrong span on a corner touch.
+    /// instead of emitting a potentially wrong span; realistic 10,000-vertex polygons crossed 20
+    /// times and single-interval polygons keep their colours cleanly.
     #[test]
-    fn complex_polygon_past_midpoint_budget_reports_omission_instead_of_wrong_span() {
-        // Square with 100,001 collinear edges along its top side: same geometry, exceeds
-        // MAX_MIDPOINT_CHECKS (200,000) across the 2 intervals of the corner-touch path.
-        let mut ring = Vec::with_capacity(100_005);
-        ring.push(Coord::new(0.0, 0.0));
-        ring.push(Coord::new(10.0, 0.0));
-        ring.push(Coord::new(10.0, 10.0));
-        for i in 1..=100_001 {
-            ring.push(Coord::new(10.0 - 10.0 * (i as f64) / 100_001.0, 10.0));
+    fn midpoint_budget_allows_realistic_polygons_and_caps_pathological_ones() {
+        // 10,000-vertex polygon crossed 20 times: 10 teeth along y = 5, plus 9,960 vertices along
+        // its top edge at y = 10.
+        let mut realistic = Vec::with_capacity(10_020);
+        realistic.push(Coord::new(0.0, 0.0));
+        for i in 0..10 {
+            let x0 = i as f64 * 2.0 / 10.0;
+            let x1 = (i as f64 * 2.0 + 1.0) / 10.0;
+            realistic.push(Coord::new(x0, 10.0));
+            if i == 0 {
+                for j in 1..=9_960 {
+                    realistic.push(Coord::new(x0 + (x1 - x0) * (j as f64) / 9_961.0, 10.0));
+                }
+            }
+            realistic.push(Coord::new(x1, 10.0));
+            realistic.push(Coord::new(x1, 1.0));
+            realistic.push(Coord::new((i as f64 * 2.0 + 1.5) / 10.0, 1.0));
         }
-        ring.push(Coord::new(0.0, 0.0));
-        let mut ds = rustgis_data::Dataset::new("Dense", GeometryType::Polygon, Vec::new());
+        realistic.push(Coord::new(2.0, 0.0));
+        realistic.push(Coord::new(0.0, 0.0));
+        let mut ds = rustgis_data::Dataset::new("Real", GeometryType::Polygon, Vec::new());
+        ds.push(Some(Geometry::Polygon(vec![vec![realistic]])), Vec::new());
+        let mut map = Map::new("M");
+        map.add_dataset(ds);
+        let line = [(Coord::new(-1.0, 5.0), 0.0), (Coord::new(3.0, 5.0), 400_000.0)];
+        let fills = ProfileFills { layer: "Real".into(), field: None, labels: false };
+        let ok = split(&map, &fills, &line, (100_000.0, false), &Env::default());
+        assert!(ok.why.is_none() && ok.bands.len() == 10, "{ok:?}");
+
+        // Pathological comb with 1,100 teeth (2,200 ray-crossing sides => 2,201 * 2,200 > 2,000,000)
+        // hits the midpoint complexity budget and returns an explicit omission notice.
+        let teeth = 1_100usize;
+        let mut comb = Vec::with_capacity(teeth * 4 + 3);
+        comb.push(Coord::new(0.0, 0.0));
+        for i in 0..teeth {
+            let x0 = i as f64 * 2.0 / teeth as f64;
+            let x1 = (i as f64 * 2.0 + 1.0) / teeth as f64;
+            comb.push(Coord::new(x0, 10.0));
+            comb.push(Coord::new(x1, 10.0));
+            comb.push(Coord::new(x1, 1.0));
+            comb.push(Coord::new((i as f64 * 2.0 + 1.5) / teeth as f64, 1.0));
+        }
+        comb.push(Coord::new(2.0, 0.0));
+        comb.push(Coord::new(0.0, 0.0));
+        let mut ds2 = rustgis_data::Dataset::new("Dense", GeometryType::Polygon, Vec::new());
+        ds2.push(Some(Geometry::Polygon(vec![vec![comb]])), Vec::new());
+        let mut map2 = Map::new("M");
+        map2.add_dataset(ds2);
+        let fills2 = ProfileFills { layer: "Dense".into(), field: None, labels: false };
+        let res = split(&map2, &fills2, &line, (100_000.0, false), &Env::default());
+        assert!(res.bands.is_empty());
+        assert!(res.why.as_deref().is_some_and(|w| w.contains("too many polygon edges")), "{res:?}");
+    }
+
+    /// An interior vertex lying on a polygon boundary splits the interval so an outward leg is not
+    /// coloured by the boundary leg's midpoint.
+    #[test]
+    fn interior_vertex_on_ring_boundary_does_not_colour_outward_leg() {
+        let square = vec![Coord::new(0.0, 0.0), Coord::new(10.0, 0.0), Coord::new(10.0, 10.0), Coord::new(0.0, 10.0), Coord::new(0.0, 0.0)];
+        let line = [(Coord::new(-5.0, 0.0), 0.0), (Coord::new(5.0, 0.0), 10.0), (Coord::new(5.0, -5.0), 15.0)];
+        let chunks = [Around::of(line.map(|p| p.0))];
+        let (mut crossings, mut out) = (0, Vec::new());
+        assert_eq!(inside(&line, &chunks, std::slice::from_ref(&square), &mut crossings, &mut out), Inside::Done);
+        // The outward leg [10, 15] lies strictly outside the square and must never be included.
+        assert!(out.iter().all(|&(_, to)| to <= 10.0 + 1e-9), "{out:?}");
+    }
+
+    /// A multi-turn unwrapped path past 540 degrees still matches polygon copies at higher turns.
+    #[test]
+    fn multi_turn_path_past_540_keeps_polygon_fills() {
+        let mut ds = rustgis_data::Dataset::new("Pacific", GeometryType::Polygon, Vec::new());
+        let ring = vec![
+            Coord::new(-180.0, -10.0),
+            Coord::new(-160.0, -10.0),
+            Coord::new(-160.0, 10.0),
+            Coord::new(-180.0, 10.0),
+            Coord::new(-180.0, -10.0),
+        ];
         ds.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
         let mut map = Map::new("M");
         map.add_dataset(ds);
-        let line = [(Coord::new(-5.0, 5.0), 0.0), (Coord::new(0.0, 0.0), 50f64.sqrt()), (Coord::new(0.0, -5.0), 50f64.sqrt() + 5.0)];
-        let fills = ProfileFills { layer: "Dense".into(), field: None, labels: false };
+        // Unwrapped path spanning from 170° to 550° (crosses the polygon at 180..200 and 540..550).
+        let line = [(Coord::new(170.0, 0.0), 0.0), (Coord::new(360.0, 0.0), 19_000.0), (Coord::new(550.0, 0.0), 38_000.0)];
+        let fills = ProfileFills { layer: "Pacific".into(), field: None, labels: false };
         let res = split(&map, &fills, &line, (100_000.0, false), &Env::default());
-        assert!(res.bands.is_empty());
-        assert!(res.why.as_deref().is_some_and(|w| w.contains("too many polygon edges")), "{res:?}");
+        assert!(res.why.is_none(), "{res:?}");
+        assert!(res.bands.iter().any(|b| b.to > 37_000.0), "expected band past 540°: {:?}", res.bands);
+    }
+
+    /// A polygon whose geometry fails conversion to lon/lat is counted in `unprojected`; a valid
+    /// polygon layer reports zero.
+    #[test]
+    fn unprojected_polygons_are_counted_and_clean_layer_counts_none() {
+        let mut ds = rustgis_data::Dataset::new("Proj", GeometryType::Polygon, Vec::new());
+        let crs = rustgis_data::raster::Crs::from_epsg(3035).unwrap();
+        ds.crs = Some(crs);
+        ds.held_in = crs;
+        let ok_ring = vec![
+            Coord::new(4_300_000.0, 3_000_000.0),
+            Coord::new(4_400_000.0, 3_000_000.0),
+            Coord::new(4_400_000.0, 3_100_000.0),
+            Coord::new(4_300_000.0, 3_100_000.0),
+            Coord::new(4_300_000.0, 3_000_000.0),
+        ];
+        ds.push(Some(Geometry::Polygon(vec![vec![ok_ring]])), Vec::new());
+        let mut map = Map::new("M");
+        map.add_dataset(ds);
+        let line = [(Coord::new(9.5, 50.0), 0.0), (Coord::new(10.5, 50.5), 50_000.0)];
+        let fills = ProfileFills { layer: "Proj".into(), field: None, labels: false };
+        let clean = split(&map, &fills, &line, (100_000.0, false), &Env::default());
+        assert_eq!(clean.unprojected, 0);
+        // Add a polygon with coordinates far outside EPSG:3035's inverse domain.
+        let bad_ring = vec![Coord::new(1e9, 1e9), Coord::new(1e9 + 100.0, 1e9), Coord::new(1e9 + 100.0, 1e9 + 100.0), Coord::new(1e9, 1e9)];
+        map.layers[0].dataset.push(Some(Geometry::Polygon(vec![vec![bad_ring]])), Vec::new());
+        let lossy = split(&map, &fills, &line, (100_000.0, false), &Env::default());
+        assert_eq!(lossy.unprojected, 1);
     }
 }
