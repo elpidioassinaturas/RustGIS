@@ -605,6 +605,18 @@ fn names_field(text: &str, name: &str) -> bool {
     })
 }
 
+/// Whether `text`, a field's name or an expression, names a field of one of `joins`, as
+/// `<join>.<field>`. A refresh judges a layer's settings with its joined columns off, and a join
+/// may not be worked out at all: what reads one is kept, as when the joined table changes.
+pub(crate) fn names_join(joins: &[Join], text: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let text = text.to_lowercase();
+    joins.iter().any(|join| {
+        let prefix = format!("{}.", join.name.to_lowercase());
+        text.match_indices(&prefix).any(|(at, _)| !text.get(..at).and_then(|t| t.chars().next_back()).is_some_and(part))
+    })
+}
+
 /// Takes the joins `gone` picks off the layer, and says what went.
 fn take_off(s: &mut Session, id: u32, gone: impl Fn(usize) -> bool) -> CmdResult {
     let layer = s.map_mut().layer_mut(id).ok_or("no layer")?;
@@ -912,6 +924,41 @@ mod tests {
     fn fields(s: &mut Session) -> Vec<(String, Value)> {
         let listed = s.run("layer.fields", &json!({"layer": "areas"})).unwrap();
         listed.as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap().to_string(), f["join"].clone())).collect()
+    }
+
+    /// Split, merge and explode on a joined layer pass the check on writes, and each piece takes
+    /// the joined values of its key.
+    #[test]
+    fn split_merge_and_explode_keep_the_joined_values() {
+        let mut s = session();
+        let roads = r#"{"type":"FeatureCollection","features":[
+{"type":"Feature","properties":{"code":1},"geometry":{"type":"MultiLineString","coordinates":[[[-70,-33],[-70.1,-33]],[[-70.2,-33],[-70.3,-33]]]}},
+{"type":"Feature","properties":{"code":2},"geometry":{"type":"LineString","coordinates":[[-70,-34],[-70.1,-34],[-70.2,-34]]}}]}"#;
+        s.run("layer.addDataText", &json!({"fileName": "roads.geojson", "text": roads, "name": "roads"})).unwrap();
+        add(&mut s, "roads", "census").unwrap();
+        // Each row's key and joined value.
+        let pairs = |s: &Session| {
+            let ds = &s.map().layer_by_name("roads").unwrap().dataset;
+            let at = |name: &str| ds.fields.iter().position(|f| f.name == name).unwrap();
+            let (code, people) = (at("code"), at("census.people"));
+            let mut pairs: Vec<String> = (0..ds.features.len()).map(|r| format!("{} {}", ds.value(r, code), ds.value(r, people))).collect();
+            pairs.sort();
+            pairs
+        };
+        let select = |s: &mut Session, code: u32| {
+            s.run("select.byAttributes", &json!({"layer": "roads", "where": format!("code = {code}")})).unwrap();
+        };
+        select(&mut s, 1);
+        s.run("edit.explode", &json!({})).unwrap();
+        assert_eq!(pairs(&s), ["1 120", "1 120", "2 45"]);
+        select(&mut s, 2);
+        s.run("edit.split", &json!({"lon": -70.1, "lat": -34.0})).unwrap();
+        assert_eq!(pairs(&s), ["1 120", "1 120", "2 45", "2 45"]);
+        for code in [1, 2] {
+            select(&mut s, code);
+            s.run("edit.merge", &json!({})).unwrap();
+        }
+        assert_eq!(pairs(&s), ["1 120", "2 45"]);
     }
 
     #[test]
