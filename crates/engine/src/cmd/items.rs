@@ -594,6 +594,23 @@ fn listed(names: &[&str]) -> String {
     listed
 }
 
+/// Whether `layers` holds a layer other than `layer` named `from`.
+pub(super) fn names_layer(layers: &[rustgis_map::Layer], layer: &rustgis_map::Layer, from: &str) -> bool {
+    layers.iter().any(|l| l.id != layer.id && l.name.eq_ignore_ascii_case(from))
+}
+
+/// Says the joins of `layers` whose table or layer the file doesn't hold, as `saved` tells
+/// (#4161): the file keeps such a join, not its values.
+pub(super) fn unsaved_joins<'a>(
+    layers: impl Iterator<Item = &'a rustgis_map::Layer>,
+    saved: impl Fn(&rustgis_map::Layer, &str) -> bool,
+) -> Option<String> {
+    let lost: Vec<String> =
+        layers.flat_map(|l| l.joins.iter().filter(|j| !saved(l, &j.from)).map(move |j| format!("{} ({})", l.name, j.from))).collect();
+    let lost: Vec<&str> = lost.iter().map(String::as_str).collect();
+    (!lost.is_empty()).then(|| format!("Joins saved without their values, as what they read isn't saved with them: {}", listed(&lost)))
+}
+
 /// What [`left_linked`] says of the layers `names` left linked to files outside `holder` (the
 /// package, or a layer file holding a group, #2870), and of those `edited` that hold their
 /// features but save their edits to a GeoPackage outside it ([`rustgis_map::Layer::edits_saved_outside`]);
@@ -1229,6 +1246,12 @@ fn package_project(s: &mut Session, notes: &mut rustgis_data::loss::Notes, out: 
     // Offline areas are maps too, and their copies keep a streamed layer's source and the tiles.
     let linked = left_linked("Package Project", p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)));
     let name = p.name.clone();
+    for m in &p.maps {
+        let held = |l: &rustgis_map::Layer, from: &str| {
+            names_layer(&m.layers, l, from) || p.tables.iter().any(|t| t.dataset.name.eq_ignore_ascii_case(from))
+        };
+        notes.extend(unsaved_joins(m.layers.iter(), held));
+    }
     let readme = format!("{} — a RustGIS project package.\nOpen it with RustGIS (Project › Open), or unzip it for {}.rgis.\n", name, name);
     // The package as unzipped, the README with it, within what a zip and a project may hold.
     let limit = crate::project::max_bytes().min(rustgis_data::zip::MAX_TOTAL as u64);
@@ -1340,6 +1363,14 @@ fn package_map(
         m.layers.iter().filter(|l| l.joins.iter().any(|j| !j.applied.fields.is_empty())).map(|l| l.name.as_str()).collect();
     let baked =
         (!baked.is_empty()).then(|| format!("{}: joined fields are packaged as fields of their own, without the join", listed(&baked)));
+    // A join with no fields now has nothing to bake: said, as its definition goes too.
+    let gone: Vec<String> = m
+        .layers
+        .iter()
+        .flat_map(|l| l.joins.iter().filter(|j| j.applied.fields.is_empty()).map(move |j| format!("{} ({})", l.name, j.from)))
+        .collect();
+    let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+    let gone = (!gone.is_empty()).then(|| format!("Joins with no fields now are left out of the package: {}", listed(&gone)));
     m.layers.iter_mut().for_each(|l| l.joins.clear());
     let themes = m.themes.len();
     if mobile {
@@ -1396,7 +1427,7 @@ fn package_map(
     parts.push(format!("{}.rgismap", safe(&name)), bytes)?;
     parts.push("README.txt".into(), readme.into_bytes())?;
     let archive = parts.zip()?;
-    if let Some(said) = baked {
+    for said in baked.into_iter().chain(gone) {
         s.say(rustgis_data::loss::Note::plain(said));
     }
     for said in notes.without_polar().notes("Mobile map package, simplifying") {
@@ -2567,6 +2598,7 @@ fn item_output_within(
             let map = saved_map(s, p)?;
             crate::project::ensure_map_imports_complete(map)?;
             let map = embedded_map(map, &mut MAX_EMBED.clone());
+            construction_notes.extend(unsaved_joins(map.layers.iter(), |l, from| names_layer(&map.layers, l, from)));
             let name = map.name.clone();
             (name, durable_bytes_with(s, map, |map| crate::project::map_file_within(map, out))?)
         }
@@ -2582,6 +2614,7 @@ fn item_output_within(
                 return Err("this layer is still downloading; wait for it to finish before saving".into());
             }
             let layer = embed_layer(l, &mut MAX_EMBED.clone());
+            construction_notes.extend(unsaved_joins(std::iter::once(&layer), |_, _| false));
             let name = layer.name.clone();
             (name, durable_bytes_with(s, layer, |layer| crate::project::layer_file_within(layer, out))?)
         }
@@ -2605,6 +2638,8 @@ fn item_output_within(
         }
         "template" => {
             s.project.ensure_imports_complete()?;
+            // A template keeps no rows, of layers or of tables.
+            construction_notes.extend(unsaved_joins(s.project.maps.iter().flat_map(|m| &m.layers), |_, _| false));
             let (mut t, TemplateLosses { label_moves, offline_areas, archived_edits, source_references }) = template(&s.project);
             if let Some(n) = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
                 t.name = super::within("name", "a template's name", n, 200)?;

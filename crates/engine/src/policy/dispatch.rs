@@ -1318,6 +1318,8 @@ impl Session {
         let node = op.node.clone();
         let number = node.number;
         let result = self.with_node(node, |s| crate::cmd::gp::execute(s, op, control, opts));
+        // A tool run by itself passes no `invoke`: a model's next step reads what it changed.
+        self.refresh_joins();
         if let Ok((value, _)) = &result {
             // Engine apply's result identifies the actual output kind. An identically named
             // layer must never substitute for a produced standalone table (or vice versa).
@@ -1404,7 +1406,7 @@ impl Session {
             crate::cmd::join::refuse_write(self, spec.id, params)?;
         }
         let result = self.invoke_unfloored(op, txn);
-        self.refresh_joins();
+        self.refresh_joins_and(self.depth == 0);
         // Whatever the command replaced, new features stay above the ids field packages hold: here,
         // where every command runs (a script's or a task's lines too), so the next one allocates
         // above them.

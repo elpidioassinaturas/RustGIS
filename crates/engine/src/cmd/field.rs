@@ -535,13 +535,15 @@ fn build_package(
     if !stayed.is_empty() {
         losses.push(format!("The field package holds only the map '{area}': {} stayed in this project", stayed.join(", ")));
     }
-    // A join of a standalone table stays without it: its fields are not in the package (#4161).
-    for layer in project.maps.iter().flat_map(|m| &m.layers) {
-        for join in layer.joins.iter().filter(|j| j.applied.from_is_table && !j.applied.fields.is_empty()) {
-            losses.push(format!(
-                "{}: the fields of join '{}' aren't in the field package, as its table stays in this project",
-                layer.name, join.name
-            ));
+    // Standalone tables stay behind, so a join of one goes without its fields (#4161).
+    for map in &project.maps {
+        for layer in &map.layers {
+            for join in layer.joins.iter().filter(|j| !super::items::names_layer(&map.layers, layer, &j.from)) {
+                losses.push(format!(
+                    "{}: the fields of join '{}' aren't in the field package, as '{}' isn't in it",
+                    layer.name, join.name, join.from
+                ));
+            }
         }
     }
     project.ramps = s.project.ramps.clone();

@@ -4,9 +4,10 @@
 //! saving the project or writing to the layer's source leaves them out ([`Layer::own_dataset`]).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Weak;
 
-use rustgis_data::{Dataset, Field, Piece};
+use rustgis_data::{Dataset, Features, Field, Piece};
 use serde::{Deserialize, Serialize};
 
 use crate::Layer;
@@ -38,19 +39,21 @@ pub struct Applied {
     pub fields: Vec<String>,
     /// The layer's rows once every join was worked out: an edit gives them another identity.
     pub rows: Weak<rustgis_data::Table>,
-    /// What the columns were made from: the storage of the layer's row ids and of its key column,
-    /// and its own fields' names. An edit of another column leaves all three, so nothing is redone.
-    pub ids: Vec<Piece>,
-    pub key: Vec<Piece>,
+    /// The layer's own fields' names when the columns were worked out.
     pub names: Vec<String>,
-    /// The same of the joined side: the storage of its row ids and of its own columns, and its own
-    /// fields.
+    /// What of the joined side they were made from: the storage of its row ids and of its own
+    /// columns, and its own fields.
     pub from: Vec<Piece>,
     pub from_fields: Vec<Field>,
-    /// The storage of the joined columns as attached: a write to one shows.
-    pub columns: Vec<Piece>,
     /// The join was refused for want of memory: the next command tries it again.
     pub short: bool,
+    /// The join was refused as the layer's data design names a field it would add: the first
+    /// command after the design no longer does brings it back.
+    pub blocked: bool,
+    /// The layer's rows as last joined, with only the key column and then the join's own: what
+    /// shows that they changed, and which rows. An edit of another column leaves them as they were.
+    /// The columns are shared with the layer's until one is written.
+    pub seen: Features,
     /// The joined table's or layer's runtime identity (and whether it is a table), which follows
     /// it through a rename. 0: not found yet.
     pub from_instance: u64,
@@ -62,9 +65,9 @@ pub struct Applied {
 }
 
 /// Takes the columns named in `names` out of `dataset`; the other columns stay shared.
-fn remove_columns(dataset: &mut Dataset, names: &[&str]) {
+fn remove_columns(dataset: &mut Dataset, names: &HashSet<&str>) {
     for i in (0..dataset.fields.len()).rev() {
-        if dataset.fields.get(i).is_some_and(|f| names.contains(&f.name.as_str())) {
+        if dataset.fields.get(i).is_some_and(|f| names.contains(f.name.as_str())) {
             dataset.fields.remove(i);
             dataset.features.remove_column(i);
         }
@@ -72,7 +75,8 @@ fn remove_columns(dataset: &mut Dataset, names: &[&str]) {
 }
 
 impl Layer {
-    fn joined_names(&self) -> Vec<&str> {
+    /// The names of the fields the layer's joins added.
+    pub fn joined_names(&self) -> HashSet<&str> {
         self.joins.iter().flat_map(|j| j.applied.fields.iter().map(String::as_str)).collect()
     }
 
@@ -95,12 +99,13 @@ impl Layer {
 
     /// The layer's own fields' names: all but the joined ones.
     pub fn own_field_names(&self) -> impl Iterator<Item = &str> {
-        self.dataset.fields.iter().map(|f| f.name.as_str()).filter(|name| self.joined_by(name).is_none())
+        let joined = self.joined_names();
+        self.dataset.fields.iter().map(|f| f.name.as_str()).filter(move |name| !joined.contains(name))
     }
 
     /// The rows with the joined columns and the columns `keep` names, shared with the layer's.
     pub fn joined_dataset(&self, keep: &[&str]) -> Dataset {
-        let others: Vec<&str> = self.own_field_names().filter(|name| !keep.contains(name)).collect();
+        let others: HashSet<&str> = self.own_field_names().filter(|name| !keep.contains(name)).collect();
         let mut joined = self.dataset.clone();
         remove_columns(&mut joined, &others);
         joined
@@ -112,10 +117,11 @@ impl Layer {
         for join in &mut self.joins {
             join.applied.rows = Weak::new();
             join.applied.names.clear();
+            join.applied.seen = Features::default();
         }
         let fields: Vec<String> = self.joins.iter_mut().flat_map(|j| std::mem::take(&mut j.applied.fields)).collect();
         if !fields.is_empty() {
-            remove_columns(&mut self.dataset, &fields.iter().map(String::as_str).collect::<Vec<_>>());
+            remove_columns(&mut self.dataset, &fields.iter().map(String::as_str).collect());
         }
     }
 }

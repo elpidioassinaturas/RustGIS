@@ -449,8 +449,8 @@ rustgis-cli run --data areas.geojson --data census.csv \
 ```
 
 The fields are named `census.people` and are read-only; quote the name in an expression
-(`"census.people" > 100`). The join is saved with the project and worked out again when the layer or
-the table changes, and an export keeps the values as fields of its own. Saving to the layer's source
+(`"census.people" > 100`). The join is saved with the project, its values follow changes to the keys,
+the layer's rows and the joined side, and an export keeps the values as fields of its own. Saving to the layer's source
 leaves them out. `layer.removeJoin` and `layer.removeAllJoins` take them away. Layers read in place,
 and layers edited in a GeoPackage or PostGIS table, can't have joins. A saved project finds the
 joined side by its name.
