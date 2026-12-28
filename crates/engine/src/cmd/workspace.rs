@@ -1872,12 +1872,14 @@ pub(crate) fn area_unsynced(project: &Project, ai: usize) -> bool {
     layers(open) != layers(&area.data)
         || open.layers.iter().filter(|l| !l.is_raster()).any(|l| {
             area.data.layers.iter().find(|b| b.id == l.id).is_none_or(|b| {
+                // Neither side's joined columns (#4161): they are not synced.
+                let (ours, theirs) = (l.own_dataset(), b.own_dataset());
                 // Coordinates read in another system (Define Projection) are an edit though the rows
                 // are the same.
-                l.dataset.coord_crs() != b.dataset.coord_crs()
-                    || l.dataset.crs != b.dataset.crs
-                    || l.dataset.fields != b.dataset.fields
-                    || (!l.dataset.features.shares(&b.dataset.features) && l.dataset.features != b.dataset.features)
+                ours.coord_crs() != theirs.coord_crs()
+                    || ours.crs != theirs.crs
+                    || ours.fields != theirs.fields
+                    || (!ours.features.shares(&theirs.features) && ours.features != theirs.features)
             })
         })
 }

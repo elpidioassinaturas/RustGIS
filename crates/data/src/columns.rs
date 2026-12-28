@@ -2038,6 +2038,14 @@ impl Table {
             .flat_map(|p| [crate::Piece::of(&p.ids), crate::Piece::of(&p.geoms)].into_iter().chain(p.cols.iter().map(crate::Piece::of)))
     }
 
+    pub(crate) fn column_pieces(&self, field: usize) -> impl Iterator<Item = crate::Piece> + '_ {
+        self.parts.iter().filter_map(move |p| p.cols.get(field)).map(crate::Piece::of)
+    }
+
+    pub(crate) fn id_pieces(&self) -> impl Iterator<Item = crate::Piece> + '_ {
+        self.parts.iter().map(|p| crate::Piece::of(&p.ids))
+    }
+
     pub(crate) fn try_reserve_rows(table: &mut Arc<Self>, n: usize) -> Result<(), TryReserveError> {
         if n == 0 {
             return Ok(());

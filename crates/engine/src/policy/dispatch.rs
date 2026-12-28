@@ -206,6 +206,9 @@ impl Session {
     /// Private pre-handler capture shared by native reads and the exact scoped archive entry.
     /// Preparation runs outside command dispatch and needs its own last-resort panic guard.
     fn capture_read(&mut self, command: &str, params: &Value) -> Result<crate::cmd::reads::ReadAhead, String> {
+        // Before the worker takes its copy of the rows, and before it works for nothing (#4161).
+        self.refresh_joins();
+        crate::cmd::join::refuse_write(self, command, params)?;
         let label = self.registry.get(command).map(|spec| spec.label).unwrap_or(command);
         let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.capture_read_inner(command, params)))
             .unwrap_or_else(|payload| Err(crate::bug(label, payload.as_ref())));
@@ -1394,7 +1397,14 @@ impl Session {
         if self.depth == 0 && self.on_journal.is_some() {
             self.journal_command_caller = Some(self.journal_caller(op.node.id()));
         }
+        // Joined columns (#4161) are worked out around every command, whatever runs it (`run`,
+        // a script's, task's or plugin's step, a background read landing), and none may write one.
+        self.refresh_joins_and(self.depth == 0);
+        if let CommandOp::Registered { spec, params } = &op.op {
+            crate::cmd::join::refuse_write(self, spec.id, params)?;
+        }
         let result = self.invoke_unfloored(op, txn);
+        self.refresh_joins();
         // Whatever the command replaced, new features stay above the ids field packages hold: here,
         // where every command runs (a script's or a task's lines too), so the next one allocates
         // above them.
@@ -1453,11 +1463,16 @@ impl Session {
                         let editor = s.trust_editor(spec.id, &params);
                         let add = |s: &mut Session| {
                             let before = crate::service_logins::before(s, spec.id, &params)?;
+                            let joined = spec.mutates.then(|| crate::cmd::join::hold(s));
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spec.run.call(s, &params)))
                                 .unwrap_or_else(|payload| {
                                     let incident = rustgis_data::incident::caught(payload.as_ref());
                                     Err(rustgis_data::incident::message(spec.label, spec.mutates, &incident.id))
                                 });
+                            // Refused here, inside the transaction, so what it did is undone.
+                            let result = result.and_then(|value| {
+                                joined.as_deref().map_or(Ok(()), |held| crate::cmd::join::check(s, held)).map(|()| value)
+                            });
                             // A nested plugin command may fail after making additions. Its outer
                             // transaction owns rollback; mark those additions anonymous meanwhile.
                             if let Some(before) = before {

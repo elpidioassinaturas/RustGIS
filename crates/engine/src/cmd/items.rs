@@ -1335,6 +1335,12 @@ fn package_map(
     out: Output<'_>,
 ) -> Result<Vec<u8>, String> {
     let mut m = embedded_map(s.map(), &mut MAX_EMBED.clone());
+    // A map package holds no standalone tables, so what was joined goes as fields (#4161).
+    let baked: Vec<&str> =
+        m.layers.iter().filter(|l| l.joins.iter().any(|j| !j.applied.fields.is_empty())).map(|l| l.name.as_str()).collect();
+    let baked =
+        (!baked.is_empty()).then(|| format!("{}: joined fields are packaged as fields of their own, without the join", listed(&baked)));
+    m.layers.iter_mut().for_each(|l| l.joins.clear());
     let themes = m.themes.len();
     if mobile {
         m = mobile_map(m);
@@ -1390,6 +1396,9 @@ fn package_map(
     parts.push(format!("{}.rgismap", safe(&name)), bytes)?;
     parts.push("README.txt".into(), readme.into_bytes())?;
     let archive = parts.zip()?;
+    if let Some(said) = baked {
+        s.say(rustgis_data::loss::Note::plain(said));
+    }
     for said in notes.without_polar().notes("Mobile map package, simplifying") {
         s.say(said);
     }

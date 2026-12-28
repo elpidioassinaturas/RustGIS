@@ -1274,7 +1274,7 @@ fn capture_rows(app: &RustGisApp, ctx: &egui::Context) -> usize {
     };
     let layer = app.session.map().layer(target.id);
     let fields = layer
-        .map_or(0, |l| l.dataset.fields.len() + usize::from(!l.design.templates.is_empty()) + usize::from(!form::required(l).is_empty()));
+        .map_or(0, |l| own_fields(l).count() + usize::from(!l.design.templates.is_empty()) + usize::from(!form::required(l).is_empty()));
     // The mode row, then in Edit mode its words, its buttons and the layers; else the form.
     if state.edit_mode {
         let buttons = match (state.editing, target.kind) {
@@ -1454,6 +1454,11 @@ fn add_feature(app: &mut RustGisApp, id: u32, form: &Form, geometry: Value) -> b
         }
         false
     }
+}
+
+/// The fields a form asks for: the layer's own, as a joined one is read-only (#4161).
+fn own_fields(layer: &rustgis_ui_egui::rustgis_engine::map::Layer) -> impl Iterator<Item = &rustgis_ui_egui::rustgis_engine::data::Field> {
+    layer.dataset.fields.iter().filter(|f| layer.joined_by(&f.name).is_none())
 }
 
 /// Whether the field `name` of a new feature takes a value from what the form chose: the default
@@ -1834,9 +1839,9 @@ fn capture_fields(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, target: &Target
         let layer = app.session.map().layer(target.id);
         let (fields, templates, lists, required): (Vec<_>, Vec<String>, Vec<Option<Vec<(String, String)>>>, Vec<String>) = match layer {
             Some(l) => (
-                l.dataset.fields.clone(),
+                own_fields(l).cloned().collect(),
                 l.design.templates.iter().map(|template| template.name.clone()).collect(),
-                l.dataset.fields.iter().map(|f| choices(l, f)).collect(),
+                own_fields(l).map(|f| choices(l, f)).collect(),
                 form::required(l),
             ),
             None => Default::default(),

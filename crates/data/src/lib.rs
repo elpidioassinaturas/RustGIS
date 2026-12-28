@@ -943,6 +943,12 @@ pub struct Piece {
     held: std::sync::Weak<dyn std::any::Any + Send + Sync>,
 }
 
+impl std::fmt::Debug for Piece {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Piece({:#x})", self.id())
+    }
+}
+
 impl Piece {
     fn of<T: std::any::Any + Send + Sync>(arc: &std::sync::Arc<T>) -> Piece {
         let held: std::sync::Weak<dyn std::any::Any + Send + Sync> = std::sync::Arc::downgrade(arc) as _;
@@ -1033,6 +1039,17 @@ impl Features {
         let generation = raster::crs::grid_generation();
         let kept = *self.lonlat_extent.read().unwrap_or_else(|e| e.into_inner());
         kept.filter(|(kept, g, _)| (*kept, *g) == (crs, generation)).map(|(_, _, e)| e)
+    }
+
+    /// The storage of column `field`, part by part: the same pieces (by [`Piece::id`], while they
+    /// are kept) as long as no value of the column and no row changes.
+    pub fn column_pieces(&self, field: usize) -> Vec<Piece> {
+        self.table.column_pieces(field).collect()
+    }
+
+    /// The storage of the rows' ids: the same pieces while the same rows are there in the same order.
+    pub fn id_pieces(&self) -> Vec<Piece> {
+        self.table.id_pieces().collect()
     }
 
     /// Each piece of storage the rows hold, so that memory shared between snapshots is counted

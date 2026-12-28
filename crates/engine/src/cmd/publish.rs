@@ -197,6 +197,8 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                             && l.dataset.crs == shown.crs
                             && l.dataset.held_in == shown.held_in
                         {
+                            // The rows as the file holds them: the joins are worked out for them.
+                            l.detach_joins();
                             l.dataset.features = held.features;
                             l.dataset.fields = held.fields;
                             l.dataset.crs = held.crs;

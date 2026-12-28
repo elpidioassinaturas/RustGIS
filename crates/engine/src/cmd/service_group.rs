@@ -518,6 +518,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             }
             let changed_type = layer.geometry_type() != dataset.geometry_type;
             dataset.name = layer.name.clone();
+            layer.detach_joins();
             layer.dataset = dataset;
             layer.selection.clear();
             moved += layer.labels.in_order().map(|class| class.moved.len()).sum::<usize>();

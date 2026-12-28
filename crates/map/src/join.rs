@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::sync::Weak;
 
-use rustgis_data::{Dataset, Field};
+use rustgis_data::{Dataset, Field, Piece};
 use serde::{Deserialize, Serialize};
 
 use crate::Layer;
@@ -38,9 +38,19 @@ pub struct Applied {
     pub fields: Vec<String>,
     /// The layer's rows once every join was worked out: an edit gives them another identity.
     pub rows: Weak<rustgis_data::Table>,
-    /// The joined side's rows and fields as read.
-    pub from_rows: Weak<rustgis_data::Table>,
+    /// What the columns were made from: the storage of the layer's row ids and of its key column,
+    /// and its own fields' names. An edit of another column leaves all three, so nothing is redone.
+    pub ids: Vec<Piece>,
+    pub key: Vec<Piece>,
+    pub names: Vec<String>,
+    /// The same of the joined side: the storage of its row ids and of its own columns, and its own
+    /// fields.
+    pub from: Vec<Piece>,
     pub from_fields: Vec<Field>,
+    /// The storage of the joined columns as attached: a write to one shows.
+    pub columns: Vec<Piece>,
+    /// The join was refused for want of memory: the next command tries it again.
+    pub short: bool,
     /// The joined table's or layer's runtime identity (and whether it is a table), which follows
     /// it through a rename. 0: not found yet.
     pub from_instance: u64,
@@ -83,8 +93,26 @@ impl Layer {
         Cow::Owned(own)
     }
 
+    /// The layer's own fields' names: all but the joined ones.
+    pub fn own_field_names(&self) -> impl Iterator<Item = &str> {
+        self.dataset.fields.iter().map(|f| f.name.as_str()).filter(|name| self.joined_by(name).is_none())
+    }
+
+    /// The rows with the joined columns and the columns `keep` names, shared with the layer's.
+    pub fn joined_dataset(&self, keep: &[&str]) -> Dataset {
+        let others: Vec<&str> = self.own_field_names().filter(|name| !keep.contains(name)).collect();
+        let mut joined = self.dataset.clone();
+        remove_columns(&mut joined, &others);
+        joined
+    }
+
     /// Takes the joined columns off the layer's data; the joins stay, to be worked out again.
+    /// For whatever replaces or merges the layer's rows: the joins are no longer worked out.
     pub fn detach_joins(&mut self) {
+        for join in &mut self.joins {
+            join.applied.rows = Weak::new();
+            join.applied.names.clear();
+        }
         let fields: Vec<String> = self.joins.iter_mut().flat_map(|j| std::mem::take(&mut j.applied.fields)).collect();
         if !fields.is_empty() {
             remove_columns(&mut self.dataset, &fields.iter().map(String::as_str).collect::<Vec<_>>());
