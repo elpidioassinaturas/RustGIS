@@ -203,6 +203,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         // The versions saved over, while an undo step can bring them back.
         s.saved_over.retain(rustgis_map::source::Versions::held_elsewhere);
         s.saved_over.push(edit.versions);
+        s.database_saves.push(name.clone());
         let written = s.notice_mark();
         s.notify(
             format!("{name}: saved to {table}: {} new, {} changed, {} deleted", saved.inserted.len(), saved.updated, saved.deleted),
@@ -635,6 +636,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
             ds.features = editable.features.into();
             ds.record_vertical(info.crs_block.clone());
             let id = super::layer::add_dataset(s, ds);
+            super::layer::say_missing_codes(s, Some(id));
             // The name it has on the map, which numbers one already taken.
             let layer_name = s.map().layer(id).map_or(layer_name, |l| l.name.clone());
             emit_source_notes(s, &layer_name, &src, editable.other_srid);

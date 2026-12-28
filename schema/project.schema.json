@@ -1588,6 +1588,7 @@
           "keyframe-turn",
           "shaded-relief-z-scaling",
           "empty-group-order",
+          "map-themes",
           "table-definition-query",
           "shaded-relief-tones",
           "layout-picture-clip"
@@ -1849,6 +1850,7 @@
     "keyframe-turn",
     "shaded-relief-z-scaling",
     "empty-group-order",
+    "map-themes",
     "table-definition-query",
     "shaded-relief-tones",
     "layout-picture-clip"

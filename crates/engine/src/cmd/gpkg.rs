@@ -155,6 +155,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         }
         let empty_before = super::map_is_empty(s);
         let id = super::layer::add_dataset(s, ds);
+        super::layer::say_missing_codes(s, Some(id));
         if let Some(l) = s.map_mut().layer_mut(id) {
             let (geometry_type, z, m) = src.declaration();
             l.gpkg = Some(rustgis_map::source::GpkgEdit {
@@ -421,6 +422,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         }
         s.saved_over.retain(rustgis_map::source::Versions::held_elsewhere);
         s.saved_over.push(edit.versions);
+        s.database_saves.push(name.clone());
         reset_sources(s, path, table, Some(rows_written));
         let written = s.notice_mark();
         s.notify(

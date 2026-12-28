@@ -761,9 +761,11 @@ share, is kept; the run says how many vertices it kept. A shared border keeps it
 than being simplified once for both, and the vertices kept are the input's own (but for latitudes
 past a pole, taken as the pole). Borders whose vertices are only near each other aren't shared:
 they keep vertices where they would cross. Where parts or features already cross or overlap
-before simplifying, the vertices around that are kept and they still cross. The work grows with
-the square of a ring's kept vertices: in a script, the Assistant or the web app, a layer that needs
-more than those take is refused, and the desktop app shows its progress and can cancel it. Lines
+before simplifying, the vertices around that are kept and they still cross. Each simplified edge is
+checked against the kept vertices and edges near it, found through an index of each ring, so the
+work grows most where long edges have many vertices near them, or a polygon has very many rings or
+neighbours: in a script, the Assistant or the web app, a layer that needs more than those take is
+refused, and the desktop app shows its progress and can cancel it. Lines
 are simplified as without it. A polygon feature that was valid and is
 invalid after simplifying (a part now covering another, say) is counted in the run's messages
 under `changed.invalid-geometry`, with the kinds of problem as Check Geometry names them; Repair
@@ -2687,6 +2689,14 @@ To stay within these limits, RustGIS drops the oldest Undo steps first, then the
 It keeps the newest Undo step even if that step alone exceeds the memory budget. A message appears the first
 time each limit causes steps to be dropped in a project. Edits can still create a
 temporary full copy of a layer.
+
+A script or an agent can name a state to go back to: `project.checkpoint={"name": "before relief"}`
+keeps the project as it is, in memory until it closes, `project.checkpoints` lists what is kept, and
+`project.restore={"name": "before relief"}` brings it back as one Undo step, however many changes
+came since. It keeps the project's file and doesn't save. Files written and edits saved to a
+GeoPackage or PostGIS since then stay as they are, and an agent can't restore over changes you made.
+Up to 10 checkpoints are kept, within a budget of their own the size of `undoBytes`; the oldest are
+dropped, and a message names them.
 
 Before an edit of a layer's or table's features or fields, RustGIS checks that this copy fits
 beside what it already holds: the open layers, tables and rasters, what only Undo and Redo keep,
