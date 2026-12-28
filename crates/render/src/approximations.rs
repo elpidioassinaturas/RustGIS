@@ -782,6 +782,12 @@ pub(crate) fn hachures_left_out(name: &str) {
     note_loss(format!("{name} hachures left out"), LossCode::DroppedRockHachures, text);
 }
 
+/// Layer `name`'s rock hachures (#5195) aren't drawn, as the row buffer couldn't be allocated.
+pub(crate) fn hachures_out_of_memory(name: &str) {
+    let text = format!("{name}: its rock hachures weren't drawn, as there isn't memory for them; draw a smaller map frame or page");
+    note_loss(format!("{name} hachures memory"), LossCode::DroppedRockHachures, text);
+}
+
 /// Layer `name`'s rock hachures (#5195) are part of its picture in a PDF or SVG, under its mask or
 /// tone curve.
 pub(crate) fn hachures_in_picture(name: &str) {

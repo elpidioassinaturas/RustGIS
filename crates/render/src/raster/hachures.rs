@@ -138,14 +138,17 @@ struct Ground<'a> {
 }
 
 impl Ground<'_> {
+    /// Whether the relief leaves cell `(col, row)` transparent through its alpha band.
+    fn transparent_cell(&self, col: i64, row: i64) -> bool {
+        let Some(ab) = self.alpha_band else { return false };
+        let col = self.wrap.map_or(col, |w| col.rem_euclid(w));
+        let a = self.r.value(ab, col, row).map(|v| ((v / self.alpha_max).clamp(0.0, 1.0) * 255.0).round() as u8).unwrap_or(0);
+        a == 0
+    }
+
     /// Whether the relief leaves the cell at `(c, row)` transparent through its alpha band.
     fn transparent(&self, c: f64, row: f64) -> bool {
-        let Some(ab) = self.alpha_band else { return false };
-        let col = c.floor() as i64;
-        let col = self.wrap.map_or(col, |w| col.rem_euclid(w));
-        let a =
-            self.r.value(ab, col, row.floor() as i64).map(|v| ((v / self.alpha_max).clamp(0.0, 1.0) * 255.0).round() as u8).unwrap_or(0);
-        a == 0
+        self.transparent_cell(c.floor() as i64, row.floor() as i64)
     }
 
     /// The height at the raster position `(c, row)`, blended between cell centres.
@@ -195,8 +198,8 @@ struct Grid {
     world: bool,
 }
 
-/// The strokes of a Shaded Relief's rock hachures over `view`; none when it has none or nothing of
-/// the raster is in view.
+/// The strokes of a Shaded Relief's rock hachures over `view`; `Ok(None)` when it has none or
+/// nothing of the raster is in view, `Err(())` when the row buffer cannot be allocated.
 pub(crate) fn hachures(
     r: &Raster,
     style: &RasterStyle,
@@ -205,8 +208,8 @@ pub(crate) fn hachures(
     water: Option<&Water>,
     threads: usize,
     max_seeds: usize,
-) -> Option<Hachures> {
-    let RasterRenderer::ShadedRelief { band, rock, rock_hachures: Some(h), .. } = style.renderer else { return None };
+) -> Result<Option<Hachures>, ()> {
+    let RasterRenderer::ShadedRelief { band, rock, rock_hachures: Some(h), .. } = style.renderer else { return Ok(None) };
     let from = h.from_degrees(rock);
     let length = h.length * PT_PER_MM;
     let direct = direct_of(r, place);
@@ -214,7 +217,7 @@ pub(crate) fn hachures(
     let k = view.pixels_per_point;
     let rot = style.rotation.rem_euclid(360.0);
     let rotated = if rot.abs() > 1e-6 && super::place_is_flat(&place) {
-        let ((ax, ay), (bx, by)) = super::screen_bounds(r, view, place, direct)?;
+        let Some(((ax, ay), (bx, by))) = super::screen_bounds(r, view, place, direct) else { return Ok(None) };
         let (sin, cos) = (-rot.to_radians()).sin_cos();
         Some((((ax + bx) / 2.0, (ay + by) / 2.0), sin, cos))
     } else {
@@ -230,8 +233,8 @@ pub(crate) fn hachures(
     let wrap = full_turn_width(r);
     let turn = r.crs.is_geographic().then(|| 360.0 / r.transform.pixel_width.abs());
     // The view's points the raster is under, with room for strokes that start just off it.
-    let (lo, hi) = region(r, view, place, direct, rotated, length)?;
-    let (grid, factor) = seed_grid(view, place, h.spacing * PT_PER_MM, lo, hi, max_seeds)?;
+    let Some((lo, hi)) = region(r, view, place, direct, rotated, length) else { return Ok(None) };
+    let Some((grid, factor)) = seed_grid(view, place, h.spacing * PT_PER_MM, lo, hi, max_seeds) else { return Ok(None) };
 
     // The cells the view reaches, for the water and the smoothed heights.
     const N: usize = 17;
@@ -317,33 +320,16 @@ pub(crate) fn hachures(
             if !inside(nc, nr) {
                 break;
             }
-            // Step across intermediate cells so a stroke never bridges a narrow no-data, masked,
-            // transparent, or water strip.
+            // Walk every cell crossed by the segment (Amanatides-Woo grid DDA) so a stroke never
+            // bridges a narrow no-data, masked, transparent, or water cell or corner.
             let dc_seg = across(nc - c);
             let dr_seg = nr - row;
-            let n = (dc_seg.abs().max(dr_seg.abs()).ceil() as usize).min(256);
-            let mut blocked = false;
-            for s in 1..n {
-                let frac = s as f64 / n as f64;
-                let mut sc = c + dc_seg * frac;
-                if let Some(ww) = wrap {
-                    let ww = ww as f64;
-                    sc = sc.rem_euclid(ww);
-                    if sc >= ww {
-                        sc = 0.0;
-                    }
-                }
-                let sr = row + dr_seg * frac;
-                let (ci, ri) = (sc.floor() as i64, sr.floor() as i64);
-                if super::value(r, &style.mask, band, ci, ri, wrap).is_none()
-                    || ground.transparent(sc, sr)
-                    || water.as_ref().is_some_and(|w| w.level(r, (ci, ri)).is_some())
-                {
-                    blocked = true;
-                    break;
-                }
-            }
-            if blocked {
+            if segment_blocked(c, row, dc_seg, dr_seg, r, |ci, ri| {
+                let wci = wrap.map_or(ci, |w| ci.rem_euclid(w));
+                super::value(r, &style.mask, band, wci, ri, wrap).is_none()
+                    || ground.transparent_cell(wci, ri)
+                    || water.as_ref().is_some_and(|w| w.level(r, (wci, ri)).is_some())
+            }) {
                 break;
             }
             // Past a valley's floor, or under the slope strokes start from, it ends.
@@ -359,10 +345,8 @@ pub(crate) fn hachures(
     };
 
     // A path for each row of the grid, so threads give the same strokes in the same order.
-    let mut rows: Vec<Option<Path>> = Vec::new();
-    let count = usize::try_from(grid.j.1 - grid.j.0 + 1).ok()?;
-    rows.try_reserve_exact(count).ok()?;
-    rows.resize_with(count, || None);
+    let count = usize::try_from(grid.j.1 - grid.j.0 + 1).map_err(|_| ())?;
+    let mut rows = allocate_rows(count)?;
     // The rows dealt out in turn, a hand to each thread, as `each_chunk` gives an item a thread
     // of its own.
     let mut hands: Vec<Vec<(&mut Option<Path>, i64)>> = (0..threads.clamp(1, count.max(1))).map(|_| Vec::new()).collect();
@@ -384,13 +368,74 @@ pub(crate) fn hachures(
             *slot = pb.finish();
         }
     });
-    Some(Hachures {
+    Ok(Some(Hachures {
         paths: rows.into_iter().flatten().collect(),
         // Points, as a symbol's widths.
         width: h.width as f32,
         color: h.color,
         widened: (factor > 1.0).then_some((h.spacing, h.spacing * factor)),
-    })
+    }))
+}
+
+/// Allocates the per-row stroke buffer, returning `Err(())` when memory runs short.
+fn allocate_rows(count: usize) -> Result<Vec<Option<Path>>, ()> {
+    let mut rows: Vec<Option<Path>> = Vec::new();
+    rows.try_reserve_exact(count).map_err(|_| ())?;
+    rows.resize_with(count, || None);
+    Ok(rows)
+}
+
+/// Walks every grid cell crossed by the segment `(c, row) -> (c + dc, row + dr)` (Amanatides-Woo
+/// grid DDA) and returns `true` if `is_blocked` rejects any cell entered.
+fn segment_blocked(c: f64, row: f64, dc: f64, dr: f64, r: &Raster, mut is_blocked: impl FnMut(i64, i64) -> bool) -> bool {
+    let (mut ci, mut ri) = (c.floor() as i64, row.floor() as i64);
+    let (end_c, end_r) = ((c + dc).floor() as i64, (row + dr).floor() as i64);
+    if (ci, ri) == (end_c, end_r) {
+        return false;
+    }
+    let step_c = (end_c - ci).signum();
+    let step_r = (end_r - ri).signum();
+    let mut t_max_c = if step_c > 0 {
+        ((ci + 1) as f64 - c) / dc
+    } else if step_c < 0 {
+        (ci as f64 - c) / dc
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_r = if step_r > 0 {
+        ((ri + 1) as f64 - row) / dr
+    } else if step_r < 0 {
+        (ri as f64 - row) / dr
+    } else {
+        f64::INFINITY
+    };
+    let t_delta_c = if step_c != 0 { 1.0 / dc.abs() } else { f64::INFINITY };
+    let t_delta_r = if step_r != 0 { 1.0 / dr.abs() } else { f64::INFINITY };
+    let max_steps = (end_c - ci)
+        .unsigned_abs()
+        .saturating_add((end_r - ri).unsigned_abs())
+        .min(u64::from(r.width).saturating_add(u64::from(r.height)).saturating_add(2)) as usize;
+    for _ in 0..max_steps {
+        if ci == end_c && ri == end_r {
+            break;
+        }
+        if ci != end_c && (ri == end_r || t_max_c < t_max_r) {
+            ci += step_c;
+            t_max_c += t_delta_c;
+        } else if ri != end_r && (ci == end_c || t_max_r < t_max_c) {
+            ri += step_r;
+            t_max_r += t_delta_r;
+        } else {
+            ci += step_c;
+            ri += step_r;
+            t_max_c += t_delta_c;
+            t_max_r += t_delta_r;
+        }
+        if is_blocked(ci, ri) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The box of the view's points (with `margin` round it) that the raster lies under.
@@ -522,7 +567,7 @@ mod tests {
     }
 
     fn drawn(r: &Raster, style: &RasterStyle, view: &View, threads: usize, most: usize) -> Option<Hachures> {
-        hachures(r, style, view, Place::Flat(&Flat::Mercator, "mercator"), None, threads, most)
+        hachures(r, style, view, Place::Flat(&Flat::Mercator, "mercator"), None, threads, most).unwrap()
     }
 
     /// The strokes starting on the view.
@@ -612,7 +657,9 @@ mod tests {
         let camera = Camera { center: Coord::new(0.0, 0.0), res: 30_000.0, bearing: 0.0, pitch: 0.0 };
         let view = View { width: 400.0, height: 400.0, pixels_per_point: 1.0, camera, sky: false };
         let globe = rustgis_map::Globe::new(&view.camera, view.width, view.height);
-        let h = hachures(&r, &style(&r, None, Some(RockHachures::DEFAULT), 0.0), &view, Place::Globe(&globe), None, 1, MAX_SEEDS).unwrap();
+        let h = hachures(&r, &style(&r, None, Some(RockHachures::DEFAULT), 0.0), &view, Place::Globe(&globe), None, 1, MAX_SEEDS)
+            .unwrap()
+            .unwrap();
         let strokes = h.strokes();
         assert!(!strokes.is_empty());
         for p in strokes.iter().flatten() {
@@ -635,6 +682,7 @@ mod tests {
             1,
             MAX_SEEDS,
         )
+        .unwrap()
         .unwrap();
         let strokes = h.strokes();
         assert!(!strokes.is_empty());
@@ -658,6 +706,30 @@ mod tests {
         assert!(
             strokes.iter().all(|s| !(s.first().unwrap().0 > 200.0 && s.last().unwrap().0 < 199.5)),
             "a stroke bridged the narrow no-data strip"
+        );
+    }
+
+    #[test]
+    fn dda_walk_catches_diagonal_corner_and_long_step_gaps() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 4000.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let r = Raster::new("dem", 400, 400, vec![vec![0.0; 400 * 400]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        // Diagonal step from (10.9, 10.4) to (11.1, 11.4) enters corner cell (11, 10) for t in [0.5, 0.6).
+        assert!(segment_blocked(10.9, 10.4, 0.2, 1.0, &r, |ci, ri| (ci, ri) == (11, 10)));
+        assert!(!segment_blocked(10.9, 10.4, 0.2, 1.0, &r, |ci, ri| (ci, ri) == (10, 11)));
+        // Long step spanning 350 cells (past the old 256 cap) catches a 1-cell column at col 200.
+        assert!(segment_blocked(10.5, 10.5, 350.0, 0.0, &r, |ci, _| ci == 200));
+        assert!(!segment_blocked(10.5, 10.5, 350.0, 0.0, &r, |ci, _| ci == 380));
+    }
+
+    #[test]
+    fn row_allocation_failure_is_distinct_and_reported_as_dropped() {
+        assert!(allocate_rows(usize::MAX).is_err());
+        let _ = crate::approximations::take();
+        crate::approximations::hachures_out_of_memory("dem");
+        let notes = crate::approximations::take();
+        assert!(
+            notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedRockHachures) && n.text.contains("memory")),
+            "{notes:?}"
         );
     }
 

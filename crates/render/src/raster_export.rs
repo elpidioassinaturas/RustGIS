@@ -84,7 +84,7 @@ pub fn export_within(
     whole_tone(tone)?;
     if matches!(layer.style.renderer, rustgis_map::raster::RasterRenderer::ShadedRelief { rock_hachures: Some(_), .. }) {
         return Err(
-            "the layer has rock hachures, which web tiles can't take: take them off (raster.symbology with \"type\": \"shadedRelief\" and \"rockHachures\": false) before exporting tiles"
+            "the layer has rock hachures, which web tiles can't take: take them off (raster.symbology with \"type\": \"shadedRelief\", \"rockHachures\": false, and the relief's ramp, azimuth, altitude and zFactor) before exporting tiles"
                 .into(),
         );
     }

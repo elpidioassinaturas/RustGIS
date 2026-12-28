@@ -7363,7 +7363,7 @@ fn draw_frame_attempt(
                 // they are traced on, and said. A raster still being read draws them once it lands.
                 let hachured = matches!(rl.style.renderer, rustgis_map::RasterRenderer::ShadedRelief { rock_hachures: Some(_), .. });
                 let strokes = if hachured && address.is_none() && !preview {
-                    raster::hachures(
+                    match raster::hachures(
                         data,
                         &rl.style,
                         view,
@@ -7371,7 +7371,13 @@ fn draw_frame_attempt(
                         lake_light.as_deref(),
                         raster::threads_for(w as usize * h as usize),
                         raster::MAX_SEEDS,
-                    )
+                    ) {
+                        Ok(s) => s,
+                        Err(()) => {
+                            approximations::hachures_out_of_memory(&layer.name);
+                            None
+                        }
+                    }
                 } else {
                     if hachured && address.is_some() {
                         approximations::hachures_left_out(&layer.name);

@@ -614,8 +614,8 @@ loss_codes! {
     DroppedRockHachures => (
         "dropped.rock-hachures",
         Dropped,
-        "A Shaded Relief's rock hachures weren't drawn, as its raster is read in place.",
-        "Add the raster as a file read whole.",
+        "A Shaded Relief's rock hachures weren't drawn, as its raster is read in place or memory ran short.",
+        "Add the raster as a file read whole, or draw a smaller map frame or page.",
     ),
     ApproximatedFrameShape => (
         "approximated.frame-shape",

@@ -819,11 +819,11 @@ Tables or views of a database file were left out because they have no geometry c
 
 ### `dropped.rock-hachures` { #dropped.rock-hachures }
 
-A Shaded Relief's rock hachures weren't drawn, as its raster is read in place.
+A Shaded Relief's rock hachures weren't drawn, as its raster is read in place or memory ran short.
 
-**Where you see it:** drawing or exporting a map with a raster read in place that has rock hachures. The notice names the layer.
+**Where you see it:** drawing or exporting a map with a raster read in place that has rock hachures, or when the row buffer for tracing them couldn't be allocated. The notice names the layer.
 
-**What to do:** Add the raster as a file read whole.
+**What to do:** Add the raster as a file read whole, or draw a smaller map frame or page.
 
 ## Changed
 
