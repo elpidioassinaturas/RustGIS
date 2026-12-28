@@ -523,9 +523,13 @@ pub(crate) fn release(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
-/// The busy indicator, over what is at `at`: in a child, so what follows keeps its place.
-fn busy(ui: &mut Ui, at: egui::Pos2) {
+/// The busy indicator, over what is at `at`: in a child, so what follows keeps its place. Over a
+/// page (`on_page`) it is dark in every theme, as pages are white in them all.
+fn busy(ui: &mut Ui, at: egui::Pos2, on_page: bool) {
     let mut over = ui.new_child(egui::UiBuilder::new().id_salt("report_busy").max_rect(ui.max_rect()));
+    if on_page {
+        *over.visuals_mut() = egui::Visuals::light();
+    }
     crate::layoutview::busy_mark(&mut over, at, tl!("Page still loading"));
 }
 
@@ -573,7 +577,7 @@ fn preview(app: &mut RustGisApp, ui: &mut Ui, i: usize, t: &Tokens) {
             let frame = egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.border)).show(ui, |ui| {
                 ui.allocate_exact_size(vec2(w, h), egui::Sense::hover());
             });
-            busy(ui, frame.response.rect.center());
+            busy(ui, frame.response.rect.center(), false);
             ui.horizontal(|ui| {
                 ui.add_enabled(false, egui::Button::new("◀"));
                 ui.add_enabled(false, egui::Button::new("▶"));
@@ -589,7 +593,7 @@ fn preview(app: &mut RustGisApp, ui: &mut Ui, i: usize, t: &Tokens) {
         ui.image((texture.id(), vec2(w, h)));
     });
     if drawing {
-        busy(ui, frame.response.rect.right_top() + vec2(-16.0, 16.0));
+        busy(ui, frame.response.rect.right_top() + vec2(-16.0, 16.0), true);
     }
     ui.horizontal(|ui| {
         if ui.add_enabled(app.reports.page > 0, egui::Button::new("◀")).clicked() {
