@@ -1052,13 +1052,6 @@ impl Features {
         self.table.id_pieces().collect()
     }
 
-    /// The rows that are new or changed since `before` in `columns`, pairs of a column here and
-    /// the one of `before` it is compared with: each row with where `before` has its id. Costs
-    /// what changed: storage both hold isn't read.
-    pub fn rows_differing(&self, before: &Features, columns: &[(usize, usize)]) -> Vec<(usize, Option<usize>)> {
-        self.table.rows_differing(&before.table, columns)
-    }
-
     /// Each piece of storage the rows hold, so that memory shared between snapshots is counted
     /// once ([`Piece::measure`]).
     pub fn pieces(&self) -> impl Iterator<Item = Piece> + '_ {

@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Weak;
 
-use rustgis_data::{Dataset, Features, Field, Piece};
+use rustgis_data::{Dataset, Field, Piece};
 use serde::{Deserialize, Serialize};
 
 use crate::Layer;
@@ -39,7 +39,10 @@ pub struct Applied {
     pub fields: Vec<String>,
     /// The layer's rows once every join was worked out: an edit gives them another identity.
     pub rows: Weak<rustgis_data::Table>,
-    /// The layer's own fields' names when the columns were worked out.
+    /// What the columns were made from: the storage of the layer's row ids and of its key column,
+    /// and its own fields' names. An edit of another column leaves all three, so nothing is redone.
+    pub ids: Vec<Piece>,
+    pub key: Vec<Piece>,
     pub names: Vec<String>,
     /// What of the joined side they were made from: the storage of its row ids and of its own
     /// columns, and its own fields.
@@ -50,10 +53,8 @@ pub struct Applied {
     /// The join was refused as the layer's data design names a field it would add: the first
     /// command after the design no longer does brings it back.
     pub blocked: bool,
-    /// The layer's rows as last joined, with only the key column and then the join's own: what
-    /// shows that they changed, and which rows. An edit of another column leaves them as they were.
-    /// The columns are shared with the layer's until one is written.
-    pub seen: Features,
+    /// The storage of the joined columns as attached: a write to one shows.
+    pub columns: Vec<Piece>,
     /// The joined table's or layer's runtime identity (and whether it is a table), which follows
     /// it through a rename. 0: not found yet.
     pub from_instance: u64,
@@ -117,7 +118,6 @@ impl Layer {
         for join in &mut self.joins {
             join.applied.rows = Weak::new();
             join.applied.names.clear();
-            join.applied.seen = Features::default();
         }
         let fields: Vec<String> = self.joins.iter_mut().flat_map(|j| std::mem::take(&mut j.applied.fields)).collect();
         if !fields.is_empty() {

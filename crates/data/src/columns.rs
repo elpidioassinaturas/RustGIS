@@ -10,7 +10,7 @@
 
 use crate::{Coord, Feature, Geometry, Shape, Value, ValueRef, memory::allocation_block};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, TryReserveError, VecDeque};
+use std::collections::{TryReserveError, VecDeque};
 use std::sync::Arc;
 
 /// The most rows a part holds: about 100 KB per column of values, small enough that one edit copies
@@ -2044,57 +2044,6 @@ impl Table {
 
     pub(crate) fn id_pieces(&self) -> impl Iterator<Item = crate::Piece> + '_ {
         self.parts.iter().map(|p| crate::Piece::of(&p.ids))
-    }
-
-    /// The rows that `before` doesn't have, or has with another value, or type of value, in one of
-    /// `columns` (each a column here and the one of `before` it is compared with), each with where
-    /// `before` has it, by id. A part that shares its ids and those columns with a part of
-    /// `before` isn't read, so this costs what changed.
-    pub(crate) fn rows_differing(&self, before: &Self, columns: &[(usize, usize)]) -> Vec<(usize, Option<usize>)> {
-        let shared = |p: &Part, q: &Part| {
-            columns.iter().all(|&(a, b)| matches!((p.cols.get(a), q.cols.get(b)), (Some(x), Some(y)) if Arc::ptr_eq(x, y)))
-        };
-        let held: HashMap<*const Vec<u64>, &Part> = before.parts.iter().map(|q| (Arc::as_ptr(&q.ids), q)).collect();
-        let kept: HashSet<*const Vec<u64>> = self
-            .parts
-            .iter()
-            .filter(|p| held.get(&Arc::as_ptr(&p.ids)).is_some_and(|q| shared(p, q)))
-            .map(|p| Arc::as_ptr(&p.ids))
-            .collect();
-        // Where each id of the other parts was.
-        let mut places: HashMap<u64, (&Part, usize, usize)> = HashMap::new();
-        let mut row = 0;
-        for q in &before.parts {
-            if !kept.contains(&Arc::as_ptr(&q.ids)) {
-                places.extend(q.ids.iter().enumerate().map(|(i, &id)| (id, (q, i, row + i))));
-            }
-            row += q.len();
-        }
-        let mut out = Vec::new();
-        let mut row = 0;
-        for p in &self.parts {
-            if !kept.contains(&Arc::as_ptr(&p.ids)) {
-                for (i, id) in p.ids.iter().enumerate() {
-                    let Some(&(q, j, was)) = places.get(id) else {
-                        out.push((row + i, None));
-                        continue;
-                    };
-                    let differs = columns.iter().any(|&(a, b)| {
-                        let now = p.cols.get(a).and_then(|c| c.value(i));
-                        let then = q.cols.get(b).and_then(|c| c.value(j));
-                        match (now, then) {
-                            (Some(ValueRef::Float(x)), Some(ValueRef::Float(y))) => x.to_bits() != y.to_bits(),
-                            _ => now != then,
-                        }
-                    });
-                    if differs {
-                        out.push((row + i, Some(was)));
-                    }
-                }
-            }
-            row += p.len();
-        }
-        out
     }
 
     pub(crate) fn try_reserve_rows(table: &mut Arc<Self>, n: usize) -> Result<(), TryReserveError> {
