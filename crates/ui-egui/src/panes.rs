@@ -2857,6 +2857,68 @@ pub(crate) fn units_button(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) -> bool
     clicked
 }
 
+/// A layer's Transparency in its menu, as the group's menu has it: letting go of the slider, or a number typed and Enter, runs
+/// `layer.transparency` once, so a drag is one Undo step, and the menu stays open on the track and the number (#6097).
+fn layer_menu_transparency(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
+    let mut tr = l.transparency;
+    // Kept across a drag of the rail or number box until it is let go.
+    let drag = Dragged::lend(ui, egui::Id::unique(("layer_menu_transparency_drag", l.id)), &mut tr);
+    ui.horizontal(|ui| {
+        let input_label = ui.label(tl!("Transparency"));
+        // Clamping only on edits keeps a stored fractional value intact when opening the menu.
+        let r = ui
+            .add(
+                egui::Slider::new(&mut tr, 0.0..=100.0)
+                    .clamping(egui::SliderClamping::Edits)
+                    .update_while_editing(false)
+                    .suffix(" %")
+                    .integer(),
+            )
+            .labelled_by(input_label.id);
+        let released = r.drag_stopped().then_some(tr);
+        let settled = drag.settled(ui, &r, &mut tr);
+        if let Some(at) = released {
+            tr = at;
+        }
+        let typed_key = egui::Id::unique(("layer_menu_transparency_typed", l.id));
+        if r.gained_focus() {
+            ui.data_mut(|d| d.remove::<bool>(typed_key));
+        }
+        if (r.has_focus() || r.lost_focus())
+            && ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                            | egui::Event::Key {
+                                key: egui::Key::Backspace | egui::Key::Delete | egui::Key::ArrowUp | egui::Key::ArrowDown,
+                                pressed: true,
+                                ..
+                            }
+                    )
+                })
+            })
+        {
+            ui.data_mut(|d| d.insert_temp(typed_key, true));
+        }
+        let typed = r.lost_focus() && ui.data_mut(|d| d.remove_temp::<bool>(typed_key)).unwrap_or(false);
+        // Left with nothing typed, the box commits the text it showed (rounded to an integer), which is not an edit.
+        let left_as_it_was = r.lost_focus() && !typed && !r.drag_stopped();
+        let tr = tr.clamp(0.0, 100.0);
+        // Not when it was let go where it was: that would be an Undo step that changes nothing.
+        if settled
+            && !left_as_it_was
+            && tr != l.transparency
+            && let Err(e) = app.run("layer.transparency", json!({"layer": l.id, "value": tr}))
+        {
+            app.session.notify(e, true);
+        }
+    });
+}
+
 /// A layer's right-click menu (its row in any Layers view). Move Up and Move Down only with
 /// `reorder` (the drawing order view, unfiltered).
 fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
@@ -2927,6 +2989,7 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
             ui.close();
         }
     }
+    layer_menu_transparency(app, ui, l);
     if l.is_raster() && crate::analysispane::section_shown(&app.session, "georeference") && ui.button(tl!("Georeference…")).clicked() {
         if let Err(e) = app.run("ui.georeference", json!({"layer": l.id})) {
             app.session.notify(e, true);
@@ -3463,8 +3526,41 @@ fn toolbox_levels(
 // ---------------------------------------------------------------------------------------------
 // Geoprocessing
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct WorkerFile {
+    pub(crate) id: u32,
+    pub(crate) release: Option<fn(u32)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WorkerFile {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            release(self.id);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct WorkerRun {
+    files: Vec<(&'static str, u32)>,
+    pub(crate) recording: Option<u64>,
+    id: u64,
+    pub(crate) tool: &'static str,
+    output: crate::Slot<Result<Vec<u8>, String>>,
+    progress: crate::Slot<String>,
+}
+
 #[derive(Default)]
 pub struct GpForm {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) handles: HashMap<&'static str, WorkerFile>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) worker: Option<WorkerRun>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) requests: HashMap<&'static str, u64>,
+    #[cfg(target_arch = "wasm32")]
+    serial: u64,
     pub tool: Option<&'static str>,
     pub values: HashMap<&'static str, String>,
     /// The standalone table picked for an input, by its id (names can repeat); the input's value
@@ -3741,8 +3837,40 @@ fn take<T>(slot: &crate::Slot<T>) -> Option<T> {
     slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
 }
 
+#[cfg(target_arch = "wasm32")]
+fn cancel_worker(app: &mut RustGisApp) {
+    let Some(job) = &app.gp.worker else { return };
+    if let Some(cancel) = app.services.analysis_cancel {
+        cancel();
+    }
+    // A file selected since this run started belongs to the next run.
+    for &(key, id) in &job.files {
+        if app.gp.handles.get(key).is_some_and(|file| file.id == id) {
+            app.gp.handles.remove(key);
+            app.gp.values.remove(key);
+        }
+    }
+}
+
 /// Picks up what the browser's GeoLibre runner finished: the tool list, or a tool run.
 pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(job) = &app.gp.worker {
+        use rustgis_engine::cmd::gp;
+        let (id, tool, recording) = (job.id, job.tool, job.recording);
+        if !gp::plugin_waiting(&app.session, id) {
+            cancel_worker(app);
+            app.gp.worker = None;
+        } else if let Some(packet) = take(&job.output) {
+            app.gp.worker = None;
+            let mark = app.session.notice_mark();
+            let result = packet.and_then(|p| gp::worker::decode(&p));
+            let r = gp::plugin_complete(&mut app.session, id, result).and_then(|_| app.finish_gp(id, recording));
+            finished(app, tool, r, mark);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
     if let Some(r) = app.gp.web_load.as_ref().and_then(take) {
         app.gp.web_load = None;
         match r.and_then(|json| rustgis_engine::cmd::gp::external_load_manifests(&json)) {
@@ -3935,6 +4063,11 @@ impl GpForm {
         self.values.clear();
         self.tables.clear();
         self.files.clear();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.handles.clear();
+            self.requests.clear();
+        }
         self.drafts.clear();
         self.last = None;
         let Some(spec) = tool.and_then(rustgis_engine::analysis::tool) else { return };
@@ -3948,7 +4081,8 @@ impl GpForm {
                 | ParamKind::LineLayer
                 | ParamKind::RasterLayer
                 | ParamKind::VectorLayer
-                    if (external || matches!(spec.id, "lidarGrid" | "traceNetwork")) && !p.required =>
+                    if (external || matches!(spec.id, "lidarGrid" | "traceNetwork" | "streetsFromOsm" | "transitAccess"))
+                        && !p.required =>
                 {
                     // A layer it names as its default is what a run without one uses (the
                     // default is filled in then): shown, so the form runs with what it shows.
@@ -4503,6 +4637,10 @@ pub(crate) fn layer_for_param<'a>(
     spec: &'a rustgis_engine::analysis::ToolSpec,
     param_name: &str,
 ) -> Option<&'a rustgis_engine::analysis::ParamSpec> {
+    // Transit Access sums a field on the destinations, even though origins come first.
+    if spec.id == "transitAccess" && param_name == "weightField" {
+        return spec.params.iter().find(|p| p.name == "destinations");
+    }
     spec.params
         .iter()
         .filter(|p| {
@@ -4642,8 +4780,8 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
                     if builtin { json!(id) } else { json!(id.to_string()) }
                 }
                 (ParamKind::Number, _) => tool_form_number(spec.id, p.name, v),
-                // A file picked in the browser goes with its contents.
-                (ParamKind::Path, _) if app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
+                // Plugin commands take the selected contents in JSON.
+                (ParamKind::Path, _) if !builtin && app.gp.files.get(p.name).is_some_and(|(n, _)| n == v) => {
                     use base64::Engine;
                     let bytes = app.gp.files.get(p.name).map(|(_, b)| b.as_slice()).unwrap_or_default();
                     json!({"name": v, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
@@ -4656,6 +4794,24 @@ fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysi
         }
     }
     let params = Value::Object(params);
+    #[cfg(target_arch = "wasm32")]
+    if builtin
+        && rustgis_engine::cmd::gp::worker::supports(spec.id)
+        && let Some(run) = app.services.analysis_run
+    {
+        match rustgis_engine::cmd::gp::worker::start(&mut app.session, spec.id, &params) {
+            Ok((id, packet)) => {
+                let output = crate::Slot::default();
+                let progress = crate::Slot::default();
+                let files: Vec<_> = app.gp.handles.iter().filter(|(k, _)| params.get(**k).is_some()).map(|(&k, v)| (k, v.id)).collect();
+                run(packet, files.clone(), output.clone(), progress.clone());
+                app.gp.worker = Some(WorkerRun { files, id, tool: spec.id, output, progress, recording: app.current_recording_gen() });
+                app.gp.last = None;
+            }
+            Err(e) => app.gp.last = Some((false, vec![e])),
+        }
+        return;
+    }
     if rustgis_engine::cmd::gp::is_geolibre_tool(spec) && app.services.geolibre_run.is_some() {
         // The browser's runner is asynchronous: start it, and `poll_geolibre` finishes.
         match rustgis_engine::cmd::gp::external_start(&mut app.session, spec.id, &params) {
@@ -4812,6 +4968,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let running = app.gp.web_run.is_some() || app.gp.plugin_run.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let running = running || app.gp.tool_run.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let running = running || app.gp.worker.is_some();
         if running {
             run_status(app, ui, t);
             ui.add_space(8.0);
@@ -5059,7 +5217,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     .width(ui.available_width() - 4.0)
                     .show_ui(ui, |ui| {
                         // An external tool's optional layer, once picked, can be left out again.
-                        if rustgis_engine::analysis::is_external(spec)
+                        if (rustgis_engine::analysis::is_external(spec) || matches!(spec.id, "streetsFromOsm" | "transitAccess"))
                             && no_layer_offered(p)
                             && ui.selectable_label(cur.is_empty(), "—").clicked()
                         {
@@ -5206,6 +5364,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let hint = match p.kind {
                     _ if plugin_param.as_ref().is_some_and(|d| d.kind == "folder") => tl!("folder path"),
                     ParamKind::Number => tl!("number"),
+                    ParamKind::Path if cfg!(target_arch = "wasm32") => tl!("Browse"),
                     ParamKind::Path => tl!("file path"),
                     ParamKind::SaveFile { .. } if cfg!(target_arch = "wasm32") => tl!("File name"),
                     ParamKind::SaveFile { .. } => tl!("file path"),
@@ -5213,8 +5372,9 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 };
                 let mut browse = false;
                 // Browse picks a file to read: on the desktop for any file input (GeoLibre's too);
-                // in the browser, where the file itself goes with the run, only for plugins.
-                let browsable = (p.kind == ParamKind::Path && (app.opens_files() || plugin_tool))
+                // in the browser for built-ins and plugins that accept the picked contents.
+                let browsable = (p.kind == ParamKind::Path
+                    && (app.opens_files() || plugin_tool || rustgis_engine::analysis::external_source(spec).is_none()))
                     || (matches!(p.kind, ParamKind::SaveFile { .. }) && !cfg!(target_arch = "wasm32"));
                 let changed = if browsable {
                     // One row: the path box takes what the button leaves.
@@ -5234,6 +5394,11 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if changed {
                     // A path typed in replaces a file picked in the browser.
                     app.gp.files.remove(p.name);
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        app.gp.handles.remove(p.name);
+                        app.gp.requests.remove(p.name);
+                    }
                     app.gp.values.insert(p.name, v);
                 }
                 if browse {
@@ -5278,6 +5443,8 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none() && app.gp.left_run.is_none() && app.gp.assistant_run.is_none();
         #[cfg(not(target_arch = "wasm32"))]
         let idle = idle && app.gp.tool_run.is_none() && app.gp.picking_save != Some(spec.id) && !waits_for_geolibre_install(app, spec);
+        #[cfg(target_arch = "wasm32")]
+        let idle = idle && app.gp.worker.is_none();
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
             // A blank output opens Save As before any work starts. Cancelling writes nothing.
             #[cfg(not(target_arch = "wasm32"))]
@@ -5316,7 +5483,22 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 /// The tool running, if one is: in the tool's form and in the finder, so that it can be cancelled
 /// from either.
-fn run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
+fn run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(job) = &app.gp.worker {
+        let cancel = ui
+            .horizontal(|ui| {
+                ui.spinner();
+                let progress = job.progress.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+                ui.label(tl!("Running…"));
+                ui.label(progress);
+                ui.button(tl!("Cancel")).clicked()
+            })
+            .inner;
+        if cancel {
+            cancel_worker(app);
+        }
+    }
     if app.gp.web_run.is_some() {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -5443,8 +5625,20 @@ fn browse_file(app: &mut RustGisApp, tool: &'static str, param: &'static str, la
     }
     #[cfg(target_arch = "wasm32")]
     let _ = label;
-    let exts = decl.map(|d| d.extensions).unwrap_or_default();
+    let exts = decl.map(|d| d.extensions).unwrap_or_else(|| match (tool, param) {
+        ("streetsFromOsm" | "transitTravelTimes" | "transitIsochrone" | "transitAccess", "streets") => vec!["pbf".to_owned()],
+        ("transitTravelTimes" | "transitIsochrone" | "transitAccess", "timetable") => vec!["zip".to_owned()],
+        ("transitAccess", "workplaces" | "crosswalk") => vec!["csv".to_owned()],
+        _ => Vec::new(),
+    });
     if let Some(open) = &app.services.open_async {
+        #[cfg(target_arch = "wasm32")]
+        if app.services.analysis_run.is_some() && rustgis_engine::cmd::gp::worker::supports(tool) {
+            app.gp.serial = app.gp.serial.wrapping_add(1);
+            app.gp.requests.insert(param, app.gp.serial);
+            open(&format!("{}@{}:{param}|{}", crate::TOOL_FILE_PURPOSE, app.gp.serial, exts.join(",")));
+            return;
+        }
         app.ui.pending_tool_file = Some((tool, param));
         if let Some(snapshot) = &app.services.open_options {
             snapshot(&app.ui);
@@ -10042,6 +10236,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             // Set by the command (#4000); the panel has no row for it yet, and its edits leave it as it is.
             z_adjust: _,
             tones,
+            rock_hachures: _,
         } => {
             use rustgis_engine::map::shadow::{SOFT_EDGE_MAX, SOFT_EDGE_MIN, soft_edge};
             let (az, alt, zf, sh, sk, fl) = (*azimuth, *altitude, *z_factor, *shadow, *sky, *fill);
@@ -12317,6 +12512,30 @@ pub(crate) mod tests {
         assert_eq!(take(&slot), None, "taken once");
     }
 
+    /// Service Area opens with the active points as its facilities. Transit Access, whose optional
+    /// destinations change what it counts, opens without them.
+    #[test]
+    fn service_area_keeps_its_facilities_filled_in() {
+        let mut app = RustGisApp::with_sample();
+        app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        let cities = "Cities".to_string();
+        let mut form = GpForm::default();
+        form.open(Some("serviceArea"), &app.session);
+        assert_eq!(form.values.get("facilities"), Some(&cities));
+        form.open(Some("transitAccess"), &app.session);
+        assert_eq!((form.values.get("origins"), form.values.get("destinations")), (Some(&cities), None));
+    }
+
+    #[test]
+    fn transit_picker_captures_the_target_and_filter_together() {
+        let mut app = RustGisApp::with_sample();
+        for (param, ext) in [("streets", "pbf"), ("timetable", "zip"), ("workplaces", "csv"), ("crosswalk", "csv")] {
+            app.services.open_options = Some(Box::new(move |ui| assert_eq!(ui.pending_tool_file, Some(("transitAccess", param)))));
+            app.services.open_async = Some(Box::new(move |purpose| assert_eq!(purpose, format!("{}{ext}", crate::TOOL_FILE_PURPOSE))));
+            super::browse_file(&mut app, "transitAccess", param, "File");
+        }
+    }
+
     /// A process plugin's folder and Save As parameters open their pickers; a `save` default
     /// only names the picker's file, and a cancelled picker changes nothing (#3382).
     #[cfg(not(target_arch = "wasm32"))]
@@ -13412,6 +13631,120 @@ pub(crate) mod tests {
         h.run_steps(2);
         assert!(!h.state().session.map().group(group).unwrap().visible);
         assert!(h.query_by_role(Role::Slider).is_none(), "a group command closes its menu");
+    }
+
+    /// A layer's menu has a Transparency slider that, like a group's, keeps the menu open on the track and the number, and one
+    /// change is one Undo step (#6097).
+    #[test]
+    fn layer_menu_transparency_stays_open_and_is_one_undo_step() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let app = RustGisApp::with_sample();
+        let layer = app.session.map().layers.iter().find(|l| l.name == "Rivers").unwrap().id;
+        let mut h = menu_controls_harness(app);
+        h.get_by_label("Rivers").click_secondary();
+        h.run_steps(3);
+        let transparency = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(layer).unwrap().transparency;
+        assert_eq!(transparency(&h), 0.0);
+        let depth = h.state().session.undo_depth();
+        let track = h.get_by_role(Role::Slider).rect().center();
+        menu_controls_click(&mut h, track);
+        h.run_steps(2);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "clicking the transparency track keeps the layer menu open");
+        let before = transparency(&h);
+        assert!(before > 0.0 && before < 100.0, "the track click changes transparency: {before}");
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "one change, one Undo step");
+        // Letting go where it already was changes nothing, so it is no Undo step.
+        menu_controls_click(&mut h, track);
+        h.run_steps(2);
+        assert_eq!(transparency(&h), before);
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "letting go where it already was adds no Undo step");
+        let number = h.get_by_role(Role::SpinButton).rect().center();
+        menu_controls_click(&mut h, number);
+        h.run_steps(2);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "clicking the transparency number keeps the layer menu open");
+        h.event(egui::Event::Text("25".into()));
+        h.run();
+        assert_eq!(transparency(&h), before, "typing alone changes nothing");
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(transparency(&h), 25.0);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "Enter commits without closing the layer menu");
+        assert_eq!(h.state().session.undo_depth(), depth + 2);
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        assert_eq!(transparency(&h), before, "Undo takes the typed value back");
+    }
+
+    /// Dragging the Transparency number box in a layer's menu keeps the dragged value on release and commits one Undo step (#6097).
+    #[test]
+    fn layer_menu_transparency_number_box_drag_commits_once() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let app = RustGisApp::with_sample();
+        let layer = app.session.map().layers.iter().find(|l| l.name == "Rivers").unwrap().id;
+        let mut h = menu_controls_harness(app);
+        h.get_by_label("Rivers").click_secondary();
+        h.run_steps(3);
+        let transparency = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(layer).unwrap().transparency;
+        let depth = h.state().session.undo_depth();
+        let start = h.get_by_role(Role::SpinButton).rect().center();
+        let mid = pos2(start.x + 25.0, start.y);
+        let end = pos2(start.x + 50.0, start.y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.event(egui::Event::PointerMoved(start));
+        h.run();
+        h.event(button(start, true));
+        h.run();
+        h.event(egui::Event::PointerMoved(mid));
+        h.run();
+        h.event(egui::Event::PointerMoved(end));
+        h.run();
+        assert_eq!(transparency(&h), 0.0, "nothing commits while dragging the number box");
+        h.event(button(end, false));
+        h.run_steps(2);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "dragging the number box keeps the layer menu open");
+        assert!(transparency(&h) > 0.0, "releasing the number box drag commits the dragged value: {}", transparency(&h));
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "one drag, one Undo step");
+    }
+
+    /// A fractional stored transparency is preserved when opening the menu and when focusing and leaving the number box untyped (#6097).
+    #[test]
+    fn layer_menu_transparency_fractional_preserved_on_open_and_untyped_blur() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        let layer = app.session.map().layers.iter().find(|l| l.name == "Rivers").unwrap().id;
+        app.run("layer.transparency", json!({"layer": layer, "value": 25.5})).unwrap();
+        let mut h = menu_controls_harness(app);
+        let transparency = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(layer).unwrap().transparency;
+        let depth = h.state().session.undo_depth();
+        h.get_by_label("Rivers").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label("Zoom To Layer").is_some(), "layer menu is open");
+        assert_eq!(transparency(&h), 25.5, "opening the menu preserves fractional transparency");
+        assert_eq!(h.state().session.undo_depth(), depth, "opening the menu adds no Undo step");
+        // Click into the number box and leave it with Enter without typing anything.
+        let number = h.get_by_role(Role::SpinButton).rect().center();
+        menu_controls_click(&mut h, number);
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(transparency(&h), 25.5, "leaving the box untyped preserves fractional transparency");
+        assert_eq!(h.state().session.undo_depth(), depth, "leaving the box untyped adds no Undo step");
+        // Explicitly typing the rounded value does commit it.
+        menu_controls_click(&mut h, number);
+        h.run_steps(2);
+        h.event(egui::Event::Text("26".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert_eq!(transparency(&h), 26.0, "explicitly typing commits the value");
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "explicit edit adds one Undo step");
     }
 
     /// Tile opacity and both zoom-range numbers can be edited without dismissing the menu (#5260).

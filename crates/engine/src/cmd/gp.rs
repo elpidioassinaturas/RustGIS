@@ -774,6 +774,21 @@ pub fn plugin_start(s: &mut Session, tool: &str, params: &Value) -> Result<Plugi
         let (said, lost) = inputs.said();
         Ok((job, full_ids(&inputs.loaded), said, lost))
     })?;
+    let id = register_run(s, spec, resolved, params, &continuation, (full_ids, said, lost));
+    Ok(PluginRun { id, tool: spec.id, job, continuation })
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub mod worker;
+
+fn register_run(
+    s: &mut Session,
+    spec: &rustgis_analysis::ToolSpec,
+    resolved: &Value,
+    params: &Value,
+    continuation: &crate::policy::Continuation,
+    (full_ids, said, lost): (FullIds, Vec<String>, Vec<LossMessage>),
+) -> u64 {
     // What reading its inputs said (a streamed or converted input's notes, a raster's held
     // overview for a file read in place), said now: the run's result is the plugin's own.
     if !said.is_empty() {
@@ -801,7 +816,7 @@ pub fn plugin_start(s: &mut Session, tool: &str, params: &Value) -> Result<Plugi
     if s.plugin_runs.len() > MAX_ASYNC_RUNS {
         s.plugin_runs.remove(0);
     }
-    Ok(PluginRun { id, tool: spec.id, job, continuation })
+    id
 }
 
 /// Whether a run from [`plugin_start`] still waits for its result: opening or creating a
@@ -930,7 +945,7 @@ pub struct ToolRun {
 /// What a [`ToolRun`] made, for [`tool_complete`].
 pub struct ToolDone {
     inputs: Vec<rustgis_data::provenance::Fingerprint>,
-    result: Result<rustgis_analysis::ToolResult, String>,
+    pub(crate) result: Result<rustgis_analysis::ToolResult, String>,
     full_ids: FullIds,
     /// The coordinate systems its thread converted through ([`crate::PendingRun::crs_converted`]).
     crs_converted: Vec<(String, String)>,
@@ -943,6 +958,11 @@ impl ToolRun {
     /// Reads the tool's inputs and runs it, blocking until it ends; `control` stops it and counts
     /// its progress (see [`rustgis_analysis::control`]).
     pub fn run(self, control: &std::sync::Arc<rustgis_analysis::control::Control>) -> ToolDone {
+        // The worker thread does not inherit the admitting thread's file policy.
+        rustgis_data::open_guard::with_guard(self.continuation.open_guard(), || self.run_guarded(control))
+    }
+
+    fn run_guarded(self, control: &std::sync::Arc<rustgis_analysis::control::Control>) -> ToolDone {
         let captured = self.capture_inputs.then(rustgis_data::provenance::Capture::start);
         let ToolRun { pin, continuation, snap, params, .. } = self;
         let spec = pin.spec();
@@ -1147,6 +1167,8 @@ pub(crate) struct ScriptRead {
     value: Box<dyn std::any::Any + Send>,
     /// Worker-created `(map, layer id, instance)` identities installed by this read during recording.
     created_layers: Vec<(u64, u32, u64)>,
+    /// The task step whose query this is ([`keep_step_query`]).
+    step: Option<usize>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1166,8 +1188,29 @@ pub(crate) fn record_read_with_layers<T: Send + 'static>(
     created_layers: Vec<(u64, u32, u64)>,
 ) {
     if let Some(Ahead::Recording(ran)) = &mut s.tools_ahead {
-        ran.push(RanAhead::Read(ScriptRead { command, params: params.clone(), value: Box::new(value), created_layers }));
+        ran.push(RanAhead::Read(ScriptRead { command, params: params.clone(), value: Box::new(value), created_layers, step: None }));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// How many results the copy has recorded so far.
+pub(crate) fn recorded_len(s: &Session) -> usize {
+    match &s.tools_ahead {
+        Some(Ahead::Recording(ran)) => ran.len(),
+        _ => 0,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Marks the query task step `step` recorded since the copy had `since` results, so it is kept by
+/// step ([`RanAheads::sql_steps`]) as a prepared one is: a tool before it that isn't taken then
+/// doesn't send the query back to the window (#5670). Returns the bytes its rows hold.
+pub(crate) fn keep_step_query(s: &mut Session, since: usize, step: usize) -> usize {
+    let Some(Ahead::Recording(ran)) = &mut s.tools_ahead else { return 0 };
+    let Some(RanAhead::Read(read)) = ran.get_mut(since..).and_then(<[RanAhead]>::last_mut) else { return 0 };
+    let Some(query) = read.value.downcast_ref::<super::layer::PreparedSql>() else { return 0 };
+    read.step = Some(step);
+    query.materialized_bytes()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1297,8 +1340,12 @@ pub(crate) struct RanAheads {
     /// Selection effects and inner reads keep the parent admission through live replay.
     pub(crate) selection_admission: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
     grids: Vec<crate::image_grid::Prepared>,
-    /// Trailing `layer.addSql` queries prepared past the script's copy-ahead prefix (#4846).
+    /// `layer.addSql` queries by script line or task step: those prepared past the copy-ahead
+    /// prefix (#4846), and a task's own that the copy ran (#5670).
     pub(crate) sql_steps: std::collections::VecDeque<(usize, super::layer::PreparedSql)>,
+    /// The task or notebook run ahead, its name and content as they were then (#5670): changed by
+    /// the time it lands, it is refused.
+    pub(crate) item: Option<(String, Value)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1317,6 +1364,7 @@ impl RanAheads {
             selection_admission: None,
             grids: Vec::new(),
             sql_steps,
+            item: None,
         }
     }
 }
@@ -1397,6 +1445,17 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         Some(crate::image_grid::Ahead::Recording(read)) => read,
         _ => Vec::new(),
     };
+    let mut sql_steps = std::collections::VecDeque::new();
+    let tools = tools
+        .into_iter()
+        .filter_map(|ran| match ran {
+            RanAhead::Read(ScriptRead { step: Some(step), value, .. }) => {
+                sql_steps.extend(value.downcast::<super::layer::PreparedSql>().ok().map(|query| (step, *query)));
+                None
+            }
+            ran => Some(ran),
+        })
+        .collect();
     RanAheads {
         tools,
         created_layers,
@@ -1407,7 +1466,8 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         grids,
         retained: None,
         selection_admission: s.selection_admission.clone(),
-        sql_steps: std::collections::VecDeque::new(),
+        sql_steps,
+        item: None,
     }
 }
 
@@ -4703,6 +4763,21 @@ impl Inputs for MapInputs<'_> {
     fn table_names(&self) -> Vec<String> {
         self.snap.tables.iter().map(|t| t.dataset.name.clone()).collect()
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_input(&self, path: &str, what: &str) -> Result<Box<dyn rustgis_analysis::FileReader>, String> {
+        if path.is_empty() {
+            return Err(format!("{what} is required"));
+        }
+        rustgis_data::open_guard::check(std::path::Path::new(path)).map_err(|e| format!("{what}: {e}"))?;
+        let file = std::fs::File::open(path).map_err(|e| format!("{what} '{path}' can't be opened: {e}"))?;
+        let metadata = file.metadata().map_err(|e| format!("{what}: {e}"))?;
+        if !metadata.is_file() {
+            return Err(format!("{what}: choose a regular file"));
+        }
+        Ok(Box::new(file))
+    }
+
     fn vector_to_pmtiles(
         &self,
         dataset: &Dataset,
@@ -8143,6 +8218,19 @@ mod file_permission_tests {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tool_inputs_check_the_installed_guard_at_open() {
+        use rustgis_data::open_guard::{Guard, with_guard};
+        let s = test_session();
+        let inputs = map_inputs(&s, None, &json!({}), Tiled::File).unwrap();
+        let path = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let guard = Guard::new(vec![path.parent().unwrap().to_owned()], std::slice::from_ref(&path), "use another file");
+        let open = || inputs.open_input(path.to_str().unwrap(), "Input");
+        assert!(with_guard(Some(guard), open).is_err_and(|e| e.contains("use another file")));
+        assert!(open().is_ok());
+    }
 
     fn test_session() -> Session {
         let mut s = Session::new(crate::Project::default());

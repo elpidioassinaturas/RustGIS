@@ -1318,11 +1318,15 @@ pub struct Session {
     /// older overlapping publish's completion can't overwrite newer `shown` state.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) geolens_map_published: std::collections::HashMap<String, u64>,
-    /// The same for each dataset a map publish sent, by the map's key and the dataset's (empty for
-    /// the publish itself): one that stopped before writing the map still keeps what it sent, and
-    /// its publisher, from an older one.
+    /// The same for each map publish that landed, by the map's key, whether or not it wrote the map:
+    /// one that stopped before that still keeps its publisher from an older one.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) geolens_datasets_published: std::collections::HashMap<(String, String), u64>,
+    pub(crate) geolens_map_sent: std::collections::HashMap<String, u64>,
+    /// The newest publish that landed of each dataset, by its server and key, alone or with any
+    /// map. An older one landing later keeps what it sent, and its publisher. Only a map publish
+    /// that lands drops the ones no item uses any more.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) geolens_datasets_published: std::collections::HashMap<(String, String), cmd::geolens::DatasetPublished>,
     /// The last Similar request that applied selection here, independently of external intent.
     pub(crate) similar_selected: (u64, u64),
     /// Bumped each time another project replaces this one (new, open, sample, template), however
@@ -1588,6 +1592,10 @@ pub struct Session {
     /// The top-level command running, as the messages it says remember it, and how many have run.
     run: Option<rustgis_data::diagnostics::Run>,
     runs: u64,
+    /// Where this command's layers went, a local engineering drawing's and the others (#1971):
+    /// each command's own, the enclosing one's put back after it. `None` outside a command: what
+    /// a download or a finished run adds by itself is never sent to an earlier one's map.
+    pub(crate) landing: Option<cmd::navigate::Landing>,
     #[cfg(not(target_arch = "wasm32"))]
     pub on_journal: Option<journal::Observe>,
     /// Enabled by the native recovery owner while autosave is on.
@@ -2415,6 +2423,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             geolens_map_published: std::collections::HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            geolens_map_sent: std::collections::HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             geolens_datasets_published: std::collections::HashMap::new(),
             similar_selected: (0, 0),
             opened: 0,
@@ -2523,6 +2533,7 @@ impl Session {
             diagnostic_source: None,
             run: None,
             runs: 0,
+            landing: None,
             on_run: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_journal: None,
@@ -3521,8 +3532,7 @@ impl Session {
     }
 
     /// Resolves only existing edit contracts, never an Inputs dependency as a write target.
-    /// Selection-wide commands retain their existing active-layer preflight, except Delete, which is
-    /// judged by the layers it deletes from.
+    /// A command that edits the selection is judged by the layers it edits, not the active one.
     fn edit_preflight_target(
         &self,
         spec: &CommandSpec,
@@ -3540,6 +3550,27 @@ impl Session {
         if spec.id == "edit.delete" {
             // Every layer's selected features go: one read in place among them refuses it.
             return Ok(self.map().layers.iter().find(|l| !l.selection.is_empty() && l.is_streamed()).map(|l| l.id));
+        }
+        // Cut takes one layer's selection (#6053).
+        if spec.id == "edit.cut" {
+            return Ok(cmd::clipboard::source_from(self, active));
+        }
+        // These change every layer's selection, or the one layer that holds it.
+        if matches!(
+            spec.id,
+            "edit.move"
+                | "edit.rotate"
+                | "edit.scale"
+                | "edit.flip"
+                | "edit.merge"
+                | "edit.explode"
+                | "edit.split"
+                | "edit.cutPolygon"
+                | "edit.reshape"
+        ) {
+            let edited = || Self::selection_edited(self.map(), spec.id);
+            let target = edited().find(|l| l.is_streamed()).or_else(|| edited().next());
+            return Ok(target.map(|l| l.id));
         }
         if spec.mutates && edits_features(spec.id) {
             let p = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
@@ -3565,13 +3596,13 @@ impl Session {
         if let Some(why) = blocked {
             return Err(self.condition_error(spec, params, why));
         }
-        let target = self.edit_preflight_target(spec, params, named, active, table)?;
+        // The layer active as the command runs: a named one, for the step.
+        let runs_on = if matches!(params.get("layer"), Some(Value::String(_) | Value::Number(_))) { named.or(active) } else { active };
+        let target = self.edit_preflight_target(spec, params, named, runs_on, table)?;
         if let Some(error) = self.streamed_edit(spec.id, spec.mutates, spec.label, target) {
             return Err(error);
         }
-        if matches!(params.get("layer"), Some(Value::String(_) | Value::Number(_))) {
-            self.active_layer = named.or(active);
-        }
+        self.active_layer = runs_on;
         Ok(())
     }
 
@@ -3622,6 +3653,21 @@ impl Session {
         self.table_index(params).ok().and_then(|i| self.project.tables.get(i)).map(|t| t.id)
     }
 
+    /// The layers whose selection command `id`, one that edits every layer's, changes: Rotate and
+    /// Scale leave points as they are, and Flip changes only lines.
+    fn selection_edited<'a>(map: &'a rustgis_map::Map, id: &'a str) -> impl Iterator<Item = &'a rustgis_map::Layer> {
+        map.layers.iter().filter(move |l| {
+            !l.is_raster()
+                && l.selection.iter().any(|r| match (id, l.dataset.features.geometry(*r)) {
+                    ("edit.rotate" | "edit.scale", g) => !matches!(g, None | Some(rustgis_data::Geometry::Point(_))),
+                    ("edit.flip", g) => matches!(g, Some(rustgis_data::Geometry::Line(_))),
+                    // A row without a geometry has nowhere to move from.
+                    ("edit.move", g) => g.is_some(),
+                    _ => true,
+                })
+        })
+    }
+
     /// Why a command can't run on `layer`: it edits features, and the layer is read in place from
     /// its file, whose next read would lose the edit.
     pub(crate) fn streamed_edit(&self, id: &str, mutates: bool, label: &str, layer: Option<u32>) -> Option<String> {
@@ -3642,8 +3688,8 @@ impl Session {
     /// A command run by another (a script's, a task's step) isn't checked: its history belongs to
     /// the command running it, which may still roll back. A table edit the desktop runs in the
     /// background is checked when its work starts ([`cmd::reads::ReadAhead::refresh_table_input`]).
-    /// An edit of several layers is measured by the one it names (except Delete, which sums every
-    /// selected layer), and memory outside the project
+    /// An edit of several layers is measured by the one it names (except Delete, Move, Rotate, Scale
+    /// and Flip, which sum the layers they change), and memory outside the project
     /// (results, caches, the clipboard) is left to the quarter [`rustgis_data::memory::usable`]
     /// keeps free.
     pub(crate) fn room_for_edit(
@@ -3663,12 +3709,14 @@ impl Session {
         {
             return Ok(None);
         }
-        let (name, full_copy, why, prepared_column_bytes) = if id == "edit.delete" && table.is_none() {
+        // These change several layers at once, and copy the rows of each.
+        let several = matches!(id, "edit.delete" | "edit.move" | "edit.rotate" | "edit.scale" | "edit.flip");
+        let (name, full_copy, why, prepared_column_bytes) = if several && table.is_none() {
             let mut full_copy: u64 = 0;
             let mut count = 0usize;
             let mut name = String::new();
-            for l in &self.project.map().layers {
-                if l.selection.is_empty() || l.is_streamed() {
+            for l in Self::selection_edited(self.project.map(), id) {
+                if l.is_streamed() {
                     continue;
                 }
                 full_copy = full_copy.saturating_add(self.undo_memory.rows_bytes(&l.dataset.features));
@@ -6848,11 +6896,17 @@ impl Session {
     /// projection doesn't reach (wholly past Web Mercator's 85°, say) doesn't move the view to it,
     /// and says so; an empty extent or view doesn't either, quietly.
     pub fn zoom_to(&mut self, e: &rustgis_geom::Extent) -> bool {
+        self.zoom_map_to(self.project.active_map, e, true)
+    }
+
+    fn zoom_map_to(&mut self, map_index: usize, e: &rustgis_geom::Extent, record: bool) -> bool {
         let (w, h) = self.view_size;
-        let m = self.map_mut();
         if e.is_empty() || w <= 1.0 || h <= 1.0 {
             return false;
         }
+        let Some(m) = self.project.maps.get_mut(map_index) else {
+            return false;
+        };
         if m.projection.is_globe() {
             rustgis_map::Globe::fit(&mut m.camera, e, w, h);
         } else if !m.fit_lonlat(e, w, h) {
@@ -6865,7 +6919,9 @@ impl Session {
             }
             return false;
         }
-        self.record_extent();
+        if record {
+            self.record_extent();
+        }
         true
     }
 
@@ -7014,6 +7070,12 @@ impl Session {
         self.zoom_layers(ids, of, false)
     }
 
+    /// Frames `ids` on the map at `map_index` without moving the active map or its navigation
+    /// history when `map_index` is not the map in view.
+    pub(crate) fn frame_map_layers(&mut self, map_index: usize, ids: &[u32], of: rustgis_map::ExtentOf) -> Option<bool> {
+        self.zoom_layers_on(map_index, ids, of, false, map_index == self.project.active_map)
+    }
+
     /// [`Session::zoom_to_layers`] for Zoom To Selection and Zoom To Layer, which take one point
     /// to the point scale ([`Session::set_point_scale`]) when there is one. Full Extent and the
     /// framing of what was just added keep the point's neighbourhood: they show the data, and
@@ -7023,7 +7085,18 @@ impl Session {
     }
 
     fn zoom_layers(&mut self, ids: &[u32], of: rustgis_map::ExtentOf, point_scale: bool) -> Option<bool> {
-        let m = self.map();
+        self.zoom_layers_on(self.project.active_map, ids, of, point_scale, true)
+    }
+
+    fn zoom_layers_on(
+        &mut self,
+        map_index: usize,
+        ids: &[u32],
+        of: rustgis_map::ExtentOf,
+        point_scale: bool,
+        record: bool,
+    ) -> Option<bool> {
+        let m = self.project.maps.get(map_index)?;
         let layers: Vec<&rustgis_map::Layer> = ids.iter().filter_map(|id| m.layer(*id)).collect();
         // In map coordinates first, where a layer's are its own: its longitude/latitude extent,
         // which converts every place, isn't worked out for it then.
@@ -7036,10 +7109,12 @@ impl Session {
                 // longitude/latitude, which says when the map can't show it.
                 if boxed.width() > 0.0 || boxed.height() > 0.0 {
                     let (w, h) = self.view_size;
-                    if !self.map_mut().fit_map_extent(&boxed, w, h) {
+                    if !self.project.maps.get_mut(map_index)?.fit_map_extent(&boxed, w, h) {
                         return Some(false);
                     }
-                    self.record_extent();
+                    if record {
+                        self.record_extent();
+                    }
                     return Some(true);
                 }
             }
@@ -7049,10 +7124,10 @@ impl Session {
             return None;
         }
         // One point goes to the point scale, when asked to and there is one.
-        if point_scale && lonlat.width() == 0.0 && lonlat.height() == 0.0 {
+        if point_scale && record && lonlat.width() == 0.0 && lonlat.height() == 0.0 {
             return Some(self.zoom_to_point(lonlat.center(), &lonlat));
         }
-        Some(self.zoom_to(&lonlat))
+        Some(self.zoom_map_to(map_index, &lonlat, record))
     }
 
     /// The layers on the active map it shows, by id, top first: what Full Extent zooms to.

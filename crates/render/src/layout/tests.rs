@@ -45,6 +45,11 @@ thread_local! {
     /// [`LegendRow::text_width`] a row's name or label: what a legend's layout costs, counted.
     pub(super) static SYMBOL_SIDES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TEXT_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many texts under a legend's classes were broken on this thread, and the count at which a
+    /// test's flag is raised, if one asked for that.
+    pub(super) static TEXT_BREAKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANCEL_AT_BREAK: std::cell::RefCell<Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>> =
+        const { std::cell::RefCell::new(None) };
     /// While a test counts them (`Some`): the column counts [`measure_within`] laid a legend's rows
     /// into on this thread, in turn.
     pub(super) static LAYOUTS_MEASURED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
@@ -3126,6 +3131,17 @@ fn a_legend_takes_up_to_six_columns() {
     assert_eq!(sizes.len(), MAX_LEGEND_COLUMNS);
 }
 
+/// Counts a broken text ([`TEXT_BREAKS`]), and cancels the drawing at the one a test asked for.
+pub(super) fn text_broken() {
+    let n = TEXT_BREAKS.get() + 1;
+    TEXT_BREAKS.set(n);
+    CANCEL_AT_BREAK.with_borrow(|at| {
+        if let Some((_, flag)) = at.as_ref().filter(|(at, _)| *at == n) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
 /// The calls to [`LegendRow::symbol_side`] and [`LegendRow::text_width`] `run` makes on this
 /// thread.
 fn legend_calls(run: impl FnOnce()) -> (usize, usize) {
@@ -3647,6 +3663,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         adapt: 0.0,
         z_adjust: None,
         tones: None,
+        rock_hachures: None,
     };
     for shadow in [0.0, 1.0] {
         let map = ramp_map(relief(shadow), rustgis_map::raster::Stretch::MinMax);
@@ -3841,6 +3858,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let mut m = Map::new(name.clone());
         assert_eq!(m.add_raster("dem", copy), 1);
@@ -3928,6 +3946,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -3997,6 +4016,7 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let map = ramp_map(relief, rustgis_map::raster::Stretch::MinMax);
         colorbar_page(&map, Orientation::Horizontal, false, "").data().iter().map(|c| u64::from(*c)).sum::<u64>()
@@ -4042,6 +4062,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+            rock_hachures: None,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -4149,6 +4170,7 @@ fn a_reliefs_adjusted_z_factor_grows_with_layout_frame_scale_while_cast_shadows_
             adapt: 0.0,
             z_adjust,
             tones: None,
+            rock_hachures: None,
         };
         let shadows = rl.cast_shadows(true, (0, 0), || {});
         let mut m = Map::new("m");
