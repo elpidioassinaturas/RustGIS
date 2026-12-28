@@ -14,6 +14,7 @@ use tiny_skia::{LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Tra
 
 use super::{Place, Smoothed, WaterCells, direct_of, full_turn_width, generalisation, sample, source};
 use crate::View;
+use crate::bands::Bands;
 use crate::canvas::Canvas;
 use crate::terrain::Water;
 
@@ -43,19 +44,34 @@ impl Hachures {
     }
 
     /// Draws the strokes on `pm`, whose pixels are `ppp` to a point; kept as vectors by a
-    /// recording.
+    /// recording. A large frame draws them in bands on several threads ([`crate::bands`]), as
+    /// stroking them on one takes about a second when they fill it.
     pub(crate) fn draw(&self, pm: &mut Canvas, ppp: f32) {
         let (paint, stroke) = self.paint();
+        pm.begin_bands();
         for path in &self.paths {
             pm.stroke_path(path, &paint, &stroke, Transform::from_scale(ppp, ppp), None);
         }
+        pm.end_bands();
     }
 
     /// [`Hachures::draw`] on a picture of the layer's own.
     pub(crate) fn draw_pixels(&self, pm: &mut Pixmap, ppp: f32) {
         let (paint, stroke) = self.paint();
+        let ts = Transform::from_scale(ppp, ppp);
+        let mut bands = crate::bands::applies(pm.width(), pm.height()).then(Bands::default);
         for path in &self.paths {
-            pm.stroke_path(path, &paint, &stroke, Transform::from_scale(ppp, ppp), None);
+            if bands.as_mut().is_some_and(|b| b.stroke(path, &paint, &stroke, ts)) {
+                continue;
+            }
+            // What waits goes first, to keep the order.
+            if let Some(b) = &mut bands {
+                b.draw(pm);
+            }
+            pm.stroke_path(path, &paint, &stroke, ts, None);
+        }
+        if let Some(mut b) = bands {
+            b.draw(pm);
         }
     }
 
@@ -468,6 +484,31 @@ mod tests {
         let h = drawn(&r, &style(&r, None, Some(TWO_MM), 0.0), &view, 1, MAX_SEEDS).unwrap();
         // The seam is at x = 200: seeds within a point of it look a point right across it.
         assert!(h.strokes().iter().any(|s| s[0].0 >= 199.0 && s[0].0 < 200.0 && s[1].0 < s[0].0), "none beside the seam");
+    }
+
+    /// Drawn in bands, a large frame's strokes look as drawn in one go: a hairline's coverage may
+    /// differ only where a band cuts it.
+    #[test]
+    fn strokes_drawn_in_bands_look_as_drawn_at_once() {
+        let r = plane(50.0);
+        let style = style(&r, None, Some(RockHachures::DEFAULT), 0.0);
+        let camera = Camera { center: Coord::new(1000.0, 1000.0), res: 1.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 1100.0, height: 1000.0, pixels_per_point: 1.0, camera, sky: false };
+        let h = drawn(&r, &style, &view, 1, MAX_SEEDS).unwrap();
+        assert!(crate::bands::applies(1100, 1000));
+        let (paint, stroke) = h.paint();
+        let mut at_once = Pixmap::new(1100, 1000).unwrap();
+        for path in &h.paths {
+            at_once.stroke_path(path, &paint, &stroke, Transform::identity(), None);
+        }
+        let mut in_bands = Pixmap::new(1100, 1000).unwrap();
+        h.draw_pixels(&mut in_bands, 1.0);
+        let mut canvas = Canvas::new(1100, 1000).unwrap();
+        h.draw(&mut canvas, 1.0);
+        assert!(canvas.into_pixmap().data() == in_bands.data(), "both routes alike");
+        let drawn = at_once.data().as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        let differ = at_once.data().as_chunks::<4>().0.iter().zip(in_bands.data().as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert!(drawn > 10_000 && differ < drawn / 100, "{differ} of {drawn}");
     }
 
     #[test]
