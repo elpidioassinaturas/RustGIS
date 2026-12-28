@@ -1280,6 +1280,60 @@ pub fn pages(s: &Session, i: usize) -> Result<(Doc, Vec<rustgis_render::report::
     Ok((doc, pages))
 }
 
+/// The resolution the Report pane's preview is drawn at.
+const PREVIEW_DPI: f64 = 60.0;
+
+/// A report built and laid out in pages.
+pub type Built = (Doc, Vec<rustgis_render::report::Page>);
+
+/// A page of a report, drawn for the Report pane.
+pub struct ReportPreview {
+    /// The report it is of, kept to turn its pages without building it again.
+    pub built: std::sync::Arc<Built>,
+    pub pixmap: tiny_skia::Pixmap,
+    /// The page drawn: the last one, where the one asked for is past it.
+    pub page: usize,
+    /// What its frames said of their cast shadows and of what else they approximated.
+    pub shadows: rustgis_render::ShadowsSaid,
+}
+
+/// Page `page` of report `i`, drawn from the features the layers hold ([`pages`]): of `built`, or
+/// built here without one.
+pub fn preview(s: &mut Session, i: usize, page: usize, built: Option<std::sync::Arc<Built>>) -> Result<ReportPreview, String> {
+    let built = match built {
+        Some(built) => built,
+        None => std::sync::Arc::new(pages(s, i)?),
+    };
+    // Told to stop while it was built: its page isn't drawn.
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let (doc, pages) = &*built;
+    let page = page.min(pages.len().saturating_sub(1));
+    let project = &mut s.project;
+    let (drawn, shadows) = rustgis_render::shadows_said(|| {
+        rustgis_render::report::draw_page(doc, pages, page, PREVIEW_DPI, &project.layouts, &mut project.maps)
+    });
+    let (pixmap, _, _) = drawn?;
+    Ok(ReportPreview { built, pixmap, page, shadows })
+}
+
+/// [`preview`], as work for a thread of its own, on a copy of `s` (#4605): with the copy's maps,
+/// whose reads the session takes back ([`Session::land_noted`]).
+pub fn preview_work(
+    s: &Session,
+    i: usize,
+    page: usize,
+    built: Option<std::sync::Arc<Built>>,
+) -> impl FnOnce() -> (Result<ReportPreview, String>, super::layout::PageMaps) + Send + 'static {
+    // Pictures are found beside the project.
+    let (copy, made, folder) = (super::layout::copy_of(s), (s.opened, s.revision), s.path.clone());
+    move || {
+        let (retained, mut copy) = copy();
+        copy.path = folder;
+        let drawn = preview(&mut copy, i, page, built);
+        (drawn, super::layout::PageMaps::of_copy(copy, made, retained))
+    }
+}
+
 /// [`pages`], with what the report leaves out.
 fn pages_noting(s: &Session, i: usize) -> Result<(Doc, Vec<rustgis_render::report::Page>, Cut), String> {
     let (doc, cut) = build_noting(s, i)?;
