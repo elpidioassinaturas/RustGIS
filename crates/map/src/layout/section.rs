@@ -1,5 +1,8 @@
 //! A map frame's section lines (#2863): where each runs, its name at both ends and its look.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::*;
 
 /// A section line over a map frame (#2863): the trace of a cross-section, its name at both ends
@@ -81,9 +84,7 @@ impl SectionLine {
     /// The ground length in metres of a line over the ground, on the WGS 84 ellipsoid; `None` for
     /// one straight on the page.
     pub fn ground_length_m(&self) -> Option<f64> {
-        let points = path_points(self.path()?);
-        let pieces = points.iter().zip(points.iter().skip(1));
-        Some(pieces.map(|(a, b)| rustgis_geom::wgs84_distance_m(*a, *b)).sum())
+        path_metres(self.path()?).last().copied()
     }
 
     /// A line through `at` by its direction's name, `horizontal` or `vertical`.
@@ -187,4 +188,51 @@ pub fn path_points(path: &[Coord]) -> Vec<Coord> {
         }));
     }
     out
+}
+
+/// How many paths' distances [`path_metres`] keeps.
+const KEPT_PATHS: usize = 32;
+
+/// A path and the metres to each of its [`path_points`].
+type Measured = (Vec<Coord>, Rc<[f64]>);
+
+/// The ground metres from a path's start to each of its [`path_points`], on the WGS 84 ellipsoid.
+/// The last paths asked are kept: a page asks on every screen frame, and a long path takes
+/// thousands of geodesics.
+pub fn path_metres(path: &[Coord]) -> Rc<[f64]> {
+    thread_local!(static KEPT: RefCell<Vec<Measured>> = const { RefCell::new(Vec::new()) });
+    KEPT.with_borrow_mut(|kept| {
+        if let Some((_, metres)) = kept.iter().find(|(p, _)| p == path) {
+            return metres.clone();
+        }
+        let points = path_points(path);
+        let pieces = points.iter().zip(points.iter().skip(1)).scan(0.0, |total, (a, b)| {
+            *total += rustgis_geom::wgs84_distance_m(*a, *b);
+            Some(*total)
+        });
+        let metres: Rc<[f64]> = points.first().map(|_| 0.0).into_iter().chain(pieces).collect();
+        if kept.len() >= KEPT_PATHS {
+            kept.remove(0);
+        }
+        kept.push((path.to_vec(), metres.clone()));
+        metres
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path's distances are worked out once, and again when the path changes (#5194).
+    #[test]
+    fn a_paths_distances_are_kept_until_it_changes() {
+        let mut path = [Coord::new(179.0, 0.0), Coord::new(-179.0, 0.0)];
+        let first = path_metres(&path);
+        assert!(Rc::ptr_eq(&first, &path_metres(&path)));
+        // Across ±180° the short way: two degrees of the equator.
+        assert!((first.last().unwrap() - 222_639.0).abs() < 1.0, "{first:?}");
+        assert_eq!(first.len(), path_points(&path).len());
+        path[1].x = -178.0;
+        assert!((path_metres(&path).last().unwrap() - 333_958.5).abs() < 1.0);
+    }
 }

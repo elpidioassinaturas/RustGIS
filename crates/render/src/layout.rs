@@ -12,7 +12,7 @@ use rustgis_map::layout::{
     INK, LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, MAX_SECTION_TICKS, Orientation, PT_PER_MM,
     SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase,
     TextFill, TextHalo, TextOutline, TextVAlign, TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale,
-    legend_columns_in_range, path_points,
+    legend_columns_in_range, path_metres, path_points,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};

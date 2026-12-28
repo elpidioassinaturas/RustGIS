@@ -348,12 +348,18 @@ pub(super) fn section_ticks(
             (drawn.iter().map(|&p| ground(p)).collect::<Option<_>>().ok_or(OFF_GROUND)?, drawn)
         }
     };
-    let mut total = 0.0;
-    let mut metres = vec![0.0];
-    for (p, q) in places.iter().zip(places.iter().skip(1)) {
-        total += rustgis_geom::wgs84_distance_m(*p, *q);
-        metres.push(total);
-    }
+    // (The places of a line over the ground are its `path_points`, whose distances are kept.)
+    let metres = match section.line.path() {
+        Some(path) => path_metres(path),
+        None => {
+            let pieces = places.iter().zip(places.iter().skip(1)).scan(0.0, |total, (p, q)| {
+                *total += rustgis_geom::wgs84_distance_m(*p, *q);
+                Some(*total)
+            });
+            std::iter::once(0.0).chain(pieces).collect()
+        }
+    };
+    let total = metres.last().copied().unwrap_or(0.0);
     // (A tick the line ends on counts.)
     let all = (total / step * (1.0 + 1e-9)).floor().max(0.0) as usize;
     let marks = (1..=all.min(MAX_SECTION_TICKS)).filter_map(|i| {
