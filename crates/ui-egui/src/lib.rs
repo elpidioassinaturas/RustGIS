@@ -2277,6 +2277,7 @@ impl RustGisApp {
         self.map.release_memory();
         self.session.release_memory();
         self.layout.release_memory();
+        self.reports.release_memory();
         if !std::mem::replace(&mut self.said_low_memory, true) {
             self.session.warn(tl!(
                 "The device is low on memory: RustGIS dropped the map tiles and drawings it kept to draw faster. They are made or downloaded again when needed."

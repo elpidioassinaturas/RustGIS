@@ -18223,6 +18223,10 @@ fn reports_group_summarise_relate_export_and_reopen() {
     assert_eq!(count(&s), 0, "an unsaved project reads no picture files");
     s.run("project.saveAs", &json!({"path": dir.join("p.rgis").to_str().unwrap()})).unwrap();
     assert_eq!(count(&s), 1, "only the relative path inside the project folder");
+    // So does the pane's preview, drawn on a copy of the project (#4605).
+    let (drawn, _) = crate::cmd::report::preview_work(&s, pi, 0, None)();
+    let pictures = drawn.unwrap().built.0.blocks.iter().filter(|b| matches!(b, Block::Picture { .. })).count();
+    assert_eq!(pictures, 1, "the preview finds the project's folder");
     // Renaming a report keeps links to it; exports are .pdf or .png only.
     s.run("report.update", &json!({"report": "Cities", "name": "World cities"})).unwrap();
     let countries = s.project.reports.iter().find(|r| r.name == "Countries").unwrap();
