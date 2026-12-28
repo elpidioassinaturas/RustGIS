@@ -21,6 +21,7 @@ pub mod graphics;
 pub mod graticule;
 pub mod ground;
 pub mod hit_index;
+pub mod join;
 pub mod label_by;
 pub mod layout;
 mod legend_classes;
@@ -371,6 +372,10 @@ pub struct Layer {
     /// Domains, subtypes, attribute rules, contingent values, archive and templates.
     #[serde(default, skip_serializing_if = "design::Design::is_empty")]
     pub design: design::Design,
+    /// Tables and layers joined by a key (#4161), their fields after the layer's own in `dataset`
+    /// while they are found; saved without those columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<join::Join>,
     /// Set for raster layers (whose `dataset` is empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raster: Option<RasterLayer>,
@@ -561,7 +566,15 @@ fn de_renderer_counted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rendere
 
 impl Serialize for Layer {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        Layer::serialize(self, s)
+        // Saved without the joined columns (#4161): the joins are worked out again on reading.
+        match self.own_dataset() {
+            std::borrow::Cow::Borrowed(_) => Layer::serialize(self, s),
+            std::borrow::Cow::Owned(dataset) => {
+                let mut own = self.clone();
+                own.dataset = dataset;
+                Layer::serialize(&own, s)
+            }
+        }
     }
 }
 
@@ -631,6 +644,7 @@ impl Layer {
             blend: _,
             mask: _,
             raster_mask: _,
+            joins: _,
             shadow: _,
             glow: _,
             tone: _,
@@ -834,7 +848,7 @@ impl Layer {
     /// Names the first few saved fields a replaced source's `fresh` ones don't have, which go, with the
     /// names a person gave them.
     pub fn removed_source_fields_note(&self, fresh: &[rustgis_data::Field]) -> Option<String> {
-        Self::removed_fields_note(&self.dataset.fields, fresh)
+        Self::removed_fields_note(&self.own_dataset().fields, fresh)
     }
 
     /// Gives `fresh` fields, read anew, what the project holds of the layer's own fields of those
@@ -958,6 +972,7 @@ impl Layer {
             blend: effects::Blend::Normal,
             mask: None,
             raster_mask: None,
+            joins: Vec::new(),
             shadow: None,
             glow: None,
             tone: None,
@@ -6847,6 +6862,7 @@ impl Layer {
             blend: _,
             mask: _,
             raster_mask: _,
+            joins: _,
             shadow: _,
             glow: _,
             tone: _,

@@ -2871,10 +2871,12 @@ impl Session {
             // Before every command, a script's or task's too: one before it in the same script may
             // have changed a map's projection.
             s.note_shown_systems();
+            s.refresh_joins();
             let result = s.run_command(id, params);
             // A command may change a map's projection, or add layers to it.
             if s.depth == 0 {
                 s.note_shown_systems();
+                s.refresh_joins();
                 if !ui_owns_cjk_scan_notice()
                     && let Some(summary) = take_cjk_scan_summary_for_session()
                     && let Some(msg) = summary.notice()
@@ -3120,6 +3122,7 @@ impl Session {
         if let Some(why) = blocked {
             return Err(self.condition_error(&spec, params, why));
         }
+        cmd::join::refuse_write(self, spec.id, params)?;
         let (mutates, label) = (spec.mutates, spec.label);
         let target = self.edit_preflight_target(&spec, params, named, active, table)?;
         // An edit of a table edits no layer: a streamed active layer doesn't stop it.

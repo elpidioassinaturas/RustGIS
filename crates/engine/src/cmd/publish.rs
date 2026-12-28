@@ -104,8 +104,10 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
     #[cfg(not(target_arch = "wasm32"))]
     {
         use super::exports::{Then, Wrote};
+        // Without joined fields (#4161), which are never written to the file.
         let (synced, path, dataset, instance, name) =
-            (synced.clone(), path.to_string(), l.dataset.clone(), l.instance_id(), l.name.clone());
+            (synced.clone(), path.to_string(), l.own_dataset().into_owned(), l.instance_id(), l.name.clone());
+        let shown = l.dataset.clone();
         Ok(Box::new(move || {
             // The digests the record needs, before anything is written, so Cancel can't leave a
             // written file without its record, kept for the publish, which takes them for the
@@ -190,10 +192,10 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                         // value, whole numbers as integers). Edited, it keeps its edits, which
                         // the file then lacks.
                         if let Some(held) = held
-                            && l.dataset.features.shares(&dataset.features)
-                            && l.dataset.fields == dataset.fields
-                            && l.dataset.crs == dataset.crs
-                            && l.dataset.held_in == dataset.held_in
+                            && l.dataset.features.shares(&shown.features)
+                            && l.dataset.fields == shown.fields
+                            && l.dataset.crs == shown.crs
+                            && l.dataset.held_in == shown.held_in
                         {
                             l.dataset.features = held.features;
                             l.dataset.fields = held.fields;
@@ -270,9 +272,10 @@ pub(crate) fn sync_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWor
     let l = s.map().layer(id)?;
     let (synced, path, dataset) = (l.synced.clone()?, l.dataset.source.clone().filter(|p| local_file(p))?, l.dataset.clone());
     let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
+    let own = l.own_dataset().into_owned();
     Some(super::reads::ahead("Source File State", ahead_key(id), move || {
         let changed = synced.files.changed(std::path::Path::new(&path)).map_err(|e| e.to_string());
-        let rows = synced.digest_of(&dataset).map_err(|e| e.to_string());
+        let rows = synced.digest_of(&own).map_err(|e| e.to_string());
         Checked { synced, path, dataset, rows, changed, _retained: retained }
     }))
 }
@@ -310,7 +313,7 @@ fn sync_state(s: &mut Session, p: &Value) -> CmdResult {
             // Checking again here would hold the window: the check made on its thread is dropped.
             Some(_) => return Err("the layer or its file's record changed while it was checked: check again".into()),
             None => (
-                synced.digest_of(&l.dataset).map_err(|e| e.to_string())?,
+                synced.digest_of(&l.own_dataset()).map_err(|e| e.to_string())?,
                 synced.files.changed(std::path::Path::new(&path)).map_err(|e| e.to_string())?,
             ),
         };

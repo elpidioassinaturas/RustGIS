@@ -1440,11 +1440,16 @@ fn sync_area_counting(
             let Some(sl) = src.layers.iter_mut().find(|l| l.id == ol.id && !l.is_raster()) else { continue };
             let (lname, sl_id) = (sl.name.clone(), sl.id);
             let lost_before = lost.len();
+            // Without joined fields (#4161): they are no part of what either side edits.
+            sl.detach_joins();
+            let mut ol = ol.clone();
+            ol.detach_joins();
             // Compared and merged in longitude/latitude, as a package returns its features, whatever
             // system the source, its last synced copy or the package hold them in; the source is
             // written back in its own, its unchanged places as stored (`results_from_lonlat`).
             let ol_ds = ol.dataset.in_lonlat().map_err(|e| sync_error(&ol.name, e))?;
-            let last_synced = area.data.layers.iter().find(|l| l.id == ol.id).map(|l| &l.dataset);
+            let synced_own = area.data.layers.iter().find(|l| l.id == ol.id).map(rustgis_map::Layer::own_dataset);
+            let last_synced = synced_own.as_deref();
             let baseline = last_synced.map(|d| d.in_lonlat()).transpose().map_err(|e| sync_error(&ol.name, e))?;
             // Fields are matched by name, not by position: a field added to the source meanwhile, or
             // the fields put in another order, changes no feature's values. `to_source[i]` is the
