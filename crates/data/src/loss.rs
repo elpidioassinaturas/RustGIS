@@ -323,6 +323,12 @@ loss_codes! {
         "A layout element anchored to a place on a map frame was left out of the export, because the frame doesn't show that place.",
         "Move the frame's centre or change its scale so the place is inside it, change the element's anchor, or remove the anchor.",
     ),
+    DroppedSectionLine => (
+        "dropped.section-line",
+        Dropped,
+        "A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them. The notice says which, and why.",
+        "Move the section line, or the frame's centre or scale, so that all of it is inside the frame, and make the frame larger or its shape wider where the names have no room.",
+    ),
     DroppedAnchorUnlinked => (
         "dropped.anchor-unlinked",
         Dropped,
@@ -1054,6 +1060,18 @@ loss_codes! {
         Assumed,
         "A line's one-way value was not understood, so RustGIS took the line as open both ways.",
         "Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed)."
+    ),
+    DroppedJoin => (
+        "dropped.join",
+        Dropped,
+        "A join, or the fields it adds, was left out.",
+        "Save or package the project, which holds the table or layer a join reads, and give a layer at most 16 joins."
+    ),
+    ChangedJoin => (
+        "changed.join",
+        Changed,
+        "Joined fields were written as the layer's own fields, without the join that kept them up to date.",
+        "Keep the project: what was packaged no longer follows changes to the joined table."
     ),
 }
 

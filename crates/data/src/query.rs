@@ -1043,6 +1043,9 @@ struct Parser<'a> {
     /// there, and what is wrong in what was typed before (a field no layer has, a date against
     /// a number) doesn't stop it. `None` everywhere else, which changes nothing.
     probe: Option<RefCell<Probe>>,
+    /// Set by [`missing_fields`]: the names read that the data has no field of, each then read as
+    /// no value. `None` everywhere else.
+    missing: Option<RefCell<Vec<String>>>,
     /// The calls being read, innermost last: the function (`None` for a name no function has),
     /// which argument, and the token of its `(`.
     calls: Vec<(Option<Func>, usize, usize)>,
@@ -1501,7 +1504,13 @@ impl Parser<'_> {
         match self.ds.field_index(name) {
             Some(i) => Ok(Expr::Field(i)),
             None if self.probing() => Ok(Expr::Lit(Value::Null)),
-            None => Err(ParseFailure::NoField(format!("no field named '{name}'"))),
+            None => match &self.missing {
+                Some(missing) => {
+                    missing.borrow_mut().push(name.into());
+                    Ok(Expr::Lit(Value::Null))
+                }
+                None => Err(ParseFailure::NoField(format!("no field named '{name}'"))),
+            },
         }
     }
     /// `m` in units of `size`, on a layer of the kind it measures.
@@ -1828,6 +1837,26 @@ pub fn parse_fields_with_diagnostics(text: &str, ds: &Dataset) -> Result<Expr, S
     parse_expression(text, ds, false).map_err(ParseFailure::diagnostic)
 }
 
+/// The names `text` reads that `ds` has no field of, as when some are still to be added (a
+/// join's, #4161): `None` when it doesn't parse even so.
+pub fn missing_fields(text: &str, ds: &Dataset) -> Option<Vec<String>> {
+    let toks = lex_first_detailed(text, false, usize::MAX).ok()?.toks;
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        ds,
+        depth: 0,
+        area_check: OnceCell::new(),
+        validate_areas: false,
+        check_cancel: false,
+        probe: None,
+        missing: Some(RefCell::default()),
+        calls: Vec::new(),
+    };
+    let read = !p.toks.is_empty() && p.or().is_ok() && p.pos == p.toks.len();
+    read.then(|| p.missing.take().unwrap_or_default().into_inner())
+}
+
 fn parse_expression(text: &str, ds: &Dataset, validate_areas: bool) -> Result<Expr, ParseFailure> {
     parse_expression_inner(text, ds, validate_areas, false)
 }
@@ -1837,8 +1866,9 @@ fn parse_expression_inner(text: &str, ds: &Dataset, validate_areas: bool, check_
     if toks.is_empty() {
         return Err(ParseFailure::Syntax { detail: "the expression is empty".into(), summary: "The expression is empty." });
     }
+    let area_check = OnceCell::new();
     let mut p =
-        Parser { toks, pos: 0, ds, depth: 0, area_check: OnceCell::new(), validate_areas, check_cancel, probe: None, calls: Vec::new() };
+        Parser { toks, pos: 0, ds, depth: 0, area_check, validate_areas, check_cancel, probe: None, missing: None, calls: Vec::new() };
     let e = p.or()?;
     if p.pos < p.toks.len() {
         return Err(ParseFailure::Syntax {
@@ -2535,13 +2565,13 @@ impl<'a> Eval<'a> {
                     .map(Value::Int)
                     .unwrap_or(Value::Null),
                 Var::Measure(m, size) => match if let Some(feature) = self.feature {
-                    feature.geometry.as_ref()
+                    feature.geometry.as_ref().map(std::borrow::Cow::Borrowed)
                 } else {
                     self.ds.features.row(self.row).and_then(|f| f.geometry())
                 } {
                     None => Value::Null,
                     // Measured in longitude/latitude: a place that can't be converted is an error.
-                    Some(g) => match self.ds.wgs84_measure(g, *m) {
+                    Some(g) => match self.ds.wgs84_measure(&g, *m) {
                         Err(_) => self.fail(Fault::Unmeasurable),
                         // A hole larger than its polygon measures below zero: no sensible area.
                         Ok(v) => v.filter(|v| *v >= 0.0).map(|v| real(v / size)).unwrap_or(Value::Null),

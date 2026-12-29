@@ -377,8 +377,8 @@ pub(crate) fn reloaded_label_losses(
     partial: bool,
 ) -> LabelReloadLosses {
     let reads = |t: &str| rustgis_data::query::parse_fields(t, &layer.dataset).is_ok();
-    // What reads a join's field isn't lost by the source (#4161).
-    let joined = |t: &str| crate::cmd::join::names_join(&layer.joins, t);
+    // What waits only for a join's fields isn't lost by the source (#4161).
+    let joined = |t: &str| crate::cmd::join::awaits(&layer.joins, &layer.dataset, t);
     let lost_by: usize = layer
         .labels
         .in_order()
@@ -458,9 +458,11 @@ pub(crate) fn reloaded_label_losses(
             }
         }
     }
+    // A line is lost when one of its coordinates is, a join's beside it or not.
     let line_unread = |c: &&rustgis_map::LabelClass| c.callout_line_unread(&layer.dataset);
-    let lines = layer.labels.in_order().filter(line_unread);
-    losses.callout_lines = lines.filter(|c| !c.callout_from.iter().flatten().any(|f| joined(f))).count();
+    let numeric = |f: &str| layer.dataset.field_index(f).and_then(|i| layer.dataset.fields.get(i)).is_some_and(|f| f.ty.is_numeric());
+    let gone = |f: &String| !numeric(f) && !crate::cmd::join::awaits_field(&layer.joins, &layer.dataset, f);
+    losses.callout_lines = layer.labels.in_order().filter(line_unread).filter(|c| c.callout_from.iter().flatten().any(gone)).count();
     losses
 }
 
@@ -532,14 +534,13 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             layer.labels.default.moved.clear();
             layer.labels.classes.iter_mut().for_each(|class| class.moved.clear());
             // The joins are worked out again after the command: what reads one isn't judged here.
-            let joins = &layer.joins;
-            let joined = |text: &str| crate::cmd::join::names_join(joins, text);
+            let named = |name: &str| crate::cmd::join::awaits_field(&layer.joins, &layer.dataset, name);
             let joined_renderer = match &layer.renderer {
                 rustgis_map::Renderer::Single(_) => false,
-                rustgis_map::Renderer::Unique { expression: Some(e), .. } => joined(e),
+                rustgis_map::Renderer::Unique { expression: Some(e), .. } => crate::cmd::join::awaits(&layer.joins, &layer.dataset, e),
                 rustgis_map::Renderer::Unique { field, .. }
                 | rustgis_map::Renderer::Graduated { field, .. }
-                | rustgis_map::Renderer::Proportional { field, .. } => joined(field),
+                | rustgis_map::Renderer::Proportional { field, .. } => named(field),
             };
             let invalid_renderer = !joined_renderer
                 && match &layer.renderer {
@@ -563,7 +564,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             // sizes nothing: cleared, as deleting its field clears it.
             let numeric =
                 |field: &str| layer.dataset.field_index(field).and_then(|i| layer.dataset.fields.get(i)).is_some_and(|f| f.ty.is_numeric());
-            if layer.size_by.as_ref().is_some_and(|by| !numeric(&by.field) && !crate::cmd::join::names_join(&layer.joins, &by.field)) {
+            if layer.size_by.as_ref().is_some_and(|by| !numeric(&by.field) && !named(&by.field)) {
                 if partial {
                     kept = true;
                 } else {
@@ -580,7 +581,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             {
                 use crate::cmd::effects::Weighing;
                 let weighing = match rustgis_data::query::parse_fields(w, &layer.dataset) {
-                    _ if partial || crate::cmd::join::names_join(&layer.joins, w) => Weighing::Weighs,
+                    _ if partial || crate::cmd::join::awaits(&layer.joins, &layer.dataset, w) => Weighing::Weighs,
                     Err(_) => Weighing::Nothing(String::new()),
                     Ok(e) => crate::cmd::effects::weighs_nothing_after_refresh(w, &e, &layer.dataset),
                 };
@@ -598,16 +599,18 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                 t.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, ds).is_ok())
             };
             let by_text = |c: &rustgis_map::LabelClass, ds: &rustgis_data::Dataset| reads(&c.by.text, ds);
-            let joins = &layer.joins;
-            let joined = |text: &str| crate::cmd::join::names_join(joins, text);
-            let joined_class = |c: &rustgis_map::LabelClass| joined(&c.field) || c.by.text.as_deref().is_some_and(joined);
+            let (joins, ds) = (&layer.joins, &layer.dataset);
+            let named = |name: &str| crate::cmd::join::awaits_field(joins, ds, name);
+            let joined_class = |c: &rustgis_map::LabelClass| {
+                named(&c.field) || c.by.text.as_deref().is_some_and(|t| crate::cmd::join::awaits(joins, ds, t))
+            };
             if partial {
                 let ds = &layer.dataset;
                 kept |= layer.labels.enabled
                     && layer.labels.in_order().any(|c| {
                         c.visible && !c.field.is_empty() && ds.field_index(&c.field).is_none() && !by_text(c, ds) && !joined_class(c)
                     });
-            } else if layer.dataset.field_index(&layer.labels.default.field).is_none() && !joined(&layer.labels.default.field) {
+            } else if layer.dataset.field_index(&layer.labels.default.field).is_none() && !named(&layer.labels.default.field) {
                 // A field the service dropped isn't kept, even under a text expression (a web style
                 // would label by it).
                 layer.labels.default.field.clear();
@@ -623,9 +626,9 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             }
             // A class on a join's field stays on it.
             let kept_fields: Vec<(usize, String)> =
-                (layer.labels.classes.iter().enumerate()).filter(|(_, c)| joined(&c.field)).map(|(i, c)| (i, c.field.clone())).collect();
+                (layer.labels.classes.iter().enumerate()).filter(|(_, c)| named(&c.field)).map(|(i, c)| (i, c.field.clone())).collect();
             let mut moved_classes = if partial { Vec::new() } else { layer.labels.repoint_missing_fields(&layer.dataset) };
-            moved_classes.retain(|(_, named, _)| !crate::cmd::join::names_join(&layer.joins, named));
+            moved_classes.retain(|(_, field, _)| !crate::cmd::join::awaits_field(&layer.joins, &layer.dataset, field));
             for (i, field) in kept_fields {
                 if let Some(class) = layer.labels.classes.get_mut(i) {
                     class.field = field;
@@ -649,7 +652,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
                 // Named with its layer, for one notice for the refresh.
                 relabelled.extend(moved_classes.into_iter().map(|(class, named, now)| (format!("{name} \u{203a} {class}"), named, now)));
             }
-            let query = layer.definition_query.as_deref().filter(|q| !crate::cmd::join::names_join(&layer.joins, q));
+            let query = layer.definition_query.as_deref().filter(|q| !crate::cmd::join::awaits(&layer.joins, &layer.dataset, q));
             if let Some(e) = query.and_then(|q| rustgis_data::query::parse_fields(q, &layer.dataset).err()) {
                 if partial {
                     kept_queries.push((name.clone(), e));
@@ -662,7 +665,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             let mut first_filter_err = None;
             layer.display_filters.retain(|f| match rustgis_data::query::parse_fields(&f.where_, &layer.dataset) {
                 Ok(_) => true,
-                Err(_) if crate::cmd::join::names_join(&layer.joins, &f.where_) => true,
+                Err(_) if crate::cmd::join::awaits(&layer.joins, &layer.dataset, &f.where_) => true,
                 Err(e) => {
                     bad_filters += 1;
                     if first_filter_err.is_none() {
@@ -1215,6 +1218,56 @@ mod tests {
         let labels = &s.map().layer(old).unwrap().labels;
         assert!(labels.enabled);
         assert_eq!((labels.default.field.as_str(), labels.classes[0].field.as_str()), ("", "census.kind"));
+    }
+
+    /// A setting is kept through a refresh only when the fields it lacks are all a join's: one
+    /// that also reads a field the service dropped is judged, and said (#4161).
+    #[test]
+    fn a_refresh_judges_a_setting_that_reads_a_dropped_field_beside_a_join() {
+        let url = "https://group-none757.example.org/collections";
+        let items = |properties: Value| {
+            json!({"type": "FeatureCollection", "features": [{"type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [1, 2]}, "properties": properties}]})
+            .to_string()
+        };
+        let mut s = Session::new(crate::Project::default());
+        let mut p = json!({"url": url, "type": "ogcapi", "text": document(&["old"]).to_string()});
+        p["responses"] = answers(&mut s, &p, &items(json!({"code": 1, "amount": 2, "y": 3, "kind": "a"})));
+        let imported = s.run("service.import", &p).unwrap();
+        let old = imported["layers"][0].as_u64().unwrap() as u32;
+        s.run("layer.addDataText", &json!({"fileName": "census.csv", "text": "code,people\n1,120\n", "name": "census"})).unwrap();
+        s.run("layer.addJoin", &json!({"layer": old, "field": "code", "joinTable": "census"})).unwrap();
+        let both = "\"census.people\" > 0 AND amount > 0";
+        let filter = |name: &str, where_: &str| rustgis_map::effects::DisplayFilter {
+            name: name.into(),
+            min_scale: None,
+            max_scale: None,
+            where_: where_.into(),
+        };
+        s.run("layer.aggregation", &json!({"layer": old, "shape": "heatmap", "weight": "\"census.people\""})).unwrap();
+        let layer = s.map_mut().layer_mut(old).unwrap();
+        layer.aggregation.as_mut().unwrap().heat.as_mut().unwrap().weight = Some("\"census.people\" + amount".into());
+        layer.definition_query = Some(both.into());
+        // Text in quotes is a value, not a field of the join.
+        layer.display_filters = vec![filter("Both", both), filter("Text", "kind = 'census.people'")];
+        layer.labels.enabled = true;
+        layer.labels.default.field = "code".into();
+        layer.labels.default.by.text = Some("\"census.people\" || amount".into());
+        layer.labels.default.priority = Some("\"census.people\" + amount".into());
+        layer.labels.default.callout = Some(20.0);
+        layer.labels.default.callout_from = Some(["census.people".into(), "y".into()]);
+        let mut q = json!({"group": imported["group"], "text": document(&["old"]).to_string()});
+        q["responses"] = answers(&mut s, &p, &items(json!({"code": 1})));
+        let mark = s.notice_mark();
+        s.run("service.refresh", &q).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.to_string()).collect();
+        let layer = s.map().layer(old).unwrap();
+        assert!(layer.definition_query.is_none(), "{said:?}");
+        assert!(layer.display_filters.is_empty(), "{:?} {said:?}", layer.display_filters);
+        assert!(layer.aggregation.as_ref().unwrap().heat.as_ref().unwrap().weight.is_none(), "{said:?}");
+        for part in ["definition quer", "display filter", "heat", "expression", "priorit", "callout line"] {
+            assert!(said.iter().any(|t| t.to_lowercase().contains(part)), "{part}: {said:?}");
+        }
     }
 
     #[test]

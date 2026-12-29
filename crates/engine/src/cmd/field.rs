@@ -538,11 +538,13 @@ fn build_package(
     // Standalone tables stay behind, so a join of one goes without its fields (#4161).
     for map in &project.maps {
         for layer in &map.layers {
-            for join in layer.joins.iter().filter(|j| !super::items::names_layer(&map.layers, layer, &j.from)) {
-                losses.push(format!(
+            let held = |j: &&rustgis_map::join::Join| super::join::reads_from(&map.layers, &s.project.tables, layer, j).flatten().is_some();
+            for join in layer.joins.iter().filter(|j| !held(j)) {
+                let said = format!(
                     "{}: the fields of join '{}' aren't in the field package, as '{}' isn't in it",
                     layer.name, join.name, join.from
-                ));
+                );
+                losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedJoin, said));
             }
         }
     }

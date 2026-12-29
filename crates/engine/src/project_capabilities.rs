@@ -929,6 +929,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-section", command_uses_section),
     ("layout-profile", command_uses_profile),
     ("layout-section-line", command_uses_section_line),
+    ("layout-profile-fills", command_uses_profile_fills),
     ("layout-bivariate", command_uses_bivariate),
     ("layout-bivariate-shares", command_uses_bivariate_shares),
     ("layout-text-size", command_uses_text_size),
@@ -2373,6 +2374,26 @@ fn command_uses_section(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A profile filled by a layer's polygons (#5194).
+fn uses_profile_fills(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::Profile(p) if p.fills.is_some())
+}
+
+/// A layout command that gives a profile `fills` (#5194), which an older reader ignores.
+fn command_uses_profile_fills(id: &str, params: &Value) -> bool {
+    let filled = params.get("fills").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            filled && params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("profile"))
+        }
+        "layout.update" => filled,
+        // A layout file, read as each of these commands reads its own (`imported_layout_text`).
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"fills\""], uses_profile_fills),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_profile_fills)),
+        _ => false,
+    }
+}
+
 /// A map frame with a section over the ground, or a profile with an exaggeration (#5194).
 fn uses_section_line(e: &rustgis_map::layout::Element) -> bool {
     match &e.kind {
@@ -2407,7 +2428,8 @@ fn command_uses_section_line(id: &str, params: &Value) -> bool {
 /// The keys of `layout.update` only a profile reads (#2863 part 2), besides a `section` given as a
 /// name, which a map frame takes as an object. A chart drawn as a range takes `min` too (#5314):
 /// an update doesn't say which it changes, and a reader that knows the range knows the profile.
-const PROFILE_ONLY_KEYS: &[&str] = &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration"];
+const PROFILE_ONLY_KEYS: &[&str] =
+    &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration", "fills"];
 
 /// A layout command that adds, changes or brings in a profile beside a map frame (#2863 part 2): an
 /// older reader refuses the kind `profile` of `layout.addElement`, the keys of `layout.update` only
@@ -4152,6 +4174,12 @@ fn tile_scaled(t: &rustgis_map::TileLayer) -> bool {
     t.kind == rustgis_map::tiles::TileKind::Cog && addresses.any(|u| address_scaled(u))
 }
 
+/// Whether some of a dated tile layer's files are public (#5922): an older reader would send the
+/// other dates' login with them, and save the layer without saying which they are.
+fn tile_public_dates(t: &rustgis_map::TileLayer) -> bool {
+    !t.time_public.is_empty()
+}
+
 /// A COG address whose look draws in physical units: embeddings, dequantised from their stored
 /// values, never are.
 fn address_scaled(url: &str) -> bool {
@@ -4522,6 +4550,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
+    let mut public_dates = false;
     let mut oriented = false;
     let mut fitted = false;
     let mut turned = false;
@@ -4683,6 +4712,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
+        public_dates |= map.tiles.iter().any(tile_public_dates);
         oriented |= map.layers.iter().any(scan_exif);
         fitted |= map.layers.iter().any(scan_fit);
         turned |= map.layers.iter().any(scan_turn);
@@ -4742,6 +4772,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (credit, "layer-credit"),
         (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
+        (public_dates, "tile-public-dates"),
         (oriented, "scan-exif"),
         (fitted, "scan-fit"),
         (turned, "scan-turn"),
@@ -5009,6 +5040,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
         (elements().any(uses_section_line), "layout-section-line"),
+        (elements().any(uses_profile_fills), "layout-profile-fills"),
         (elements().any(is_bivariate), "layout-bivariate"),
         (elements().any(has_bivariate_shares), "layout-bivariate-shares"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
@@ -6037,6 +6069,43 @@ mod tests {
         assert!(plain["maps"][0]["tiles"][0].get("mask").is_none(), "no mask, no key");
     }
 
+    /// A data cube with a public date beside one a login is for (#5922) reads back saying which it
+    /// is, and saving names `tile-public-dates`; one without names nothing. A date the layer has no
+    /// file for isn't kept.
+    #[test]
+    fn tile_public_dates_fixture_reads_its_dates() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/tile_public_dates.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["tile-public-dates"]));
+        assert_eq!(map_file_requires(&fixture.maps[0]), ["tile-public-dates"]);
+        let tile = &fixture.maps[0].tiles[0];
+        let read: Vec<_> = tile.time_urls.iter().map(|(_, u)| tile.reads_anonymously(u)).collect();
+        assert!(!tile.anonymous && read == [true, false], "{read:?}");
+        assert_eq!(tile.login_url(), tile.time_urls[1].1);
+        let reopened = Project::from_json(&saved.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&reopened).unwrap(), saved);
+        // What a file may hold comes to one form, which names nothing where no date differs.
+        let [a, b] = [tile.time_urls[0].0, tile.time_urls[1].0];
+        let settled = |public: Vec<f64>, same_file: bool| {
+            let mut p = fixture.clone();
+            let t = &mut p.maps[0].tiles[0];
+            t.time_public = public;
+            if same_file {
+                t.time_urls[1].1 = t.time_urls[0].1.clone();
+            }
+            t.repair().unwrap();
+            (t.anonymous, t.time_public.clone(), serde_json::to_value(&p).unwrap().get("requires").is_some())
+        };
+        assert_eq!(settled(vec![a, 5.0, f64::NAN, a], false), (false, vec![a], true));
+        let mut zero = tile.clone();
+        (zero.time_urls[0].0, zero.time_public) = (0.0, vec![-0.0]);
+        zero.repair().unwrap();
+        assert!(zero.reads_anonymously(&zero.time_urls[0].1), "either zero is the same date");
+        assert_eq!(settled(vec![5.0], false), (false, vec![], false));
+        assert_eq!(settled(vec![b, a], false), (true, vec![], false), "public throughout");
+        assert_eq!(settled(vec![a], true), (false, vec![], false), "a file the other date reads with a login");
+    }
+
     /// A data cube drawn in physical units (#3955) reads back with its look and saving names
     /// `raster-scaled`, as a map file's header does; one drawn as stored names nothing, as a
     /// project saved before opens. So does a saved step switching a tile layer to physical units.
@@ -7023,6 +7092,7 @@ mod tests {
                 json!({"kind": "section", "direction": "line", "from": [0, 0], "to": [1, 1]}),
             ),
             (&["layout-profile", "layout-section-line"], "layout.addElement", json!({"kind": "profile", "exaggeration": 5})),
+            (&["layout-profile", "layout-profile-fills"], "layout.addElement", json!({"kind": "profile", "fills": {"layer": "Geology"}})),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
             // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone

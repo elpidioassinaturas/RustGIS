@@ -34,6 +34,7 @@ mod marked;
 mod north;
 mod picture;
 mod profile;
+mod profile_fills;
 mod scale_bar;
 mod section;
 mod swatch;
@@ -57,6 +58,7 @@ pub(crate) use marked::*;
 use north::*;
 pub use picture::*;
 pub use profile::*;
+pub use profile_fills::{Band, Split};
 pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
@@ -920,7 +922,7 @@ fn draw_page(
                 // The grid is drawn with the frame's map, before its attribution, which keeps
                 // clear of the grid's labels.
                 let grids: Vec<Grid> = drawn_grids(e).cloned().collect();
-                let traces = section_traces(map, &cam, (fw, fh), outline, sections.iter().map(|s| &s.line));
+                let traces = section_traces(map, &cam, (fw, fh), outline, sections.iter().map(|s| &s.line), &Default::default());
                 let sections: Vec<_> = sections.iter().zip(traces).filter_map(|(s, trace)| Some((s, trace.ok()?))).collect();
                 let over = FrameOver {
                     grids: &grids,
@@ -1414,7 +1416,9 @@ fn draw_page(
                 let read = profile_samples(layout, maps, p);
                 pending.profiles.extend(profile_note(e, &read));
                 match read {
-                    Ok((samples, section)) => draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, ppp),
+                    Ok((samples, section)) => {
+                        draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, paper_under(layout, e), ppp)
+                    }
                     Err(_) => placeholder(&mut pm, r, "Profile", ppp),
                 }
             }

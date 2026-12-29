@@ -115,6 +115,15 @@ pub fn server_identity(conn: &Conn) -> Option<String> {
     conn.server_identity()
 }
 
+/// Whether a server that answered the identity's query with this error will again: it doesn't let
+/// the user ask, or has no such function. A query cancelled or timed out is asked again next time.
+fn never_says_identity(code: Option<&postgres::error::SqlState>) -> bool {
+    use postgres::error::SqlState;
+    [&SqlState::INSUFFICIENT_PRIVILEGE, &SqlState::UNDEFINED_FUNCTION, &SqlState::FEATURE_NOT_SUPPORTED]
+        .into_iter()
+        .any(|c| code == Some(c))
+}
+
 /// Queries the cluster system identifier and current database name on an active client or
 /// transaction. Returns `None` if `pg_control_system()` is unavailable or restricted.
 /// Queries PostgreSQL's cluster `system_identifier` and `current_database()` on `c`.
@@ -330,6 +339,33 @@ struct PgClient {
     client: postgres::Client,
     plain: bool,
     epoch: u64,
+    /// The identity of the server this client is on, once asked; `Some(None)` where it doesn't say.
+    server_id: Option<Option<String>>,
+}
+
+impl PgClient {
+    /// The identity of the server this client is on, asked once: outside a transaction, which a
+    /// server that refuses to say would end.
+    fn known_server(&mut self) -> Option<String> {
+        if self.server_id.is_none() {
+            self.server_id = match server_identity_on(&mut self.client) {
+                Ok(id) => Some(id),
+                // Refused by the server, as it will be again.
+                Err(e) if never_says_identity(e.code()) => Some(None),
+                Err(_) => None,
+            };
+        }
+        self.server_id.clone().flatten()
+    }
+}
+
+/// The client a walk runs on ([`Conn::walk`]).
+#[derive(Clone, Copy)]
+struct WalkedOn<'a> {
+    /// Whether it is unencrypted.
+    plain: bool,
+    /// The identity verified on it, if the server says one.
+    server_id: Option<&'a str>,
 }
 
 impl super::client_pool::Client for PgClient {
@@ -342,7 +378,7 @@ impl Conn {
     /// A connection whose pool starts with `first`: a writable one keeps to that one client.
     fn new(config: postgres::Config, tls: Tls, plain: bool, writable: bool, first: Option<postgres::Client>) -> Self {
         let size = if writable { 1 } else { Pool::<PgClient>::read_size() };
-        let first = first.map(|client| PgClient { client, plain, epoch: 0 });
+        let first = first.map(|client| PgClient { client, plain, epoch: 0, server_id: None });
         Conn {
             config,
             host_passwords: HostPasswords::new(),
@@ -446,20 +482,36 @@ impl Conn {
             // Reconnected to a different server or identity probe failed: invalidate pre-reconnect
             // pooled clients and update/clear cached identity.
             let next = self.reconnect_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            *slot = new_id.map(Some);
+            *slot = new_id.clone().map(Some);
             next
         };
-        Ok(PgClient { client, plain, epoch })
+        Ok(PgClient { client, plain, epoch, server_id: new_id.map(Some) })
     }
 
     /// Runs `f` with the client, connecting again when the connection dropped: a drop (a server
     /// restart, an idle timeout) shows only when it is used, so `f` runs once more on a new one.
     /// `f` runs on one client of the pool, taken for it alone.
     fn with<T>(&self, mut f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
+        self.with_client(|c| f(&mut c.client))
+    }
+
+    /// [`Conn::with`], and the identity of the server `f` ran on.
+    fn with_known<T>(
+        &self,
+        mut f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>,
+    ) -> Result<(T, Option<String>)> {
+        self.with_client(|c| {
+            let id = c.known_server();
+            Ok((f(&mut c.client)?, id))
+        })
+    }
+
+    fn with_client<T>(&self, mut f: impl FnMut(&mut PgClient) -> std::result::Result<T, postgres::Error>) -> Result<T> {
         let mut lease = self.lease()?;
         for attempt in 0..2 {
-            let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
-            let r = f(client);
+            let leased = lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
+            let r = f(leased);
+            let client = &leased.client;
             if !client.is_closed() || attempt == 1 || r.is_ok() {
                 return r.map_err(|e| self.redact(err(e)));
             }
@@ -513,17 +565,37 @@ impl Conn {
     fn snapshot<T>(
         &self,
         timeout: Option<u32>,
-        mut f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>,
+        f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>,
     ) -> Result<T> {
+        self.snapshot_on(timeout, |_| (), f).map(|(v, ())| v)
+    }
+
+    /// [`Conn::snapshot`], and the identity of the server `f` ran on.
+    fn snapshot_known<T>(
+        &self,
+        timeout: Option<u32>,
+        f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>,
+    ) -> Result<(T, Option<String>)> {
+        self.snapshot_on(timeout, PgClient::known_server, f)
+    }
+
+    /// [`Conn::snapshot`], and what `before` gave of its client before the transaction.
+    fn snapshot_on<T, B>(
+        &self,
+        timeout: Option<u32>,
+        before: impl Fn(&mut PgClient) -> B,
+        mut f: impl FnMut(&mut postgres::Client) -> std::result::Result<T, postgres::Error>,
+    ) -> Result<(T, B)> {
         let begin = begin_snapshot(timeout);
         let mut lease = self.lease()?;
         for attempt in 0..2 {
+            let first = before(lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?);
             let r = Snapshot { slot: &mut lease.client, open: true }.run(&begin, &mut f);
             // As in `with`: a client that dropped (or was let go) runs `f` once more on a new one,
             // which is safe for a read-only snapshot.
             let closed = lease.client.as_ref().is_none_or(|c| c.client.is_closed());
             match r {
-                Some(Ok(v)) => return Ok(v),
+                Some(Ok(v)) => return Ok((v, first)),
                 Some(Err(e)) if attempt == 1 || !closed => return Err(self.redact(err(e))),
                 _ => {}
             }
@@ -544,8 +616,9 @@ impl Conn {
     /// the pool until it ends, as one long read does. Its snapshot holds back vacuum of the rows
     /// it can see until it ends. A client whose walk failed isn't given back: a cancel request
     /// sent for it may still reach its next statement.
-    /// `f` is told whether the walk's client is unencrypted.
-    fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>, bool) -> Result<T>) -> Result<T> {
+    /// `f` is told which client the walk runs on: another can take the connection to another server
+    /// ([`Conn::cached_server_identity`]) before it ends.
+    fn walk<T>(&self, mut f: impl FnMut(&mut postgres::Transaction<'_>, WalkedOn<'_>) -> Result<T>) -> Result<T> {
         if self.clients.most() == 1 {
             // `open_client` is synchronous and doesn't check Cancel during sign-in:
             // `connect_timeout` bounds TCP connect, not a silent peer that accepts and says
@@ -569,7 +642,8 @@ impl Conn {
         for attempt in 0..2 {
             let ran = {
                 let leased = lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?;
-                self.walk_on(&mut leased.client, leased.plain, &mut f)
+                let id = leased.known_server();
+                self.walk_on(&mut leased.client, WalkedOn { plain: leased.plain, server_id: id.as_deref() }, &mut f)
             };
             let e = match ran {
                 Ok(r) => {
@@ -596,12 +670,12 @@ impl Conn {
     fn walk_on<T>(
         &self,
         client: &mut postgres::Client,
-        plain: bool,
-        f: &mut impl FnMut(&mut postgres::Transaction<'_>, bool) -> Result<T>,
+        on: WalkedOn<'_>,
+        f: &mut impl FnMut(&mut postgres::Transaction<'_>, WalkedOn<'_>) -> Result<T>,
     ) -> std::result::Result<Result<T>, postgres::Error> {
         let mut t = client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start()?;
         // A walk that failed is rolled back as `t` goes, before its client is let go.
-        Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e)))))
+        Ok(f(&mut t, on).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e)))))
     }
 
     /// Runs `f` on a dedicated walk client in one read-only snapshot, verifying the client's
@@ -613,8 +687,11 @@ impl Conn {
         client: &mut postgres::Client,
         plain: bool,
         expected_server_id: Option<&str>,
-        f: &mut impl FnMut(&mut postgres::Transaction<'_>, bool) -> Result<T>,
+        f: &mut impl FnMut(&mut postgres::Transaction<'_>, WalkedOn<'_>) -> Result<T>,
     ) -> std::result::Result<Option<Result<T>>, postgres::Error> {
+        // With none cached there is nothing to match, but the rows are still from one server; asked
+        // outside the transaction, which a refusal would end.
+        let own_id = if expected_server_id.is_none() { server_identity_on(client).ok().flatten() } else { None };
         let mut t = client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start()?;
         if let Some(expected) = expected_server_id
             && server_identity_on(&mut t).ok().flatten().as_deref() != Some(expected)
@@ -622,7 +699,8 @@ impl Conn {
             return Ok(None);
         }
         // A walk that failed is rolled back as `t` goes, before its client is let go.
-        Ok(Some(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e))))))
+        let on = WalkedOn { plain, server_id: expected_server_id.or(own_id.as_deref()) };
+        Ok(Some(f(&mut t, on).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e))))))
     }
 }
 
@@ -1710,6 +1788,9 @@ pub struct Editable {
     /// Rows the condition keeps that are left out for their SRID, in a column that doesn't fix it
     /// ([`PostgisSource::other_srid_note`]); `None` when the server couldn't count them.
     pub other_srid: Option<u64>,
+    /// The identity ([`server_identity`]) of the server the rows were read from, which the connection
+    /// may have left since.
+    pub server_id: Option<String>,
 }
 
 impl Editable {
@@ -1786,6 +1867,8 @@ pub struct PostgisSource {
     /// (`t."geom", t."name"`): a view's read takes only these, which the user may be allowed to
     /// read where not every column.
     raw: Vec<String>,
+    /// The server its rows were read from.
+    rows_server: super::RowsServer,
 }
 
 impl std::fmt::Debug for PostgisSource {
@@ -2000,6 +2083,7 @@ impl PostgisSource {
             numbered,
             tag,
             raw,
+            rows_server: super::RowsServer::default(),
         };
         let catalog =
             catalog.unwrap_or_else(|| Catalog { indexed: src.has_index(), estimate: src.row_estimate(), extent: src.estimated_extent() });
@@ -2072,7 +2156,7 @@ impl PostgisSource {
         cols.push(format!("xmin::text::int8 AS c{version}"));
         let sql = format!("SELECT {} FROM {from} WHERE {filter} ORDER BY {} LIMIT {limit}", cols.join(", "), ident(key));
         let rel = format!("{}.{}", ident(&self.table.schema), ident(&self.table.name));
-        let (matched, rows, writable, other_srid) = self.conn.snapshot(None, |t| {
+        let ((matched, rows, writable, other_srid), server_id) = self.conn.snapshot_known(None, |t| {
             let n: i64 = t.query_typed_one(format!("SELECT count(*) FROM {from} WHERE {filter}").as_str(), &[])?.try_get(0)?;
             let writable: bool = t
                 .query_typed_one(
@@ -2104,6 +2188,7 @@ impl PostgisSource {
             part_kept: 0,
             notes: Default::default(),
             other_srid,
+            server_id,
         };
         for r in &rows {
             // Dates that aren't ones are counted in the rows kept.
@@ -2940,8 +3025,8 @@ impl PostgisSource {
                     let ((mut f, lost), wkb) = read?;
                     // In the edits' system; one that can't be converted there differs, and the
                     // edit's is written.
-                    let has = has_zm(f.as_row().zm());
-                    let at_heights = f.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, f.as_row().zm()));
+                    let has = has_zm(f.zm());
+                    let at_heights = f.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, f.zm()));
                     let mut as_flat = false;
                     if let Some(both) = at_heights {
                         // What it holds can't be told from the edit's, so nothing is written over it.
@@ -2959,7 +3044,7 @@ impl PostgisSource {
                         if heights.as_ref().is_some_and(|heights| !heights.moves_heights())
                             && let Some(edit) = edited.get(&f.id)
                         {
-                            let given = edit.as_row().zm();
+                            let given = edit.zm();
                             let edit_zm =
                                 storable(given, holds.of(has, given).unwrap_or((true, true))).map_err(DataError::Format)?;
                             let differs = edit.geometry.as_ref().is_some_and(|eg| eg != &g)
@@ -2971,7 +3056,7 @@ impl PostgisSource {
                                 })
                             {
                                 as_flat = edit.geometry.as_ref() == Some(&placed)
-                                    && (edit_zm.is_none() || f.as_row().zm() == edit_zm.as_deref());
+                                    && (edit_zm.is_none() || f.zm() == edit_zm.as_deref());
                             }
                         }
                         (f.geometry, f.zm) = (Some(g), Some(Box::new(zm)));
@@ -2994,8 +3079,8 @@ impl PostgisSource {
                     }
                     let Some(g) = &f.geometry else { continue };
                     let stored = if update { current.get(&f.id).map_or((false, false), |w| w.has) } else { (false, false) };
-                    let dims = holds.of(stored, f.as_row().zm());
-                    let zm = match storable(f.as_row().zm(), dims.unwrap_or((true, true))) {
+                    let dims = holds.of(stored, f.zm());
+                    let zm = match storable(f.zm(), dims.unwrap_or((true, true))) {
                         Ok(zm) => zm,
                         Err(e) => return Ok(Err(e)),
                     };
@@ -3017,7 +3102,7 @@ impl PostgisSource {
                 |zm: Option<&Zm>| self.converted_on_server(own) && zm.and_then(Zm::z).is_some_and(|z| z.iter().any(|z| z.is_nan()));
             for (f, _) in &edits.updates {
                 let was = current.get(&f.id);
-                let given = f.as_row().zm();
+                let given = f.zm();
                 let stored = was.map_or((false, false), |w| w.has);
                 let dims = holds.of(stored, given);
                 let storable_dims = dims.unwrap_or((true, true));
@@ -3029,7 +3114,7 @@ impl PostgisSource {
                 let as_flat = was.is_some_and(|w| w.as_flat);
                 let reshaped = !as_flat
                     && (f.geometry.as_ref().is_some_and(|g| was.and_then(|w| w.row.geometry.as_ref()) != Some(g))
-                        || zm.is_some() && was.and_then(|w| w.row.as_row().zm()) != zm.as_deref());
+                        || zm.is_some() && was.and_then(|w| w.row.zm()) != zm.as_deref());
                 let mut sets = Vec::new();
                 // The columns whose moments are taken back, as text, and their fields.
                 let (mut back, mut asked): (Vec<String>, Vec<usize>) = Default::default();
@@ -3158,7 +3243,7 @@ impl PostgisSource {
                 let mut storable_dims = (true, true);
                 let mut wrote_geom = false;
                 if let Some(g) = &f.geometry {
-                    let given = f.as_row().zm();
+                    let given = f.zm();
                     let dims = holds.of((false, false), given);
                     storable_dims = dims.unwrap_or((true, true));
                     let zm = match storable(given, storable_dims) {
@@ -3270,13 +3355,13 @@ impl PostgisSource {
                 // `held`, avoiding false `changed.database` notices from projection round trips
                 // or unchanged stored Z/M on attribute-only updates.
                 let moved = if unchanged_geom {
-                    kept = w.sent.geometry.is_some() && w.sent.as_row().zm().is_none() && w.prior_zm != (false, false);
+                    kept = w.sent.geometry.is_some() && w.sent.zm().is_none() && w.prior_zm != (false, false);
                     left_out = w.left_out.is_some();
                     false
                 } else if !w.wrote_geom {
                     if w.prior_wkb.is_some() { true } else { row.geometry.is_some() }
                 } else {
-                    let storable_zm = storable(w.sent.as_row().zm(), w.storable_dims)?;
+                    let storable_zm = storable(w.sent.zm(), w.storable_dims)?;
                     let same = if own {
                         w.sent
                             .geometry
@@ -3295,7 +3380,7 @@ impl PostgisSource {
                 if moved {
                     // Convert changed geometries into the layer's coordinate and height
                     // systems; a failed conversion rolls the save back.
-                    let at_heights = row.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, row.as_row().zm()));
+                    let at_heights = row.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, row.zm()));
                     if let Some(both) = at_heights {
                         let Ok((g, zm)) = both else {
                             return Err(format!(
@@ -3773,6 +3858,10 @@ impl FeatureSource for PostgisSource {
         self.conn.cached_server_identity()
     }
 
+    fn postgis_rows_server(&self) -> Option<super::RowsServer> {
+        Some(self.rows_server.clone())
+    }
+
     /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's
     /// condition.
     fn narrowed(&self, query: &crate::query::Expr, fields: &[Field]) -> Option<Narrowed> {
@@ -3840,7 +3929,7 @@ impl FeatureSource for PostgisSource {
         let from = self.table.sql_from();
         // Counted and read in one statement, which sees one snapshot, so the count is of the rows
         // read: one round trip to the server, with no transaction around it.
-        let (matched, rows) = self.conn.with(|c| {
+        let ((matched, rows), server_id) = self.conn.with_known(|c| {
             let rows = c.query_typed(self.read_sql(&from, &filter, limit).as_str(), &params)?;
             // Every read keeps the first match, so one of none is empty.
             let n = match rows.first() {
@@ -3849,6 +3938,7 @@ impl FeatureSource for PostgisSource {
             };
             Ok((u64::try_from(n).unwrap_or(0), rows))
         })?;
+        self.rows_server.note(server_id);
         let step = stride(matched, limit);
         out.matched = matched;
         let mut part_kept = 0usize;
@@ -4026,7 +4116,9 @@ impl PostgisSource {
                     }
                 })
                 .is_ok();
-            let walked = self.conn.walk(|t, plain| {
+            let walked = self.conn.walk(|t, on| {
+                let plain = on.plain;
+                self.rows_server.note(on.server_id.map(str::to_string));
                 // Without a watcher nothing ends a stalled wait, so the statement timeout stays.
                 if watching {
                     t.batch_execute("SET LOCAL statement_timeout = 0").map_err(pg)?;
@@ -4198,6 +4290,7 @@ mod tests {
             numbered: false,
             tag: String::new(),
             raw: Vec::new(),
+            rows_server: Default::default(),
         }
     }
 
@@ -5224,7 +5317,7 @@ mod tests {
         let mut rows = any.read_editable(None, 10).unwrap().features;
         rows.extend(any.read(&Request::all()).unwrap().features);
         rows.extend(super::super::materialize(&any).unwrap().0.features.iter().cloned());
-        assert_eq!(rows.iter().map(|f| f.as_row().zm()).collect::<Vec<_>>(), [Some(&both), None].repeat(3));
+        assert_eq!(rows.iter().map(|f| f.zm()).collect::<Vec<_>>(), [Some(&both), None].repeat(3));
 
         // An infinite height is read as missing, and each read says how many rows had one.
         let infinite = open("infinite");
@@ -5350,7 +5443,7 @@ mod tests {
                 layer.hold_in(held).unwrap()
             }
             let row = layer.features.iter().next().unwrap().clone();
-            let height = |f: &Feature| f.as_row().zm().unwrap().z().unwrap()[0];
+            let height = |f: &Feature| f.zm().unwrap().z().unwrap()[0];
             assert!((height(&row) - held_z).abs() < 1e-5, "{}", height(&row));
             let save = |f: Feature| {
                 let edits = Edits { updates: vec![(f, version())], ..Edits::default() };
@@ -5452,9 +5545,14 @@ mod tests {
                 PostgisSource::open(writer.clone(), find_table(&writer, &name).unwrap(), None, None).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(src.srid(), 3857);
             let read = src.read_editable(None, 10).unwrap().features;
-            let found: Vec<_> = read.iter().map(|f| (f.geometry.clone(), f.as_row().zm().cloned())).collect();
-            let expected: Vec<_> =
-                ds.features.rows().map(|r| (r.geometry().cloned(), r.zm().filter(|zm| **zm != empty).cloned())).collect();
+            let found: Vec<_> = read.iter().map(|f| (f.geometry.clone(), f.zm().cloned())).collect();
+            let expected: Vec<_> = ds
+                .features
+                .rows()
+                .map(|r| {
+                    (r.geometry().map(std::borrow::Cow::into_owned), r.zm().filter(|zm| **zm != empty).map(std::borrow::Cow::into_owned))
+                })
+                .collect();
             assert_eq!(found, expected, "{column}");
         }
     }
@@ -6129,6 +6227,63 @@ mod tests {
             assert!(res.is_ok(), "{res:?}");
             assert_eq!(called.load(Ordering::SeqCst), 1);
             assert_eq!(conn.clients.out(), 0);
+        });
+    }
+
+    #[test]
+    fn only_a_lasting_refusal_of_the_identity_is_kept() {
+        use postgres::error::SqlState;
+        assert!(never_says_identity(Some(&SqlState::INSUFFICIENT_PRIVILEGE)) && never_says_identity(Some(&SqlState::UNDEFINED_FUNCTION)));
+        assert!(!never_says_identity(Some(&SqlState::QUERY_CANCELED)) && !never_says_identity(None));
+    }
+
+    /// Another client taking the connection to another server while a walk hands on rows, or after a
+    /// read, doesn't change where those rows are said to come from.
+    #[test]
+    fn rows_keep_the_server_they_were_read_from() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (cfg, tls) = config(&format!("host=127.0.0.1 port={port} user=me dbname=gis sslmode=disable connect_timeout=5")).unwrap();
+        // A pool of two whatever the machine, which first reaches cluster 111, then 222.
+        let mut conn = Conn::new(cfg, tls, true, false, None);
+        conn.clients = Pool::new(2, None);
+        let src = PostgisSource { conn: Arc::new(conn), ..source("POINT") };
+        let listener = &listener;
+        std::thread::scope(|s| {
+            // Taken in, so that its clients close at the end of this block, which ends their servers.
+            let src = src;
+            let conn = src.conn.clone();
+            let _server = std::thread::Builder::new()
+                .spawn_scoped(s, move || {
+                    for id in ["111", "222"] {
+                        let Some(mut client) = super::super::client_pool::accepted_within(listener, Duration::from_secs(10)) else {
+                            return;
+                        };
+                        std::thread::Builder::new().spawn_scoped(s, move || serve_pg_identity(&mut client, id, "gis")).unwrap();
+                    }
+                })
+                .unwrap();
+            let walked = conn.walk(|_, on| {
+                let before = on.server_id.map(str::to_string);
+                drop(conn.lease()?);
+                Ok((before, on.server_id.map(str::to_string), conn.cached_server_identity()))
+            });
+            let id = |id: &str| Some(id.to_string());
+            assert_eq!(walked.unwrap(), (id("111:gis"), id("111:gis"), id("222:gis")));
+            // The source's own walk, now on 222, and the connection gone elsewhere since.
+            let narrowed = src.clone();
+            let rows = src.postgis_rows_server().unwrap();
+            assert_eq!(rows.read_from(), None);
+            narrowed.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap();
+            *conn.server_id.lock().unwrap() = Some(Some("333:gis".into()));
+            assert_eq!(rows.read_from(), Some(id("222:gis")));
+            assert_eq!(src.postgis_server_id(), id("333:gis"));
+            // Rows from two servers are from none that can be named.
+            rows.note(id("222:gis"));
+            assert_eq!(rows.read_from(), Some(id("222:gis")));
+            rows.note(id("111:gis"));
+            rows.note(id("111:gis"));
+            assert_eq!(rows.read_from(), Some(None));
         });
     }
 

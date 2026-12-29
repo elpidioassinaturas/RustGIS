@@ -545,9 +545,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.addElement={"kind":"section","direction":"path","layer":"Ridges","where":"name = 'A'"}`.
   It runs straight in longitude/latitude between its places, and a path keeps a copy of the
   feature's vertices (up to 10,000), which editing the layer doesn't change. It is drawn only
-  when all of it is inside the frame, and isn't dragged. Its profile takes `"x"`, `"y"`, `"w"` and
-  `"h"` (mm) instead of a side, its distance axis counting from A along the ground, and it is read
-  even on a tilted frame or the globe.
+  when all of it is inside the frame, and isn't dragged. Its two names are placed whole inside the
+  frame's shape and clear of each other, further along the line, beside its end or smaller where
+  they need to be; where there is no room for both, neither is drawn, and the same places say so.
+  Its profile takes `"x"`, `"y"`, `"w"` and `"h"` (mm) instead of a side, its distance axis
+  counting from A along the ground, and it is read even on a tilted frame or the globe.
 - **Profiles**: **Profile** in *Publish › Map Surrounds* draws, beside a frame, the profile of a
   raster along one of its section lines (#2863): under or over the frame for a horizontal line,
   right or left of it for a vertical one. It is lined up with the map: each sample is read at its
@@ -577,7 +579,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   and `"color"`, its ink, are its options). `"exaggeration"` (0.01 to 10000) sets the vertical
   scale against the horizontal one, the raster's values taken as metres: the value axis then runs
   as high as the box holds, `"max"` isn't read, and samples over the top are drawn flat there,
-  which a notice and exports say. `layout.update` changes them, the frame aside:
+  which a notice and exports say.
+  `"fills": {"layer": "Geology"}` colours the area under the curve where the section line crosses
+  a polygon layer of the frame's map: each part in the colour the layer draws its polygon (its
+  patterns aren't drawn, which a notice says), `"fill"` elsewhere. Only the polygons the map
+  draws there count (its definition query, filters and classes switched off), the layer shown or
+  not. `"labels": true` writes each part's label where it fits: the value of `"field"`, by default
+  the class's label in the legend. `"fills": null` removes them.
+  The axes' numbers take the layout's decimal mark and have their thousands apart.
+  `layout.update` changes them, the frame aside:
   `layout.update={"element":7,"section":"B","thickness":40,"min":null}`.
 - **Measured grids**: a grid's **Type** is a **Graticule** (latitudes and longitudes, as above)
   or a **Measured grid**, as ArcGIS Pro has them: eastings and northings in a projected coordinate

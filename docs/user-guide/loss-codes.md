@@ -407,6 +407,16 @@ a code.
 element's anchor, or remove the anchor. If the frame's map is missing, put the map back or point
 the frame at another one.
 
+### `dropped.section-line` { #dropped.section-line }
+
+A map frame's section line was left out of the layout because the frame can't draw it (its place is outside the frame, for one), or was drawn without the names at its ends because the frame has no room for them. The notice says which, and why.
+
+**Where you see it:** adding or changing a section line, the Layout view, and exporting a layout, a
+map series or a report. The Format pane says it under the section too.
+
+**What to do:** Move the section line, or the frame's centre or scale, so that all of it is inside
+the frame, and make the frame larger or its shape wider where the names have no room.
+
 ### `dropped.anchor-unlinked` { #dropped.anchor-unlinked }
 
 A layout element that followed a place on a map frame is no longer anchored, because the frame was deleted. It keeps the place its box was set at.
@@ -624,6 +634,14 @@ A label class's priority, which orders its labels where they compete, was remove
 **Where you see it:** deleting a field (`edit.deleteField`) that a label class's priority reads; or applying a saved style (`style.apply`) or pasting symbology onto a layer that can't rank by its priority (with the copied labels on, a paste whose priority doesn't read there is refused instead). Opening a project, importing maps or adding a layer file whose layer lacks the priority's field keeps the priority and says so, as do turning labels on, refreshing a service, discarding edits on a PostGIS layer (`pg.discardEdits`), replacing a GeoPackage table's contents, and reading a source that gives dates in what was a text field: it ranks again when the field gives numbers again.
 
 **What to do:** Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.
+
+### `dropped.join` { #dropped.join }
+
+A join, or the fields it adds, was left out.
+
+**Where you see it:** saving a layer, group, map or template file without the table or layer a join reads (the file keeps the join, not its values); Package Map, where a join that has no fields at the time is left out; a field package, which holds no standalone tables; and a layer listing more than 16 joins, of which only the first 16 are worked out.
+
+**What to do:** Save or package the project, which holds the table or layer a join reads, and give a layer at most 16 joins.
 
 ### `dropped.locked-label` { #dropped.locked-label }
 
@@ -1024,6 +1042,14 @@ A label class of a saved style applied to a layer named a field the layer doesn'
 **Where you see it:** applying a saved style (`style.apply`) whose labels name a field the layer doesn't have, unless the class labels by an expression the layer can read; refreshing a service layer (`service.refresh`) whose service no longer gives a field a label class labels by. The notice names each class, the field the style gave it and the field it labels now.
 
 **What to do:** Add the field the style names to the layer, or set the label class's field or text in the layer's labels.
+
+### `changed.join` { #changed.join }
+
+Joined fields were written as the layer's own fields, without the join that kept them up to date.
+
+**Where you see it:** Package Map (`map.package`), which holds no standalone tables.
+
+**What to do:** Keep the project: what was packaged no longer follows changes to the joined table.
 
 ### `changed.stale-sidecar` { #changed.stale-sidecar }
 
