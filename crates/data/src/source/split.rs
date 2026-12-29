@@ -211,6 +211,7 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<std::result::Resu
     // compactly may hold one by one in the parts rebuilt.
     let mut held = ds.features.held_bytes().saturating_add(ds.features.len());
     let mut listed: [(GeometryType, Vec<usize>); 3] = KINDS.map(|kind| (kind, Vec::new()));
+    let mut seen: [(GeometryType, bool); 3] = KINDS.map(|kind| (kind, false));
     for (i, row) in ds.features.rows().enumerate() {
         crate::progress::check()?;
         // A partly kept encoded column decodes its part's values before retaining only `keep`.
@@ -219,6 +220,9 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<std::result::Resu
         if other.is_some() {
             // The copy, and its place in a list that may grow to twice its length.
             held = held.saturating_add(row_bytes(row, width)).saturating_add(2 * size_of::<usize>());
+        }
+        if let Some((_, seen)) = seen.iter_mut().find(|(k, _)| Some(*k) == other) {
+            *seen = true;
         }
         // Past the budget the rest is only counted.
         if held <= budget
@@ -232,7 +236,7 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<std::result::Resu
     let fields = ds.fields.iter().fold(block(width.saturating_mul(size_of::<crate::Field>())), |n, f| {
         n.saturating_add(block(f.name.len())).saturating_add(block(f.alias.as_ref().map_or(0, String::len)))
     });
-    let copies = listed.iter().filter(|(_, rows)| !rows.is_empty()).count();
+    let copies = seen.iter().filter(|(_, seen)| *seen).count();
     held = held.saturating_add(fields.saturating_mul(copies.saturating_add(1)));
     if held > budget {
         return Ok(Err(held as u64));
@@ -700,7 +704,7 @@ mod tests {
     #[test]
     fn a_split_past_the_budget_leaves_the_dataset_as_it_was() {
         let at = |x: f64| Coord::new(x, 0.0);
-        let mut ds = Dataset::new("c", GeometryType::Point, Vec::new());
+        let mut ds = Dataset::new("c", GeometryType::Point, vec![crate::Field::new("a", crate::FieldType::Text)]);
         for g in [Geometry::Point(at(1.0)), Geometry::Line(vec![vec![at(0.0), at(1.0)]]), Geometry::Point(at(2.0))] {
             ds.push(Some(g), Vec::new());
         }

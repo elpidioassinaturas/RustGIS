@@ -2356,10 +2356,12 @@ pub(crate) enum Need {
 }
 
 impl Need {
-    /// The bytes it says, when it says any.
+    /// The bytes it comes to: all of what was read when that is the whole layer, which the refusal
+    /// doesn't say; `None` when nothing was read.
     pub(crate) fn bytes(self) -> Option<u64> {
         match self {
             Need::AtLeast(bytes) => Some(bytes),
+            Need::Judged { held, fixed, read, of } if held > 0 && read > 0 && read >= of => Some(held.saturating_add(fixed)),
             Need::Judged { held, fixed, read, of } => judged_total(held, fixed, read, of),
         }
     }
