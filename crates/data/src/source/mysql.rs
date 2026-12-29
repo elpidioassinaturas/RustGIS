@@ -555,10 +555,7 @@ pub fn connect_given(address: &str, password: Option<&str>) -> Result<Arc<Conn>>
 
 fn connect_with(address: &str, ask: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let config = config(address)?;
-    let password = given
-        .map(str::to_string)
-        .or_else(|| super::duckdb::remembered_password(address))
-        .or_else(|| if ask { super::duckdb::ambient_password("mysql") } else { None });
+    let password = super::duckdb::password_for("mysql", address, ask, given);
     if let Some(c) = find_live(&mut live().lock().unwrap_or_else(|e| e.into_inner()), address, &password) {
         return Ok(c);
     }

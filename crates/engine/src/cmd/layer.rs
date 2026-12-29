@@ -7916,9 +7916,10 @@ pub fn reads_database_ahead(p: &Value) -> bool {
 /// geometry types, SRID, extent, count and columns), several PostGIS tables at once; a database of
 /// many tables over a slow link held the window for as long (#4302, #4605). The layers are added
 /// where the command runs. A script or the command line reads where the command runs. Cancel is looked
-/// at after connecting, after listing and between tables; connecting (its timeout, 10 seconds
-/// unless the connection says) and listing (one statement, within the statement timeout) are
-/// single steps without a check. It connects with the password this add was given (kept with
+/// at after connecting, after listing and between tables; connecting and listing are steps without a
+/// check, each held to the server's timeouts: 10 seconds to connect to PostGIS unless the connection
+/// says; signing in to MySQL and each statement (an enterprise geodatabase's listing makes several)
+/// up to about the statement timeout. It connects with the password this add was given (kept with
 /// the read, as another add of the database may be queued behind it), which the command then
 /// remembers for the session as it lands.
 #[cfg(not(target_arch = "wasm32"))]
@@ -8421,7 +8422,7 @@ fn named_fallback(
 #[cfg(not(target_arch = "wasm32"))]
 fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, live: rustgis_data::Result<LiveDb>) -> CmdResult {
     let given = |key: &str| ps(p, key).map(str::trim).filter(|v| !v.is_empty());
-    let live = live.map_err(|e| e.with_context(&db.short()))?;
+    let live = live.map_err(|e| e.with_context(db.short()))?;
     let prepared = prepare_live(db, live, given("layer"), given("crs"), &s.live_postgis)?;
     land_prepared(s, p, db, prepared)
 }
@@ -8445,8 +8446,7 @@ fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::
 ///
 /// A registered non-spatial table of an enterprise geodatabase is read whole instead (through its
 /// versioned view when it has one), up to [`table_rows`]: one copy of its rows, as any loaded table
-/// holds. That is one bounded statement the server answers or times out, with no loop of its own
-/// where Cancel could be looked at.
+/// holds. That is a few statements the server answers or times out, with no look at Cancel between.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_live(
     db: &rustgis_data::source::duckdb::Database,
