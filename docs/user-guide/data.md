@@ -70,10 +70,11 @@ layer). A GeoPackage adds its feature tables, then its rasters and
 attribute tables, each in name order, and a file read
 through GDAL keeps its layers in the file's order and orders only the types within each layer.
 GeoPackage attribute tables and views (`attributes` in `gpkg_contents`) are added as standalone
-tables, after the feature and raster tables and within the same 32. One that can't be read is left
-out with a notice, and the rest are added. QGIS's `layer_styles` table, which holds its layer styles
-rather than data, is neither listed nor added with the file, which a notice says; `"layer"` still
-picks it. Tile and
+tables, after the feature and raster tables and within the same 32 (the web app reads tables,
+not views). An attribute view needs no column of different integers: without one, its rows are
+numbered as they are read. One that can't be read is left out with a notice, and
+the rest are added. QGIS's `layer_styles` table, which holds its layer styles rather than data, is
+neither listed nor added with the file, which a notice says; `"layer"` still picks it. Tile and
 other unsupported GeoPackage contents are counted by type in one notice. The omission counts cover
 catalog entries without a registered geometry column; unknown content types are combined into one
 counted "other" group. Only contents registered in `gpkg_contents` are considered; arbitrary
@@ -1907,14 +1908,15 @@ feature count takes, when that alone is too much, or about what the part it read
 the whole file. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
 caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
 app's settings.
-Several tables of a database added at once (PostGIS, MySQL, MariaDB, SQL Server or a DuckDB file)
-also share one allowance for the rows loaded into memory: three-quarters of the computer's memory
+Several tables of a database (PostGIS, MySQL, MariaDB, SQL Server or a DuckDB file) or of a
+GeoPackage added at once also share one allowance for the rows loaded into memory: three-quarters of the computer's memory
 less what RustGIS already holds, and no more than is free less a margin, but at least 256 MiB; 4 GiB
 when total memory is unknown; or the custom cap when that is less. A table that doesn't fit beside
 those loaded before it is left out whole. A notice
 ([`dropped.table-limit`](loss-codes.md#dropped.table-limit)) counts these tables and names the first
 few, and the command's result lists them in `skipped`: add one by name with `"layer"`, when it may use the
-whole budget, or read them in place with `"stream": true`.
+whole budget, or read them in place with `"stream": true` (not a GeoPackage's attribute tables or
+local engineering drawings, which are always copied). A GeoPackage's feature tables are read before its attribute tables.
 
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.
