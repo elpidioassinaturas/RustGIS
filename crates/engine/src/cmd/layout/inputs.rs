@@ -40,7 +40,7 @@ pub(in crate::cmd::layout) fn frame_map<'a>(
         Some(ElementKind::MapFrame { map, .. }) => map,
         _ => return Err("no such frame".into()),
     };
-    s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).ok_or_else(|| format!("no map '{map}'"))
+    s.project.maps.iter().find(|m| m.is_called(map)).ok_or_else(|| format!("no map '{map}'"))
 }
 /// [`frame_map`] as the frame shows it: its layers shown and hidden by the map theme it follows, if
 /// it follows one (#4887).

@@ -97,7 +97,7 @@ impl Drop for Dir {
 }
 
 /// What command `id` with `params` wrote to a file of `ext`.
-fn written(s: &mut Session, id: &str, mut params: Value, ext: &str) -> Vec<u8> {
+pub(crate) fn written(s: &mut Session, id: &str, mut params: Value, ext: &str) -> Vec<u8> {
     let dir = std::env::temp_dir().join(format!("rustgis-4887-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dir = Dir(dir);
@@ -106,6 +106,11 @@ fn written(s: &mut Session, id: &str, mut params: Value, ext: &str) -> Vec<u8> {
     params["dpi"] = json!(72);
     s.run(id, &params).unwrap();
     std::fs::read(path).unwrap()
+}
+
+/// How many times `pdf` sets the red layer's colour to fill with.
+fn red_fills(pdf: &[u8]) -> usize {
+    crate::layout_grid_halo::pdf_streams(pdf).matches("0.863 0 0 rg").count()
 }
 
 #[test]
@@ -192,17 +197,83 @@ fn every_export_draws_the_theme() {
     let out = |s: &mut Session| {
         let svg = String::from_utf8(written(s, "layout.export", json!({"layout": "Sheet"}), "svg")).unwrap().to_lowercase();
         let report = colours(&written(s, "report.export", json!({"report": "R"}), "png"), 0);
-        let pdf = written(s, "layout.export", json!({"layout": "Sheet"}), "pdf").len();
+        let pdf = red_fills(&written(s, "layout.export", json!({"layout": "Sheet"}), "pdf"));
         (svg.contains("dc0000"), report, pdf)
     };
-    let (svg, report, plain) = out(&mut s);
+    let (svg, report, pdf) = out(&mut s);
     assert!(!svg);
-    assert_eq!(report, both(""));
+    assert_eq!((report, pdf), (both(""), 0));
     s.run("layout.update", &json!({"element": id, "theme": "Reds"})).unwrap();
     let (svg, report, pdf) = out(&mut s);
     assert!(svg);
     assert_eq!(report, both("R"));
-    assert!(pdf > plain, "{pdf} bytes with the layer, {plain} without");
+    assert_eq!(pdf, 2, "in the frame and in its legend");
+}
+
+/// Every page of a map series' PDF shows what the theme records, though the map shows none of it.
+#[test]
+fn a_map_series_draws_the_theme_on_every_page() {
+    let mut s = maps();
+    let ring = [(100.0, 0.0), (109.0, 0.0), (100.0, 9.0), (100.0, 0.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+    let red = s.map_mut().layers.iter_mut().find(|l| l.name == "Red").unwrap();
+    red.dataset.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+    red.touch_geometry();
+    let id = frame(&mut s, 0, Some("Reds"));
+    s.run("layout.series", &json!({"layer": "Red", "frame": id})).unwrap();
+    let pdf = written(&mut s, "layout.export", json!({"layout": "Sheet"}), "pdf");
+    let pages = String::from_utf8_lossy(&pdf).matches("/Type /Page ").count();
+    assert_eq!((pages, red_fills(&pdf)), (2, 4), "in the frame and in its legend, on each page");
+    s.run("layout.seriesPage", &json!({"page": 1})).unwrap();
+    assert_eq!(colours(&page(&mut s), 0), both("R"));
+    assert_eq!(followed(&s), [Some("Reds".to_string())]);
+}
+
+/// Two maps whose names differ by the case of a letter past ASCII are two maps: each frame shows
+/// its own map's theme.
+#[test]
+fn maps_named_alike_past_ascii_do_not_share_a_theme_s_drawing() {
+    let mut s = crate::common::new_session(Project::default());
+    s.map_mut().name = "ÁGUA".into();
+    s.project.maps.push(Map::new("água"));
+    for (i, name, colour) in [(0, "Red", RED), (1, "Blue", BLUE)] {
+        s.project.active_map = i;
+        area(&mut s, name, 60.0, colour);
+        s.run("map.theme.add", &json!({"name": "T"})).unwrap();
+        show(&mut s, name, false);
+    }
+    s.run("layout.new", &json!({"name": "Sheet", "template": "blank"})).unwrap();
+    for (at, map) in ["ÁGUA", "água"].into_iter().enumerate() {
+        let id = frame(&mut s, at, None);
+        s.run("layout.update", &json!({"element": id, "map": map})).unwrap();
+        s.run("layout.update", &json!({"element": id, "theme": "T"})).unwrap();
+    }
+    let png = page(&mut s);
+    assert_eq!([0, 1].map(|at| colours(&png, at)), [both("R"), both("B")]);
+}
+
+/// An export says how many features have a place it can't draw, of a layer only the theme shows as
+/// of one the map shows.
+#[test]
+fn an_export_says_what_a_layer_only_the_theme_shows_could_not_place() {
+    let mut s = maps();
+    let mut lines = Dataset::new("Lines", GeometryType::Polyline, vec![]);
+    lines.held_in = rustgis_data::raster::Crs::Epsg(32632);
+    // One end far beyond any place UTM 32N holds.
+    let ends = [Coord::new(500_000.0, 5_000_000.0), Coord::new(1e12, 1e12)];
+    lines.push(Some(Geometry::Line(vec![ends.to_vec()])), vec![]);
+    s.map_mut().add_dataset(lines);
+    s.run("map.theme.add", &json!({"name": "Lines"})).unwrap();
+    let id = frame(&mut s, 0, None);
+    let unplaced = |s: &mut Session, shown: bool, theme: Option<&str>| {
+        show(s, "Lines", shown);
+        s.run("layout.update", &json!({"element": id, "theme": theme})).unwrap();
+        let mark = s.notice_mark();
+        written(s, "layout.export", json!({"layout": "Sheet"}), "png");
+        let said = s.notices_since(mark).iter().map(|n| n.text.clone());
+        said.filter(|t| t.contains("1 feature(s) have a place that can't be given")).count()
+    };
+    let shown = [(false, None), (true, None), (false, Some("Lines"))].map(|(map, theme)| unplaced(&mut s, map, theme));
+    assert_eq!(shown, [0, 1, 1]);
 }
 
 /// A layer the theme doesn't record is shown as the map shows it, and giving the theme says so.

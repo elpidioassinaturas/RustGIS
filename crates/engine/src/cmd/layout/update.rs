@@ -548,7 +548,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 let map = ps(p, "map").unwrap_or(map);
                 let scale =
                     f(p, "scale").map_or(*scale, |v| v.clamp(rustgis_map::layout::MIN_FRAME_SCALE, rustgis_map::layout::MAX_FRAME_SCALE));
-                let map = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map));
+                let map = s.project.maps.iter().find(|m| m.is_called(map));
                 Some(sections_updated(v, sections, map.map(|m| (m, scale)))?)
             }
             (_, Some(_)) => return Err("only map frames have section lines".into()),
@@ -1831,7 +1831,7 @@ pub(in crate::cmd::layout) fn checked_update(
                     Some(ElementKind::MapFrame { map, .. }) => map.clone(),
                     _ => return Err("the element's map frame is gone".into()),
                 };
-                let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&map)).ok_or_else(|| format!("no map '{map}'"))?;
+                let m = s.project.maps.iter().find(|m| m.is_called(&map)).ok_or_else(|| format!("no map '{map}'"))?;
                 let nl = if nl { given_layer_in(m, p, "a feature layer's name")? } else { None };
                 let target = m
                     .layer_by_name(nl.unwrap_or(layer))

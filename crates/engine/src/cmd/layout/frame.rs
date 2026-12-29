@@ -504,7 +504,7 @@ pub(crate) fn scale_box_auto(s: &Session, li: usize) -> Option<f64> {
     let b = scale_box_basis(s, li)?;
     let l = s.project.layouts.get(li)?;
     let ElementKind::MapFrame { map, .. } = &l.element(b.frame)?.kind else { return None };
-    let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map))?;
+    let m = s.project.maps.iter().find(|m| m.is_called(map))?;
     Some(basis_width(l, m, &b))
 }
 
@@ -584,7 +584,7 @@ pub(in crate::cmd::layout) fn refit_scale_box(s: &mut Session, li: usize, before
     let Some(l) = s.project.layouts.get(li) else { return };
     let Some(fr) = l.element(frame) else { return };
     // Each basis measured on its own map: a frame given another map fills the text from it.
-    let map_of = |b: &BoxBasis| s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(&b.map));
+    let map_of = |b: &BoxBasis| s.project.maps.iter().find(|m| m.is_called(&b.map));
     let (Some(m), Some(was)) = (map_of(&now), map_of(before)) else { return };
     let named = |name: &str| l.elements.iter().find(|e| e.name == name);
     let (Some(boxed), Some(bar), Some(text)) = (named("Scale Box"), named("Scale Bar"), named("Scale")) else { return };
@@ -648,7 +648,7 @@ pub(in crate::cmd::layout) fn set_frame(s: &mut Session, li: usize, frame: u32, 
     let el = l.element(frame).ok_or("no such frame")?;
     let (w, h) = (el.w, el.h);
     let ElementKind::MapFrame { map, .. } = &el.kind else { return Err("that isn't a map frame".into()) };
-    let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).ok_or_else(|| format!("no map '{map}'"))?;
+    let m = s.project.maps.iter().find(|m| m.is_called(map)).ok_or_else(|| format!("no map '{map}'"))?;
     let (c, sc) = fit_scale(m, e, w, h).ok_or("nothing to zoom to")?;
     if let Some(ElementKind::MapFrame { center, scale, .. }) =
         s.project.layouts.get_mut(li).and_then(|l| l.element_mut(frame)).map(|e| &mut e.kind)

@@ -49,7 +49,7 @@ fn frame_parts<'a>(s: &'a Session, l: &'a Layout, frame: u32) -> Result<(&'a Map
     let ElementKind::MapFrame { map, sections, .. } = &e.kind else {
         return Err(format!("element {frame} isn't a map frame"));
     };
-    let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).ok_or_else(|| format!("no map '{map}'"))?;
+    let m = s.project.maps.iter().find(|m| m.is_called(map)).ok_or_else(|| format!("no map '{map}'"))?;
     Ok((m, sections, (e.x, e.y, e.w, e.h)))
 }
 
