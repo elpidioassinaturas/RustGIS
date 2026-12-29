@@ -564,7 +564,7 @@ fn join_rows(
     // 2. Build output schema with deterministic collision handling
     let mut out = Dataset::new(opts.output_name.clone(), target.geometry_type, target.fields.clone());
     out.crs = target.crs;
-    out.crs_incomplete = target.crs_incomplete;
+    (out.crs_incomplete, out.zm_dropped) = (target.crs_incomplete, target.zm_dropped);
     out.polygon_on_left = target.polygon_on_left;
     out.windowed = false;
 
