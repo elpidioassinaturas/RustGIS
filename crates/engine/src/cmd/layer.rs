@@ -1366,11 +1366,10 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     if !(points || l.geometry_type() == GeometryType::Polyline) || l.graphics {
         return Err("this works on line and point layers".into());
     }
-    // The strokes as they are, to tell what a call changes.
-    let before: Vec<LineStroke> = match &class {
-        Some(c) => l.renderer.class_strokes(c)?.to_vec(),
-        None => l.line_strokes.clone(),
-    };
+    // The strokes as they are drawn, to tell what a call changes: a class with none of its own has
+    // the layer's.
+    let own = class.as_ref().map(|c| l.renderer.class_strokes(c)).transpose()?.filter(|own| !own.is_empty());
+    let before: Vec<LineStroke> = own.map_or_else(|| l.line_strokes.clone(), |own| own.to_vec());
     let (mut strokes, mut new) = (Vec::with_capacity(list.len()), Vec::new());
     // Strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
     // (given, or the default for one left out), which they keep but don't draw with.
@@ -1469,8 +1468,11 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         let was = before.get(i).copied().unwrap_or_default();
         let drawn_as_marks = arrow.is_some() || marks.last().is_some_and(Option::is_some);
         undrawn_line_keys += usize::from(drawn_as_marks && (cap != was.cap || join != was.join || dash != was.dash));
-        undrawn_gradients += usize::from(drawn_as_marks && gradient.is_some() && (gradient != was.gradient || was.fade().is_some()));
-        undrawn_colors += usize::from(!drawn_as_marks && gradient.is_some() && color.is_some() && color != was.color);
+        // Not of a stroke that was so already, wherever it was: strokes are added, moved and removed.
+        let undrawn = gradient.is_some() && !before.iter().any(|w| w.gradient == gradient && w.fade().is_none());
+        undrawn_gradients += usize::from(drawn_as_marks && undrawn);
+        let same_color = color == was.color || before.iter().any(|w| w.color == color && w.gradient == gradient);
+        undrawn_colors += usize::from(!drawn_as_marks && gradient.is_some() && color.is_some() && !same_color);
         strokes.push(LineStroke { color, width, offset, cap, join, level, dash, markers: None, arrow, gradient });
     }
     // Every stroke's markers read without their images first, then those checked: a call refused

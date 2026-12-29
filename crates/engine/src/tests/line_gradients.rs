@@ -86,3 +86,31 @@ fn unread_keys_and_undrawn_gradients_are_said() {
     said(json!({"gradient": g}));
     assert_eq!(said(marked), [undrawn]);
 }
+
+/// Strokes added, moved or removed round one that keeps a colour or a gradient it isn't drawn in,
+/// or given to a class drawn with the layer's, say nothing: neither was given in that call.
+#[test]
+fn moved_and_copied_strokes_dont_say_it_again() {
+    let mut s = Session::new(crate::sample::world_project());
+    s.run("layer.symbology", &json!({"layer": "Rivers", "type": "graduated", "field": "scalerank"})).unwrap();
+    let g = json!({"from": "#FF0000", "to": "#0000FF"});
+    let fading = json!({"color": "#00FF00", "gradient": g});
+    let marked = json!({"gradient": g, "markers": {"mark": "circle"}});
+    let plain = json!({"color": "#333333"});
+    for kept in [fading, marked] {
+        s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": [plain, kept]})).unwrap();
+        let wide = json!({"color": "#333333", "width": 5});
+        let calls = [
+            json!({"layer": "Rivers", "index": 0, "strokes": [wide, kept]}),
+            json!({"layer": "Rivers", "strokes": [plain, kept, kept]}),
+            json!({"layer": "Rivers", "strokes": [kept, plain, kept]}),
+            json!({"layer": "Rivers", "strokes": [kept]}),
+        ];
+        for call in calls {
+            let mark = s.notice_mark();
+            s.run("layer.lineStrokes", &call).unwrap();
+            assert_eq!(s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>(), Vec::<String>::new(), "{call}");
+        }
+        s.run("layer.lineStrokes", &json!({"layer": "Rivers", "index": 0, "strokes": []})).unwrap();
+    }
+}
