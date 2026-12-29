@@ -42710,7 +42710,7 @@ fn session_log_records_input_fingerprints_and_version() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
-    use crate::cmd::layer::{ConvertedFile, land_file_tables, reads_database_ahead};
+    use crate::cmd::layer::{ConvertedFile, CrsNotes, land_file_tables, reads_database_ahead};
     use rustgis_data::source::{Family, duckdb};
     assert!(reads_database_ahead(&json!({"database": "/tmp/a.duckdb"})));
     assert!(reads_database_ahead(&json!({"database": "postgres:host=db dbname=gis"})));
@@ -42730,6 +42730,8 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
         skipped: 0,
         other_family: 0,
     };
+    // What the read's own thread noted of coordinate systems comes with it.
+    let system = |name: &str| (name.to_string(), name.to_string());
     // The rows read of it ahead: fewer than the file holds, to tell which were added.
     let cities = &s.map().layer_by_name("Cities").unwrap().dataset;
     let mut read = rustgis_data::Dataset::new("cities", cities.geometry_type, cities.fields.clone());
@@ -42745,7 +42747,7 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
             (table("blank"), Err(rustgis_data::DataError::Format(duckdb::NO_ROWS.into()))),
             (table("broken"), Err(rustgis_data::DataError::Format("bad geometry".into()))),
         ],
-        crs: Default::default(),
+        crs: CrsNotes { used: vec![system("used")], converted: vec![system("converted")] },
     };
     let before = s.map().layers.len();
     let notices = s.notices.len();
@@ -42753,6 +42755,7 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
     let out = land_file_tables(&mut s, &json!({"database": database}), &db, converted).unwrap();
     assert_eq!(s.map().layers.len(), before + 1, "the converted table is added");
     assert_eq!(out["features"], json!(1), "with the rows read ahead, not read again");
+    assert!(s.crs_used_elsewhere.contains(&system("used")) && s.crs_converted_elsewhere.contains(&system("converted")));
     assert_eq!((out["tables"].clone(), out["skippedCount"].clone()), (json!(66), json!(2)));
     let said: Vec<String> = s.notices[notices..].iter().map(|n| n.text.clone()).collect();
     let path = database.display().to_string();

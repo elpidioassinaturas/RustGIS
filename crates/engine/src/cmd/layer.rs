@@ -5200,14 +5200,14 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
 /// GeoJSON read whole, delimited text, a spreadsheet or a city model (CityJSON or CityGML) or DXF
 /// drawing read into its layers, a Shapefile read whole, a large Shapefile or GeoJSON file opened
 /// in place ([`in_place_ahead`]), a standalone dBASE table, or a GeoPackage's raster and feature
-/// tables ([`gpkg_tables_ahead`]), or a DuckDB file's tables converted. `None` for any other file,
+/// tables ([`gpkg_tables_ahead`]), or a DuckDB file's tables converted and read. `None` for any other file,
 /// which [`add_data`] reads as it adds it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::ReadWork> {
     file_ahead(p, preview).map(|work| work.looked_through(look_for_missing_codes))
 }
 
-/// Looks for missing-value codes in the layers and tables a read ahead of Add Data gave
+/// Looks for missing-value codes in the layers and tables a read ahead of Add Data or a database gave
 /// ([`super::missing_codes::look_through`]), so that saying them as they land reads no column on
 /// the window thread. A read of anything else holds no rows.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5244,6 +5244,17 @@ fn look_for_missing_codes(read: &(dyn std::any::Any + Send)) {
         look_through(read.features.iter().filter_map(|(_, read)| read.as_ref().ok()?.1.as_ref()?.as_ref().ok()));
     } else if let Some(read) = read.downcast_ref::<PreparedSql>() {
         look_through(read.materialized_parts.iter().filter_map(|(_, read)| read.as_ref()?.as_ref().ok()));
+    } else if let Some(Ok(read)) = read.downcast_ref::<PreparedFile>() {
+        let parts = read.converted.iter().filter_map(|(_, table)| table.as_ref().ok()).flat_map(|(_, parts)| parts);
+        look_through(parts.filter_map(|(_, read)| read.as_ref()?.as_ref().ok()));
+    } else if let Some(Ok(read)) = read.downcast_ref::<PreparedDatabase>() {
+        match read {
+            Prepared::Layers { probed, .. } => {
+                let tables = probed.iter().filter_map(|t| t.families.as_ref().ok()).flatten();
+                look_through(tables.filter_map(|(_, opened)| opened.as_ref().ok()?.rows.as_ref()?.as_ref().ok()));
+            }
+            Prepared::Table(read) => look_through([&**read]),
+        }
     }
 }
 
@@ -7872,7 +7883,8 @@ enum Prepared {
 type PreparedFile = Result<ConvertedFile, String>;
 
 /// A DuckDB file's tables, each converted into GeoParquet in the cache (or why it wasn't), with
-/// how many there were before [`rustgis_data::source::duckdb::MAX_TABLES`] and the names past it.
+/// how many there were before [`rustgis_data::source::duckdb::MAX_TABLES`] and the names past it. The
+/// rows of those that are loaded rather than read in place are held until they land.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ConvertedFile {
     /// The file (and its write-ahead log) as it was before converting: a file changed by the time
@@ -7895,8 +7907,8 @@ type ConvertedTable = (rustgis_data::source::duckdb::Output, Vec<PreparedSqlPart
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct CrsNotes {
-    used: Vec<(String, String)>,
-    converted: Vec<(String, String)>,
+    pub(crate) used: Vec<(String, String)>,
+    pub(crate) converted: Vec<(String, String)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7976,7 +7988,7 @@ fn add_database_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) 
         let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedFile {
             convert_file_tables(&db, wanted.as_deref(), crs.as_deref(), stream.as_ref())
         });
-        return Ok(Some(work).into());
+        return Ok(Some(work.looked_through(look_for_missing_codes)).into());
     }
     ps(p, "crs").map(super::count_typed_crs).transpose()?;
     let Some((db, inline)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse_secret) else {
@@ -7995,7 +8007,7 @@ fn add_database_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) 
             .map_err(|e| e.with_context(&label))?;
         prepare_live(&db, live, wanted.as_deref(), crs.as_deref(), stream.as_ref(), &live_postgis)
     });
-    Ok(Some(work).into())
+    Ok(Some(work.looked_through(look_for_missing_codes)).into())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -8033,6 +8045,8 @@ fn database_names(db: &rustgis_data::source::duckdb::Database) -> (String, Strin
 /// failure is the add's error; one of several is kept for [`land_file_tables`] to say. The tables
 /// are converted one after another, as before: each is a run of the `duckdb` program, which takes
 /// the memory and threads a table needs, so several at once would compete for them.
+/// The rows of those that are loaded rather than read in place (`stream`, or by their count) are
+/// read after them all, Cancel looked at between tables too.
 #[cfg(not(target_arch = "wasm32"))]
 fn convert_file_tables(
     db: &rustgis_data::source::duckdb::Database,
@@ -8487,9 +8501,8 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
 }
 
 /// Adds what [`prepare_live`] read, where the command runs: the window's thread in the desktop
-/// app, as the session's layers change here. It doesn't look at Cancel. The rows of a table small
-/// enough to load are still read here, as its layer is added; reading those ahead too is left for
-/// a change of its own (#4605).
+/// app, as the session's layers change here. It doesn't look at Cancel: the rows of the tables
+/// that are loaded come with the read.
 #[cfg(not(target_arch = "wasm32"))]
 fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, prepared: Prepared) -> CmdResult {
     match prepared {
@@ -8506,8 +8519,8 @@ fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::
 }
 
 /// Lists the tables of `live` to add (the one `wanted` names, or all with a geometry column) and
-/// probes each, reading the rows of those that are loaded, without the session: where the command runs, or on the desktop's read thread
-/// ([`add_database_ahead`]).
+/// probes each, reading the rows of those that are loaded, without the session: where the command
+/// runs, or on the desktop's read thread ([`add_database_ahead`]).
 ///
 /// A registered non-spatial table of an enterprise geodatabase is read whole instead (through its
 /// versioned view when it has one), up to [`table_rows`]: one copy of its rows, as any loaded table
@@ -8535,7 +8548,6 @@ fn prepare_live(
                 .and_then(|catalog| catalog.find(l).filter(|i| i.kind == rustgis_data::source::geodatabase::ItemKind::Table).cloned());
             if let Some(item) = table {
                 let read = rustgis_data::source::sqlserver::read_table(conn, &item, table_rows()).map_err(err)?;
-                super::missing_codes::look_through([&read]);
                 return Ok(Prepared::Table(Box::new(read)));
             }
             let found = live.find(l).map_err(err)?;
@@ -8647,16 +8659,23 @@ struct LiveOpened {
 #[cfg(not(target_arch = "wasm32"))]
 fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Result<()> {
     let q = converted_part_params("", None, stream);
-    for (_, opened) in probed.iter_mut().filter_map(|t| t.families.as_mut().ok()).flatten() {
-        rustgis_data::progress::check()?;
+    let mut loaded: Vec<&mut LiveOpened> = probed
+        .iter_mut()
+        .filter_map(|t| t.families.as_mut().ok())
+        .flatten()
+        .filter_map(|(_, opened)| opened.as_mut().ok())
         // An empty one isn't added.
-        let Some(opened) = opened.as_mut().ok().filter(|o| o.source.info().count != Some(0)) else { continue };
-        if matches!(streams_source(opened.source.as_ref(), &q), Some((false, _))) {
-            opened.rows = Some(match materialize_copy(opened.source.as_ref(), &q, None) {
-                Err(rustgis_data::DataError::Cancelled) => return Err(rustgis_data::DataError::Cancelled),
-                read => read,
-            });
-        }
+        .filter(|o| o.source.info().count != Some(0) && matches!(streams_source(o.source.as_ref(), &q), Some((false, _))))
+        .collect();
+    // The readers count the rows as they read them.
+    let rows = loaded.iter().fold(0u64, |n, o| n.saturating_add(o.source.info().count.unwrap_or(0)));
+    rustgis_data::progress::begin(usize::try_from(rows).unwrap_or(usize::MAX));
+    for opened in &mut loaded {
+        rustgis_data::progress::check()?;
+        opened.rows = Some(match materialize_copy(opened.source.as_ref(), &q, None) {
+            Err(rustgis_data::DataError::Cancelled) => return Err(rustgis_data::DataError::Cancelled),
+            read => read,
+        });
     }
     rustgis_data::progress::check()
 }
@@ -16430,6 +16449,51 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    /// What is read ahead of a database is looked through for missing-value codes there, so its
+    /// landing reads no column on the window's thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_database_read_ahead_is_looked_through_before_it_lands() {
+        use rustgis_data::{Field, FieldType, Value, missing_codes::looks, source::duckdb};
+        let mut ds = Dataset::new("t", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for v in [-99997.0, -99997.0, -99997.0, 7.0] {
+            ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![Value::Float(v)]);
+        }
+        let out = duckdb::Output { parts: Vec::new(), skipped: 0, other_family: 0 };
+        let parts = vec![(rustgis_data::source::Family::Points, Some(Ok((ds.clone(), Default::default()))))];
+        let table = duckdb::Table { schema: "main".into(), name: "t".into() };
+        let file = super::ConvertedFile {
+            stamp: None,
+            total: 1,
+            skipped: Vec::new(),
+            non_spatial: 0,
+            converted: vec![(table, Ok((out, parts)))],
+            crs: Default::default(),
+        };
+        let file: super::PreparedFile = Ok(file);
+        let server: super::PreparedDatabase = Ok(super::Prepared::Table(Box::new((unshared(&ds), Default::default()))));
+        for read in [&file as &(dyn std::any::Any + Send), &server] {
+            let before = looks();
+            super::look_for_missing_codes(read);
+            assert!(looks() > before);
+        }
+        let Ok(file) = file else { panic!("the file as read") };
+        let Some(Ok((landed, _))) = &file.converted[0].1.as_ref().unwrap().1[0].1 else { panic!("its rows") };
+        let before = looks();
+        let _ = landed.missing_codes();
+        assert_eq!(looks(), before, "what was found is kept with the rows");
+    }
+
+    /// `ds` with rows of its own, not looked through.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn unshared(ds: &Dataset) -> Dataset {
+        let mut own = Dataset::new("own", ds.geometry_type, ds.fields.clone());
+        for (row, f) in ds.features.iter().enumerate() {
+            own.push(f.geometry.clone(), vec![ds.value(row, 0).into()]);
+        }
+        own
     }
 
     /// The rows of a database's small tables are read with the probe, off the window's thread in
