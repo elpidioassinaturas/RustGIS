@@ -190,6 +190,12 @@ fn too_much(need: u64) -> String {
     format!("joining needs about {} MiB, more than the {} MiB planned for it: join a table with fewer fields", need >> 20, room >> 20)
 }
 
+/// What a join of `rows` rows takes of the planned memory for its values: one for each of the
+/// joined side's `fields` but the key, in every row.
+fn values_need(rows: usize, fields: usize) -> u64 {
+    (rows as u64).saturating_mul(fields.saturating_sub(1) as u64).saturating_mul(BYTES_A_VALUE)
+}
+
 /// The joined columns of `join` for the rows of `target`, from the data `from`, and the bytes of
 /// text they hold. `held` is what columns that stay already take of the planned memory. Refused for
 /// want of memory, `short` takes the bytes it needs.
@@ -202,8 +208,7 @@ fn joined(
 ) -> Result<(Features, Vec<Field>, JoinFieldReport, u64), String> {
     #[cfg(test)]
     MATCHED.set(MATCHED.get() + target.features.len());
-    let values = (target.features.len() as u64).saturating_mul(from.fields.len().saturating_sub(1) as u64);
-    let need = values.saturating_mul(BYTES_A_VALUE).saturating_add(held);
+    let need = values_need(target.features.len(), from.fields.len()).saturating_add(held);
     let Some(room) = join_room().checked_sub(need) else {
         *short = Some(need);
         return Err(too_much(need));
@@ -289,18 +294,6 @@ fn reads_same(from: &Source, applied: &Applied) -> bool {
     fields.next().is_none() && held.next().is_none()
 }
 
-/// The layer's rows with only the columns at `kept`, in that order: shared with the layer's until
-/// one of the two is written.
-fn only(dataset: &Dataset, kept: &[usize]) -> Features {
-    let mut seen = dataset.features.clone();
-    for i in (0..dataset.fields.len()).rev() {
-        if !kept.contains(&i) {
-            seen.remove_column(i);
-        }
-    }
-    seen
-}
-
 /// Whether the layer's own data is what it was in `before`: a join worked out again since gives
 /// it another table of rows, not other values of its own.
 pub(super) fn own_unchanged(layer: &Layer, before: &Dataset) -> bool {
@@ -332,7 +325,8 @@ fn seal(layer: &mut Layer) {
         let end = at + applied.fields.len();
         let found = dataset.find_field(&join.field).ok().flatten();
         let kept: Vec<usize> = found.into_iter().chain(at..end).collect();
-        applied.seen = only(dataset, &kept);
+        // No geometry: an edit of it works no join out again, so the old one would stay in memory.
+        applied.seen = dataset.features.values_only(&kept);
         at = end;
     }
 }
@@ -371,9 +365,16 @@ fn stale(layers: &[Layer], tables: &[Table], layer: &Layer, retry: bool) -> Opti
         if (applied.from_instance == 0 && applied.failed.is_none()) || (!applied.fields.is_empty() && unjoinable(layer).is_some()) {
             return Some(Change::Joins);
         }
-        rows |= !same(&applied.seen.id_pieces(), &ids)
+        let changed = !same(&applied.seen.id_pieces(), &ids)
             || !same(&applied.seen.column_pieces(0), &column(&layer.dataset, &join.field))
             || !same(&seen, &columns);
+        rows |= changed;
+        // A join refused for memory may fit the rows or keys as they are now, which only matching
+        // tells, unless the values alone are still too many.
+        let may_fit = || values_need(layer.dataset.features.len(), applied.from_fields.len()) <= join_room();
+        if changed && applied.short.is_some() && may_fit() {
+            return Some(Change::Joins);
+        }
         // A key's type or time zone changes what every row matches.
         if applied.key_field.as_ref() != key_field(&layer.dataset, &join.field) {
             return Some(Change::Joins);
@@ -419,7 +420,9 @@ fn patch(layers: &mut [Layer], tables: &[Table], at: usize) -> bool {
         let Some(key) = layer.dataset.find_field(&join.field).ok().flatten() else { return false };
         let features = &layer.dataset.features;
         let pairs: Vec<(usize, usize)> = std::iter::once((key, 0)).chain((0..width).map(|i| (offset + i, 1 + i))).collect();
-        let rows: Vec<usize> = features.rows_differing(&join.applied.seen, &pairs).into_iter().map(|(row, _)| row).collect();
+        // The joined values too: ids are given again, and a command that drops a row and adds one
+        // with its id and key leaves only its lack of them to tell the two apart.
+        let rows = features.rows_differing(&join.applied.seen, &pairs);
         if !rows.is_empty() {
             let Ok(from) = source(layers, tables, layer, join) else { return false };
             // What the other rows' values keep, against the planned memory. A full join counts
@@ -2414,5 +2417,217 @@ mod tests {
             let spec = crate::cmd::spec(id).unwrap();
             assert!(crate::policy::command_effects(spec, &json!({})).contains(crate::policy::Effect::Edits), "{id}");
         }
+    }
+
+    /// Every layer's fields and values, in full: types and bits, not only what is shown.
+    fn all_values(s: &Session) -> Vec<(String, Vec<String>, Vec<Vec<String>>)> {
+        let layers = s.map().layers.iter();
+        layers
+            .map(|l| {
+                let ds = &l.dataset;
+                let fields = ds.fields.iter().map(|f| format!("{f:?}")).collect();
+                let row = |r: usize| (0..ds.fields.len()).map(|i| format!("{:?}", ds.value(r, i))).collect();
+                (l.name.clone(), fields, (0..ds.features.len()).map(row).collect())
+            })
+            .collect()
+    }
+
+    /// The same project with every join matched whole, as when it is opened.
+    fn joined_whole(s: &Session) -> Session {
+        let mut project = s.project.clone();
+        for layer in project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
+            layer.detach_joins();
+            layer.joins.iter_mut().for_each(|j| j.applied = Default::default());
+        }
+        Session::new(project)
+    }
+
+    /// Random edits of a layer with chained joins and of the tables it joins, undone and redone,
+    /// with filters and fields deleted: after each, the joined values are those of a whole match.
+    /// Returns the steps that matched only a few rows.
+    fn random_edits(mut seed: u64, base: usize, steps: usize) -> usize {
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut s = Session::new(Project::default());
+        let features: Vec<Value> = (0..base)
+            .map(|i| {
+                let (x, y) = (-70.0 + (i % 100) as f64 * 0.01, -33.0 + (i / 100) as f64 * 0.01);
+                let kind = [json!("a"), json!("B"), json!("b "), json!(null), json!("")][i % 5].clone();
+                json!({"type": "Feature", "properties": {"code": i % 7, "kind": kind}, "geometry": {"type": "Point", "coordinates": [x, y]}})
+            })
+            .collect();
+        let text = json!({"type": "FeatureCollection", "features": features}).to_string();
+        for (file, text, name) in [
+            ("areas.geojson", text.as_str(), "areas"),
+            ("sites.geojson", AREAS, "sites"),
+            ("census.csv", "code,people,rate\n1,120,0.5\n2,45,1.5\n2,99,2.5\n4,,\n5,3,-0.0\n9,7,1\n", "census"),
+            ("rates.csv", "people,grade\n120,x\n45,yy\n3,\n99,zzz\n", "rates"),
+            ("notes.csv", "kind,note\na,long text\nb,other\nB,third\n,empty\n", "notes"),
+        ] {
+            s.run("layer.addDataText", &json!({"fileName": file, "text": text, "name": name})).unwrap();
+        }
+        for (layer, field, from) in
+            [("areas", "code", "census"), ("areas", "census.people", "rates"), ("areas", "kind", "notes"), ("sites", "code", "areas")]
+        {
+            let p = json!({"layer": layer, "field": field, "joinTable": from, "joinField": field.trim_start_matches("census.")});
+            s.run("layer.addJoin", &p).unwrap();
+        }
+        s.map_mut().editing.settings.enabled = true;
+        let mut few = 0;
+        for step in 0..steps {
+            let rows = s.map().layer_by_name("areas").unwrap().dataset.features.len() as u64;
+            let code = [json!(null), json!(1), json!(2), json!(4), json!(5), json!(8), json!(9)][next(7) as usize].clone();
+            let kind = [json!(null), json!("a"), json!("b"), json!("B"), json!(" a"), json!("")][next(6) as usize].clone();
+            let point = json!({"type": "Point", "coordinates": [-70.0 - next(100) as f64 * 0.01, -34.0]});
+            let row = next(rows.max(1));
+            let id = next(rows.max(1) + 3);
+            let line = |c: &str, p: Value| (c.to_string(), p);
+            let pick = |w: String| ("select.byAttributes".to_string(), json!({"layer": "areas", "where": w}));
+            let add = line("edit.addFeature", json!({"layer": "areas", "geometry": point, "attributes": {"code": code, "kind": kind}}));
+            let key = line("edit.setValue", json!({"layer": "areas", "row": row, "field": "code", "value": code}));
+            let ops: Vec<(String, Value)> = match next(23) {
+                0..=2 => vec![add],
+                3 | 4 => vec![key],
+                5 => vec![line("edit.setValue", json!({"layer": "areas", "row": row, "field": "kind", "value": kind}))],
+                6 | 7 => vec![pick(format!("@row_number = {id}")), line("edit.delete", json!({"layer": "areas"}))],
+                8 => vec![pick(format!("code = {} AND @row_number < 40", next(7))), line("edit.delete", json!({"layer": "areas"}))],
+                9 => vec![pick(format!("code = {}", next(9))), line("edit.copy", json!({})), line("edit.paste", json!({"layer": "areas"}))],
+                10 => vec![line(
+                    "edit.setValue",
+                    json!({"table": "census", "field": "people", "row": next(6), "value": ([45, 120, 3, 77][next(4) as usize])}),
+                )],
+                11 => vec![line("edit.setValue", json!({"table": "census", "field": "code", "row": next(6), "value": next(9)}))],
+                12 => vec![line("edit.delete", json!({"table": "census", "rows": [next(6)]}))],
+                13..=15 => vec![line("edit.undo", json!({}))],
+                16 | 17 => vec![line("edit.redo", json!({}))],
+                18 => vec![
+                    pick(format!("@row_number < {}", next(9))),
+                    line("edit.calculateField", json!({"layer": "areas", "field": "code", "expression": "code + 1"})),
+                ],
+                // What a layer joined from "areas" reads is what its filter shows.
+                19 => vec![line(
+                    "layer.definitionQuery",
+                    json!({"layer": "areas", "where": (["", "code > 2", "code <= 4"][next(3) as usize])}),
+                )],
+                20 => vec![line("edit.deleteField", json!({"table": "census", "field": "rate"}))],
+                21 => vec![line("edit.deleteField", json!({"layer": "areas", "field": "kind"}))],
+                _ => {
+                    // One command of several edits, the joined table's among them.
+                    let table = json!({"table": "census", "field": "people", "row": next(6), "value": ([45, 120, 3][next(3) as usize])});
+                    let lines = [add, line("edit.setValue", table), key].map(|(c, p)| format!("{c} {p}"));
+                    vec![line("script.run", json!({"script": lines.join("\n")}))]
+                }
+            };
+            let before = super::MATCHED.get();
+            let mut told = Vec::new();
+            for (command, p) in ops {
+                let ok = s.run(&command, &p);
+                told.push(format!("{command} {p}: {ok:?}"));
+            }
+            let cost = super::MATCHED.get() - before;
+            few += usize::from(cost > 0 && cost < base / 2);
+            assert!(all_values(&s) == all_values(&joined_whole(&s)), "seed step {step}: {told:#?}");
+        }
+        few
+    }
+
+    #[test]
+    fn random_edits_give_what_a_whole_match_gives() {
+        let few: usize = (1..=4).map(|seed| random_edits(seed * 7919, 40, 80)).sum();
+        assert!(few > 0, "no step matched only the changed rows");
+        // More rows than a part of the storage holds.
+        random_edits(99, 9000, 10);
+    }
+
+    /// Deleting every row and adding some again.
+    #[test]
+    fn rows_added_to_an_emptied_layer_are_joined() {
+        let mut s = joined_session();
+        s.map_mut().editing.settings.enabled = true;
+        s.run("select.byAttributes", &json!({"layer": "areas", "where": "code > 0"})).unwrap();
+        s.run("edit.delete", &json!({"layer": "areas"})).unwrap();
+        assert_eq!(people(&s), Some(vec![]));
+        let point = json!({"type": "Point", "coordinates": [0, 0]});
+        s.run("edit.addFeature", &json!({"layer": "areas", "geometry": point, "attributes": {"code": 1}})).unwrap();
+        assert_eq!(people(&s), Some(vec!["120".into()]));
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(people(&s), Some(vec!["120".into(), "45".into(), "".into()]));
+    }
+
+    /// The joined values are compared as well as the key: a command that drops a row and adds one
+    /// with its id and key leaves nothing else to tell them apart.
+    #[test]
+    fn a_row_with_a_known_key_and_no_joined_values_is_joined() {
+        let mut s = joined_session();
+        let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "areas").unwrap();
+        let at = layer.dataset.fields.iter().position(|f| f.name == "census.people").unwrap();
+        layer.dataset.features.set_value(0, at, rustgis_data::Value::Null);
+        s.refresh_joins();
+        assert_eq!(people(&s), Some(vec!["120".into(), "45".into(), "".into()]));
+    }
+
+    /// Three rows' text fits the planned memory and four don't.
+    fn refused_for_text() -> Session {
+        let mut s = session();
+        s.map_mut().editing.settings.enabled = true;
+        let note = "n".repeat(1000);
+        let csv = format!("kind,note\na,{note}\nb,{note}\nc,{note}\n");
+        s.run("layer.addDataText", &json!({"fileName": "notes.csv", "text": csv, "name": "notes"})).unwrap();
+        super::ROOM.set(Some(3500));
+        s.run("layer.addJoin", &json!({"layer": "areas", "field": "kind", "joinTable": "notes"})).unwrap();
+        let point = json!({"type": "Point", "coordinates": [0, 0]});
+        s.run("edit.addFeature", &json!({"layer": "areas", "geometry": point, "attributes": {"kind": "a"}})).unwrap();
+        assert_eq!(column(&s, "notes.note"), None, "four rows' text doesn't fit");
+        s
+    }
+
+    #[test]
+    fn a_join_refused_for_memory_comes_back_when_rows_are_deleted() {
+        let mut s = refused_for_text();
+        s.run("select.byAttributes", &json!({"layer": "areas", "where": "code = 1"})).unwrap();
+        s.run("edit.delete", &json!({"layer": "areas"})).unwrap();
+        let back = column(&s, "notes.note").map(|c| c.len());
+        super::ROOM.set(None);
+        assert_eq!(back, Some(3), "three rows' text fits again");
+    }
+
+    /// A join whose values alone are too many for the rows stays refused without every join of
+    /// the layer being matched again at each edit.
+    #[test]
+    fn a_join_refused_for_its_rows_leaves_an_edit_to_the_changed_rows() {
+        let mut s = session();
+        s.map_mut().editing.settings.enabled = true;
+        s.run("layer.addDataText", &json!({"fileName": "notes.csv", "text": "kind,note\na,x\nb,y\nc,z\n", "name": "notes"})).unwrap();
+        s.run("layer.addDataText", &json!({"fileName": "wide.csv", "text": "code,a,b\n1,2,3\n", "name": "wide"})).unwrap();
+        s.run("layer.addJoin", &json!({"layer": "areas", "field": "kind", "joinTable": "notes"})).unwrap();
+        s.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "wide"})).unwrap();
+        let point = json!({"type": "Point", "coordinates": [0, 0]});
+        let new = json!({"layer": "areas", "geometry": point, "attributes": {"kind": "a"}});
+        // Room for one value in each of five rows, not for two in each of four.
+        super::ROOM.set(Some(400));
+        s.run("edit.addFeature", &new).unwrap();
+        assert_eq!((column(&s, "notes.note").map(|c| c.len()), column(&s, "wide.a")), (Some(4), None));
+        let before = super::MATCHED.get();
+        s.run("edit.addFeature", &new).unwrap();
+        let matched = super::MATCHED.get() - before;
+        super::ROOM.set(None);
+        assert_eq!(matched, 1);
+    }
+
+    /// What a join keeps of the rows holds no geometry, so an edit of it leaves no second copy.
+    #[test]
+    fn a_join_keeps_no_geometry() {
+        let mut s = joined_session();
+        s.map_mut().editing.settings.enabled = true;
+        let point = json!({"type": "Point", "coordinates": [0, 0]});
+        s.run("edit.setGeometry", &json!({"layer": "areas", "row": 0, "geometry": point})).unwrap();
+        let seen = &s.map().layer_by_name("areas").unwrap().joins[0].applied.seen;
+        assert_eq!(seen.len(), 3);
+        assert!((0..seen.len()).all(|row| seen.geometry(row).is_none()));
     }
 }

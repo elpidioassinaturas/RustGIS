@@ -2047,11 +2047,26 @@ impl Table {
         self.parts.iter().map(|p| crate::Piece::of(&p.ids))
     }
 
-    /// The rows that `before` doesn't have, or has with another value, or type of value, in one of
-    /// `columns` (each a column here and the one of `before` it is compared with), each with where
-    /// `before` has it, by id. A part that shares its ids and those columns with a part of
-    /// `before` isn't read, so this costs what changed.
-    pub(crate) fn rows_differing(&self, before: &Self, columns: &[(usize, usize)]) -> Vec<(usize, Option<usize>)> {
+    /// The rows' ids with the columns at `kept`, in that order, both shared with these, and no
+    /// geometry: the values can be held on to without keeping the geometry they went with.
+    pub(crate) fn values_only(&self, kept: &[usize]) -> Table {
+        let kept: Vec<usize> = kept.iter().copied().filter(|&c| c < self.ncols).collect();
+        // Nearly every part holds PART rows, so one empty run of geometry serves them.
+        let mut empty: HashMap<usize, Arc<Vec<Option<Shape>>>> = HashMap::new();
+        let parts = self.parts.iter().map(|p| {
+            let none = || Arc::new(std::iter::repeat_with(|| None).take(p.len()).collect());
+            let geoms = Arc::clone(empty.entry(p.len()).or_insert_with(none));
+            Part { ids: Arc::clone(&p.ids), geoms, cols: kept.iter().filter_map(|&c| p.cols.get(c).cloned()).collect() }
+        });
+        let parts = parts.collect();
+        Table { starts: self.starts.clone(), uniform: self.uniform, ncols: kept.len(), parts, ..Table::default() }
+    }
+
+    /// The rows that `before` doesn't have by id, or has with another value, or type of value, in
+    /// one of `columns` (each a column here and the one of `before` it is compared with). A part
+    /// that shares its ids and those columns with a part of `before` isn't read, so this costs what
+    /// changed.
+    pub(crate) fn rows_differing(&self, before: &Self, columns: &[(usize, usize)]) -> Vec<usize> {
         let shared = |p: &Part, q: &Part| {
             columns.iter().all(|&(a, b)| matches!((p.cols.get(a), q.cols.get(b)), (Some(x), Some(y)) if Arc::ptr_eq(x, y)))
         };
@@ -2063,21 +2078,17 @@ impl Table {
             .map(|p| Arc::as_ptr(&p.ids))
             .collect();
         // Where each id of the other parts was.
-        let mut places: HashMap<u64, (&Part, usize, usize)> = HashMap::new();
-        let mut row = 0;
-        for q in &before.parts {
-            if !kept.contains(&Arc::as_ptr(&q.ids)) {
-                places.extend(q.ids.iter().enumerate().map(|(i, &id)| (id, (q, i, row + i))));
-            }
-            row += q.len();
+        let mut places: HashMap<u64, (&Part, usize)> = HashMap::new();
+        for q in before.parts.iter().filter(|q| !kept.contains(&Arc::as_ptr(&q.ids))) {
+            places.extend(q.ids.iter().enumerate().map(|(i, &id)| (id, (q, i))));
         }
         let mut out = Vec::new();
         let mut row = 0;
         for p in &self.parts {
             if !kept.contains(&Arc::as_ptr(&p.ids)) {
                 for (i, id) in p.ids.iter().enumerate() {
-                    let Some(&(q, j, was)) = places.get(id) else {
-                        out.push((row + i, None));
+                    let Some(&(q, j)) = places.get(id) else {
+                        out.push(row + i);
                         continue;
                     };
                     let differs = columns.iter().any(|&(a, b)| {
@@ -2089,7 +2100,7 @@ impl Table {
                         }
                     });
                     if differs {
-                        out.push((row + i, Some(was)));
+                        out.push(row + i);
                     }
                 }
             }
@@ -3219,6 +3230,34 @@ mod tests {
 
     fn rows(n: usize) -> Vec<Feature> {
         (0..n).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Int(i as i64), Value::Text(format!("r{i}"))])).collect()
+    }
+
+    #[test]
+    fn rows_differing_finds_rows_by_id_bit_by_bit() {
+        let n = PART * 2 + 5;
+        let row = |id: usize, a: Value, b: Value| Feature::new(id as u64, None, vec![a, b]);
+        let mut source: Vec<Feature> = (0..n).map(|i| row(i, Value::Int(i as i64), Value::Float(f64::NAN))).collect();
+        source[1].attrs = vec![Value::Int(1), Value::Float(0.0)];
+        let before = Table::from_rows(source.clone());
+        // Only the columns a join reads are kept, with no geometry.
+        let seen = before.values_only(&[0, 1]);
+        assert!(seen.parts().iter().all(|p| p.geoms.iter().all(Option::is_none)));
+        assert!(Arc::ptr_eq(&seen.parts()[2].ids, &before.parts()[2].ids));
+        assert!(Arc::ptr_eq(&seen.parts()[2].cols[1], &before.parts()[2].cols[1]));
+        let both = [(0, 0), (1, 1)];
+        assert_eq!(before.rows_differing(&seen, &both), Vec::<usize>::new());
+
+        // NaN is itself and -0.0 isn't 0.0; a number of another type differs.
+        source[1].attrs[1] = Value::Float(-0.0);
+        source[PART + 3].attrs[0] = Value::Float((PART + 3) as f64);
+        assert_eq!(Table::from_rows(source.clone()).rows_differing(&seen, &both), [1, PART + 3]);
+        // Rows are found by id wherever they moved to, a removed one isn't listed and a new one is.
+        source.reverse();
+        source.remove(0);
+        source.push(row(n + 7, Value::Int(0), Value::Null));
+        assert_eq!(Table::from_rows(source.clone()).rows_differing(&seen, &both), [n - 5 - PART, n - 3, n - 1]);
+        // A column compared with another one.
+        assert_eq!(seen.rows_differing(&seen, &[(0, 1)]).len(), n);
     }
 
     #[test]

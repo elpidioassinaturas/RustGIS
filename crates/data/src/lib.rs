@@ -1072,10 +1072,17 @@ impl Features {
         self.table.id_pieces().collect()
     }
 
-    /// The rows that are new or changed since `before` in `columns`, pairs of a column here and
-    /// the one of `before` it is compared with: each row with where `before` has its id. Costs
-    /// what changed: storage both hold isn't read.
-    pub fn rows_differing(&self, before: &Features, columns: &[(usize, usize)]) -> Vec<(usize, Option<usize>)> {
+    /// The rows' ids and the columns at `kept`, in that order, shared with these until one of the
+    /// two is written, and no geometry: what [`Features::rows_differing`] reads of the rows as they
+    /// were, without keeping the geometry they had.
+    pub fn values_only(&self, kept: &[usize]) -> Features {
+        Features { table: std::sync::Arc::new(self.table.values_only(kept)), ..Features::default() }
+    }
+
+    /// The rows that are new, by id, or changed since `before` in `columns`, pairs of a column here
+    /// and the one of `before` it is compared with. Costs what changed: storage both hold isn't
+    /// read.
+    pub fn rows_differing(&self, before: &Features, columns: &[(usize, usize)]) -> Vec<usize> {
         self.table.rows_differing(&before.table, columns)
     }
 
