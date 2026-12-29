@@ -220,30 +220,29 @@ pub(in crate::cmd::layout) fn layout_inputs(input: &crate::cmd::InputContext<'_>
 /// [`layout_inputs`], with the files the export reads and writes when they can all be listed.
 pub(in crate::cmd::layout) fn export_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate::cmd::Inputs, String> {
     let li = index(input, p)?;
-    let mut inputs = render_inputs_at(input, li);
-    if !inputs.unresolved
-        && let Some(layout) = input.project.layouts.get(li)
-    {
-        let drawn: Vec<_> = layout.elements.iter().filter_map(|e| layout.frame_shows(&input.project.maps, e.id)).collect();
+    let drawn = drawn_maps(input.project, li);
+    let mut inputs = drawn_inputs(input.project, li, &drawn);
+    if !inputs.unresolved {
         inputs.list_export(drawn.iter().map(|m| &**m), p);
     }
     Ok(inputs)
 }
+/// The map each frame of a layout shows. A missing stored map renders a placeholder, and consumes
+/// no map/layer source. A frame that follows a map theme draws what the theme shows (#4887).
+fn drawn_maps(project: &crate::Project, li: usize) -> Vec<std::borrow::Cow<'_, Map>> {
+    let Some(layout) = project.layouts.get(li) else { return Vec::new() };
+    layout.elements.iter().filter_map(|e| layout.frame_shows(&project.maps, e.id)).collect()
+}
 /// Collects only maps actually referenced by renderer frames; never renders or opens a source.
 pub(crate) fn render_inputs_at(input: &impl crate::cmd::InputSource, li: usize) -> crate::cmd::Inputs {
     let context = input.input_context();
-    let s = &context;
-    let Some(layout) = s.project.layouts.get(li) else { return crate::cmd::Inputs::unresolved() };
+    drawn_inputs(context.project, li, &drawn_maps(context.project, li))
+}
+fn drawn_inputs(project: &crate::Project, li: usize, drawn: &[std::borrow::Cow<'_, Map>]) -> crate::cmd::Inputs {
+    let Some(layout) = project.layouts.get(li) else { return crate::cmd::Inputs::unresolved() };
     let mut inputs = crate::cmd::Inputs::layers(std::iter::empty());
-    for element in &layout.elements {
-        // A missing stored map renders a placeholder, and consumes no map/layer source.
-        // One that follows a map theme draws the web tiles the theme shows, not the map's (#4887).
-        if let Some(map) = layout.frame_shows(&s.project.maps, element.id) {
-            inputs.extend(crate::cmd::tiles::render_inputs(&map));
-            if element.kind.theme().is_some() {
-                inputs.reach = inputs.reach.union(crate::cmd::tiles::render_reach(&map));
-            }
-        }
+    for map in drawn {
+        inputs.extend(crate::cmd::tiles::render_inputs(map));
     }
     inputs.state = json!({"layout":li,"name":layout.name,"instance":layout.instance_id(),"selectors":layout.elements.iter().filter_map(|e| element_selectors(&e.kind).map(|v|(e.id,v))).collect::<Vec<_>>(),"series":layout.series,"tiles":inputs.state});
     inputs

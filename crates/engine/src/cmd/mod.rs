@@ -860,8 +860,8 @@ pub enum Unlisted {
 pub(crate) struct Inputs {
     pub layers: Vec<(u64, u32)>,
     pub maps: Vec<u64>,
-    /// What a layout's frames that follow a map theme read to draw the web tiles it shows: `maps`
-    /// alone would give what the map shows (#4887).
+    /// What drawing the maps selected by [`tiles::render_inputs`] reads: from each map as it is
+    /// drawn, which a frame that follows a map theme shows with other layers than the map (#4887).
     pub reach: crate::policy::Effects,
     pub tables: Vec<u32>,
     pub future_layers: Vec<String>,

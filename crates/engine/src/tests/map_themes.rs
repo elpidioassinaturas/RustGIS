@@ -588,4 +588,13 @@ fn a_frame_s_theme_shows_its_web_tiles_and_their_reach_is_reviewed() {
     assert_eq!(tiles(&s), ["Relief"]);
     assert!(matches!(s.review(&scope, &export), Outcome::Refused(_)), "the theme's tiles are drawn");
     assert!(s.map().tiles.iter().all(|t| !t.visible));
+    // The other way round: the map shows a web tile layer that the frame's theme hides.
+    s.run("map.theme.add", &json!({"name": "Offline"})).unwrap();
+    s.run("layout.update", &json!({"element": 1, "theme": "Offline"})).unwrap();
+    show_tiles(&mut s, "Relief", true);
+    assert!(tiles(&s).is_empty());
+    assert!(!matches!(s.review(&scope, &export), Outcome::Refused(_)), "the frame draws nothing of the web");
+    // A second frame of the same map, without the theme, draws it.
+    s.run("layout.addFrame", &json!({})).unwrap();
+    assert!(matches!(s.review(&scope, &export), Outcome::Refused(_)), "one frame draws the map's tiles");
 }
