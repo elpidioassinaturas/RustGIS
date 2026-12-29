@@ -5387,7 +5387,10 @@ fn file_ahead(p: &Value, preview: bool) -> Option<super::reads::ReadWork> {
         let db = rustgis_data::source::duckdb::Database::File(path.into());
         let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
         let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
-        return Some(ahead(NAME, key, move || -> PreparedFile { convert_file_tables(&db, wanted.as_deref(), crs.as_deref()) }));
+        let stream = p.get("stream").cloned();
+        return Some(ahead(NAME, key, move || -> PreparedFile {
+            convert_file_tables(&db, wanted.as_deref(), crs.as_deref(), stream.as_ref())
+        }));
     }
     // A ZIP, a city model, a GML or a GPX file: its layers, read whole. A KML or KMZ (with its
     // ground overlays) and a LandXML file are read as they are added,
@@ -7859,7 +7862,7 @@ type PreparedDatabase = Result<Prepared, String>;
 #[cfg(not(target_arch = "wasm32"))]
 enum Prepared {
     /// The connection, the tables kept and each probed, with PostGIS's reservations of them.
-    Layers { live: LiveDb, listed: Listed, probed: Vec<Probed>, _reservations: Vec<crate::LivePostgisReservation> },
+    Layers { live: LiveDb, listed: Listed, probed: Vec<Probed>, crs: CrsNotes, _reservations: Vec<crate::LivePostgisReservation> },
     /// A registered table of an enterprise geodatabase, read whole.
     Table(Box<(rustgis_data::Dataset, rustgis_data::ReadReport)>),
 }
@@ -7879,7 +7882,35 @@ pub(crate) struct ConvertedFile {
     pub(crate) skipped: Vec<String>,
     /// Tables and views without a geometry column, when the whole file is added.
     pub(crate) non_spatial: usize,
-    pub(crate) converted: Vec<(rustgis_data::source::duckdb::Table, rustgis_data::Result<rustgis_data::source::duckdb::Output>)>,
+    pub(crate) converted: Vec<(rustgis_data::source::duckdb::Table, rustgis_data::Result<ConvertedTable>)>,
+    pub(crate) crs: CrsNotes,
+}
+
+/// A table's conversion, with the rows read of each part that is loaded rather than read in place.
+#[cfg(not(target_arch = "wasm32"))]
+type ConvertedTable = (rustgis_data::source::duckdb::Output, Vec<PreparedSqlPart>);
+
+/// The coordinate systems a read on another thread asked for and went through, for the session to
+/// say those that needed a datum grid RustGIS doesn't have.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct CrsNotes {
+    used: Vec<(String, String)>,
+    converted: Vec<(String, String)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CrsNotes {
+    /// Those this thread noted since it last looked.
+    fn take() -> CrsNotes {
+        use rustgis_data::raster::crs::{take_approximated, take_used};
+        CrsNotes { used: take_used(), converted: take_approximated() }
+    }
+
+    fn land(self, s: &mut Session) {
+        s.crs_used_elsewhere.extend(self.used);
+        s.crs_converted_elsewhere.extend(self.converted);
+    }
 }
 
 /// A DuckDB file's size and time of change, and its `.wal`'s, if it has one.
@@ -7923,8 +7954,8 @@ pub fn reads_database_ahead(p: &Value) -> bool {
 /// What `layer.addDatabase` reads of a PostGIS, MySQL, MariaDB or SQL Server database, made by the
 /// desktop app on a thread of its own: connecting, listing its tables and probing each (its
 /// geometry types, SRID, extent, count and columns), several PostGIS tables at once; a database of
-/// many tables over a slow link held the window for as long (#4302, #4605). The layers are added
-/// where the command runs. A script or the command line reads where the command runs. Cancel is looked
+/// many tables over a slow link held the window for as long (#4302, #4605). The rows of a table small
+/// enough to load are read there too ([`read_rows`]). The layers are added where the command runs. A script or the command line reads where the command runs. Cancel is looked
 /// at after connecting, after listing and between tables; connecting and listing are steps without a
 /// check, each held to the server's timeouts: 10 seconds to connect to PostGIS unless the connection
 /// says; signing in to MySQL and each statement (an enterprise geodatabase's listing makes several)
@@ -7941,8 +7972,9 @@ fn add_database_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) 
         let db = Database::File(std::path::absolute(&f).unwrap_or(f));
         let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
         let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+        let stream = p.get("stream").cloned();
         let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedFile {
-            convert_file_tables(&db, wanted.as_deref(), crs.as_deref())
+            convert_file_tables(&db, wanted.as_deref(), crs.as_deref(), stream.as_ref())
         });
         return Ok(Some(work).into());
     }
@@ -7955,12 +7987,13 @@ fn add_database_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) 
     let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     let live_postgis = s.live_postgis.clone();
+    let stream = p.get("stream").cloned();
     let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedDatabase {
         let label = db.short();
         let live = LiveDb::connect_given(&db, password.as_deref())
             .ok_or_else(|| format!("{label}: not a database read live"))?
             .map_err(|e| e.with_context(&label))?;
-        prepare_live(&db, live, wanted.as_deref(), crs.as_deref(), &live_postgis)
+        prepare_live(&db, live, wanted.as_deref(), crs.as_deref(), stream.as_ref(), &live_postgis)
     });
     Ok(Some(work).into())
 }
@@ -7978,7 +8011,7 @@ fn add_tables(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Dat
         return add_live(s, p, db, live);
     }
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
-    let converted = convert_file_tables(db, ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()), crs)?;
+    let converted = convert_file_tables(db, ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()), crs, p.get("stream"))?;
     land_file_tables(s, p, db, converted)
 }
 
@@ -8005,9 +8038,10 @@ fn convert_file_tables(
     db: &rustgis_data::source::duckdb::Database,
     wanted: Option<&str>,
     crs: Option<&str>,
+    stream: Option<&Value>,
 ) -> Result<ConvertedFile, String> {
     use rustgis_data::source::duckdb;
-    let (path, _) = database_names(db);
+    let (path, original) = database_names(db);
     let path = path.as_str();
     let err = |e: rustgis_data::DataError| e.with_context(path);
     let stamp = duckdb_stamp(db);
@@ -8033,7 +8067,20 @@ fn convert_file_tables(
         }
         converted.push((t, out));
     }
-    Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted })
+    // Read once all are converted, so no table's rows are held while the program works on another.
+    let database = duckdb::Database::File(std::path::PathBuf::from(original));
+    let mut read = Vec::with_capacity(converted.len());
+    for (t, out) in converted {
+        let out = match out {
+            Ok(mut out) => {
+                let parts = materialize_sql_parts(&mut out, &t.label(), Some(&database), stream)?;
+                Ok((out, parts))
+            }
+            Err(e) => Err(e),
+        };
+        read.push((t, out));
+    }
+    Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted: read, crs: CrsNotes::take() })
 }
 
 /// Adds the tables [`convert_file_tables`] converted: an empty one left out quietly, one that
@@ -8044,14 +8091,15 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let (path, original) = database_names(db);
     let path = path.as_str();
-    let ConvertedFile { stamp, total, skipped, non_spatial, converted } = c;
+    let ConvertedFile { stamp, total, skipped, non_spatial, converted, crs: noted } = c;
     if stamp.is_some() && stamp != duckdb_stamp(db) {
         return Err(format!("{path} changed while its tables were converted: add it again"));
     }
+    noted.land(s);
     let mut parts = Vec::new();
     let mut empty = 0usize;
     for (t, out) in converted {
-        let out = match out {
+        let (out, read) = match out {
             Ok(o) => o,
             // Empty tables (common in a PostGIS database: its TIGER geocoder's) are left out quietly.
             Err(rustgis_data::DataError::Format(m)) if m == duckdb::NO_ROWS => {
@@ -8071,7 +8119,9 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
             crs: crs.map(str::to_string),
             family,
         };
-        parts.extend(duckdb_parts(s, &t.label(), out, origin));
+        let mut layers = duckdb_parts(s, &t.label(), out, origin);
+        place_read_parts(&mut layers, read);
+        parts.extend(layers);
     }
     if parts.is_empty() && empty > 0 {
         return Err(format!("{path}: the tables with a geometry column are empty"));
@@ -8432,7 +8482,7 @@ fn named_fallback(
 fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, live: rustgis_data::Result<LiveDb>) -> CmdResult {
     let given = |key: &str| ps(p, key).map(str::trim).filter(|v| !v.is_empty());
     let live = live.map_err(|e| e.with_context(db.short()))?;
-    let prepared = prepare_live(db, live, given("layer"), given("crs"), &s.live_postgis)?;
+    let prepared = prepare_live(db, live, given("layer"), given("crs"), p.get("stream"), &s.live_postgis)?;
     land_prepared(s, p, db, prepared)
 }
 
@@ -8443,7 +8493,10 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
 #[cfg(not(target_arch = "wasm32"))]
 fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, prepared: Prepared) -> CmdResult {
     match prepared {
-        Prepared::Layers { live, listed, probed, _reservations } => land_live(s, p, db, &live, probed, listed),
+        Prepared::Layers { live, listed, probed, crs, _reservations } => {
+            crs.land(s);
+            land_live(s, p, db, &live, probed, listed)
+        }
         Prepared::Table(read) => {
             let rows = read.0.features.len();
             let added = add_read(s, p, *read, None)?;
@@ -8453,7 +8506,7 @@ fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::
 }
 
 /// Lists the tables of `live` to add (the one `wanted` names, or all with a geometry column) and
-/// probes each, without the session: where the command runs, or on the desktop's read thread
+/// probes each, reading the rows of those that are loaded, without the session: where the command runs, or on the desktop's read thread
 /// ([`add_database_ahead`]).
 ///
 /// A registered non-spatial table of an enterprise geodatabase is read whole instead (through its
@@ -8465,6 +8518,7 @@ fn prepare_live(
     live: LiveDb,
     wanted: Option<&str>,
     crs: Option<&str>,
+    stream: Option<&Value>,
     live_postgis: &std::sync::Arc<std::sync::Mutex<Vec<crate::LivePostgisLayer>>>,
 ) -> PreparedDatabase {
     let label = db.short();
@@ -8524,8 +8578,9 @@ fn prepare_live(
     } else {
         Vec::new()
     };
-    let probed = probe_live(&live, std::mem::take(&mut listed.tables), crs).map_err(err)?;
-    Ok(Prepared::Layers { live, listed, probed, _reservations })
+    let mut probed = probe_live(&live, std::mem::take(&mut listed.tables), crs).map_err(err)?;
+    read_rows(&mut probed, stream).map_err(err)?;
+    Ok(Prepared::Layers { live, listed, probed, crs: CrsNotes::take(), _reservations })
 }
 
 /// The tables of a database named `wanted`, or all of them with a geometry column.
@@ -8575,7 +8630,35 @@ impl Listed {
 #[cfg(not(target_arch = "wasm32"))]
 struct Probed {
     table: LiveTable,
-    families: rustgis_data::Result<Vec<(rustgis_data::source::Family, rustgis_data::Result<Box<dyn rustgis_data::source::FeatureSource>>)>>,
+    families: rustgis_data::Result<Vec<(rustgis_data::source::Family, rustgis_data::Result<LiveOpened>)>>,
+}
+
+/// An open table of a live database, with its rows when it is loaded rather than read in place
+/// ([`read_rows`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct LiveOpened {
+    source: Box<dyn rustgis_data::source::FeatureSource>,
+    rows: Option<MaterializedDataset>,
+}
+
+/// Reads the rows of the probed tables that are loaded into the project rather than read in place
+/// (`stream`, or by their count), one table after another; Cancel is looked at between them, and as
+/// each table's own read does. A table that can't be read keeps its error, said as it lands.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Result<()> {
+    let q = converted_part_params("", None, stream);
+    for (_, opened) in probed.iter_mut().filter_map(|t| t.families.as_mut().ok()).flatten() {
+        rustgis_data::progress::check()?;
+        // An empty one isn't added.
+        let Some(opened) = opened.as_mut().ok().filter(|o| o.source.info().count != Some(0)) else { continue };
+        if matches!(streams_source(opened.source.as_ref(), &q), Some((false, _))) {
+            opened.rows = Some(match materialize_copy(opened.source.as_ref(), &q, None) {
+                Err(rustgis_data::DataError::Cancelled) => return Err(rustgis_data::DataError::Cancelled),
+                read => read,
+            });
+        }
+    }
+    rustgis_data::progress::check()
 }
 
 /// Probes `tables` on a few threads at once, in their order. Cancel stops it between tables; a
@@ -8589,7 +8672,7 @@ fn probe_live(live: &LiveDb, tables: Vec<LiveTable>, crs: Option<&str>) -> rustg
     let probe = |t: &LiveTable| {
         live.families(t).map(|mut families| {
             families.sort_by_key(|f| bottom_first(*f));
-            families.into_iter().map(|family| (family, live.open(t, family, crs))).collect()
+            families.into_iter().map(|family| (family, live.open(t, family, crs).map(|source| LiveOpened { source, rows: None }))).collect()
         })
     };
     let slots: Vec<Mutex<Option<Probed>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -8702,7 +8785,7 @@ fn land_live(
         // A table is empty when none of its families has rows, not when they failed.
         let (mut added, mut failed) = (false, false);
         for (family, src) in families {
-            let src = match src {
+            let LiveOpened { source: src, rows } = match src {
                 Ok(src) => src,
                 Err(e) => {
                     failed = true;
@@ -8744,7 +8827,7 @@ fn land_live(
                 q["stream"] = v.clone();
             }
             let rows_server = src.postgis_rows_server();
-            let r = match add_source_with(s, &q, origin, Some(src), None) {
+            let r = match add_source_read(s, &q, origin, Some(src), rows, None) {
                 Ok(r) => r,
                 Err(e) => {
                     failed = true;
@@ -9011,7 +9094,7 @@ fn materialize_sql_parts(
     out: &mut rustgis_data::source::duckdb::Output,
     name: &str,
     database: Option<&rustgis_data::source::duckdb::Database>,
-    stream: Option<bool>,
+    stream: Option<&Value>,
 ) -> Result<Vec<PreparedSqlPart>, String> {
     use rustgis_data::source::{duckdb::Database, parquet::ParquetSource};
     let original = match database {
@@ -9020,12 +9103,11 @@ fn materialize_sql_parts(
     };
     let mixed = out.parts.len() > 1;
     out.parts.sort_by_key(|p| bottom_first(p.family));
-    let stream_val = stream.map(|s| json!(s));
     let mut materialized = Vec::with_capacity(out.parts.len());
     for part in &out.parts {
         rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
         let part_name = if mixed { format!("{name} ({})", part.family.label()) } else { name.to_string() };
-        let q = converted_part_params(&part_name, None, stream_val.as_ref());
+        let q = converted_part_params(&part_name, None, stream);
         let read = match ParquetSource::open_converted_path(&part.path, &part_name, original, None) {
             Ok(opened) => materialize_if_not_streamed(&opened, &q),
             Err(rustgis_data::DataError::Cancelled) => {
@@ -9053,7 +9135,7 @@ fn finish_sql_spec(spec: SqlSpec, mut out: rustgis_data::source::duckdb::Output)
     let SqlSpec { sql, database, crs, name, stream, .. } = spec;
     let full = database.as_ref().map(|d| d.label());
     let mut materialized_parts = Vec::new();
-    let result = match materialize_sql_parts(&mut out, &name, database.as_ref(), stream) {
+    let result = match materialize_sql_parts(&mut out, &name, database.as_ref(), stream.map(|s| json!(s)).as_ref()) {
         Ok(parts) => {
             materialized_parts = parts;
             Ok(out)
@@ -9276,16 +9358,8 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             for (part, (_, _, _, _, replayed_ds)) in parts.iter_mut().zip(&mut worker_created) {
                 part.replayed_dataset = replayed_ds.take().map(Ok);
             }
-        } else if !prepared_parts.is_empty()
-            && parts.len() == prepared_parts.len()
-            && parts
-                .iter()
-                .zip(&prepared_parts)
-                .all(|(part, (family, _))| matches!(&part.origin, ConvertedOrigin::Duckdb(d) if d.family == *family))
-        {
-            for (part, (_, replayed)) in parts.iter_mut().zip(prepared_parts) {
-                part.replayed_dataset = replayed;
-            }
+        } else {
+            place_read_parts(&mut parts, prepared_parts);
         }
         // The name given names the layer, or the layers by geometry type.
         let mut q = p.clone();
@@ -9367,6 +9441,19 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             s.sql_results.retain(|(r, ..)| *r != id);
         }
         Ok(added)
+    }
+}
+
+/// Gives each of `parts` the rows read of it ahead, when `read` is of the same parts in the same
+/// order; the others are read where they land.
+#[cfg(not(target_arch = "wasm32"))]
+fn place_read_parts(parts: &mut [Converted], read: Vec<PreparedSqlPart>) {
+    let same = parts.len() == read.len()
+        && parts.iter().zip(&read).all(|(part, (family, _))| matches!(&part.origin, ConvertedOrigin::Duckdb(d) if d.family == *family));
+    if same {
+        for (part, (_, rows)) in parts.iter_mut().zip(read) {
+            part.replayed_dataset = rows;
+        }
     }
 }
 
@@ -16311,6 +16398,93 @@ pub(crate) fn external_dataset_selector(command: &str) -> bool {
 mod tests {
     use crate::Session;
     use serde_json::json;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::{LiveOpened, LiveTable, Probed, read_rows};
+    #[cfg(not(target_arch = "wasm32"))]
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+
+    /// A database table of `n` points that counts its reads, and fails them when `n` is 1.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Rows(rustgis_data::source::SourceInfo, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl rustgis_data::source::FeatureSource for Rows {
+        fn info(&self) -> &rustgis_data::source::SourceInfo {
+            &self.0
+        }
+        fn read(&self, _: &rustgis_data::source::Request) -> rustgis_data::Result<rustgis_data::source::Batch> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = self.0.count.unwrap_or(0);
+            if n == 1 {
+                return Err(rustgis_data::DataError::Format("the server went away".into()));
+            }
+            let mut ds = Dataset::new("rows", GeometryType::Point, Vec::new());
+            for i in 0..n {
+                ds.push(Some(Geometry::Point(Coord::new(i as f64, 1.0))), Vec::new());
+            }
+            Ok(rustgis_data::source::Batch {
+                features: ds.features.iter().cloned().collect(),
+                matched: n,
+                complete: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// The rows of a database's small tables are read with the probe, off the window's thread in
+    /// the desktop app (#4605): not those of a table read in place, asked for or by its count, nor
+    /// of an empty one. A table that fails keeps its error; Cancel ends the add.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_databases_small_tables_are_read_with_the_probe() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let probed = |counts: &[u64]| {
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let one = |n: &u64| {
+                let info = rustgis_data::source::SourceInfo {
+                    name: "rows".into(),
+                    format: "test",
+                    geometry_type: GeometryType::Point,
+                    fields: Vec::new(),
+                    extent: rustgis_data::Extent::new(0.0, 1.0, 9.0, 1.0),
+                    count: Some(*n),
+                    crs: "EPSG:4326".into(),
+                    indexed: true,
+                    notes: Default::default(),
+                    zm_dropped: false,
+                    crs_block: None,
+                };
+                let table = rustgis_data::source::mysql::Table {
+                    schema: "gis".into(),
+                    name: "rows".into(),
+                    column: "geom".into(),
+                    kind: "point".into(),
+                    current: true,
+                    several: false,
+                };
+                let source = Box::new(Rows(info, reads.clone()));
+                let families = Ok(vec![(rustgis_data::source::Family::Points, Ok(LiveOpened { source, rows: None }))]);
+                Probed { table: LiveTable::Mysql(table), families }
+            };
+            (counts.iter().map(one).collect::<Vec<_>>(), reads)
+        };
+        let rows = |t: &Probed| match &t.families.as_ref().unwrap()[0].1.as_ref().unwrap().rows {
+            None => "in place".to_string(),
+            Some(Ok((ds, _))) => ds.features.len().to_string(),
+            Some(Err(e)) => e.to_string(),
+        };
+        let (mut tables, _) = probed(&[3, 0, 1, u64::MAX, 2]);
+        read_rows(&mut tables, None).unwrap();
+        let failed = rustgis_data::DataError::Format("the server went away".into()).to_string();
+        assert_eq!(tables.iter().map(rows).collect::<Vec<_>>(), ["3", "in place", &failed, "in place", "2"]);
+        let (mut tables, reads) = probed(&[3]);
+        read_rows(&mut tables, Some(&json!(true))).unwrap();
+        assert_eq!((rows(&tables[0]).as_str(), reads.load(Relaxed)), ("in place", 0));
+        let _stop = rustgis_data::progress::also_stop_when(std::sync::Arc::new(true.into()));
+        assert!(matches!(read_rows(&mut tables, None), Err(rustgis_data::DataError::Cancelled)));
+        assert_eq!(reads.load(Relaxed), 0);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
