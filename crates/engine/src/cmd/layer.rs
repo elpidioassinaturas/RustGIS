@@ -8431,7 +8431,10 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
     land_prepared(s, p, db, prepared)
 }
 
-/// Adds what [`prepare_live`] read.
+/// Adds what [`prepare_live`] read, where the command runs: the window's thread in the desktop
+/// app, as the session's layers change here. It doesn't look at Cancel. The rows of a table small
+/// enough to load are still read here, as its layer is added; reading those ahead too is left for
+/// a change of its own (#4605).
 #[cfg(not(target_arch = "wasm32"))]
 fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, prepared: Prepared) -> CmdResult {
     match prepared {
