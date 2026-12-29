@@ -1422,6 +1422,17 @@ mod tests {
         assert!(missing.is_empty(), "undercounted (family, charged, payload): {missing:?}");
     }
 
+    /// A heading over Unique Values' classes (#2549) is charged with the renderer's other texts.
+    #[test]
+    fn a_unique_values_heading_is_counted() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+        let bytes = |s: &Session| super::renderer_buffers(&s.map().layer_by_name("Cities").unwrap().renderer);
+        let before = bytes(&s);
+        s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "heading": "x".repeat(200)})).unwrap();
+        assert!(bytes(&s) >= before + 200, "{} after {before}", bytes(&s));
+    }
+
     #[test]
     fn retained_history_text_counts_in_each_snapshot() {
         for field in ["tool", "id", "command", "message", "output"] {

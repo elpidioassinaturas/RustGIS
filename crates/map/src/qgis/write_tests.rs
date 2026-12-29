@@ -545,8 +545,7 @@ fn a_heading_over_the_classes_is_said_to_be_left_out() {
     *heading = Some("Localities".into());
     let written = write_style(&l).unwrap();
     let said = "the heading over its classes in the Layers pane, which a QGIS style doesn't hold";
-    let notes = codes(&written);
-    assert_eq!(notes.iter().map(|(c, t)| (*c, t.as_ref())).collect::<Vec<_>>(), [(Some(LossCode::DroppedQgisExport), said)]);
+    assert_eq!(codes(&written), [(Some(LossCode::DroppedQgisExport), said)]);
     assert_eq!(written.text, plain.text);
 }
 
