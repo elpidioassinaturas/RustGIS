@@ -333,9 +333,13 @@ shadow or an outer glow, when:
 - a layout's legend has rows of the layer, and the shadow's offset moves the swatch's shape more
   than half out of its row, so the row shows only part of the shadow or none.
 
+And with a layer whose extruded polygons have a [feature blend](cartography.md#layer-effects) other
+than Normal, in any view.
+
 **What to do:** Export a smaller map or page, or draw a smaller view, which may leave memory for
 it. In a tilted view, set the tilt to 0: a view with no tilt casts the effect under the extruded
-layer. In a legend, a taller legend patch or a smaller shadow offset may show it.
+layer. In a legend, a taller legend patch or a smaller shadow offset may show it. For extruded
+features, turn the extrusion off, or set the layer's feature blend to Normal.
 
 ### `dropped.legend-swatch` { #dropped.legend-swatch }
 

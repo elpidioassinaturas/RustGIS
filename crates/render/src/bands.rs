@@ -198,8 +198,8 @@ impl Bands {
     pub(crate) fn end_feature(&mut self) {
         let Some((from, blend)) = self.feature.take() else { return };
         let mut ops = self.kept.split_off(from.min(self.kept.len()));
-        // One thing alone, the most common (a plain marker, a line), blends as it is drawn: the
-        // same pixels, as each mode is linear in what it is given.
+        // One thing alone, the most common (a plain marker, a wide line), blends as it is drawn:
+        // the same pixels, as each mode is linear in what it is given.
         if let [one] = ops.as_mut_slice()
             && one.op.blended(blend)
         {
@@ -223,10 +223,26 @@ impl Bands {
         self.bytes
     }
 
-    /// Whether what is kept has grown past [`MAX_KEPT_BYTES`]: time to draw it, once the feature
-    /// being kept, if any, is whole.
+    /// Whether what is kept has grown past [`MAX_KEPT_BYTES`]: time to draw it.
     pub(crate) fn full(&self) -> bool {
-        self.bytes >= MAX_KEPT_BYTES && self.feature.is_none()
+        self.bytes >= MAX_KEPT_BYTES
+    }
+
+    /// Draws what is kept before the feature begun on `pm`, and the feature so far on `own`, a clear
+    /// picture as large, which is kept in its place: for one feature with more than may wait (a
+    /// multipoint of millions).
+    pub(crate) fn draw_within_feature(&mut self, pm: &mut Pixmap, mut own: Pixmap) {
+        let Some((from, blend)) = self.feature.take() else { return self.draw(pm) };
+        let ops = self.kept.split_off(from.min(self.kept.len()));
+        self.draw(pm);
+        for k in &ops {
+            draw_op(&mut own.as_mut(), k, (0, 0));
+        }
+        self.feature = Some((0, blend));
+        self.picture(0, 0, own);
+        // (Not counted, or it could be more than may wait by itself.)
+        self.bytes = 0;
+        self.shared.clear();
     }
 
     /// Keeps `path` filled with `paint`; `false` (nothing kept: draw it straight away) for a paint
@@ -434,9 +450,11 @@ fn threads_for(kept: &[Kept], w: u32, h: u32, most: usize, scratch: usize) -> us
 }
 
 impl Op {
-    /// Has it drawn with `blend`; `false` for one drawn straight on the pixels, which can't be.
+    /// Has it drawn with `blend`; `false` for one drawn straight on the pixels, which can't be, and
+    /// for a hairline, whose segments tiny-skia draws one by one: they would blend where they cross.
     fn blended(&mut self, blend: BlendMode) -> bool {
         match self {
+            Op::Stroke { paint, stroke, ts, .. } if hairline(paint, stroke, *ts) => return false,
             // In floating point: on the layer's transparent picture, tiny-skia's 8-bit pipeline
             // subtracts a colour from its alpha, which rounding can leave a step below it (Overlay).
             Op::Fill { paint, .. } | Op::Stroke { paint, .. } | Op::Rect { paint, .. } => {
@@ -929,6 +947,34 @@ mod tests {
         c.end_bands();
         assert_eq!(c.kept_bytes(), 0);
         assert!(c.pixmap().pixels().iter().any(|p| p.alpha() == 255));
+    }
+
+    /// So it is with features that blend, between them and within one of more than may wait, which
+    /// is still composited as one picture.
+    #[test]
+    fn what_waits_of_blended_features_is_bounded() {
+        let (mut c, paint) = (Canvas::new(300, 300).unwrap(), solid(40, 0, 0, 255));
+        let square = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, 300.0, 300.0).unwrap());
+        // Drawn far off the canvas: only what it holds matters.
+        let mut pb = PathBuilder::new();
+        pb.move_to(-9.0, -9.0);
+        (0..100_000).for_each(|i| pb.line_to(-9.0 - (i % 100) as f32, -9.0));
+        let big = pb.finish().unwrap();
+        for parts in [1, 60] {
+            for _ in 0..60 / parts {
+                c.next_feature(rustgis_map::effects::Blend::Add);
+                for _ in 0..parts {
+                    c.fill_path(&big, &paint, FillRule::Winding, Transform::identity(), None);
+                    c.fill_path(&square, &paint, FillRule::Winding, Transform::identity(), None);
+                    assert!(c.kept_bytes() < MAX_KEPT_BYTES + 2 * path_bytes(&big), "{} bytes wait", c.kept_bytes());
+                }
+            }
+            c.end_bands();
+            let seen = c.pixmap().pixels()[150 * 300 + 150].red();
+            // Sixty features add up to white; one of sixty parts adds its colour once.
+            assert_eq!(seen, if parts == 1 { 255 } else { 40 });
+            c = Canvas::new(300, 300).unwrap();
+        }
     }
 
     /// A dashed stroke counts its dashes; one whose dashes alone are more than may wait is drawn

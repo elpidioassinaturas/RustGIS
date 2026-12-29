@@ -1658,9 +1658,10 @@ or lines light up where many gather, and with **Multiply** they darken. Each fea
 its outline over its fill as ever, drawn on the layer's own: features don't blend with the map
 beneath, which **Layer Blend** is for, so set both to Additive for lights that add to each other and
 to a dark basemap. In symbol levels, each feature's part at each level blends on its own. Labels,
-charts, the selection's highlight, heat maps, bins and clusters aren't blended, nor are extruded
-polygons, which the drawing says ([`dropped.effect`](loss-codes.md#dropped.effect)). Overlapping
-features take longer to draw so, and make a larger PDF or SVG, where each is a group of its own.
+charts, the selection's highlight (but a displaced point's, drawn with its symbol), heat maps, bins
+and clusters aren't blended, nor are extruded polygons, which the drawing says
+([`dropped.effect`](loss-codes.md#dropped.effect)). Overlapping features take longer to draw so, and
+make a larger PDF or SVG, where each is a group of its own.
 
 For a raster layer, the **Style** tab also has **Swipe** (the layer shows only left of a divider you
 slide, to compare it with what's beneath), **Masking**, **Rotation** and **Tone**.

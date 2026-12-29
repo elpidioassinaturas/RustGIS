@@ -161,6 +161,10 @@ impl Canvas {
     /// The map alone, the pad round it cut off ([`Canvas::padded`]), on the same pixels; a canvas
     /// without a pad as it is. `None` for a map tiny-skia can't hold.
     pub(crate) fn into_map(mut self) -> Option<Canvas> {
+        // Pixels without part of the drawing are no layer's (a recording passes it on, placed).
+        if self.alloc_failed && self.rec.is_none() {
+            return None;
+        }
         if self.pad.is_none() {
             return Some(self);
         }
@@ -297,8 +301,10 @@ impl Canvas {
             });
             return;
         }
-        self.bands.get_or_insert_default().next_feature(crate::blend_mode(blend));
+        // The one before is whole before what waits is measured, and drawn.
+        self.end_features();
         self.draw_kept_if_full();
+        self.bands.get_or_insert_default().next_feature(crate::blend_mode(blend));
     }
 
     /// Ends the feature begun, if any ([`Canvas::next_feature`]).
@@ -336,6 +342,7 @@ impl Canvas {
         if let Some(b) = &mut self.bands {
             b.picture(x0 as i32, y0 as i32, pic);
         }
+        self.draw_kept_if_full();
     }
 
     /// Draws what is kept for bands, if anything, keeping on.
@@ -347,9 +354,14 @@ impl Canvas {
 
     /// Draws what is kept once it has grown past its limit.
     fn draw_kept_if_full(&mut self) {
-        if self.bands.as_ref().is_some_and(|b| b.full()) {
-            self.draw_kept();
+        let Some(b) = self.bands.as_mut().filter(|b| b.full()) else { return };
+        if b.in_feature() {
+            if let Some(own) = try_canvas_pixmap(self.pm.width(), self.pm.height()) {
+                return b.draw_within_feature(&mut self.pm, own);
+            }
+            self.mark_allocation_failed();
         }
+        self.draw_kept();
     }
 
     /// The bytes of drawing waiting for bands.
@@ -1081,6 +1093,33 @@ mod tests {
                 assert!(worst <= Some(3), "{blend:?}, pad {pad:?}: {worst:?} apart");
             }
         }
+    }
+
+    /// A feature that is one thin line blends with the others, not with itself where it crosses
+    /// itself; one whose picture there is no memory for leaves no layer to composite.
+    #[test]
+    fn a_thin_line_is_one_feature_and_a_missing_picture_refuses_the_layer() {
+        let mut pb = PathBuilder::new();
+        for (from, to) in [((2.0, 10.5), (38.0, 10.5)), ((20.5, 2.0), (20.5, 28.0)), ((2.0, 10.5), (38.0, 10.5))] {
+            pb.move_to(from.0, from.1);
+            pb.line_to(to.0, to.1);
+        }
+        let (line, paint) = (pb.finish().unwrap(), solid(60));
+        let drawn = |blend| {
+            let mut c = Canvas::new(40, 30).unwrap();
+            c.next_feature(blend);
+            c.stroke_path(&line, &paint, &Stroke::default(), Transform::identity(), None);
+            c.end_bands();
+            c.into_map().unwrap().into_pixmap()
+        };
+        assert!(drawn(Blend::Add) == drawn(Blend::Normal));
+
+        let mut c = Canvas::new(40, 30).unwrap();
+        c.next_feature(Blend::Add);
+        FAIL_SIDE.set(Some((12, 12)));
+        c.on_pixels(Rect::from_xywh(5.0, 5.0, 10.0, 10.0), |_, _| panic!("no pixels to lend"));
+        FAIL_SIDE.set(None);
+        assert!(c.into_map().is_none());
     }
 
     /// Every blend a layer can have is kept by a recording: one it couldn't would draw a picture as

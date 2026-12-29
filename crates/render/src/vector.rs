@@ -885,8 +885,8 @@ fn replay_with(items: &[Item], pm: &mut Pixmap, base: Transform, decoded: &mut D
                             None => continue,
                         }
                     }
-                    None => match reach(&g.items, base.pre_concat(g.transform)).map(|r| r.round_out()) {
-                        Some(r) => match r.and_then(|r| r.intersect(&canvas)) {
+                    None => match reach(&g.items, base.pre_concat(g.transform)).and_then(|r| r.round_out()) {
+                        Some(r) => match r.intersect(&canvas) {
                             Some(a) => a,
                             None => continue,
                         },

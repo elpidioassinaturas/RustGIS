@@ -75,7 +75,7 @@ fn a_features_own_parts_cover_one_another() {
     let l = m.layer_mut(id).unwrap();
     plain(l);
     let hatch = rustgis_map::fills::FillLayer { color: Some(Rgba::rgb(10, 20, 30)), ..Default::default() };
-    l.fill_layers = vec![rustgis_map::fills::FillLayer { color: Some(Rgba::rgb(200, 0, 0)), ..hatch.clone() }, hatch];
+    l.fill_layers = vec![rustgis_map::fills::FillLayer { color: Some(Rgba::rgb(200, 0, 0)), ..hatch }, hatch];
     for levels in [false, true] {
         m.layer_mut(id).unwrap().stroke_levels = levels;
         let seen = drawn(&mut m);
