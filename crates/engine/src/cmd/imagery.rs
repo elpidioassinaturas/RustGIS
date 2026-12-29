@@ -122,7 +122,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).stays_in_project(mosaic_stays_in_project)
             .raster("Mosaic Rasters", mosaic_rasters_work)
             .params(
-            r#"{"inputs": [raster layer or file path, …] (two or more, in one coordinate system and cell size), "operator"?: "first"|"last"|"mean"|"min"|"max" (where they overlap, what a cell takes of the inputs with data there, band by band: the first input's value, the default, the last one's, or their mean (rounded when all are of integer types and hold no decimals; refused for a colour table or class names), least or greatest; with alpha, a see-through cell counts as data only with first), "name"?: output, "path"?: GeoTIFF to write the mosaic to, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"inputs": [raster layer or file path, …] (two or more, in one coordinate system and cell size), "operator"?: "first"|"last"|"mean"|"min"|"max" (where they overlap, what a cell takes of the inputs with data there, band by band: the first input's value, the default, the last one's, or their mean (refused for a colour table or class names), least or greatest; with alpha, a see-through cell counts as data only with first; an operator but first takes inputs of one pixel type, and rounds to whole numbers in an integer one, saying how many), "name"?: output, "path"?: GeoTIFF to write the mosaic to, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.editPixels", "Pixel Editor", "Imagery › Imagery Tools", edit_pixels).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"layer": raster name|id, "polygon": [[lon, lat], …], "value"?: number (no-data when omitted), "band"?: 1-based (all when omitted)}"#),
@@ -4210,6 +4210,16 @@ impl Tiles {
             return Err(other_way_round((first, 1), (&r, self.rs.len() + 1)));
         }
         mosaic_matches(first, &r)?;
+        // Decimals, a value out of the first type's range or alpha on another scale have no place
+        // in it.
+        let whole = |r: &Raster| raster::whole_number_type(&r.data_type);
+        if self.overlap.is_some() && r.data_type != first.data_type && (whole(&r) || whole(first)) {
+            return Err(format!(
+                "{} is {}, {} {}: an operator other than first takes inputs of one pixel type, so make them Float32 with \
+                 Band Math first (the expression b1 keeps a band's values)",
+                r.name, r.data_type, first.name, first.data_type
+            ));
+        }
         if self.overlap == Some(Overlap::Mean)
             && (matches!(r.color, ColorHint::Palette(_)) || r.bands.iter().any(|b| !b.classes.is_empty()))
         {
@@ -4265,23 +4275,28 @@ impl Tiles {
         let name = if given.is_empty() { format!("{}_mosaic", first.name) } else { given };
         let at: Vec<(usize, usize)> = places.iter().map(|(pc, pr)| ((pc - c0) as usize, (pr - r0) as usize)).collect();
         let size = (w as usize, h as usize);
-        let (bands, data_type) = match overlap {
-            None => (first_wins(&rs, &at, size, fill)?, first.data_type.clone()),
+        let bands = match overlap {
+            None => first_wins(&rs, &at, size, fill)?,
             Some(overlap) => {
                 let placed: Vec<(&Raster, (usize, usize))> = rs.iter().map(|r| &**r).zip(at).collect();
-                let rasterops::Aligned { bands, data_type, lost } =
+                let rasterops::Aligned { bands, rounded, lost } =
                     rasterops::mosaic_aligned(&placed, size, first.band_count(), overlap, fill)?;
+                if rounded > 0 {
+                    let text = format!("{name}: {rounded} value(s) rounded to whole numbers, which is what {} holds", first.data_type);
+                    losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedRounded, text));
+                }
                 if lost > 0 {
                     let text =
                         format!("{name}: {lost} value(s) equal {fill}, the mosaic's no-data value ({}'s), and read as no-data", first.name);
                     losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text));
                 }
-                (bands, data_type)
+                bands
             }
         };
         let o = first.transform.to_world(c0 as f64, r0 as f64);
         let gt = GeoTransform { origin_x: o.x, origin_y: o.y, ..first.transform };
-        let mut out = Raster::new(name, w, h, bands, gt, first.crs, nodata, first.color.clone(), data_type).map_err(|e| e.to_string())?;
+        let mut out = Raster::new(name, w, h, bands, gt, first.crs, nodata, first.color.clone(), first.data_type.clone())
+            .map_err(|e| e.to_string())?;
         // Band metadata is the first input's, whichever operator settles the overlaps.
         // A later input's differing metadata is reported below.
         out.bands.iter_mut().zip(&first.bands).for_each(|(o, i)| {
@@ -4290,8 +4305,7 @@ impl Tiles {
         });
         out.copyright = first.copyright.clone();
         out.white_is_zero = first.white_is_zero;
-        out.sample_bits =
-            first.sample_bits.filter(|bits| out.data_type == first.data_type && rs.iter().all(|r| r.sample_bits == Some(*bits)));
+        out.sample_bits = first.sample_bits.filter(|bits| rs.iter().all(|r| r.sample_bits == Some(*bits)));
         // The first input's metadata accompanies its pixels; report other credits rather than
         // silently dropping them or attributing every input to the first one's owner.
         let credits = rs

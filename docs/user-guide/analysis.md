@@ -3289,14 +3289,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   written to a GeoTIFF: `{"inputs": ["dgm_1.tif", "dgm_2.tif", …], "path": "dem.tif"}`. Inputs
   are layers or file paths; where they overlap, the first one with data wins, or what `"operator"`
   says of the inputs with data in that cell, band by band: `"last"` (the last one wins), `"mean"`,
-  `"min"` or `"max"`. The mosaic keeps the first input's no-data value and band names
-  whatever the operator. Means are rounded, halves away from zero, when every input is of an
-  integer type and holds no decimals (a resampled one may), and refused when an input has a colour
-  table or class names. With an operator other than `"first"`, the mosaic keeps the first input's
-  data type too, but is Float32 when that is an integer type and an input holds decimals, or a
-  mean has a floating-point input; alpha is brought to the scale of the mosaic's type (65535 is
-  opaque in UInt16, 1 in Float32); a see-through cell of an image with alpha counts as no data;
-  and a value that comes out equal to the no-data value is said with a count. Its section in the
+  `"min"` or `"max"`. The mosaic keeps the first input's data type, no-data value and band names
+  whatever the operator. A mean is refused when an input has a colour table or class names. An
+  operator other than `"first"` takes inputs of one pixel type (or all floating-point): make
+  unlike ones Float32 with Band Math (the expression `b1`) first. In an integer type its values are rounded,
+  halves away from zero, and said with a count; a raster resampled in RustGIS may hold decimals
+  under such a type, so make it Float32 too to keep them. A see-through cell of an image with
+  alpha counts as no data, and a value that comes out equal to the no-data value is said with a
+  count. Its section in the
   Workflows pane (Analyze › Workflows, or Command Search) lists them in that order: **Add** puts a
   raster layer at the end, **Add File…** a file read as the mosaic runs and not added to the map,
   and ↑ and ↓ move one. **Overlap** is the operator. **Name** is the new layer's (by default the first input's, with
