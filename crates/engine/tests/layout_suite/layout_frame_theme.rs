@@ -187,7 +187,8 @@ fn a_page_that_follows_a_theme_is_that_of_a_map_showing_it() {
     assert!(drawn([false, true], None) != shown);
 }
 
-/// A PDF's layers, an SVG and a report's page show the frame's layers too.
+/// A PDF's layers, an SVG and a report's page, exported or in the Report pane's preview, show the
+/// frame's layers too.
 #[test]
 fn every_export_draws_the_theme() {
     let mut s = maps();
@@ -198,6 +199,12 @@ fn every_export_draws_the_theme() {
         let svg = String::from_utf8(written(s, "layout.export", json!({"layout": "Sheet"}), "svg")).unwrap().to_lowercase();
         let report = colours(&written(s, "report.export", json!({"report": "R"}), "png"), 0);
         let pdf = red_fills(&written(s, "layout.export", json!({"layout": "Sheet"}), "pdf"));
+        // On the session, and on the copy a thread of its own draws.
+        let here = rustgis_engine::cmd::report::preview(s, 0, 0, None);
+        for preview in [here, rustgis_engine::cmd::report::preview_work(s, 0, 0, None)().0] {
+            assert_eq!(colours(&preview.unwrap().pixmap.encode_png().unwrap(), 0), report, "the preview");
+        }
+        assert_eq!(s.project.maps.len(), 1);
         (svg.contains("dc0000"), report, pdf)
     };
     let (svg, report, pdf) = out(&mut s);

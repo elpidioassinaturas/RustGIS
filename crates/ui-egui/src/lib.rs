@@ -170,6 +170,7 @@ mod table;
 mod textform;
 pub mod theme;
 mod threadsui;
+mod tileformat;
 mod tilelayer;
 mod tilelegend;
 mod tilt_drape;
@@ -1194,12 +1195,24 @@ fn print_dir() -> Result<std::path::PathBuf, String> {
 
 #[cfg(target_arch = "wasm32")]
 fn print_dir() -> Result<std::path::PathBuf, String> {
-    Err("printing needs the desktop app".into())
+    Err(tl!("printing needs the desktop app").into())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The files [`open_with_system`] was asked to open on this thread: a test opens no program.
+    pub(crate) static OPENED: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn open_with_system(path: &std::path::Path) -> Result<(), String> {
+    OPENED.with(|opened| opened.borrow_mut().push(path.to_path_buf()));
+    Ok(())
 }
 
 /// Opens a file with the system's default application (native only).
-#[cfg(not(target_arch = "wasm32"))]
-fn open_with_system(path: &std::path::Path) -> Result<(), String> {
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+pub(crate) fn open_with_system(path: &std::path::Path) -> Result<(), String> {
     let program = if cfg!(target_os = "windows") {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -1210,9 +1223,9 @@ fn open_with_system(path: &std::path::Path) -> Result<(), String> {
     std::process::Command::new(program).arg(path).spawn().map(|_| ()).map_err(|e| format!("could not open {}: {e}", path.display()))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(test)))]
 fn open_with_system(_: &std::path::Path) -> Result<(), String> {
-    Err("printing needs the desktop app".into())
+    Err(tl!("printing needs the desktop app").into())
 }
 
 /// A map or feature service Add From Service connects to: its capabilities arrive in the
@@ -2291,6 +2304,7 @@ impl RustGisApp {
         self.map.release_memory();
         self.session.release_memory();
         self.layout.release_memory();
+        self.reports.release_memory();
         if !std::mem::replace(&mut self.said_low_memory, true) {
             self.session.warn(tl!(
                 "The device is low on memory: RustGIS dropped the map tiles and drawings it kept to draw faster. They are made or downloaded again when needed."
@@ -3244,6 +3258,39 @@ impl RustGisApp {
         }
     }
 
+    /// Asks where to save the file of the background export `command`, then starts it with `params`
+    /// and that path; `then` takes what starting it answered. What it refuses without its work is
+    /// refused before the person is asked, and a file chosen once the map, or what `params` name to
+    /// save, is another isn't used.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ask_export(
+        &mut self,
+        command: &'static str,
+        mut params: Value,
+        name: &str,
+        (ext, label): (&str, &str),
+        then: impl FnOnce(&mut RustGisApp, Result<Value, String>) -> Result<Value, String> + 'static,
+    ) -> Result<Value, String> {
+        params["path"] = json!(name);
+        let refused = exportjob::idle(self).err();
+        if let Some(e) = refused.or_else(|| rustgis_engine::cmd::exports::refusal(&self.session, command, &params)) {
+            self.session.notify(e.clone(), true);
+            return Err(e);
+        }
+        let owner = dialogs::MapOwner::of(&self.session);
+        let saves = rustgis_engine::cmd::items::saves(&self.session, command, &params);
+        self.ask_save(name, &[ext], label, move |app, picked| {
+            let Some(path) = picked else { return Ok(Value::Null) };
+            if !owner.holds(&app.session) || rustgis_engine::cmd::items::saves(&app.session, command, &params) != saves {
+                stale_pick(app, tl!("the project or map"));
+                return Ok(Value::Null);
+            }
+            params["path"] = json!(path);
+            let ran = app.run(command, params);
+            then(app, ran)
+        })
+    }
+
     /// Asks for a save path with the desktop's async picker, or the sync stub in tests; `then`
     /// runs with the chosen path, or `None` when cancelled.
     pub(crate) fn ask_save(
@@ -3790,29 +3837,6 @@ impl RustGisApp {
         let r = self.run("graphics.add", p);
         if r.is_ok() && !self.session.keep_tool {
             self.session.tool = rustgis_engine::Tool::Explore;
-        }
-        r
-    }
-
-    /// A layout as PDF or PNG bytes, guarded like `Session::run`; a PDF georeferenced as Publish ›
-    /// Export › Georeference PDF says.
-    fn layout_bytes(&mut self, li: usize, pdf: bool, dpi: f64) -> Result<Vec<u8>, String> {
-        let georeference = self.ui.pdf_georeference;
-        let session = &mut self.session;
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rustgis_engine::cmd::layout::layout_bytes_with(
-                session,
-                li,
-                pdf,
-                dpi,
-                true,
-                georeference,
-                rustgis_engine::render::pdf::Options::default(),
-            )
-        }))
-        .unwrap_or_else(|payload| Err(crate::bug("the layout export", payload.as_ref())));
-        if let Err(e) = &r {
-            self.session.notify(e.clone(), true);
         }
         r
     }
@@ -5499,6 +5523,9 @@ impl RustGisApp {
         let before = self.session.check_elements_with_page(with_page);
         let out = panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params));
         self.session.check_elements_with_page(before);
+        if id == "map.selectTiles" && out.is_ok() {
+            graphicformat::picked_tile(self);
+        }
         if id == "labels.lock" && out.is_ok() {
             // Pressed by hand, Lock takes the view as it is: initialise a newly opened project's
             // waits first so only this map's is forgotten, and keep its camera as pressed (#5115).
@@ -5750,6 +5777,10 @@ impl RustGisApp {
             if let Some(command) = ["data.profile", "data.explore"].into_iter().find(|command| *command == id) {
                 return readjob::run(self, command, params);
             }
+            // A volume scans its cells, and a layer read in place has its file read (#5183).
+            if id == "raster.measure" && rustgis_engine::cmd::imagery::measure_reads_ahead(&self.session, &params) {
+                return readjob::run(self, "raster.measure", params);
+            }
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
             }
@@ -5825,7 +5856,10 @@ impl RustGisApp {
             // for a pending style view, which must move the map before the export captures it.
             let export_inline = match id {
                 "project.save" | "project.saveAs" => self.services.download.is_some(),
-                "data.convert" => params.get("path").and_then(Value::as_str).is_none(),
+                // Without a path these answer with the text, on this thread and without Cancel: a
+                // text answer has no background path to take it, and a mesh is capped at a million
+                // vertices.
+                "data.convert" | "imagery.mesh" => params.get("path").and_then(Value::as_str).is_none(),
                 "share.exportMap" if self.session.style_view.is_some() => {
                     if let Err(error) = exportjob::idle(self) {
                         let mark = self.session.notice_mark();
@@ -8118,14 +8152,10 @@ impl RustGisApp {
                     let file = format!("{name}.{}", format.unwrap_or("pdf"));
                     return self.run_offering("layout.export", &file, params, None);
                 } else if print {
-                    // Printing goes through the system's PDF viewer, which owns the printers.
-                    let bytes = self.layout_bytes(li, true, 300.0)?;
-                    let safe: String =
-                        name.chars().map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' }).collect();
-                    let path = print_dir()?.join(format!("{safe}.pdf"));
-                    rustgis_engine::data::io::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
-                    open_with_system(&path)?;
-                    self.session.notify(i18n::fmt("Opened {name} for printing", &[("name", &path.display().to_string())]), false);
+                    #[cfg(target_arch = "wasm32")]
+                    return Err(tl!("printing needs the desktop app").into());
+                    #[cfg(not(target_arch = "wasm32"))]
+                    return exportjob::print_layout(self, li, &name);
                 } else {
                     let (exts, kinds): (&[&str], _) = match format {
                         Some("png") => (&["png"], tl!("PNG")),
@@ -8298,6 +8328,19 @@ impl RustGisApp {
                         app.run("offline.package", params)
                     });
                 }
+                // One that holds layers' features or is drawn is made once its file is chosen, by the
+                // command that saves it, on a thread of its own with progress and Cancel.
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.reads_off_frame
+                    && self.services.download.is_none()
+                    && let Some(saved) = rustgis_engine::cmd::items::saved_by(&self.session, kind, p)
+                {
+                    exportjob::idle(self)?;
+                    let (command, params, name) = saved.inspect_err(|e| self.session.notify(e.clone(), true))?;
+                    let (ext, label) =
+                        rustgis_engine::cmd::items::ITEMS.iter().find(|i| i.0 == kind).map_or(("json", "File"), |i| (i.1, i.2));
+                    return self.ask_export(command, params, &name, (ext, tl!(label)), |_, ran| ran);
+                }
                 // A field package makes an offline area first: one not saved after all goes again.
                 let areas = self.session.project.offline_areas.len();
                 let opened = self.session.opened;
@@ -8447,7 +8490,17 @@ impl RustGisApp {
                     self.session.notify(tl!("Copied the layout to the clipboard"), false);
                 }
             }
+            // Drawn on the window's thread, as no export writes this PDF: `share.exportMap` gives an
+            // image, and this one keeps the map as vectors.
             "ui.printMap" => {
+                // Before an earlier print's folder, which may still be written, is removed.
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.services.download.is_none()
+                    && let Err(e) = exportjob::idle(self)
+                {
+                    self.session.notify(e.clone(), true);
+                    return Err(e);
+                }
                 let session = &mut self.session;
                 let pdf = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rustgis_engine::cmd::share::map_pdf(session, 300.0)))
                     .unwrap_or_else(|payload| Err(crate::bug("printing", payload.as_ref())))
@@ -11708,6 +11761,7 @@ impl RustGisApp {
         // layout's window, which draws that pane beside the sheet while the layout is in it.
         layoutview::save_drafts(self);
         layoutview::release(self, &ctx);
+        reportpane::release(self, &ctx);
         workspacepanes::end_frame(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
