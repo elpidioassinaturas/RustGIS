@@ -112,7 +112,10 @@ pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
         // Only copies that don't fit leave the table to the ordinary read; its other errors are its own.
         return match read_split(src, true)? {
             Some(read) => Ok(read),
-            None => super::materialize(src),
+            None => {
+                super::read_budget::note_split_refused();
+                super::materialize(src)
+            }
         };
     }
     let read = super::materialize(src)?;
@@ -124,7 +127,12 @@ pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
         Err(DataError::Cancelled) => Err(DataError::Cancelled),
         Ok(Some(read)) => Ok(read),
         // The ordinary read just succeeded: what the read by type refuses, it reads as before.
-        Ok(None) | Err(_) => super::materialize(src),
+        read => {
+            if read.is_ok() {
+                super::read_budget::note_split_refused();
+            }
+            super::materialize(src)
+        }
     }
 }
 
@@ -579,6 +587,11 @@ mod tests {
         assert_eq!(ds.features.len(), 1);
         assert!(report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)));
         assert_eq!((table.reads.load(Relaxed), table.by_type.load(Relaxed)), (1, 1));
+        // Beside other layers of an add, that the split was refused is told apart (#6242).
+        let short = crate::source::read_budget::with_bytes_for_test(1 << 30, || {
+            crate::source::read_budget::Allowance::now().read(1, || materialize(&table).unwrap()).1
+        });
+        assert!(short.split);
     }
 
     /// A refusal before the first mixed feature is counted must not repeat a drained statement.

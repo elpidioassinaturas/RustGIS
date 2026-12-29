@@ -7928,6 +7928,8 @@ type ConvertedTable = (rustgis_data::source::duckdb::Output, Vec<PreparedSqlPart
 pub(crate) struct HeldRows {
     held: rustgis_data::memory::Holding,
     allowance: Option<rustgis_data::source::read_budget::Allowance>,
+    /// Whether the table being read is limited: not the first, whatever its geometry types.
+    limited: bool,
 }
 
 /// The error of a table refused for what the tables added with it hold ([`HeldRows::read`]), said
@@ -7950,24 +7952,40 @@ impl HeldRows {
         Self { allowance, ..Self::default() }
     }
 
+    /// Starts the next table: gives what those before it hold, for [`HeldRows::settle`].
+    fn next_table(&mut self) -> u64 {
+        self.limited = self.held.bytes() > 0;
+        self.held.bytes()
+    }
+
+    /// The error of a table one of whose reads gave [`PAST_ALLOWANCE`], from the errors of its
+    /// reads, if one did: all of it is left out and holds nothing, so it comes in whole when added
+    /// by name. A read that failed for its own sake is said instead, as it would fail then too.
+    fn settle(&mut self, before: u64, errors: Vec<rustgis_data::DataError>) -> Option<rustgis_data::DataError> {
+        if !errors.iter().any(past_allowance) {
+            return None;
+        }
+        self.held.set(before);
+        let (past, own): (Vec<_>, Vec<_>) = errors.into_iter().partition(past_allowance);
+        own.into_iter().chain(past).next()
+    }
+
     /// Reads the rows of a table, or of its features of one geometry type, with `read` and counts
-    /// them. Those that fit on their own but not beside the tables before them give
-    /// [`PAST_ALLOWANCE`], as do those a source that `splits` mixed features by type read without
-    /// room for the split, so with parts missing.
-    fn read(&mut self, splits: bool, read: impl FnOnce() -> Option<MaterializedDataset>) -> Option<MaterializedDataset> {
+    /// them. Those refused the budget for what the tables before them hold give
+    /// [`PAST_ALLOWANCE`], as do those whose split by geometry type was, so read with parts missing.
+    fn read(&mut self, read: impl FnOnce() -> Option<MaterializedDataset>) -> Option<MaterializedDataset> {
         let (rows, short) = match &self.allowance {
-            Some(allowance) => allowance.read(self.held.bytes(), read),
-            None => (read(), false),
+            Some(allowance) => allowance.read(if self.limited { self.held.bytes() } else { 0 }, read),
+            None => (read(), Default::default()),
         };
-        let past = short
-            && match &rows {
-                Some(Ok((_, report))) => {
-                    let lost = Some(rustgis_data::loss::LossCode::DroppedGeometry);
-                    splits && report.split.is_empty() && report.messages.iter().any(|note| note.loss == lost)
-                }
-                Some(Err(rustgis_data::DataError::Format(text))) => text.contains(rustgis_data::source::WHOLE_READ_ADVICE),
-                _ => false,
-            };
+        let past = match &rows {
+            Some(Ok((_, report))) => {
+                let lost = Some(rustgis_data::loss::LossCode::DroppedGeometry);
+                short.split && report.messages.iter().any(|note| note.loss == lost)
+            }
+            Some(Err(rustgis_data::DataError::Format(text))) => short.rows && text.contains(rustgis_data::source::WHOLE_READ_ADVICE),
+            _ => false,
+        };
         if past {
             return Some(Err(rustgis_data::DataError::Format(PAST_ALLOWANCE.into())));
         }
@@ -8194,8 +8212,8 @@ fn convert_file_tables(
     Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted: read, crs: CrsNotes::take(), held })
 }
 
-/// Reads the parts of the converted table `name` ([`materialize_sql_parts`]). When one is
-/// [`PAST_ALLOWANCE`] the whole table is, and holds nothing: added by name, it comes in whole.
+/// Reads the parts of the converted table `name` ([`materialize_sql_parts`]), or gives why the
+/// table is left out ([`HeldRows::settle`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn read_file_table(
     mut out: rustgis_data::source::duckdb::Output,
@@ -8204,16 +8222,16 @@ fn read_file_table(
     stream: Option<&Value>,
     held: &mut HeldRows,
 ) -> Result<rustgis_data::Result<ConvertedTable>, String> {
-    let before = held.held.bytes();
-    let mut parts = materialize_sql_parts(&mut out, name, Some(database), stream, held)?;
-    if let Some(at) = parts.iter().position(|(_, read)| matches!(read, Some(Err(e)) if past_allowance(e)))
-        && let (_, Some(Err(e))) = parts.swap_remove(at)
-    {
-        drop(parts);
-        held.held.set(before);
-        return Ok(Err(e));
+    let before = held.next_table();
+    let parts = materialize_sql_parts(&mut out, name, Some(database), stream, held)?;
+    if !parts.iter().any(|(_, read)| matches!(read, Some(Err(e)) if past_allowance(e))) {
+        return Ok(Ok((out, parts)));
     }
-    Ok(Ok((out, parts)))
+    let errors = parts.into_iter().filter_map(|(_, read)| read?.err()).collect();
+    Ok(match held.settle(before, errors) {
+        Some(e) => Err(e),
+        None => Ok((out, Vec::new())),
+    })
 }
 
 /// Adds the tables [`convert_file_tables`] converted: an empty one left out quietly, one that
@@ -8807,25 +8825,24 @@ fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Res
     rustgis_data::progress::begin(usize::try_from(rows).unwrap_or(usize::MAX));
     let mut held = HeldRows::sharing(probed.len());
     for table in probed {
-        let before = held.held.bytes();
-        let mut past = None;
+        let before = held.next_table();
         for (_, opened) in table.families.iter_mut().flatten() {
             let Some(opened) = opened.as_mut().ok().filter(|o| loaded(o)) else { continue };
             rustgis_data::progress::check()?;
-            let source = opened.source.as_ref();
-            match held.read(source.splits_kinds(), || Some(materialize_copy(source, &q, None))) {
+            opened.rows = held.read(|| Some(materialize_copy(opened.source.as_ref(), &q, None)));
+            match &opened.rows {
                 Some(Err(rustgis_data::DataError::Cancelled)) => return Err(rustgis_data::DataError::Cancelled),
-                Some(Err(e)) if past_allowance(&e) => {
-                    past = Some(e);
-                    break;
-                }
-                rows => opened.rows = rows,
+                Some(Err(e)) if past_allowance(e) => break,
+                _ => {}
             }
         }
-        // The whole table is, and holds nothing: added by name, it comes in whole.
-        if let Some(e) = past {
-            table.families = Err(e);
-            held.held.set(before);
+        let past = |rows: &Option<MaterializedDataset>| matches!(rows, Some(Err(e)) if past_allowance(e));
+        if table.families.iter().flatten().any(|(_, opened)| opened.as_ref().is_ok_and(|o| past(&o.rows))) {
+            let families = std::mem::replace(&mut table.families, Ok(Vec::new())).unwrap_or_default();
+            let errors = families.into_iter().filter_map(|(_, opened)| opened.map_or_else(Some, |o| o.rows?.err())).collect();
+            if let Some(e) = held.settle(before, errors) {
+                table.families = Err(e);
+            }
         }
     }
     rustgis_data::progress::check()?;
@@ -9290,7 +9307,7 @@ fn materialize_sql_parts(
         let part_name = if mixed { format!("{name} ({})", part.family.label()) } else { name.to_string() };
         let q = converted_part_params(&part_name, None, stream);
         let read = match ParquetSource::open_converted_path(&part.path, &part_name, original, None) {
-            Ok(opened) => held.read(false, || materialize_if_not_streamed(&opened, &q)),
+            Ok(opened) => held.read(|| materialize_if_not_streamed(&opened, &q)),
             Err(rustgis_data::DataError::Cancelled) => {
                 return Err(super::data_error_message(&rustgis_data::DataError::Cancelled));
             }
@@ -16816,34 +16833,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A table whose mixed features were read without room to split them, for what the tables
-    /// before it hold, is left out rather than added with parts missing (#6242).
+    /// The geometry types of the first table of an add have their own budgets, as when it is added
+    /// by itself; those of a later one come in together or not at all, with an error of its own
+    /// said rather than that it was left out (#6242).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_table_short_of_room_for_its_split_is_left_out_whole() {
+    fn a_first_tables_geometry_types_are_not_limited_by_one_another() {
+        use rustgis_data::DataError;
         use rustgis_data::source::read_budget;
         let mut ds = Dataset::new("t", GeometryType::Point, Vec::new());
-        ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), Vec::new());
-        let read = |held: &mut super::HeldRows, splits: bool| {
-            let rows = held.read(splits, || {
-                read_budget::reserve();
-                let mut report = rustgis_data::ReadReport::default();
-                report.messages.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedGeometry, "parts lost"));
-                Some(Ok((ds.clone(), report)))
-            });
-            rows.unwrap().map(|_| ()).map_err(|e| e.to_string())
-        };
-        read_budget::with_bytes_for_test(1 << 20, || {
+        (0..100).for_each(|i| ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), Vec::new()));
+        let bytes = ds.features.held_bytes() as u64;
+        read_budget::with_bytes_for_test(bytes + bytes / 2, || {
+            // Fits when the budget holds the rows, as a real read.
+            let read = |held: &mut super::HeldRows| {
+                let rows = held.read(|| {
+                    let fits = read_budget::reserve().bytes() >= bytes;
+                    Some(if fits {
+                        Ok((unshared_points(&ds), Default::default()))
+                    } else {
+                        Err(DataError::Format(rustgis_data::source::WHOLE_READ_ADVICE.into()))
+                    })
+                });
+                rows.unwrap().map(|_| ())
+            };
             let mut held = super::HeldRows::sharing(2);
-            assert_eq!(read(&mut held, true), Ok(()), "the first has its own budget");
-            let holds = held.held.bytes();
-            let past = rustgis_data::DataError::Format(super::PAST_ALLOWANCE.into()).to_string();
-            assert_eq!(read(&mut held, true), Err(past));
-            assert_eq!(held.held.bytes(), holds, "it holds nothing");
-            assert_eq!(read(&mut held, false), Ok(()), "a source that can't split reads it so on its own too");
-            let mut one = super::HeldRows::sharing(1);
-            assert_eq!((read(&mut one, true), read(&mut one, true)), (Ok(()), Ok(())), "a table added by itself");
+            assert_eq!(held.next_table(), 0);
+            assert!(read(&mut held).is_ok() && read(&mut held).is_ok(), "both types of the first table");
+            let before = held.next_table();
+            assert_eq!(before, held.held.bytes());
+            let past = read(&mut held).unwrap_err();
+            assert!(super::past_allowance(&past));
+            let own = || DataError::Format("too large".into());
+            assert!(held.settle(before, vec![own()]).is_none(), "nothing left out");
+            let said = held.settle(before, vec![past, own()]).unwrap();
+            assert_eq!((said.to_string(), held.held.bytes()), (own().to_string(), before));
         });
+    }
+
+    /// `ds` again, with rows of its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn unshared_points(ds: &Dataset) -> Dataset {
+        let mut own = Dataset::new("own", ds.geometry_type, Vec::new());
+        ds.features.iter().for_each(|f| own.push(f.geometry.clone(), Vec::new()));
+        own
     }
 
     /// `ds` with rows of its own, not looked through.

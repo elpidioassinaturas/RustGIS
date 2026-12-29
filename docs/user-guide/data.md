@@ -1876,10 +1876,10 @@ app's settings.
 Several tables of a database added at once (PostGIS, MySQL, MariaDB, SQL Server or a DuckDB file)
 also share one allowance for the rows loaded into memory: three-quarters of the computer's memory
 less what RustGIS already holds, and no more than is free less a margin, but at least 256 MiB; 4 GiB
-when total memory is unknown; or the custom cap when that is less. A table that would fit on its own
-but not beside those already loaded is left out whole. A notice counts these tables and names the
-first few, and the command's result lists them in `skipped`: add one by name with `"layer"`, or read
-them in place with `"stream": true`.
+when total memory is unknown; or the custom cap when that is less. A table that doesn't fit beside
+those loaded before it is left out whole. A notice counts these tables and names the first few, and
+the command's result lists them in `skipped`: add one by name with `"layer"`, when it may use the
+whole budget, or read them in place with `"stream": true`.
 
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.

@@ -108,10 +108,9 @@ impl Allowance {
     }
 
     /// Runs `read` with the budgets it takes on this thread within what `kept` bytes of layers
-    /// leave, and says whether it had less than on its own only for them: its budget was under the
-    /// one at the job's start, which what it needs, when a refusal says that, doesn't pass. The
-    /// first layer isn't limited.
-    pub fn read<T>(&self, kept: u64, read: impl FnOnce() -> T) -> (T, bool) {
+    /// leave, and says what it went without for them ([`Short`]). With nothing kept it isn't
+    /// limited.
+    pub fn read<T>(&self, kept: u64, read: impl FnOnce() -> T) -> (T, Short) {
         struct Restore(Option<Within>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -119,23 +118,42 @@ impl Allowance {
             }
         }
         if kept == 0 {
-            return (read(), false);
+            return (read(), Short::default());
         }
-        let within = Within { left: self.total.saturating_sub(kept), given: u64::MAX, need: None };
+        let within = Within { left: self.total.saturating_sub(kept), alone: self.alone, given: u64::MAX, need: None, split: None };
         let _restore = Restore(WITHIN.with(|w| w.replace(Some(within))));
         let out = read();
-        let short = WITHIN.with(std::cell::Cell::get).is_some_and(|w| w.given < self.alone && w.need.is_none_or(|need| need <= self.alone));
-        (out, short)
+        let within = WITHIN.with(std::cell::Cell::get).unwrap_or(within);
+        let less = |need: Option<u64>| within.given < self.alone && need.is_none_or(|need| need <= self.alone);
+        (out, Short { rows: less(within.need), split: within.split.is_some_and(less) })
     }
 }
 
-/// A read under an [`Allowance`]: what is left of it, the least budget the read was given, and what
-/// its last refusal said reading it whole needs.
+/// What a read had less room for than on its own, only for what an [`Allowance`]'s other layers
+/// hold: its budget was under the one at the job's start, which the need its refusal said, if any,
+/// doesn't pass. That need can be a least one (the rows by their count), so the read may still not
+/// fit on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Short {
+    /// Its rows: a refusal for the budget is for the other layers.
+    pub rows: bool,
+    /// Its split by geometry type, refused for the budget before the ordinary read.
+    pub split: bool,
+}
+
+/// A read under an [`Allowance`].
 #[derive(Clone, Copy)]
 struct Within {
+    /// What is left of the allowance.
     left: u64,
+    /// The budget at the job's start.
+    alone: u64,
+    /// The least budget the read was given.
     given: u64,
+    /// What its last refusal said reading it whole needs.
     need: Option<u64>,
+    /// Whether its split was refused, with the need said then.
+    split: Option<Option<u64>>,
 }
 
 /// `budget`, or what is left of the [`Allowance`] this thread reads under when that is less.
@@ -144,6 +162,20 @@ fn within_left(budget: u64) -> u64 {
     let given = budget.min(within.left);
     WITHIN.with(|w| w.set(Some(Within { given: given.min(within.given), ..within })));
     given
+}
+
+/// The budget a refusal says: the job's at its start under an [`Allowance`], as a read refused for
+/// what is left of it is said with the others, and one said by itself is too large for that too.
+pub(crate) fn said(budget: u64) -> u64 {
+    WITHIN.with(std::cell::Cell::get).map_or(budget, |within| budget.max(within.alone))
+}
+
+/// Notes that a split by geometry type didn't fit, so the ordinary read follows, for
+/// [`Allowance::read`]. A need said until now was the split's.
+pub(crate) fn note_split_refused() {
+    if let Some(within) = WITHIN.with(std::cell::Cell::get) {
+        WITHIN.with(|w| w.set(Some(Within { split: Some(within.need), need: None, ..within })));
+    }
 }
 
 /// Notes the bytes a refused read says it needs, for [`Allowance::read`].
@@ -252,15 +284,20 @@ mod tests {
     /// leave, on the job's thread and while it reads only.
     #[test]
     fn the_reads_of_a_job_share_its_allowance() {
+        let (none, rows) = (Short::default(), Short { rows: true, split: false });
         with_bytes_for_test(100, || {
             let all = Allowance::now();
-            assert_eq!((all.total(), all.read(0, || reserve().bytes())), (100, (100, false)), "the first has its own budget");
-            assert_eq!(all.read(70, || reserve().bytes()), (30, true));
-            assert_eq!(all.read(70, || ()), ((), false), "nothing read, nothing short");
+            assert_eq!((all.total(), all.read(0, || reserve().bytes())), (100, (100, none)), "the first has its own budget");
+            assert_eq!(all.read(70, || reserve().bytes()), (30, rows));
+            assert_eq!(all.read(70, || ()), ((), none), "nothing read, nothing short");
             let needs = |need: u64| all.read(70, || (reserve(), note_need(need)).0.bytes());
-            assert_eq!((needs(100), needs(101)), ((30, true), (30, false)), "too large on its own too");
+            assert_eq!((needs(100), needs(101)), ((30, rows), (30, none)), "too large on its own too");
+            // The split's need isn't the ordinary read's.
+            let split = |need: u64| all.read(70, || (reserve(), note_need(need), note_split_refused())).1;
+            assert_eq!((split(100), split(101)), (Short { rows: true, split: true }, rows));
+            assert_eq!((said(30), all.read(70, || said(30)).0), (30, 100));
             assert_eq!(reserve().bytes(), 100, "a read outside the job");
-            assert_eq!(all.read(u64::MAX, || reserve().bytes()), (0, true));
+            assert_eq!(all.read(u64::MAX, || reserve().bytes()), (0, rows));
         });
     }
 
