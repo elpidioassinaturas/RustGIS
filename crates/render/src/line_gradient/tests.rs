@@ -269,6 +269,7 @@ fn a_layer_past_memory_fades_thinned_and_says_so() {
             n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLineGradient) && n.text.contains("may shift")
         };
         assert_eq!(said.iter().filter(|n| coded(n)).count(), usize::from(!whole), "{said:?}");
+        assert!(!whole || said.is_empty(), "{said:?}");
     }
 }
 
@@ -312,6 +313,32 @@ fn a_selected_line_keeps_its_colours_over_one_halo() {
     assert_eq!((at(100, 95), at(300, 95)), (at(200, 95), at(200, 95)));
     let halo = at(200, 95);
     assert_eq!((halo.red(), halo.green(), halo.blue()), (crate::SELECTION.r(), crate::SELECTION.g(), crate::SELECTION.b()));
+}
+
+/// A PDF or SVG keeps a fading line as pictures, which it says once a layer, by its code; a line in
+/// one colour stays a vector and says nothing, and neither does the map on screen.
+#[test]
+fn a_recorded_gradient_says_it_is_a_picture() {
+    let parts: [&[(f64, f64)]; 1] = [&[(-150.0, 0.0), (150.0, 0.0)]];
+    let camera = Camera { center: Coord::new(0.0, 0.0), res: 1.0, bearing: 0.0, pitch: 0.0 };
+    let view = View { width: 400.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
+    crate::approximations::take();
+    let recorded = |st: LineStroke| {
+        let mut map = line(&parts, st);
+        let again = map.layers[0].dataset.features[0].geometry.clone();
+        map.layers[0].dataset.push(again, Vec::new());
+        crate::render_drawing(&mut map, &view).unwrap();
+        crate::approximations::take()
+    };
+    let said = recorded(stroke(8.0));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].loss, Some(rustgis_data::loss::LossCode::ApproximatedLineGradient));
+    assert_eq!(said[0].text, "line: its colour gradients along lines are pictures, not vectors, in the exported file");
+    let plain = recorded(LineStroke { gradient: None, ..stroke(8.0) });
+    assert!(plain.is_empty(), "{plain:?}");
+    drawn(&mut line(&parts, stroke(8.0)), (0.0, 0.0), 1.0);
+    let screen = crate::approximations::take();
+    assert!(screen.is_empty(), "{screen:?}");
 }
 
 /// A drawing kept for PDF or SVG holds the same colours at the same places.

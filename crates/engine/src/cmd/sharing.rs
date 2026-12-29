@@ -1812,8 +1812,9 @@ onresize=draw;draw();
 
 /// Says, when a shared web map, web layer or OGC API Features item has layers that lost Z or M
 /// values on import, or whose positions are approximate or aren't longitude/latitude, what
-/// `target` lacks: one notice per kind, counting them ([`rustgis_data::export_notes`]). Run once
-/// the item is made, as [`note_label_classes`] is.
+/// `target` lacks: one notice per kind, counting them ([`rustgis_data::export_notes`]); and the
+/// stacked strokes a web style, layer, map or scene leaves out ([`note_strokes`]). Run once the item
+/// is made, as [`note_label_classes`] is.
 pub(crate) fn note_export(s: &mut Session, kind: &str, p: &Value, target: &str) {
     // Shared items are GeoJSON, longitude/latitude.
     let notes = match kind {
@@ -1853,6 +1854,36 @@ pub(crate) fn note_export(s: &mut Session, kind: &str, p: &Value, target: &str) 
     for note in notes {
         s.say(note);
     }
+    note_strokes(s, kind, p);
+}
+
+/// Says which line layers of a web style, layer, map or scene (`kind`) have stacked strokes, their
+/// own or a class's: it draws each line in its symbol's colour and, but for a scene, its width.
+fn note_strokes(s: &mut Session, kind: &str, p: &Value) {
+    let (item, width) = match kind {
+        "webStyle" => ("web style", " and width"),
+        "webLayer" => ("web layer", " and width"),
+        "webMap" => ("web map", " and width"),
+        "webScene" => ("web scene", ""),
+        _ => return,
+    };
+    let stacked = |l: &&Layer| l.geometry_type() == GeometryType::Polyline && l.has_strokes();
+    let names: Vec<String> = if matches!(kind, "webMap" | "webScene") {
+        let map = map_of(s, p).ok();
+        let layers = map.iter().flat_map(|m| &m.layers);
+        layers.filter(|l| shared_layer(kind, l)).filter(stacked).map(|l| l.name.clone()).collect()
+    } else {
+        s.layer_id(p).ok().and_then(|id| s.map().layer(id)).filter(stacked).map(|l| l.name.clone()).into_iter().collect()
+    };
+    if names.is_empty() {
+        return;
+    }
+    let their = if names.len() == 1 { "its" } else { "their" };
+    let text = format!(
+        "{}: {their} stacked strokes aren't in the {item}, which draws each line in its symbol's colour{width}",
+        crate::names_said(&names)
+    );
+    s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text.into());
 }
 
 /// Says what a web layer or style (`kind`) leaves out of the labels: it labels every feature with
