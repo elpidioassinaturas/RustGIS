@@ -62,8 +62,8 @@ pub use raster::{RasterClassRow, RasterDefaults, RasterLayer, RasterRenderer, Ra
 pub use shapes::Shapes;
 pub use symbology::{
     ArrowHalf, ArrowHeads, ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher,
-    LabelPlacement, LabelRepel, Labeling, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, MarkerRotation, Picture,
-    Placements, Renderer, RepelDirection, SquareSide, SquareTo, Symbol,
+    LabelPlacement, LabelRepel, Labeling, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers, LineStroke, Marker,
+    MarkerRotation, Picture, Placements, Renderer, RepelDirection, SquareSide, SquareTo, Symbol,
 };
 pub use tiles::{TileKind, TileLayer};
 
@@ -1898,12 +1898,14 @@ impl Layer {
         }
     }
 
-    /// Whether its lines draw arrows, markers or an offset along them, which follow each line's
+    /// Whether its lines draw arrows, markers, an offset or a gradient along them, which follow each line's
     /// direction:
     /// merged, its lines are joined only head to tail ([`merge::lines`]).
     pub fn draws_along_lines(&self) -> bool {
         // An offset stroke too: turned round, a line's offset would move to its other side.
-        let along = |strokes: &[LineStroke]| strokes.iter().any(|s| s.arrow.is_some() || s.markers.is_some() || s.offset != 0.0);
+        let along = |strokes: &[LineStroke]| {
+            strokes.iter().any(|s| s.arrow.is_some() || s.markers.is_some() || s.offset != 0.0 || s.gradient.is_some())
+        };
         along(&self.line_strokes) || self.renderer.any_class_strokes(along)
     }
 
@@ -2140,6 +2142,19 @@ impl Layer {
     /// ([`symbology::LineStroke::arrow`]).
     pub fn draws_arrows(&self) -> bool {
         symbology::strokes_have_arrows(&self.line_strokes) || self.renderer.any_class_strokes(symbology::strokes_have_arrows)
+    }
+
+    /// Whether a stroke's colour changes along its line: one it doesn't, or that markers or an arrow
+    /// draw instead, is drawn as any other.
+    pub fn fades_along_lines(&self) -> bool {
+        let fades = |strokes: &[LineStroke]| strokes.iter().any(|s| s.fade().is_some_and(|g| g.from != g.to));
+        fades(&self.line_strokes) || self.renderer.any_class_strokes(fades)
+    }
+
+    /// Whether a stroke of the layer's, or of one of its classes', keeps a gradient along its line
+    /// ([`symbology::LineStroke::gradient`]).
+    pub fn has_stroke_gradients(&self) -> bool {
+        symbology::strokes_have_gradients(&self.line_strokes) || self.renderer.any_class_strokes(symbology::strokes_have_gradients)
     }
 
     /// Whether any marker the layer keeps is an image ([`Marker::Picture`]): its renderer's, its

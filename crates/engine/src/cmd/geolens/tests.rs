@@ -312,6 +312,13 @@ fn a_strokes_own_colour_replaces_the_symbols_opacity() {
         l.line_strokes = vec![LineStroke { color, ..Default::default() }];
         assert_eq!(paint(&styled(l).0)["line-opacity"], opacity, "{color:?}");
     }
+
+    // A gradient along the line has no counterpart: its middle colour, said.
+    let gradient = Some(rustgis_map::LineGradient { from: rgb("ff0000"), to: rgb("0000ff") });
+    l.line_strokes = vec![LineStroke { gradient, ..Default::default() }];
+    let (st, loss) = styled(l);
+    assert_eq!(paint(&st)["line-color"], json!("#800080"));
+    assert_eq!(kinds(&loss), [("symbol_style", "a colour gradient along the line is drawn in its middle colour")]);
 }
 
 /// The scale denominator that is MapLibre zoom `z`, by GeoLens's publishing constant.
