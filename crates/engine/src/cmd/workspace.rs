@@ -1862,8 +1862,8 @@ pub(crate) fn renew_area(
 }
 
 /// Whether offline area `ai`'s offline map is open with edits not synced to its map yet: a feature
-/// layer whose rows or fields differ from the area's snapshot, or one added or removed. Rows still
-/// shared with the snapshot are the same without being compared.
+/// layer whose rows or fields differ from the area's snapshot, or one added or removed. What is
+/// still shared with the snapshot is the same without being compared.
 pub(crate) fn area_unsynced(project: &Project, ai: usize) -> bool {
     let (Some(area), Some(open)) = (project.offline_areas.get(ai), area_map_index(project, ai).and_then(|i| project.maps.get(i))) else {
         return false;
@@ -1879,7 +1879,7 @@ pub(crate) fn area_unsynced(project: &Project, ai: usize) -> bool {
                 ours.coord_crs() != theirs.coord_crs()
                     || ours.crs != theirs.crs
                     || ours.fields != theirs.fields
-                    || (!ours.features.shares(&theirs.features) && ours.features != theirs.features)
+                    || (!super::join::own_unchanged(l, &theirs) && ours.features != theirs.features)
             })
         })
 }

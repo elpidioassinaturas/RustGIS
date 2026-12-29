@@ -600,11 +600,23 @@ pub(super) fn unsaved_joins<'a>(
     layers: impl Iterator<Item = &'a rustgis_map::Layer>,
     saved: impl Fn(&rustgis_map::Layer, &rustgis_map::join::Join) -> bool,
 ) -> Option<rustgis_data::loss::Note> {
-    let lost: Vec<String> =
-        layers.flat_map(|l| l.joins.iter().filter(|j| !saved(l, j)).map(move |j| format!("{} ({})", l.name, j.from))).collect();
-    let lost: Vec<&str> = lost.iter().map(String::as_str).collect();
-    let said = || format!("Joins saved without their values, as what they read isn't saved with them: {}", listed(&lost));
-    (!lost.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedJoin, said()))
+    said_unsaved(&unsaved(layers, saved))
+}
+
+/// The joins of `layers` that `saved` says the file doesn't hold, as `layer (source)`.
+fn unsaved<'a>(
+    layers: impl Iterator<Item = &'a rustgis_map::Layer>,
+    saved: impl Fn(&rustgis_map::Layer, &rustgis_map::join::Join) -> bool,
+) -> Vec<String> {
+    layers.flat_map(|l| l.joins.iter().filter(|j| !saved(l, j)).map(move |j| format!("{} ({})", l.name, j.from))).collect()
+}
+
+/// One notice for the joins `lost`, with how many.
+fn said_unsaved(lost: &[String]) -> Option<rustgis_data::loss::Note> {
+    let names: Vec<&str> = lost.iter().map(String::as_str).collect();
+    let said =
+        || format!("{} join(s) saved without their values, as what they read isn't saved with them: {}", names.len(), listed(&names));
+    (!names.is_empty()).then(|| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedJoin, said()))
 }
 
 /// What [`left_linked`] says of the layers `names` left linked to files outside `holder` (the
@@ -1242,12 +1254,14 @@ fn package_project(s: &mut Session, notes: &mut rustgis_data::loss::Notes, out: 
     // Offline areas are maps too, and their copies keep a streamed layer's source and the tiles.
     let linked = left_linked("Package Project", p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)));
     let name = p.name.clone();
+    let mut lost = Vec::new();
     for m in p.maps.iter().chain(p.offline_areas.iter().map(|a| &a.data)) {
         // The package holds the tables, and every layer of the map.
         let held =
             |l: &rustgis_map::Layer, join: &rustgis_map::join::Join| super::join::reads_from(&m.layers, &p.tables, l, join).is_some();
-        notes.extend(unsaved_joins(m.layers.iter(), held));
+        lost.extend(unsaved(m.layers.iter(), held));
     }
+    notes.extend(said_unsaved(&lost));
     let readme = format!("{} — a RustGIS project package.\nOpen it with RustGIS (Project › Open), or unzip it for {}.rgis.\n", name, name);
     // The package as unzipped, the README with it, within what a zip and a project may hold.
     let limit = crate::project::max_bytes().min(rustgis_data::zip::MAX_TOTAL as u64);

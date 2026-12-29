@@ -212,6 +212,9 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                     }
                     _ => s.warn(format!("{said} was written, but {name} changed while it was: add the file again to compare them")),
                 }
+                // Landing from the background has no command after it: the joined fields are back
+                // before anything reads the layer.
+                s.refresh_joins();
                 s.notify_written(format!("Published {name} to {said}"));
                 s.retain_written_notices(mark);
                 Ok(())
