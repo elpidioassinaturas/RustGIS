@@ -7840,7 +7840,12 @@ fn add_database(s: &mut Session, p: &Value) -> CmdResult {
                 return land_file_tables(s, p, &db, converted?);
             }
         } else if let Some(prepared) = super::reads::take::<PreparedDatabase>(s, &database_key(p)) {
-            return land_prepared(s, p, &db, prepared?);
+            let added = land_prepared(s, p, &db, prepared?)?;
+            // Only once added: a cancelled or failed add allows no later sign-in as the Windows user.
+            if let rustgis_data::source::duckdb::Database::Sqlserver(address) = &db {
+                rustgis_data::source::sqlserver::allow_integrated(address);
+            }
+            return Ok(added);
         }
         add_tables(s, p, &db)
     }
@@ -8476,6 +8481,7 @@ fn prepare_live(
                 .and_then(|catalog| catalog.find(l).filter(|i| i.kind == rustgis_data::source::geodatabase::ItemKind::Table).cloned());
             if let Some(item) = table {
                 let read = rustgis_data::source::sqlserver::read_table(conn, &item, table_rows()).map_err(err)?;
+                super::missing_codes::look_through([&read]);
                 return Ok(Prepared::Table(Box::new(read)));
             }
             let found = live.find(l).map_err(err)?;
