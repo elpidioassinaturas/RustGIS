@@ -187,7 +187,7 @@ fn layout_page_themed(
     }
     say_pictures_not_drawn(s, &grey, "");
     for note in rustgis_render::layout::profiles_notice(&profiles, 1) {
-        s.warn(note);
+        s.say_warning(note);
     }
     for (_, note) in colorbars {
         s.say_warning(note);
@@ -479,7 +479,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     // A series' pages move its frame only: its pictures are the same on every page.
     say_pictures_not_drawn(s, &grey_pages, "");
     for note in rustgis_render::layout::profiles_notice(&profiles, pages.len()) {
-        s.warn(note);
+        s.say_warning(note);
     }
     for (_, note) in colorbars {
         s.say_warning(note);
@@ -791,7 +791,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     say_anchored_hidden(s, &hidden);
     say_pictures_not_drawn(s, &grey, "");
     for note in rustgis_render::layout::profiles_notice(&profiles, 1) {
-        s.warn(note);
+        s.say_warning(note);
     }
     for (_, note) in colorbars {
         s.say_warning(note);
