@@ -230,6 +230,8 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
     });
     // Coloured as far as the pixels its edge is blended in and, where it has corners, their tips.
     let near = stroke.width / 2.0 + 1.2;
+    // Past a flat end only the pixels it is blended in: beyond them lies what another dash draws.
+    let past = if stroke.line_cap == LineCap::Butt { 1.0 } else { near };
     let tips = stroke.line_cap == LineCap::Square || matches!(stroke.line_join, LineJoin::Miter | LineJoin::MiterClip);
     for (at, ink) in by_cell(&ink, area, reach, cell) {
         let (x, y) = (area.0 + at.0 as f32 * cell, area.1 + at.1 as f32 * cell);
@@ -241,9 +243,9 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
             return;
         };
         let to = Transform::from_translate(-x, -y);
-        for (reach, over) in [(near, true), (reach, false)].into_iter().take(1 + usize::from(tips)) {
+        for (reach, past, over) in [(near, past, true), (reach, reach, false)].into_iter().take(1 + usize::from(tips)) {
             for run in &ink {
-                colour(&mut colours, run, (x, y), reach, over, &shades);
+                colour(&mut colours, run, (x, y), (reach, past), over, &shades);
             }
         }
         let mut pb = PathBuilder::new();
@@ -263,9 +265,9 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
 }
 
 /// Colours the pixels within `reach` of `run` by the place on it they are beside, the later one
-/// where it crosses itself: over what is there, or only what has no colour yet. (`x`, `y`) is the
-/// picture's corner.
-fn colour(pm: &mut Pixmap, run: &[At], (x, y): (f32, f32), reach: f32, over: bool, shades: &[PremultipliedColorU8; 256]) {
+/// where it crosses itself: over what is there, or only what has no colour yet. Its ends give theirs
+/// `past` pixels on. (`x`, `y`) is the picture's corner.
+fn colour(pm: &mut Pixmap, run: &[At], (x, y): (f32, f32), (reach, past): (f32, f32), over: bool, shades: &[PremultipliedColorU8; 256]) {
     let (width, height) = (pm.width() as usize, pm.height() as usize);
     let pixels = pm.pixels_mut();
     // A long stretch in parts, not to look at every pixel of the box around it.
@@ -289,6 +291,16 @@ fn colour(pm: &mut Pixmap, run: &[At], (x, y): (f32, f32), reach: f32, over: boo
                     let t = if long > 0.0 { (fx * dx + fy * dy) / long } else { 0.0 };
                     // What lies behind a part is the one before's, but at the very start.
                     if (t < k0 && (i, k) != (0, 0)) || !(over || pixel.alpha() == 0) {
+                        continue;
+                    }
+                    let beyond = if t < 0.0 {
+                        -t
+                    } else if i + 2 == run.len() {
+                        t - 1.0
+                    } else {
+                        0.0
+                    };
+                    if beyond * long.sqrt() > past {
                         continue;
                     }
                     let t = t.clamp(0.0, 1.0);

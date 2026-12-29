@@ -7689,13 +7689,10 @@ fn draw_frame_attempt(
         // activation threshold and the required saving must match an ordinary whole read.
         // A line that fades along its length is drawn from its full shape: thinning shortens a
         // winding stretch more than a straight one, which would move its colours with the zoom.
-        // One too large for memory to hold so is drawn thinned as any other, which it says.
+        // One too large for memory to hold so draws from its thinned copy alone where it has one, as
+        // any other, which it says.
         let whole = layer.fades_along_lines() && globe.is_none();
-        let fits = !whole || layer.merge_fits_projected();
-        let thin_tol = if whole && fits { 0.0 } else { view.lod_tolerance() };
-        if !fits {
-            approximations::fade_thinned(&layer.name);
-        }
+        let thin_tol = if whole && layer.merge_fits_projected() { 0.0 } else { view.lod_tolerance() };
         let mut thin_complete = false;
         if globe.is_none()
             && layer.geometry_type() != GeometryType::Point
@@ -7933,6 +7930,11 @@ fn draw_frame_attempt(
                 merge_room_and_display(merges_here, display_wanted, merges_here && display_wanted && layer.merge_fits_projected(), || {
                     layer.prepare_display(&flat, thin_tol, complete_source)
                 });
+            if whole && display_only {
+                approximations::fade_thinned(&layer.name);
+            }
+            // With no thinned copy to draw from alone, its full shapes are held in any case.
+            let thin_tol = if whole && !display_only { 0.0 } else { thin_tol };
             // Without a display copy the exact geometry is already what the labels read.
             let project_per_row = keeps_points && display_only;
             if globe.is_some() {
