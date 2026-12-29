@@ -589,7 +589,8 @@ A stroke can change colour along the line, to show the direction of a flow, a ro
 by command, `"gradient"` on a stroke gives its colour at the line's first vertex and at its last.
 The colour follows the distance along the line, not its vertices, and stays where it is as the map
 zooms and pans. A line of several parts fades once, through its parts in turn; lines merged
-with **Merge features** each fade on their own. In a PDF or an SVG
+with **Merge features** each fade on their own, and so does each piece of one that the edge of a
+world map cuts. In a PDF or an SVG
 such a stroke is a picture, not a vector. Markers and arrows don't take a gradient, which the
 command says:
 

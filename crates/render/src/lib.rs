@@ -7689,7 +7689,13 @@ fn draw_frame_attempt(
         // activation threshold and the required saving must match an ordinary whole read.
         // A line that fades along its length is drawn from its full shape: thinning shortens a
         // winding stretch more than a straight one, which would move its colours with the zoom.
-        let thin_tol = if layer.fades_along_lines() { 0.0 } else { view.lod_tolerance() };
+        // One too large for memory to hold so is drawn thinned as any other, which it says.
+        let whole = layer.fades_along_lines() && globe.is_none();
+        let fits = !whole || layer.merge_fits_projected();
+        let thin_tol = if whole && fits { 0.0 } else { view.lod_tolerance() };
+        if !fits {
+            approximations::fade_thinned(&layer.name);
+        }
         let mut thin_complete = false;
         if globe.is_none()
             && layer.geometry_type() != GeometryType::Point

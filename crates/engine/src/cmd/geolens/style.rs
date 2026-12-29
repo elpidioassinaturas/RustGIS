@@ -895,7 +895,7 @@ fn strokes_and_fills(l: &Layer, kind: Geom, paint: &mut Map<String, Value>, loss
     }
     match (kind, l.line_strokes.as_slice()) {
         (Geom::Line, [one]) if one.offset == 0.0 && one.markers.is_none() => {
-            if one.fade().is_some() {
+            if one.fade().is_some_and(|g| g.from != g.to) {
                 loss.add("style", LossKind::SymbolStyle, "a colour gradient along the line is drawn in its middle colour");
             }
             if let Some(c) = one.fade().map(|g| g.from.lerp(g.to, 0.5)).or(one.color) {

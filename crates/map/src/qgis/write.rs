@@ -950,7 +950,7 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
     for (i, st) in strokes.iter().enumerate() {
         let pass = if levels { st.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX)) } else { 0 };
         if st.markers.is_none() && st.arrow.is_none() {
-            if st.fade().is_some() {
+            if st.fade().is_some_and(|g| g.from != g.to) {
                 said.approximated("its colour gradients along lines, written in the colour halfway along");
             }
             out.push(SymbolLayer { class: "SimpleLine", pass, props: simple_line(st, s), inner: None, by: Vec::new(), turns: true });

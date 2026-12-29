@@ -1912,8 +1912,9 @@ impl Layer {
     /// Whether memory holds the projected copy of its features at full detail a merge is made
     /// from ([`Layer::merged_shapes`]): kept already, or planned room for it (as many vertices as
     /// [`merge::MIN_VERTICES`] where memory isn't known, as a merge has). A layer without room
-    /// draws its features apart, saying so, rather than holding the copy. Its vertices are counted
-    /// once a geometry revision.
+    /// draws its features apart, saying so, rather than holding the copy; one that fades along its
+    /// lines ([`Layer::fades_along_lines`]) draws from its thinned copy, saying so too. Its vertices
+    /// are counted once a geometry revision.
     pub fn merge_fits_projected(&self) -> bool {
         // A projected copy of these rows (not one of rows read before, a window's, say).
         if self.projected_vertices > 0 && self.projected_rev == self.geometry_rev {
