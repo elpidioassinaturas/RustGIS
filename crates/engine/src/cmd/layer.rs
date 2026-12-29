@@ -7873,7 +7873,14 @@ type PreparedDatabase = Result<Prepared, String>;
 #[cfg(not(target_arch = "wasm32"))]
 enum Prepared {
     /// The connection, the tables kept and each probed, with PostGIS's reservations of them.
-    Layers { live: LiveDb, listed: Listed, probed: Vec<Probed>, crs: CrsNotes, _reservations: Vec<crate::LivePostgisReservation> },
+    Layers {
+        live: LiveDb,
+        listed: Listed,
+        probed: Vec<Probed>,
+        crs: CrsNotes,
+        _reservations: Vec<crate::LivePostgisReservation>,
+        _held: HeldRows,
+    },
     /// A registered table of an enterprise geodatabase, read whole.
     Table(Box<(rustgis_data::Dataset, rustgis_data::ReadReport)>),
 }
@@ -7896,11 +7903,29 @@ pub(crate) struct ConvertedFile {
     pub(crate) non_spatial: usize,
     pub(crate) converted: Vec<(rustgis_data::source::duckdb::Table, rustgis_data::Result<ConvertedTable>)>,
     pub(crate) crs: CrsNotes,
+    pub(crate) held: HeldRows,
 }
 
 /// A table's conversion, with the rows read of each part that is loaded rather than read in place.
 #[cfg(not(target_arch = "wasm32"))]
 type ConvertedTable = (rustgis_data::source::duckdb::Output, Vec<PreparedSqlPart>);
+
+/// The rows read of a database's tables that haven't landed yet, counted in what the process holds
+/// ([`rustgis_data::memory::held`]): the next table's whole-read budget plans for what they leave,
+/// so one that doesn't fit is refused with its ways out, as other work's limits do meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct HeldRows(rustgis_data::memory::Holding);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HeldRows {
+    /// Counts the rows `read` holds, those split off by geometry type included.
+    fn add(&mut self, read: &MaterializedDataset) {
+        let Ok((ds, report)) = read else { return };
+        let bytes = std::iter::once(ds).chain(&report.split).fold(0u64, |n, ds| n.saturating_add(ds.features.held_bytes() as u64));
+        self.0.set(self.0.bytes().saturating_add(bytes));
+    }
+}
 
 /// The coordinate systems a read on another thread asked for and went through, for the session to
 /// say those that needed a datum grid RustGIS doesn't have.
@@ -8084,17 +8109,19 @@ fn convert_file_tables(
     // Read once all are converted, so no table's rows are held while the program works on another.
     let database = duckdb::Database::File(std::path::PathBuf::from(original));
     let mut read = Vec::with_capacity(converted.len());
+    let mut held = HeldRows::default();
     for (t, out) in converted {
         let out = match out {
             Ok(mut out) => {
                 let parts = materialize_sql_parts(&mut out, &t.label(), Some(&database), stream)?;
+                parts.iter().filter_map(|(_, rows)| rows.as_ref()).for_each(|rows| held.add(rows));
                 Ok((out, parts))
             }
             Err(e) => Err(e),
         };
         read.push((t, out));
     }
-    Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted: read, crs: CrsNotes::take() })
+    Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted: read, crs: CrsNotes::take(), held })
 }
 
 /// Adds the tables [`convert_file_tables`] converted: an empty one left out quietly, one that
@@ -8105,7 +8132,7 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     let (path, original) = database_names(db);
     let path = path.as_str();
-    let ConvertedFile { stamp, total, skipped, non_spatial, converted, crs: noted } = c;
+    let ConvertedFile { stamp, total, skipped, non_spatial, converted, crs: noted, held: _held } = c;
     if stamp.is_some() && stamp != duckdb_stamp(db) {
         return Err(format!("{path} changed while its tables were converted: add it again"));
     }
@@ -8506,7 +8533,7 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
 #[cfg(not(target_arch = "wasm32"))]
 fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, prepared: Prepared) -> CmdResult {
     match prepared {
-        Prepared::Layers { live, listed, probed, crs, _reservations } => {
+        Prepared::Layers { live, listed, probed, crs, _reservations, _held } => {
             crs.land(s);
             land_live(s, p, db, &live, probed, listed)
         }
@@ -8591,8 +8618,8 @@ fn prepare_live(
         Vec::new()
     };
     let mut probed = probe_live(&live, std::mem::take(&mut listed.tables), crs).map_err(err)?;
-    read_rows(&mut probed, stream).map_err(err)?;
-    Ok(Prepared::Layers { live, listed, probed, crs: CrsNotes::take(), _reservations })
+    let _held = read_rows(&mut probed, stream).map_err(err)?;
+    Ok(Prepared::Layers { live, listed, probed, crs: CrsNotes::take(), _reservations, _held })
 }
 
 /// The tables of a database named `wanted`, or all of them with a geometry column.
@@ -8655,9 +8682,10 @@ struct LiveOpened {
 
 /// Reads the rows of the probed tables that are loaded into the project rather than read in place
 /// (`stream`, or by their count), one table after another; Cancel is looked at between them, and as
-/// each table's own read does. A table that can't be read keeps its error, said as it lands.
+/// each table's own read does. A table that can't be read keeps its error, said as it lands. Gives
+/// what counts the rows as held until then.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Result<()> {
+fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Result<HeldRows> {
     let q = converted_part_params("", None, stream);
     let mut loaded: Vec<&mut LiveOpened> = probed
         .iter_mut()
@@ -8670,14 +8698,18 @@ fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Res
     // The readers count the rows as they read them.
     let rows = loaded.iter().fold(0u64, |n, o| n.saturating_add(o.source.info().count.unwrap_or(0)));
     rustgis_data::progress::begin(usize::try_from(rows).unwrap_or(usize::MAX));
+    let mut held = HeldRows::default();
     for opened in &mut loaded {
         rustgis_data::progress::check()?;
-        opened.rows = Some(match materialize_copy(opened.source.as_ref(), &q, None) {
+        let read = match materialize_copy(opened.source.as_ref(), &q, None) {
             Err(rustgis_data::DataError::Cancelled) => return Err(rustgis_data::DataError::Cancelled),
             read => read,
-        });
+        };
+        held.add(&read);
+        opened.rows = Some(read);
     }
-    rustgis_data::progress::check()
+    rustgis_data::progress::check()?;
+    Ok(held)
 }
 
 /// Probes `tables` on a few threads at once, in their order. Cancel stops it between tables; a
@@ -16471,6 +16503,7 @@ mod tests {
             non_spatial: 0,
             converted: vec![(table, Ok((out, parts)))],
             crs: Default::default(),
+            held: Default::default(),
         };
         let file: super::PreparedFile = Ok(file);
         let server: super::PreparedDatabase = Ok(super::Prepared::Table(Box::new((unshared(&ds), Default::default()))));
@@ -16539,7 +16572,14 @@ mod tests {
             Some(Err(e)) => e.to_string(),
         };
         let (mut tables, _) = probed(&[3, 0, 1, u64::MAX, 2]);
-        read_rows(&mut tables, None).unwrap();
+        let held = read_rows(&mut tables, None).unwrap();
+        // The rows waiting to land are counted as held, for the next table's budget and others'.
+        let bytes = |t: &Probed| match &t.families.as_ref().unwrap()[0].1.as_ref().unwrap().rows {
+            Some(Ok((ds, _))) => ds.features.held_bytes() as u64,
+            _ => 0,
+        };
+        assert!(held.0.bytes() > 0);
+        assert_eq!(held.0.bytes(), tables.iter().map(bytes).sum::<u64>());
         let failed = rustgis_data::DataError::Format("the server went away".into()).to_string();
         assert_eq!(tables.iter().map(rows).collect::<Vec<_>>(), ["3", "in place", &failed, "in place", "2"]);
         let (mut tables, reads) = probed(&[3]);

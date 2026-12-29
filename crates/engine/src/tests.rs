@@ -42748,6 +42748,7 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
             (table("broken"), Err(rustgis_data::DataError::Format("bad geometry".into()))),
         ],
         crs: CrsNotes { used: vec![system("used")], converted: vec![system("converted")] },
+        held: Default::default(),
     };
     let before = s.map().layers.len();
     let notices = s.notices.len();
@@ -42776,6 +42777,7 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
         non_spatial: 0,
         converted: Vec::new(),
         crs: Default::default(),
+        held: Default::default(),
     };
     let layers = s.map().layers.len();
     let e = land_file_tables(&mut s, &json!({"database": database}), &db, changed).unwrap_err();
@@ -42819,6 +42821,7 @@ fn add_data_lands_a_duckdb_files_tables_converted_ahead() {
         non_spatial: 0,
         converted: vec![(table, Ok((out, Vec::new())))],
         crs: Default::default(),
+        held: Default::default(),
     });
     let before = s.map().layers.len();
     let r = crate::cmd::reads::taking(&mut s, &duckdb_data_key(&path, &p), converted, |s| s.run("layer.addData", &p)).unwrap();
