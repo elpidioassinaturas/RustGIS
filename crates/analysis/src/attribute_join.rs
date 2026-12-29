@@ -513,6 +513,29 @@ pub(crate) fn join_field_prepared(
     keys: ResolvedKeys,
     progress: JoinProgress,
 ) -> Result<(Dataset, JoinFieldReport), String> {
+    let joined = join_rows(target, source, opts, keys, progress, u64::MAX)?;
+    joined.map(|(out, report, _)| (out, report)).map_err(|bytes| format!("the joined text needs {bytes} bytes"))
+}
+
+/// What [`join_field_within`] gives: the joined data, its report and the bytes of text copied, or
+/// as `Err` the bytes the matches hold, more than the room for them.
+pub type Within = Result<(Dataset, JoinFieldReport, u64), u64>;
+
+/// [`join_field`] with at most `room` bytes of text to copy: past that no column is made.
+pub fn join_field_within(target: &Dataset, source: &Dataset, opts: &JoinFieldOptions<'_>, room: u64) -> Result<Within, String> {
+    let keys = ResolvedKeys::resolve(target, source, opts.target_field, opts.join_field)?;
+    join_rows(target, source, opts, keys, JoinProgress::Start, room)
+}
+
+/// The join itself, for [`join_field_prepared`] and [`join_field_within`].
+fn join_rows(
+    target: &Dataset,
+    source: &Dataset,
+    opts: &JoinFieldOptions<'_>,
+    keys: ResolvedKeys,
+    progress: JoinProgress,
+    room: u64,
+) -> Result<Within, String> {
     let ResolvedKeys { target_key_idx, source_key_idx, comparison } = keys;
 
     // 1. Resolve which source fields to transfer
@@ -540,7 +563,7 @@ pub(crate) fn join_field_prepared(
     // 2. Build output schema with deterministic collision handling
     let mut out = Dataset::new(opts.output_name.clone(), target.geometry_type, target.fields.clone());
     out.crs = target.crs;
-    out.crs_incomplete = target.crs_incomplete;
+    (out.crs_incomplete, out.zm_dropped) = (target.crs_incomplete, target.zm_dropped);
     out.polygon_on_left = target.polygon_on_left;
     out.windowed = false;
 
@@ -633,9 +656,8 @@ pub(crate) fn join_field_prepared(
     // 6. Join records into target
     let target_len = target.features.len();
     let mut matched_records = 0usize;
-    // The joined fields as new columns beside the target's, which the output shares (#2431): only
-    // the new columns are new memory.
-    let mut joined: Vec<Vec<Value>> = transfer_indices.iter().map(|_| Vec::with_capacity(target_len)).collect();
+    // The source row each target row matched; no value is copied until all are.
+    let mut matches: Vec<Option<usize>> = Vec::with_capacity(target_len);
 
     let excess_columns = target.features.width() > target.fields.len();
     for (t_idx, t_feat) in target.features.rows().enumerate() {
@@ -697,9 +719,7 @@ pub(crate) fn join_field_prepared(
                 }
             }
         }
-        for (column, &src_field_idx) in joined.iter_mut().zip(&transfer_indices) {
-            column.push(s_feat.map(|f| f.value(src_field_idx)).map_or(Value::Null, ValueRef::to_value));
-        }
+        matches.push(matching_s_idx.filter(|_| s_feat.is_some()));
         crate::control::advance(1);
     }
 
@@ -759,6 +779,38 @@ pub(crate) fn join_field_prepared(
         }
     }
 
+    // Text is the value that takes more than its own place, and many rows can copy one long text:
+    // counted before any is copied.
+    let mut text = 0u64;
+    if room < u64::MAX {
+        for (n, matched) in matches.iter().enumerate() {
+            if n % 4096 == 4095 {
+                crate::control::check()?;
+            }
+            let Some(row) = matched.and_then(|s_idx| source.features.row(s_idx)) else { continue };
+            for &src_field_idx in &transfer_indices {
+                if let ValueRef::Text(s) = row.value(src_field_idx) {
+                    text = text.saturating_add(s.len() as u64);
+                }
+            }
+        }
+        if text > room {
+            return Ok(Err(text));
+        }
+    }
+    // The joined fields as new columns beside the target's, which the output shares (#2431): only
+    // the new columns are new memory.
+    let mut joined: Vec<Vec<Value>> = transfer_indices.iter().map(|_| Vec::with_capacity(target_len)).collect();
+    for (n, matched) in matches.iter().enumerate() {
+        if n % 4096 == 4095 {
+            crate::control::check()?;
+        }
+        let row = matched.and_then(|s_idx| source.features.row(s_idx));
+        for (column, &src_field_idx) in joined.iter_mut().zip(&transfer_indices) {
+            column.push(row.map(|f| f.value(src_field_idx)).map_or(Value::Null, ValueRef::to_value));
+        }
+    }
+
     let mut features = target.features.clone();
     // Rows can hold fewer values than the schema has fields: pad so joined values line up.
     features.fit_values(target.fields.len());
@@ -786,7 +838,7 @@ pub(crate) fn join_field_prepared(
         near_miss_join_unexamined,
     };
 
-    Ok((out, report))
+    Ok(Ok((out, report, text)))
 }
 
 #[cfg(test)]

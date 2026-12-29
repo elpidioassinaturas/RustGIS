@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::sync::Weak;
 
-use rustgis_analysis::{DuplicateStrategy, JoinFieldOptions, JoinFieldReport, join_field};
+use rustgis_analysis::{DuplicateStrategy, JoinFieldOptions, JoinFieldReport, join_field_within};
 use rustgis_data::loss::{LossCode, Note};
-use rustgis_data::{Dataset, Feature, Features, Field, GeometryType, Piece, RowRef};
+use rustgis_data::{Dataset, Feature, Features, Field, GeometryType, Piece, RowRef, ValueRef};
 use rustgis_map::design::RuleKind;
 use rustgis_map::join::{Applied, Join, MAX_JOINS};
 use rustgis_map::{Layer, Map};
@@ -24,8 +24,8 @@ const BYTES_A_VALUE: u64 = 64;
 /// What a join past the [`MAX_JOINS`] a layer takes is kept as.
 const OVER: &str = "the layer has more joins than it takes";
 
-/// How a join refused for want of memory begins.
-const SHORT: &str = "joining needs about";
+/// What a layer's definition query is called where it is said.
+const QUERY: &str = "definition query";
 
 #[cfg(test)]
 thread_local! {
@@ -176,23 +176,38 @@ fn unjoinable(layer: &Layer) -> Option<String> {
     }
 }
 
-/// Why there is no memory to add `fields` columns to `rows` rows.
-fn short_of_memory(rows: usize, fields: usize) -> Option<String> {
-    let need = (rows as u64).saturating_mul(fields as u64).saturating_mul(BYTES_A_VALUE);
+/// The memory planned for the columns a join adds.
+fn join_room() -> u64 {
     let room = rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64;
     #[cfg(test)]
     let room = ROOM.get().unwrap_or(room);
-    (need > room)
-        .then(|| format!("{SHORT} {} MiB, more than the {} MiB planned for it: join a table with fewer fields", need >> 20, room >> 20))
+    room
 }
 
-/// The joined columns of `join` for the rows of `target`, from the data `from`.
-fn joined(target: &Dataset, from: &Dataset, join: &Join) -> Result<(Features, Vec<Field>, JoinFieldReport), String> {
+/// Why a join that needs `need` bytes is refused.
+fn too_much(need: u64) -> String {
+    let room = join_room();
+    format!("joining needs about {} MiB, more than the {} MiB planned for it: join a table with fewer fields", need >> 20, room >> 20)
+}
+
+/// The joined columns of `join` for the rows of `target`, from the data `from`, and the bytes of
+/// text they hold. `held` is what columns that stay already take of the planned memory. Refused for
+/// want of memory, `short` takes the bytes it needs.
+fn joined(
+    target: &Dataset,
+    from: &Dataset,
+    join: &Join,
+    held: u64,
+    short: &mut Option<u64>,
+) -> Result<(Features, Vec<Field>, JoinFieldReport, u64), String> {
     #[cfg(test)]
     MATCHED.set(MATCHED.get() + target.features.len());
-    if let Some(why) = short_of_memory(target.features.len(), from.fields.len().saturating_sub(1)) {
-        return Err(why);
-    }
+    let values = (target.features.len() as u64).saturating_mul(from.fields.len().saturating_sub(1) as u64);
+    let need = values.saturating_mul(BYTES_A_VALUE).saturating_add(held);
+    let Some(room) = join_room().checked_sub(need) else {
+        *short = Some(need);
+        return Err(too_much(need));
+    };
     let prefix = format!("{}.", join.name);
     for field in &from.fields {
         let name = format!("{prefix}{}", field.name);
@@ -208,9 +223,14 @@ fn joined(target: &Dataset, from: &Dataset, join: &Join) -> Result<(Features, Ve
         duplicate_strategy: DuplicateStrategy::First,
         output_name: target.name.clone(),
     };
-    let (mut out, report) = join_field(target, from, &options)?;
+    // A text can be long, and copied to every row that shares its key.
+    let (mut out, report, text) = join_field_within(target, from, &options, room)?.map_err(|text| {
+        let need = need.saturating_add(text);
+        *short = Some(need);
+        too_much(need)
+    })?;
     let fields = out.fields.split_off(target.fields.len().min(out.fields.len()));
-    Ok((out.features, fields, report))
+    Ok((out.features, fields, report, text))
 }
 
 /// Puts the columns [`joined`] made on the layer.
@@ -283,7 +303,6 @@ fn only(dataset: &Dataset, kept: &[usize]) -> Features {
 
 /// Whether the layer's own data is what it was in `before`: a join worked out again since gives
 /// it another table of rows, not other values of its own.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn own_unchanged(layer: &Layer, before: &Dataset) -> bool {
     let now = layer.own_dataset();
     now.fields == before.fields
@@ -292,17 +311,24 @@ pub(super) fn own_unchanged(layer: &Layer, before: &Dataset) -> bool {
         && (0..now.fields.len()).all(|i| same(&now.features.column_pieces(i), &before.features.column_pieces(i)))
 }
 
-/// Records the rows every join of the layer is now worked out for, and what of them it read.
+/// The definition of the key field `name`, found as the join finds its column.
+fn key_field<'a>(ds: &'a Dataset, name: &str) -> Option<&'a Field> {
+    ds.find_field(name).ok().flatten().and_then(|i| ds.fields.get(i))
+}
+
+/// Records the rows every join of the layer is now worked out for, and what of them it read. Not
+/// for one past the most: a file can list any number, and each would hold the layer's field names.
 fn seal(layer: &mut Layer) {
     let names: Vec<String> = layer.own_field_names().map(String::from).collect();
     let Layer { joins, dataset, .. } = layer;
     let rows = dataset.features.allocation_key();
     let mut at = names.len();
-    for join in joins {
+    for join in joins.iter_mut().take(MAX_JOINS) {
         let applied = &mut join.applied;
         applied.rows = rows.clone();
         applied.names.clone_from(&names);
         // The key, then the join's columns: it is its own field or an earlier join's.
+        applied.key_field = key_field(dataset, &join.field).cloned();
         let end = at + applied.fields.len();
         let found = dataset.find_field(&join.field).ok().flatten();
         let kept: Vec<usize> = found.into_iter().chain(at..end).collect();
@@ -348,6 +374,10 @@ fn stale(layers: &[Layer], tables: &[Table], layer: &Layer, retry: bool) -> Opti
         rows |= !same(&applied.seen.id_pieces(), &ids)
             || !same(&applied.seen.column_pieces(0), &column(&layer.dataset, &join.field))
             || !same(&seen, &columns);
+        // A key's type or time zone changes what every row matches.
+        if applied.key_field.as_ref() != key_field(&layer.dataset, &join.field) {
+            return Some(Change::Joins);
+        }
         let again = match source(layers, tables, layer, join) {
             Ok(from) => !reads_same(&from, applied) || (retry && taken_now(layer, join)),
             Err(why) => applied.failed.as_ref() != Some(&why),
@@ -363,8 +393,8 @@ fn stale(layers: &[Layer], tables: &[Table], layer: &Layer, retry: bool) -> Opti
 /// now.
 fn taken_now(layer: &Layer, join: &Join) -> bool {
     let applied = &join.applied;
-    if applied.short {
-        return short_of_memory(layer.dataset.features.len(), applied.from_fields.len().saturating_sub(1)).is_none();
+    if let Some(need) = applied.short {
+        return need <= join_room();
     }
     applied.blocked && {
         let others = applied.from_fields.iter().filter(|f| !f.name.eq_ignore_ascii_case(&join.from_field));
@@ -392,19 +422,23 @@ fn patch(layers: &mut [Layer], tables: &[Table], at: usize) -> bool {
         let rows: Vec<usize> = features.rows_differing(&join.applied.seen, &pairs).into_iter().map(|(row, _)| row).collect();
         if !rows.is_empty() {
             let Ok(from) = source(layers, tables, layer, join) else { return false };
-            if short_of_memory(features.len(), width).is_some() {
-                return false;
-            }
+            // What the other rows' values keep, against the planned memory. A full join counts
+            // anew where this is too much.
+            let kept = ((features.len() - rows.len()) as u64).saturating_mul(width as u64);
+            let held = kept.saturating_mul(BYTES_A_VALUE).saturating_add(join.applied.text);
             let Some(field) = layer.dataset.fields.get(key) else { return false };
             let mut some = Dataset::new(layer.dataset.name.clone(), GeometryType::None, vec![field.clone()]);
             for &row in &rows {
                 some.push(None, vec![features.value(row, key).to_value()]);
             }
-            let Ok((values, fields, _)) = joined(&some, &from.data(), join) else { return false };
+            let Ok((values, fields, _, text)) = joined(&some, &from.data(), join, held, &mut None) else { return false };
             if layer.dataset.fields.get(offset..offset + width) != Some(fields.as_slice()) {
                 return false;
             }
             let Some(layer) = layers.get_mut(at) else { return false };
+            if let Some(join) = layer.joins.get_mut(k) {
+                join.applied.text = join.applied.text.saturating_add(text);
+            }
             for (n, &row) in rows.iter().enumerate() {
                 for i in 0..width {
                     // After the key, the only column of `some`.
@@ -508,9 +542,29 @@ fn order(joins: &mut [Join]) {
     }
 }
 
+/// The layer's definition query and display filters that don't read now: each with its text,
+/// why, and whether it only waits for fields of joins ([`awaits`]).
+fn unread_filters(layer: &Layer) -> Vec<(String, String, String, bool)> {
+    let query = layer.definition_query.iter().map(|q| (QUERY.to_string(), q));
+    let filters = layer.display_filters.iter().map(|f| (format!("display filter '{}'", f.name), &f.where_));
+    query
+        .chain(filters)
+        .filter_map(|(what, text)| {
+            let why = rustgis_data::query::parse_fields(text, &layer.dataset).err()?;
+            let waits = awaits(&layer.joins, &layer.dataset, &[], text);
+            Some((what, text.clone(), why.to_string(), waits))
+        })
+        .collect()
+}
+
 /// Works out every join of the layer at `at` again, adding what is to be said to `said`.
 fn apply(layers: &mut [Layer], tables: &[Table], at: usize, said: &mut Vec<Note>) {
     let Some(layer) = layers.get_mut(at) else { return };
+    // The joins with nothing in the data now: taken off with the rows replaced, never worked
+    // out, or failed.
+    let bare = layer.joins.iter().filter(|j| j.applied.names.is_empty() || j.applied.failed.is_some());
+    let bare: Vec<String> = bare.map(|j| j.name.clone()).collect();
+    let unread = unread_filters(layer);
     layer.detach_joins();
     order(&mut layer.joins);
     let count = layer.joins.len();
@@ -527,9 +581,10 @@ fn apply(layers: &mut [Layer], tables: &[Table], at: usize, said: &mut Vec<Note>
         let Some(join) = layer.joins.get(k) else { return };
         let found = source(layers, tables, layer, join);
         let read = found.as_ref().ok().map(|s| (s.name.to_string(), s.instance, s.is_table, read_side(s)));
+        let mut short = None;
         let made = found.and_then(|from| match unjoinable(layer) {
             Some(why) => Err(why),
-            None => joined(&layer.dataset, &from.data(), join),
+            None => joined(&layer.dataset, &from.data(), join, 0, &mut short),
         });
         let mut blocked = false;
         let made = made.and_then(|made| match designed(layer, &made.1) {
@@ -554,20 +609,21 @@ fn apply(layers: &mut [Layer], tables: &[Table], at: usize, said: &mut Vec<Note>
             join.applied.from_fields.clear();
         }
         match made {
-            Ok((features, fields, report)) => {
+            Ok((features, fields, report, text)) => {
                 attach(layer, &mut join.applied, features, fields);
+                join.applied.text = text;
                 if report.duplicate_keys != join.applied.duplicates && report.duplicate_keys > 0 {
                     said.push(Note::plain(repeated(&layer.name, &join, report.duplicate_keys)));
                 }
                 join.applied.duplicates = report.duplicate_keys;
-                join.applied.short = false;
+                join.applied.short = None;
                 join.applied.blocked = false;
             }
             Err(why) => {
                 // Tried again and still short of memory: the figures differ, it is said once.
-                let short = why.starts_with(SHORT);
-                if !(short && join.applied.short) && join.applied.failed.as_ref() != Some(&why) {
-                    said.push(Note::plain(format!("{}: the fields of join '{}' aren't there: {why}", layer.name, join.name)));
+                if !(short.is_some() && join.applied.short.is_some()) && join.applied.failed.as_ref() != Some(&why) {
+                    let gone = format!("{}: the fields of join '{}' aren't there: {why}", layer.name, join.name);
+                    said.push(Note::loss(LossCode::DroppedJoin, gone));
                 }
                 join.applied.failed = Some(why);
                 join.applied.short = short;
@@ -578,8 +634,35 @@ fn apply(layers: &mut [Layer], tables: &[Table], at: usize, said: &mut Vec<Note>
             *slot = join;
         }
     }
-    if let Some(layer) = layers.get_mut(at) {
-        seal(layer);
+    let Some(layer) = layers.get_mut(at) else { return };
+    seal(layer);
+    // A filter that can't be read hides nothing: said for one that read before, or that waited
+    // for fields and either doesn't read with them, or waits for one its join came back without.
+    let back = layer.joins.iter().filter(|j| j.applied.failed.is_none() && bare.contains(&j.name));
+    let back: Vec<Join> = back.cloned().collect();
+    let lost: Vec<(LossCode, String)> = unread_filters(layer)
+        .into_iter()
+        .filter(|(_, text, _, waits)| {
+            let was = unread.iter().find(|u| u.1 == *text);
+            was.is_none_or(|u| u.3 && (!*waits || awaits(&back, &layer.dataset, &[], text)))
+        })
+        .map(|(what, _, why, _)| {
+            let code = if what == QUERY { LossCode::AssumedNoQuery } else { LossCode::DroppedDisplayFilter };
+            (code, format!("{what} ({why})"))
+        })
+        .collect();
+    // The features a filter hid are drawn, so each kind is a loss, as a service refresh says it.
+    for code in [LossCode::AssumedNoQuery, LossCode::DroppedDisplayFilter] {
+        let names: Vec<&str> = lost.iter().filter(|(c, _)| *c == code).map(|(_, name)| name.as_str()).collect();
+        if !names.is_empty() {
+            let said_so = format!(
+                "{}: each of these filters nothing, as it can't be read with the joined fields as they are now ({}): {}",
+                layer.name,
+                names.len(),
+                super::items::listed(&names)
+            );
+            said.push(Note::loss(code, said_so));
+        }
     }
 }
 
@@ -592,7 +675,7 @@ fn refresh_once(project: &mut Project, said: &mut Vec<Note>, retry: bool) -> boo
             let Some(layer) = map.layers.get(at).filter(|l| !l.joins.is_empty()) else { continue };
             // A rename is followed even where nothing else changed, so a save names it right.
             let names: Vec<Option<String>> =
-                layer.joins.iter().map(|j| find(&map.layers, tables, layer, j).ok().map(|s| s.name.to_string())).collect();
+                layer.joins.iter().take(MAX_JOINS).map(|j| find(&map.layers, tables, layer, j).ok().map(|s| s.name.to_string())).collect();
             let change = stale(&map.layers, tables, layer, retry);
             if let Some(layer) = map.layers.get_mut(at) {
                 let rows = layer.dataset.features.allocation_key();
@@ -693,7 +776,9 @@ fn add(s: &mut Session, p: &Value) -> CmdResult {
     if data.fields.len() < 2 {
         return Err(format!("'{}' has no field to join besides its key", join.from));
     }
-    let (features, fields, report) = joined(&layer.dataset, &data, &join)?;
+    // On the window thread for a click, as one undo step: one pass over both sides, refused when
+    // it would not fit in memory. Moving it off, with progress and Cancel, is a later part of #4161.
+    let (features, fields, report, text) = joined(&layer.dataset, &data, &join, 0, &mut None)?;
     if let Some((what, field)) = designed(layer, &fields) {
         return Err(format!("{what} of the layer uses '{field}', which the join would add: remove it first"));
     }
@@ -703,6 +788,7 @@ fn add(s: &mut Session, p: &Value) -> CmdResult {
     join.applied.from = pieces;
     join.applied.from_fields = read;
     join.applied.duplicates = report.duplicate_keys;
+    join.applied.text = text;
 
     let added: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     let layer = s.map_mut().layer_mut(id).ok_or("no layer")?;
@@ -764,24 +850,27 @@ fn names_field(text: &str, name: &str) -> bool {
 
 /// Whether `name` is a field of one of `joins`, as `<join>.<field>`, that `ds` doesn't have now.
 /// A refresh judges a layer's settings with its joined columns off, and a join may not be worked
-/// out at all: what reads one is kept, as when the joined table changes.
-pub(crate) fn awaits_field(joins: &[Join], ds: &Dataset, name: &str) -> bool {
+/// out at all: what reads one is kept, as when the joined table changes. `had` are the layer's
+/// own fields before it: one of them that is gone is the layer's, however it is named.
+pub(crate) fn awaits_field(joins: &[Join], ds: &Dataset, had: &[String], name: &str) -> bool {
     let of = |join: &Join| {
         name.get(..join.name.len()).is_some_and(|p| p.eq_ignore_ascii_case(&join.name))
             && name.get(join.name.len()..).is_some_and(|rest| rest.starts_with('.'))
     };
-    ds.field_index(name).is_none() && joins.iter().any(of)
+    ds.field_index(name).is_none() && !had.iter().any(|h| h.eq_ignore_ascii_case(name)) && joins.iter().any(of)
 }
 
 /// Whether the expression `text` lacks fields of `ds`, and every one it lacks is a join's
 /// ([`awaits_field`]): one that reads another missing field is judged as any.
-pub(crate) fn awaits(joins: &[Join], ds: &Dataset, text: &str) -> bool {
+pub(crate) fn awaits(joins: &[Join], ds: &Dataset, had: &[String], text: &str) -> bool {
     !joins.is_empty()
         && rustgis_data::query::missing_fields(text, ds)
-            .is_some_and(|missing| !missing.is_empty() && missing.iter().all(|name| awaits_field(joins, ds, name)))
+            .is_some_and(|missing| !missing.is_empty() && missing.iter().all(|name| awaits_field(joins, ds, had, name)))
 }
 
-/// Takes the joins `gone` picks off the layer, and says what went.
+/// Takes the joins `gone` picks off the layer, and says what went. It stays on the window thread:
+/// dropping columns is cheap, but the joins that stay are worked out again after the command, and
+/// moving that off is a later part of #4161.
 fn take_off(s: &mut Session, id: u32, gone: impl Fn(usize) -> bool) -> CmdResult {
     let layer = s.map_mut().layer_mut(id).ok_or("no layer")?;
     let (mut names, mut fields) = (Vec::new(), Vec::new());
@@ -951,9 +1040,29 @@ pub(crate) fn check(s: &Session, held: &[Held]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether two values are not the same, or not of the same type; a float that is no number is the
+/// same as itself.
+fn differ(a: ValueRef, b: ValueRef) -> bool {
+    match (a, b) {
+        (ValueRef::Float(a), ValueRef::Float(b)) => a.to_bits() != b.to_bits(),
+        _ => a != b,
+    }
+}
+
+/// Works the joins out and counts the values of `left`, each a row of `layer`, a joined field's
+/// name and a value meant for it, that the join doesn't give.
+pub(super) fn not_given(s: &mut Session, layer: u32, left: &[(usize, &str, rustgis_data::Value)]) -> usize {
+    s.refresh_joins();
+    let Some(ds) = s.map().layer(layer).map(|l| &l.dataset) else { return 0 };
+    let given = |row: usize, name: &str| ds.field_index(name).map(|i| ds.value(row, i));
+    left.iter().filter(|(row, name, value)| given(*row, name).is_none_or(|g| differ(g, value.into()))).count()
+}
+
 /// The first joined field that `now` doesn't hold as `old` did, and its join: gone, defined
-/// otherwise, or with another value in a row still there with the same key. A row whose key changed
-/// is joined again, so what it holds until then doesn't matter.
+/// otherwise, or with another value in a row still there with the same key. A new row, or one whose
+/// key changed, isn't judged: its join is worked out again after the command, which replaces a
+/// value written there. [`refuse_write`] refuses a command that names a joined field, and
+/// `edit.paste`, which matches fields by name, leaves the joined ones to their join.
 fn written<'a>(joins: &'a [Join], old: &Dataset, now: &Dataset) -> Option<(&'a str, &'a str)> {
     let index = |ds: &Dataset| -> HashMap<String, usize> { ds.fields.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect() };
     let (old_at, now_at) = (index(old), index(now));
@@ -1353,7 +1462,12 @@ mod tests {
         s.registry.commands.push(crate::CommandSpec::new("test.write", "Write", "Test", |s, p| {
             let ds = &mut s.map_mut().layers[0].dataset;
             let at = ds.field_index("census.people").ok_or("no field")?;
+            let code = ds.field_index("code").ok_or("no field")?;
             match p["how"].as_str() {
+                Some("key and value") => {
+                    ds.features.set_value(1, code, rustgis_data::Value::Int(1));
+                    ds.features.set_value(1, at, rustgis_data::Value::Int(9));
+                }
                 Some("value") => {
                     ds.features.set_value(1, at, rustgis_data::Value::Int(9));
                 }
@@ -1371,6 +1485,12 @@ mod tests {
             let ds = &s.map().layers[0].dataset;
             assert_eq!(ds.fields.last().unwrap().alias, None, "{how}");
         }
+        // A row whose key the command changed isn't judged: it is joined again for the new key,
+        // which replaces what was written. No command of RustGIS writes both.
+        let mark = s.notice_mark();
+        assert_eq!(s.run("test.write", &json!({"how": "key and value"})), Ok(Value::Null));
+        assert_eq!(people(&s).unwrap(), ["120", "120", ""]);
+        assert!(said(&s, mark).iter().all(|t| !t.contains("read-only")), "{:?}", said(&s, mark));
     }
 
     /// Crash recovery compares the shape a command left: the joined fields it gives or takes are
@@ -1544,7 +1664,7 @@ mod tests {
     fn a_saved_item_says_which_joins_it_holds_without_their_values() {
         let out = Folder::new("items");
         let mut s = joined_session();
-        let lost = "Joins saved without their values, as what they read isn't saved with them: areas (census)";
+        let lost = "1 join(s) saved without their values, as what they read isn't saved with them: areas (census)";
         for (command, p) in [
             ("layer.save", json!({"layer": "areas", "path": out.file("l.rgislyr")})),
             ("map.save", json!({"path": out.file("m.rgismap")})),
@@ -1558,7 +1678,7 @@ mod tests {
         for (command, path) in [("project.saveAs", "p.rgis"), ("project.package", "p.rgispkg")] {
             let mark = s.notice_mark();
             s.run(command, &json!({"path": out.file(path)})).unwrap();
-            assert!(!said(&s, mark).iter().any(|t| t.starts_with("Joins saved without")), "{command}: {:?}", said(&s, mark));
+            assert!(!said(&s, mark).iter().any(|t| t.contains("saved without their values")), "{command}: {:?}", said(&s, mark));
         }
 
         s.run("table.remove", &json!({"table": "census"})).unwrap();
@@ -1656,6 +1776,116 @@ mod tests {
         assert_eq!(people(&s), None, "a frame doesn't try again");
         s.run("layer.fields", &json!({"layer": "areas"})).unwrap();
         assert_eq!(people(&s).unwrap(), ["500", "45", ""]);
+    }
+
+    /// Three rows share a long text: the 64 bytes counted a value fit, the copies don't.
+    #[test]
+    fn a_join_counts_the_text_it_would_copy() {
+        let out = Folder::new("long-text");
+        let mut s = session();
+        let note = "n".repeat(1000);
+        let csv = format!("kind,note\na,{note}\nb,{note}\nc,{note}\n");
+        s.run("layer.addDataText", &json!({"fileName": "notes.csv", "text": csv, "name": "notes"})).unwrap();
+        let notes = json!({"layer": "areas", "field": "kind", "joinTable": "notes"});
+        super::ROOM.set(Some(2000));
+        let refused = s.run("layer.addJoin", &notes).unwrap_err();
+        assert!(refused.contains("joining needs about"), "{refused}");
+        assert_eq!(column(&s, "notes.note"), None);
+        super::ROOM.set(None);
+        s.run("layer.addJoin", &notes).unwrap();
+        s.run("project.saveAs", &json!({"path": out.file("p.rgis")})).unwrap();
+
+        // Opening a project joins again, under the same count.
+        super::ROOM.set(Some(2000));
+        let mut other = Session::new(Project::default());
+        let mark = other.notice_mark();
+        other.run("project.open", &json!({"path": out.file("p.rgis")})).unwrap();
+        assert_eq!(column(&other, "notes.note"), None);
+        other.run("layer.fields", &json!({"layer": "areas"})).unwrap();
+        let why = said(&other, mark).iter().filter(|t| t.contains("aren't there: joining needs about")).count();
+        assert_eq!(why, 1, "{:?}", said(&other, mark));
+        super::ROOM.set(None);
+        other.run("layer.fields", &json!({"layer": "areas"})).unwrap();
+        assert_eq!(column(&other, "notes.note").unwrap(), [note.as_str(); 3]);
+    }
+
+    /// New rows get their joined values from the join: a copied one that differs is said.
+    #[test]
+    fn a_paste_leaves_a_joined_field_to_its_join() {
+        let mut s = joined_session();
+        s.run("select.byAttributes", &json!({"layer": "areas", "where": "code = 1"})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        let lost = |s: &Session, mark: u64| {
+            let said = codes(s, mark).into_iter().filter(|(c, _)| *c == Some("dropped.value"));
+            said.map(|(_, text)| text).collect::<Vec<_>>()
+        };
+        let mark = s.notice_mark();
+        s.run("edit.paste", &json!({"layer": "areas"})).unwrap();
+        assert_eq!(people(&s).unwrap(), ["120", "45", "", "120"]);
+        assert_eq!(lost(&s, mark), Vec::<String>::new());
+
+        // The table changed since the copy.
+        s.run("edit.setValue", &json!({"table": "census", "row": 0, "field": "people", "value": 500})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.paste", &json!({"layer": "areas"})).unwrap();
+        assert_eq!(people(&s).unwrap(), ["500", "45", "", "500", "500"]);
+        let said = lost(&s, mark);
+        assert!(said.len() == 1 && said[0].starts_with("Paste: 1 pasted value(s) of joined fields"), "{said:?}");
+    }
+
+    /// A script's approval binds what each join it adds reads, as it binds its layer.
+    #[test]
+    fn a_join_source_renamed_after_approval_is_refused() {
+        use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
+        struct Live;
+        impl Revocation for Live {
+            fn allows(&self, _: Effects) -> bool {
+                true
+            }
+        }
+        let scope = || Scope::assistant(4161, std::sync::Arc::new(Live));
+        let out = Folder::new("approved");
+        for renamed in [false, true] {
+            let mut s = session();
+            s.run("layer.addDataText", &json!({"fileName": "other.csv", "text": "code,people\n1,7\n", "name": "other"})).unwrap();
+            let export = json!({"layer": "areas", "path": out.file(&format!("{renamed}.geojson"))});
+            let script =
+                format!("layer.addJoin {}\nshare.exportLayer {export}", json!({"field": "code", "joinTable": "census", "layer": "areas"}));
+            let call = Call::command("script.run", json!({"script": script}));
+            let permit = match s.review(&scope(), &call) {
+                Outcome::NeedsApproval(permit) => permit.allow(),
+                _ => panic!("writing a file asks"),
+            };
+            if renamed {
+                for t in &mut s.project.tables {
+                    let name = if t.dataset.name == "census" { "earlier" } else { "census" };
+                    t.dataset.name = name.into();
+                }
+            }
+            let ran = s.run_permitted(scope(), permit, &call).map_err(|e| e.to_string());
+            match renamed {
+                false => assert!(ran.is_ok() && people(&s).is_some(), "{ran:?}"),
+                true => assert!(ran.unwrap_err().contains("changed since you approved it") && people(&s).is_none()),
+            }
+        }
+    }
+
+    /// A row added later copies its text too, against what the other rows already hold.
+    #[test]
+    fn a_join_of_changed_rows_counts_the_text_already_held() {
+        let mut s = session();
+        let note = "n".repeat(1000);
+        let csv = format!("kind,note\na,{note}\nb,{note}\nc,{note}\n");
+        s.run("layer.addDataText", &json!({"fileName": "notes.csv", "text": csv, "name": "notes"})).unwrap();
+        // Room for the three rows' text, not for a fourth.
+        super::ROOM.set(Some(3500));
+        s.run("layer.addJoin", &json!({"layer": "areas", "field": "kind", "joinTable": "notes"})).unwrap();
+        let mark = s.notice_mark();
+        let point = json!({"type": "Point", "coordinates": [0, 0]});
+        s.run("edit.addFeature", &json!({"layer": "areas", "geometry": point, "attributes": {"kind": "a"}})).unwrap();
+        super::ROOM.set(None);
+        assert_eq!(column(&s, "notes.note"), None);
+        assert!(said(&s, mark).iter().any(|t| t.contains("aren't there: joining needs about")), "{:?}", said(&s, mark));
     }
 
     #[test]
@@ -1794,7 +2024,7 @@ mod tests {
         };
         let mark = s.notice_mark();
         s.run("layer.save", &json!({"layer": "areas", "path": out.file("a.rgislyr")})).unwrap();
-        has(&s, mark, "dropped.join", "Joins saved without their values");
+        has(&s, mark, "dropped.join", "saved without their values");
         let mark = s.notice_mark();
         s.run("map.package", &json!({"path": out.file("a.rgismpk")})).unwrap();
         has(&s, mark, "changed.join", "packaged as fields of their own");
@@ -1806,6 +2036,16 @@ mod tests {
         s.run("map.package", &json!({"path": out.file("b.rgismpk")})).unwrap();
         has(&s, mark, "dropped.join", "Joins with no fields now are left out");
 
+        // Fields gone as the joined table is, and none lost while it is there.
+        let mut s = joined_session();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.setValue", &json!({"table": "census", "row": 0, "field": "people", "value": 7})).unwrap();
+        assert!(codes(&s, mark).iter().all(|(code, _)| code.is_none()), "{:?}", codes(&s, mark));
+        let mark = s.notice_mark();
+        s.run("table.remove", &json!({"table": "census"})).unwrap();
+        has(&s, mark, "dropped.join", "the fields of join 'census' aren't there");
+
         let mut s = joined_session();
         let id = s.map().layer_by_name("areas").unwrap().id;
         let layer = s.map_mut().layer_mut(id).unwrap();
@@ -1816,6 +2056,9 @@ mod tests {
         let mark = s.notice_mark();
         s.refresh_joins();
         has(&s, mark, "dropped.join", "only the first 16 joins");
+        // The one past them holds nothing of the layer: a file can list any number of joins.
+        let joins = &s.map().layer(id).unwrap().joins;
+        assert!(!joins[15].applied.names.is_empty() && joins[16].applied.names.is_empty());
     }
 
     /// A restore judges the area a display filter reads even when the filter reads a join too.
@@ -1889,7 +2132,7 @@ mod tests {
         census_points(&mut s, "other", 777);
         let id = s.map().layer_by_name("other").unwrap().id;
         s.map_mut().layer_mut(id).unwrap().name = "census".into();
-        let lost = "Joins saved without their values, as what they read isn't saved with them: areas (census)";
+        let lost = "1 join(s) saved without their values, as what they read isn't saved with them: areas (census)";
         for (command, p) in [("layer.save", json!({"layer": "areas", "path": layer_file})), ("map.save", json!({"path": map_file}))] {
             let mark = s.notice_mark();
             s.run(command, &p).unwrap();
@@ -1954,16 +2197,171 @@ mod tests {
         assert!(!said(&s, mark).iter().any(|t| t.contains("there")), "{:?}", said(&s, mark));
     }
 
-    /// Publishing lands after the joined table changed: the layer takes what the file holds.
-    #[test]
-    fn a_join_worked_out_during_a_publish_leaves_the_layer_in_sync() {
-        let dir = Folder::new("guard");
+    /// [`joined_session`] with `areas` read from a Shapefile, which has a record to check.
+    fn file_layer(dir: &Folder) -> Session {
         let path = dir.file("areas.shp");
         session().run("share.exportLayer", &json!({"layer": "areas", "path": path})).unwrap();
         let mut s = Session::new(Project::default());
         s.run("layer.addData", &json!({"path": path, "name": "areas"})).unwrap();
         s.run("layer.addDataText", &json!({"fileName": "census.csv", "text": CENSUS, "name": "census"})).unwrap();
         add(&mut s, "areas", "census").unwrap();
+        s
+    }
+
+    /// A check of the file made ahead stands though a join was worked out again meanwhile: it
+    /// read the layer's own rows.
+    #[test]
+    fn a_join_worked_out_during_a_file_check_leaves_the_check_standing() {
+        let dir = Folder::new("checked");
+        let mut s = file_layer(&dir);
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "source.syncState", &json!({"layer": "areas"})).unwrap();
+        let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        s.run("edit.setValue", &json!({"table": "census", "row": 0, "field": "people", "value": 500})).unwrap();
+        assert_eq!(people(&s).unwrap(), ["500", "45", ""]);
+        assert_eq!(crate::cmd::reads::read_land(&mut s, read).map(|v| v["state"].clone()), Ok(json!("inSync")));
+    }
+
+    /// Matching reads the key's time zone, on either side: setting it matches the rows again.
+    #[test]
+    fn a_time_zone_set_on_a_key_matches_the_rows_again() {
+        use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+        let when = |t: &str| Cell::parse(t, FieldType::DateTime);
+        let (local, utc) = ("2026-03-05T14:30:00", "2026-03-05T20:30:00Z");
+        for (ours, theirs, zoned_table) in [(local, utc, false), (utc, local, true)] {
+            let mut sites = Dataset::new("sites", GeometryType::Point, vec![Field::new("seen", FieldType::DateTime)]);
+            sites.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![when(ours)]);
+            let fields = vec![Field::new("seen", FieldType::DateTime), Field::new("n", FieldType::Integer)];
+            let mut log = Dataset::new("log", GeometryType::None, fields);
+            log.push(None, vec![when(theirs), Cell::Int(7)]);
+            let mut s = Session::new(Project::default());
+            let table = s.project.add_table(log);
+            let id = s.map_mut().add_dataset(sites);
+            s.run("layer.addJoin", &json!({"layer": id, "field": "seen", "joinTable": "log"})).unwrap();
+            let joined = |s: &Session| {
+                let ds = &s.map().layer(id).unwrap().dataset;
+                ds.value(0, ds.field_index("log.n").unwrap()).to_string().replace("<Null>", "")
+            };
+            assert_eq!(joined(&s), "");
+            let target = if zoned_table { json!({"table": table}) } else { json!({"layer": id}) };
+            for (zone, matched) in [(json!("America/Chicago"), "7"), (Value::Null, "")] {
+                let mut p = target.clone();
+                p["field"] = json!("seen");
+                p["zone"] = zone;
+                s.run("edit.fieldTimeZone", &p).unwrap();
+                assert_eq!(joined(&s), matched, "zone on the table: {zoned_table}");
+            }
+        }
+    }
+
+    /// A filter that read a joined field and can't be read once the join is worked out again
+    /// filters nothing, which is said.
+    #[test]
+    fn a_filter_the_joined_fields_no_longer_read_is_said() {
+        let mut s = session();
+        let log = "code,people,when\n1,120,2026-01-01\n2,45,soon\n";
+        s.run("layer.addDataText", &json!({"fileName": "log.csv", "text": log, "name": "log"})).unwrap();
+        s.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "log"})).unwrap();
+        let id = s.map().layer_by_name("areas").unwrap().id;
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "\"log.people\" > 100"})).unwrap();
+        s.map_mut().layer_mut(id).unwrap().display_filters = vec![rustgis_map::effects::DisplayFilter {
+            name: "Day".into(),
+            min_scale: None,
+            max_scale: None,
+            where_: "\"log.when\" = '2026/01/01'".into(),
+        }];
+        let unread = |s: &Session, mark: u64| said(s, mark).into_iter().filter(|t| t.contains("filters nothing")).collect::<Vec<_>>();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.setValue", &json!({"table": "log", "row": 0, "field": "people", "value": 130})).unwrap();
+        assert_eq!(unread(&s, mark), Vec::<String>::new());
+        let mark = s.notice_mark();
+        s.run("edit.deleteField", &json!({"table": "log", "field": "people"})).unwrap();
+        let lost = unread(&s, mark);
+        assert!(lost.len() == 1 && lost[0].contains("definition query") && lost[0].contains("log.people"), "{lost:?}");
+        let coded = |s: &Session, mark: u64| codes(s, mark).into_iter().filter_map(|(code, _)| code).collect::<Vec<_>>();
+        assert_eq!(coded(&s, mark), ["assumed.no-query"]);
+        // The parser reads a field's type: a date isn't compared with one written another way.
+        let mark = s.notice_mark();
+        s.run("edit.convertField", &json!({"table": "log", "field": "when", "type": "date"})).unwrap();
+        let lost = unread(&s, mark);
+        assert!(lost.len() == 1 && lost[0].contains("display filter 'Day'"), "{lost:?}");
+        assert!(coded(&s, mark).contains(&"dropped.display-filter"), "{:?}", codes(&s, mark));
+        // As after a service refresh: judged with the joined columns off, then joined again.
+        let layer = s.map_mut().layer_mut(id).unwrap();
+        layer.detach_joins();
+        layer.definition_query = Some("\"log.when\" + 1 > 0".into());
+        layer.display_filters.clear();
+        let mark = s.notice_mark();
+        s.refresh_joins();
+        let lost = unread(&s, mark);
+        assert!(lost.len() == 1 && lost[0].contains("definition query"), "{lost:?}");
+    }
+
+    /// A service refresh takes the joined columns off and replaces both sides: a filter still
+    /// waiting for a field once the joins are back filters nothing, which is said once.
+    #[test]
+    fn a_filter_left_waiting_after_a_refresh_is_said_once() {
+        let mut s = session();
+        let log = "code,people,note\n1,120,a\n2,45,b\n";
+        s.run("layer.addDataText", &json!({"fileName": "log.csv", "text": log, "name": "log"})).unwrap();
+        s.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "log"})).unwrap();
+        let id = s.map().layer_by_name("areas").unwrap().id;
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "\"log.people\" > 100"})).unwrap();
+        s.map_mut().layer_mut(id).unwrap().detach_joins();
+        let source = &mut s.project.tables.iter_mut().find(|t| t.dataset.name == "log").unwrap().dataset;
+        let at = source.field_index("people").unwrap();
+        source.fields.remove(at);
+        source.features.remove_column(at);
+        let unread = |s: &Session, mark: u64| said(s, mark).into_iter().filter(|t| t.contains("filters nothing")).count();
+        let mark = s.notice_mark();
+        s.refresh_joins();
+        assert_eq!(unread(&s, mark), 1, "{:?}", said(&s, mark));
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.setValue", &json!({"layer": id, "row": 0, "field": "code", "value": 2})).unwrap();
+        assert_eq!(column(&s, "log.note").unwrap()[0], "b");
+        assert_eq!(unread(&s, mark), 0, "{:?}", said(&s, mark));
+    }
+
+    /// A join with no fields at all says why itself: the filter waiting for it is said only once
+    /// the fields are back without the one it reads, and not again after.
+    #[test]
+    fn a_filter_waiting_for_a_join_with_no_fields_is_not_said() {
+        let mut s = session();
+        let log = "code,people,note\n1,120,a\n2,45,b\n";
+        s.run("layer.addDataText", &json!({"fileName": "log.csv", "text": log, "name": "log"})).unwrap();
+        s.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "log"})).unwrap();
+        let id = s.map().layer_by_name("areas").unwrap().id;
+        s.run("layer.definitionQuery", &json!({"layer": id, "where": "\"log.people\" > 100"})).unwrap();
+        s.map_mut().layer_mut(id).unwrap().detach_joins();
+        let at = s.project.tables.iter().position(|t| t.dataset.name == "log").unwrap();
+        let mut table = s.project.tables.remove(at);
+        let unread = |s: &Session, mark: u64| said(s, mark).into_iter().filter(|t| t.contains("filters nothing")).count();
+        let mark = s.notice_mark();
+        s.refresh_joins();
+        assert!(said(&s, mark).iter().any(|t| t.contains("the fields of join 'log' aren't there")), "{:?}", said(&s, mark));
+        assert_eq!(unread(&s, mark), 0, "{:?}", said(&s, mark));
+        // The source is back, without the field the filter reads.
+        let at = table.dataset.field_index("people").unwrap();
+        table.dataset.fields.remove(at);
+        table.dataset.features.remove_column(at);
+        s.project.tables.push(table);
+        let mark = s.notice_mark();
+        s.refresh_joins();
+        assert_eq!(unread(&s, mark), 1, "{:?}", said(&s, mark));
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.setValue", &json!({"layer": id, "row": 0, "field": "code", "value": 2})).unwrap();
+        assert_eq!(column(&s, "log.note").unwrap()[0], "b");
+        assert_eq!(unread(&s, mark), 0, "{:?}", said(&s, mark));
+    }
+
+    /// Publishing lands after the joined table changed: the layer takes what the file holds.
+    #[test]
+    fn a_join_worked_out_during_a_publish_leaves_the_layer_in_sync() {
+        let dir = Folder::new("guard");
+        let mut s = file_layer(&dir);
         let state = |s: &mut Session| s.run("source.syncState", &json!({"layer": "areas"})).unwrap()["state"].clone();
         // Defining the projection has the publish hand back the rows as the file reads them.
         s.run("layer.defineProjection", &json!({"layer": "areas", "crs": "EPSG:4326"})).unwrap();
@@ -1974,7 +2372,7 @@ mod tests {
         s.run("edit.enable", &json!({"on": true})).unwrap();
         s.run("edit.setValue", &json!({"table": "census", "row": 0, "field": "people", "value": 500})).unwrap();
         wrote.then.take().unwrap()(&mut s, &mut wrote.answer).unwrap();
-        s.refresh_joins();
+        // Read right after the landing, with no command or frame between: the fields are back.
         assert_eq!(people(&s).unwrap(), ["500", "45", ""]);
         assert_eq!(state(&mut s), "inSync");
     }
@@ -1995,19 +2393,23 @@ mod tests {
     fn a_project_package_says_an_offline_areas_join_without_its_values() {
         let out = Folder::new("offline");
         let mut s = joined_session();
-        s.run("offline.download", &json!({"name": "A", "extent": [-80.0, -40.0, -60.0, -20.0]})).unwrap();
+        for area in ["A", "B"] {
+            s.run("offline.download", &json!({"name": area, "extent": [-80.0, -40.0, -60.0, -20.0]})).unwrap();
+        }
         s.run("layer.removeJoin", &json!({"layer": "areas", "name": "census"})).unwrap();
         s.run("table.remove", &json!({"table": "census"})).unwrap();
         assert_eq!(s.project.offline_areas[0].data.layer_by_name("areas").unwrap().joins.len(), 1);
         let mark = s.notice_mark();
         s.run("project.package", &json!({"path": out.file("p.rgispkg")})).unwrap();
-        let lost = "Joins saved without their values, as what they read isn't saved with them: areas (census)";
-        assert!(said(&s, mark).iter().any(|t| t == lost), "{:?}", said(&s, mark));
+        // One notice for both areas, with how many.
+        let lost = "2 join(s) saved without their values, as what they read isn't saved with them: areas (census), areas (census)";
+        let said: Vec<String> = said(&s, mark).into_iter().filter(|t| t.contains("join")).collect();
+        assert_eq!(said, [lost]);
     }
 
-    /// Point 13: a plugin needs the edit permission for these (checked once, not kept).
+    /// A plugin needs the edit permission to change a layer's joins.
     #[test]
-    fn tmp_join_commands_declare_edits() {
+    fn the_join_commands_declare_edits() {
         for id in ["layer.addJoin", "layer.removeJoin", "layer.removeAllJoins"] {
             let spec = crate::cmd::spec(id).unwrap();
             assert!(crate::policy::command_effects(spec, &json!({})).contains(crate::policy::Effect::Edits), "{id}");

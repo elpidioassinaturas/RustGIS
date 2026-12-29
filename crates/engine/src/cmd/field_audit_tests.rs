@@ -2759,11 +2759,14 @@ fn an_offline_map_of_a_joined_layer_is_not_taken_for_unsynced() {
     let mut home = joined_home(&temp);
     home.run("layer.addDataText", &json!({"fileName": "rates.csv", "text": "code,rate\n1,3\n2,4\n", "name": "rates"})).unwrap();
     home.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "rates"})).unwrap();
+    home.run("layer.addDataText", &json!({"fileName": "marks.csv", "text": "code,mark\n1,5\n", "name": "marks"})).unwrap();
+    home.run("layer.addJoin", &json!({"layer": "areas", "field": "code", "joinTable": "marks"})).unwrap();
     let mark = home.notice_mark();
     package(&mut home, &json!({"name": "Crew", "extent": AREA})).unwrap();
-    let lost = "areas: the fields of join 'rates' aren't in the field package, as 'rates' isn't in it";
-    let said: Vec<String> = home.notices_since(mark).iter().map(|n| n.text.to_string()).collect();
-    assert!(said.iter().any(|t| t.contains(lost)), "{said:?}");
+    // One notice for every join left out, with how many.
+    let lost = "Fields of 2 join(s) aren't in the field package, as what they read isn't in it: areas (rates), areas (marks)";
+    let said: Vec<String> = home.notices_since(mark).iter().map(|n| n.text.to_string()).filter(|t| t.contains("join")).collect();
+    assert!(said.len() == 1 && said[0].contains(lost), "{said:?}");
     home.run("offline.open", &json!({"name": "Crew"})).unwrap();
     // The joined table changes after: the offline map's columns follow, the area's copy's don't.
     home.run("edit.enable", &json!({"on": true})).unwrap();

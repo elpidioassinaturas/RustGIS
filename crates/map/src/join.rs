@@ -45,12 +45,18 @@ pub struct Applied {
     pub rows: Weak<rustgis_data::Table>,
     /// The layer's own fields' names when the columns were worked out.
     pub names: Vec<String>,
+    /// The key field as it was defined: matching reads its time zone, which changes no storage.
+    pub key_field: Option<Field>,
     /// What of the joined side they were made from: the storage of its row ids and of its own
     /// columns, and its own fields.
     pub from: Vec<Piece>,
     pub from_fields: Vec<Field>,
-    /// The join was refused for want of memory: the next command tries it again.
-    pub short: bool,
+    /// The bytes of text the join's columns hold, at most: a patch adds what it copies and doesn't
+    /// take off what it replaces, which the next full join counts anew.
+    pub text: u64,
+    /// The bytes a join refused for want of memory needed: a command tries it again once that much
+    /// is planned.
+    pub short: Option<u64>,
     /// The join was refused as the layer's data design names a field it would add: the first
     /// command after the design no longer does brings it back.
     pub blocked: bool,

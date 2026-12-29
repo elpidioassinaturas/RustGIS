@@ -212,6 +212,9 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                     }
                     _ => s.warn(format!("{said} was written, but {name} changed while it was: add the file again to compare them")),
                 }
+                // Landing from the background has no command after it: the joined fields are back
+                // before anything reads the layer.
+                s.refresh_joins();
                 s.notify_written(format!("Published {name} to {said}"));
                 s.retain_written_notices(mark);
                 Ok(())
@@ -238,8 +241,8 @@ fn ahead_key(id: u32) -> String {
     format!("syncState:{id}")
 }
 
-/// A check of a layer made ahead: the record, path and rows checked (the rows shared with the
-/// layer, not copied), the rows' digest and what changed in the files.
+/// A check of a layer made ahead: the record, path and the layer's own rows checked (shared
+/// with the layer, not copied), the rows' digest and what changed in the files.
 #[cfg(not(target_arch = "wasm32"))]
 struct Checked {
     synced: rustgis_data::sync::Synced,
@@ -253,13 +256,13 @@ struct Checked {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Checked {
-    /// Whether it checked layer `l` as it is: the same record and path, and the same rows (the
-    /// same allocation: an edit copies them), fields and coordinate system.
+    /// Whether it checked layer `l` as it is: the same record and path, and the same own rows
+    /// (an edit copies what it writes; a join worked out again since writes none of them),
+    /// fields and coordinate system.
     fn of(&self, l: &rustgis_map::Layer) -> bool {
         l.synced.as_ref() == Some(&self.synced)
             && l.dataset.source.as_deref() == Some(self.path.as_str())
-            && l.dataset.features.shares(&self.dataset.features)
-            && l.dataset.fields == self.dataset.fields
+            && super::join::own_unchanged(l, &self.dataset)
             && l.dataset.crs == self.dataset.crs
     }
 }
@@ -271,12 +274,12 @@ impl Checked {
 pub(crate) fn sync_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
     let id = s.layer_id(p).ok()?;
     let l = s.map().layer(id)?;
-    let (synced, path, dataset) = (l.synced.clone()?, l.dataset.source.clone().filter(|p| local_file(p))?, l.dataset.clone());
+    let (synced, path) = (l.synced.clone()?, l.dataset.source.clone().filter(|p| local_file(p))?);
+    let dataset = l.own_dataset().into_owned();
     let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
-    let own = l.own_dataset().into_owned();
     Some(super::reads::ahead("Source File State", ahead_key(id), move || {
         let changed = synced.files.changed(std::path::Path::new(&path)).map_err(|e| e.to_string());
-        let rows = synced.digest_of(&own).map_err(|e| e.to_string());
+        let rows = synced.digest_of(&dataset).map_err(|e| e.to_string());
         Checked { synced, path, dataset, rows, changed, _retained: retained }
     }))
 }
