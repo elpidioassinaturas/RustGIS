@@ -1193,11 +1193,6 @@ fn print_dir() -> Result<std::path::PathBuf, String> {
     Ok(dir)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn print_dir() -> Result<std::path::PathBuf, String> {
-    Err(tl!("printing needs the desktop app").into())
-}
-
 #[cfg(test)]
 thread_local! {
     /// The files [`open_with_system`] was asked to open on this thread: a test opens no program.
@@ -1221,11 +1216,6 @@ pub(crate) fn open_with_system(path: &std::path::Path) -> Result<(), String> {
         "xdg-open"
     };
     std::process::Command::new(program).arg(path).spawn().map(|_| ()).map_err(|e| format!("could not open {}: {e}", path.display()))
-}
-
-#[cfg(all(target_arch = "wasm32", not(test)))]
-fn open_with_system(_: &std::path::Path) -> Result<(), String> {
-    Err(tl!("printing needs the desktop app").into())
 }
 
 /// A map or feature service Add From Service connects to: its capabilities arrive in the
@@ -5691,8 +5681,8 @@ impl RustGisApp {
             if id == "layer.addPhotos" {
                 return readjob::run(self, "layer.addPhotos", params);
             }
-            // A PostGIS database is connected to and its tables probed off the frame, and a DuckDB
-            // file's tables converted there (#4605).
+            // A database on a server is connected to and its tables probed off the frame, and a
+            // DuckDB file's tables converted there (#4605).
             if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
                 return readjob::run(self, "layer.addDatabase", params);
             }
@@ -5783,6 +5773,26 @@ impl RustGisApp {
             }
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
+            }
+            // Preparing every layer's geometry goes over all of it, a plugin's Python and packages
+            // are downloaded, and a Zarr summary reads a slice a date: on that thread too, with
+            // Cancel (#2008).
+            // Turning Auto Cache off fills nothing, so it doesn't wait behind the reads there are.
+            let turns_off =
+                id == "cache.auto" && !params.get("on").and_then(rustgis_engine::cmd::bool_value).unwrap_or(!self.session.auto_cache);
+            // Nor does one turned on earlier turn it back on as it lands.
+            if turns_off {
+                self.reads.cancel_auto_cache();
+            }
+            if !turns_off
+                && let Some(command) =
+                    ["cache.fill", "cache.auto", "plugin.prepare", "zarr.reduce"].into_iter().find(|command| *command == id)
+            {
+                return readjob::run(self, command, params);
+            }
+            // The ribbon's Cancel stops the fill it was pressed for as well as the automatic ones.
+            if id == "cache.cancel" {
+                self.reads.cancel_fill();
             }
             // A line of sight over a raster read in place reads its file along the line (#4597).
             if id == "analysis.lineOfSight" && rustgis_engine::cmd::workflows::line_of_sight_reads_ahead(&self.session, &params) {
@@ -6423,7 +6433,7 @@ impl RustGisApp {
         // A data cube's trend or summary reads the active layer only when nothing else names its
         // data: a catalogue's entry (`cube`, which refuses a `layer` beside it when it runs again),
         // layers, a STAC collection or a Zarr store (#4510).
-        if matches!(id, "cube.trend" | "cube.reduce")
+        if matches!(id, "cube.trend" | "cube.reduce" | "zarr.reduce")
             && ["cube", "layers", "collection", "path", "url"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
         {
             return None;
@@ -8490,37 +8500,15 @@ impl RustGisApp {
                     self.session.notify(tl!("Copied the layout to the clipboard"), false);
                 }
             }
-            // Drawn on the window's thread, as no export writes this PDF: `share.exportMap` gives an
-            // image, and this one keeps the map as vectors.
             "ui.printMap" => {
-                // Before an earlier print's folder, which may still be written, is removed.
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.services.download.is_none()
-                    && let Err(e) = exportjob::idle(self)
-                {
-                    self.session.notify(e.clone(), true);
-                    return Err(e);
-                }
-                let session = &mut self.session;
-                let pdf = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rustgis_engine::cmd::share::map_pdf(session, 300.0)))
-                    .unwrap_or_else(|payload| Err(crate::bug("printing", payload.as_ref())))
-                    .inspect_err(|e| self.session.notify(e.clone(), true))?;
-                let name = format!("{}.pdf", self.session.map().name);
+                let name = self.session.map().name.clone();
                 if self.services.download.is_some() {
-                    self.download(&name, pdf);
-                } else {
-                    let safe: String = self
-                        .session
-                        .map()
-                        .name
-                        .chars()
-                        .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' })
-                        .collect();
-                    let path = print_dir()?.join(format!("{safe}.pdf"));
-                    rustgis_engine::data::io::write_atomic(&path, &pdf).map_err(|e| e.to_string())?;
-                    open_with_system(&path)?;
-                    self.session.notify(i18n::fmt("Opened {name} for printing", &[("name", &path.display().to_string())]), false);
+                    return self.run_offering("share.exportMap", &format!("{name}.pdf"), json!({"dpi": 300}), None);
                 }
+                #[cfg(target_arch = "wasm32")]
+                return Err(tl!("printing needs the desktop app").into());
+                #[cfg(not(target_arch = "wasm32"))]
+                return exportjob::print_map(self, &name);
             }
             "ui.pane.tasks" => toggle_right(&mut self.ui, RightPane::Tasks),
             // Show Me for a task step (`{"command", "params"?}`): where its command is.
@@ -9138,7 +9126,7 @@ impl RustGisApp {
                 let name = format!("{}.png", self.session.map().name);
                 let owner = dialogs::MapOwner::of(&self.session);
                 // A .tif is the view placed on the ground (a GeoTIFF), without the scale bar.
-                return self.ask_save(&name, &["png", "tif", "tiff"], tl!("PNG image or GeoTIFF"), move |app, picked| {
+                return self.ask_save(&name, &["png", "tif", "tiff", "pdf"], tl!("PNG image, GeoTIFF or PDF"), move |app, picked| {
                     if let Some(path) = picked {
                         if !owner.holds(&app.session) {
                             stale_pick(app, tl!("the project or map"));
