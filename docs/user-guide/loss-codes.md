@@ -568,10 +568,10 @@ A layer's look was exported as a QGIS style (`.qml`) without part of it: setting
 
 ### `dropped.web-blend` { #dropped.web-blend }
 
-A layer's blend mode was left out of a web map, web layer, web style or web tiles, which draw each layer in the Normal blend.
+A layer's blend mode was left out of a web map, web scene, web layer, web style or web tiles, which draw each layer in the Normal blend.
 
-**Where you see it:** sharing a map or layer as one of these (`share.webMap`, `share.webLayer`,
-`share.webStyle`, Hosted Imagery's tiles), when a layer in it has a [blend mode](cartography.md#layer-effects)
+**Where you see it:** sharing a map or layer as one of these (`share.webMap`, `share.webScene`,
+`share.webLayer`, `share.webStyle`, Hosted Imagery's tiles), when a layer in it has a [blend mode](cartography.md#layer-effects)
 or [feature blend](cartography.md#layer-effects) other than Normal.
 
 **What to do:** Set the blend again in the program that shows the item, if it has one, or share a picture of the map, which keeps it.

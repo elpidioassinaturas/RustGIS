@@ -86,6 +86,16 @@ fn a_blended_layer_is_blended_with_gpu_rendering_too() {
     assert_eq!(lit[2], [255; 4], "white paper stays white");
     m.layer_mut(over).unwrap().visible = false;
     assert!(matches!(render_backend(&mut m, &view(), Backend::Gpu), Some(RenderOutput::Gpu(_))), "a hidden one blends nothing");
+    // One in range only far from a tilted view's middle, or in a group that is, is blended there.
+    let mut tilted = view();
+    tilted.camera.pitch = 60.0;
+    let middle = drawn_scales(&m, &tilted)[0];
+    let l = m.layer_mut(over).unwrap();
+    (l.visible, l.max_scale) = (true, Some(middle * 1.01));
+    assert!(!l.in_scale_range(middle) && !blends(&m, &view()) && blends(&m, &tilted));
+    m.layer_mut(over).unwrap().max_scale = Some(middle * 1e6);
+    assert!(!blends(&m, &tilted), "in range nowhere");
+    m.layer_mut(over).unwrap().visible = false;
     let mut t = rustgis_map::TileLayer::new("tiles", rustgis_map::TileKind::Raster, "https://example.invalid/{z}/{x}/{y}.png");
     t.blend = Blend::Add;
     m.tiles.push(t);
@@ -154,4 +164,11 @@ fn a_pdf_says_which_additive_layers_it_screens() {
     assert_eq!(written(&lit), (true, vec![(Some(LossCode::ApproximatedPdfBlend), want.to_string())]));
     assert_eq!(written(&[page(Blend::Screen)]), (true, vec![]));
     assert_eq!(written(&[page(Blend::Multiply)]), (false, vec![]));
+    // A named layer with no id of its own (a layout element) is named, inside another too.
+    let mut drawing = render_drawing(&mut photo_and_polygon(Blend::Normal).0, &view()).unwrap();
+    drawing.begin_layer("Map", Some(1));
+    drawing.begin_layer("Frame", None);
+    drawing.place(render_drawing(&mut photo_and_polygon(Blend::Normal).0, &view()).unwrap(), Transform::identity(), 1.0, Blend::Add, None);
+    let (_, said) = written(&[pdf::Page::drawing(drawing, 100.0, 20.0)]);
+    assert!(said.len() == 1 && said[0].1.starts_with("'Frame': "), "{said:?}");
 }

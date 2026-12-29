@@ -4575,11 +4575,13 @@ pub fn blends(map: &Map, view: &View) -> bool {
     if map.layers.iter().all(|l| l.blend == normal || !l.visible) {
         return false;
     }
-    let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    let held = map.held_by_group(scale);
-    map.layers
-        .iter()
-        .any(|l| l.blend != normal && l.visible && l.in_scale_range(scale) && !held.contains(&l.id) && map.layer_opacity(l) > 0.0)
+    // At any scale the frame draws at: a tilted view's bands have their own.
+    drawn_scales(map, view).into_iter().any(|scale| {
+        let held = map.held_by_group(scale);
+        map.layers
+            .iter()
+            .any(|l| l.blend != normal && l.visible && l.in_scale_range(scale) && !held.contains(&l.id) && map.layer_opacity(l) > 0.0)
+    })
 }
 
 /// Whether a turned or tilted `view` of `map` may be drawn on the GPU ([`gpu_turned`]): only

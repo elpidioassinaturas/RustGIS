@@ -130,6 +130,8 @@ fn a_web_item_says_the_blends_it_leaves_out() {
         ("share.webMap", "Countries", "map.html", "dem, Countries: drawn in the web map"),
         ("share.webLayer", "Countries", "layer.zip", "Countries: drawn in the web layer"),
         ("share.webStyle", "Countries", "style.json", "Countries: drawn in the web style"),
+        // (It has no rasters.)
+        ("share.webScene", "Countries", "scene.glb", "Countries: drawn in the web scene"),
         ("imagery.hostedImagery", "dem", "tiles.zip", "dem: drawn in the web tiles"),
     ];
     let plain = routes.map(|(command, layer, file, _)| {
