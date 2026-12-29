@@ -7935,59 +7935,69 @@ pub(crate) struct HeldRows {
 #[cfg(not(target_arch = "wasm32"))]
 const PAST_ALLOWANCE: &str = "past what the tables added together may hold";
 
-/// Whether `rows` were refused for what the tables added with them hold.
+/// Whether `error` is [`PAST_ALLOWANCE`].
 #[cfg(not(target_arch = "wasm32"))]
-fn past_allowance(rows: Option<&MaterializedDataset>) -> bool {
-    matches!(rows, Some(Err(rustgis_data::DataError::Format(text))) if text == PAST_ALLOWANCE)
+fn past_allowance(error: &rustgis_data::DataError) -> bool {
+    matches!(error, rustgis_data::DataError::Format(text) if text == PAST_ALLOWANCE)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl HeldRows {
-    /// For the tables of one add: together they hold what one allowance gives (#6242).
-    fn sharing() -> Self {
-        Self { allowance: Some(rustgis_data::source::read_budget::Allowance::now()), ..Self::default() }
+    /// For an add of `tables` tables: together they hold what one allowance gives (#6242). A table
+    /// added by itself has none, as adding it so is the way out for one left out.
+    fn sharing(tables: usize) -> Self {
+        let allowance = (tables > 1).then(rustgis_data::source::read_budget::Allowance::now);
+        Self { allowance, ..Self::default() }
     }
 
-    /// Reads a table's rows with `read` and counts them. One refused for its size only because of
-    /// what the tables before it hold gives [`PAST_ALLOWANCE`]; a smaller one after it may still fit.
-    fn read(&mut self, read: impl FnOnce() -> Option<MaterializedDataset>) -> Option<MaterializedDataset> {
-        let (rows, cut) = match &self.allowance {
-            Some(allowance) => allowance.read(read),
+    /// Reads the rows of a table, or of its features of one geometry type, with `read` and counts
+    /// them. Those that fit on their own but not beside the tables before them give
+    /// [`PAST_ALLOWANCE`], as do those a source that `splits` mixed features by type read without
+    /// room for the split, so with parts missing.
+    fn read(&mut self, splits: bool, read: impl FnOnce() -> Option<MaterializedDataset>) -> Option<MaterializedDataset> {
+        let (rows, short) = match &self.allowance {
+            Some(allowance) => allowance.read(self.held.bytes(), read),
             None => (read(), false),
         };
-        match &rows {
-            Some(Ok(rows)) => self.add(rows),
-            Some(Err(rustgis_data::DataError::Format(text))) if cut && super::gp::refused_for_size(text) => {
-                return Some(Err(rustgis_data::DataError::Format(PAST_ALLOWANCE.into())));
-            }
-            _ => {}
+        let past = short
+            && match &rows {
+                Some(Ok((_, report))) => {
+                    let lost = Some(rustgis_data::loss::LossCode::DroppedGeometry);
+                    splits && report.split.is_empty() && report.messages.iter().any(|note| note.loss == lost)
+                }
+                Some(Err(rustgis_data::DataError::Format(text))) => text.contains(rustgis_data::source::WHOLE_READ_ADVICE),
+                _ => false,
+            };
+        if past {
+            return Some(Err(rustgis_data::DataError::Format(PAST_ALLOWANCE.into())));
+        }
+        if let Some(Ok(rows)) = &rows {
+            self.add(rows);
         }
         rows
     }
 
-    /// The notice for the tables of `db` left out for want of room (`names`), if any.
-    fn past_note(&self, db: &str, names: &[String]) -> Option<NoticeText> {
-        let total = self.allowance.as_ref().map_or(0, |a| a.total() >> 20);
-        (!names.is_empty()).then(|| {
-            NoticeText::format(
-                "{db}: {n} table(s) not added, as the tables loaded at once may hold {mib} MiB together: {names}. Add one by name with \"layer\", or read them in place with \"stream\": true",
-                [
-                    ("db", db.to_string().into()),
-                    ("n", names.len().to_string().into()),
-                    ("mib", total.to_string().into()),
-                    ("names", first_names(names).into()),
-                ],
-            )
-        })
+    /// The notice for the `tables` of `db` left out for want of room, if any.
+    fn past_note(&self, db: &str, tables: &[String]) -> Option<NoticeText> {
+        let allowance = self.allowance.filter(|_| !tables.is_empty())?;
+        let text = if allowance.capped() {
+            "{db}: {n} table(s) not added, as the tables loaded at once may hold {mib} MiB together: {names}. Add one by name with \"layer\", read them in place with \"stream\": true, or raise the whole-read cap"
+        } else {
+            "{db}: {n} table(s) not added, as the tables loaded at once may hold {mib} MiB together: {names}. Add one by name with \"layer\", or read them in place with \"stream\": true"
+        };
+        let args = [
+            ("db", db.to_string().into()),
+            ("n", tables.len().to_string().into()),
+            ("mib", (allowance.total() >> 20).to_string().into()),
+            ("names", first_names(tables).into()),
+        ];
+        Some(NoticeText::format(text, args))
     }
 
     /// Counts the rows `read` holds, those split off by geometry type included.
     fn add(&mut self, (ds, report): &(rustgis_data::Dataset, rustgis_data::ReadReport)) {
         let bytes = std::iter::once(ds).chain(&report.split).fold(0u64, |n, ds| n.saturating_add(ds.features.held_bytes() as u64));
         self.held.set(self.held.bytes().saturating_add(bytes));
-        if let Some(allowance) = &mut self.allowance {
-            allowance.keep(bytes);
-        }
     }
 }
 
@@ -8173,18 +8183,37 @@ fn convert_file_tables(
     // Read once all are converted, so no table's rows are held while the program works on another.
     let database = duckdb::Database::File(std::path::PathBuf::from(original));
     let mut read = Vec::with_capacity(converted.len());
-    let mut held = HeldRows::sharing();
+    let mut held = HeldRows::sharing(converted.len());
     for (t, out) in converted {
         let out = match out {
-            Ok(mut out) => {
-                let parts = materialize_sql_parts(&mut out, &t.label(), Some(&database), stream, &mut held)?;
-                Ok((out, parts))
-            }
+            Ok(out) => read_file_table(out, &t.label(), &database, stream, &mut held)?,
             Err(e) => Err(e),
         };
         read.push((t, out));
     }
     Ok(ConvertedFile { stamp, total, skipped, non_spatial, converted: read, crs: CrsNotes::take(), held })
+}
+
+/// Reads the parts of the converted table `name` ([`materialize_sql_parts`]). When one is
+/// [`PAST_ALLOWANCE`] the whole table is, and holds nothing: added by name, it comes in whole.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_file_table(
+    mut out: rustgis_data::source::duckdb::Output,
+    name: &str,
+    database: &rustgis_data::source::duckdb::Database,
+    stream: Option<&Value>,
+    held: &mut HeldRows,
+) -> Result<rustgis_data::Result<ConvertedTable>, String> {
+    let before = held.held.bytes();
+    let mut parts = materialize_sql_parts(&mut out, name, Some(database), stream, held)?;
+    if let Some(at) = parts.iter().position(|(_, read)| matches!(read, Some(Err(e)) if past_allowance(e)))
+        && let (_, Some(Err(e))) = parts.swap_remove(at)
+    {
+        drop(parts);
+        held.held.set(before);
+        return Ok(Err(e));
+    }
+    Ok(Ok((out, parts)))
 }
 
 /// Adds the tables [`convert_file_tables`] converted: an empty one left out quietly, one that
@@ -8211,6 +8240,10 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
                 empty += 1;
                 continue;
             }
+            Err(e) if past_allowance(&e) => {
+                past.push(t.label());
+                continue;
+            }
             // A table that fails doesn't stop the others.
             Err(e) => {
                 s.notify(e.with_context(format!("{path}: {}", t.label())), true);
@@ -8226,18 +8259,16 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
         };
         let mut layers = duckdb_parts(s, &t.label(), out, origin);
         place_read_parts(&mut layers, read);
-        let (left_out, layers): (Vec<_>, Vec<_>) = layers.into_iter().partition(|layer| past_allowance(layer.replayed_dataset.as_ref()));
-        past.extend(left_out.into_iter().map(|layer| layer.name));
         parts.extend(layers);
     }
-    let past = held.past_note(path, &past);
-    if parts.is_empty() && empty > 0 {
+    let note = held.past_note(path, &past);
+    if parts.is_empty() && empty > 0 && past.is_empty() {
         return Err(format!("{path}: the tables with a geometry column are empty"));
     }
-    let mut out = add_converted(s, p, path, &original, parts)
-        .map_err(|e| with_left(e, &past.iter().map(|note| note.english()).collect::<Vec<_>>()))?;
+    let mut out = add_converted_inner(s, p, path, &original, parts, past.len(), None)
+        .map_err(|e| with_left(e, &note.iter().map(NoticeText::english).collect::<Vec<_>>()))?;
     // Said once the tables are in: a failure above is the error instead.
-    if let Some(note) = past {
+    if let Some(note) = note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedTable, note);
     }
     if empty > 0 {
@@ -8260,11 +8291,21 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
             ),
             false,
         );
-        out["tables"] = json!(total);
-        out["skippedCount"] = json!(skipped.len());
-        out["skipped"] = json!(skipped.iter().take(MAX_SKIPPED_NAMED).collect::<Vec<_>>());
     }
+    say_skipped(&mut out, total, past, skipped);
     Ok(out)
+}
+
+/// The tables of a database not added, in the command's result: those `past` the allowance and
+/// those `skipped` past the most added at once, named up to a bound.
+#[cfg(not(target_arch = "wasm32"))]
+fn say_skipped(out: &mut Value, total: usize, past: Vec<String>, skipped: Vec<String>) {
+    let left = past.len() + skipped.len();
+    if left > 0 {
+        out["tables"] = json!(total);
+        out["skippedCount"] = json!(left);
+        out["skipped"] = json!(past.into_iter().chain(skipped).take(MAX_SKIPPED_NAMED).collect::<Vec<_>>());
+    }
 }
 
 /// A database whose tables are read live: PostGIS, MySQL, MariaDB or SQL Server.
@@ -8758,23 +8799,33 @@ struct LiveOpened {
 #[cfg(not(target_arch = "wasm32"))]
 fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Result<HeldRows> {
     let q = converted_part_params("", None, stream);
-    let mut loaded: Vec<&mut LiveOpened> = probed
-        .iter_mut()
-        .filter_map(|t| t.families.as_mut().ok())
-        .flatten()
-        .filter_map(|(_, opened)| opened.as_mut().ok())
-        // An empty one isn't added.
-        .filter(|o| o.source.info().count != Some(0) && matches!(streams_source(o.source.as_ref(), &q), Some((false, _))))
-        .collect();
+    // An empty one isn't added.
+    let loaded = |o: &LiveOpened| o.source.info().count != Some(0) && matches!(streams_source(o.source.as_ref(), &q), Some((false, _)));
     // The readers count the rows as they read them.
-    let rows = loaded.iter().fold(0u64, |n, o| n.saturating_add(o.source.info().count.unwrap_or(0)));
+    let rows = probed.iter().filter_map(|t| t.families.as_ref().ok()).flatten().filter_map(|(_, opened)| opened.as_ref().ok());
+    let rows = rows.filter(|o| loaded(o)).fold(0u64, |n, o| n.saturating_add(o.source.info().count.unwrap_or(0)));
     rustgis_data::progress::begin(usize::try_from(rows).unwrap_or(usize::MAX));
-    let mut held = HeldRows::sharing();
-    for opened in &mut loaded {
-        rustgis_data::progress::check()?;
-        opened.rows = held.read(|| Some(materialize_copy(opened.source.as_ref(), &q, None)));
-        if matches!(opened.rows, Some(Err(rustgis_data::DataError::Cancelled))) {
-            return Err(rustgis_data::DataError::Cancelled);
+    let mut held = HeldRows::sharing(probed.len());
+    for table in probed {
+        let before = held.held.bytes();
+        let mut past = None;
+        for (_, opened) in table.families.iter_mut().flatten() {
+            let Some(opened) = opened.as_mut().ok().filter(|o| loaded(o)) else { continue };
+            rustgis_data::progress::check()?;
+            let source = opened.source.as_ref();
+            match held.read(source.splits_kinds(), || Some(materialize_copy(source, &q, None))) {
+                Some(Err(rustgis_data::DataError::Cancelled)) => return Err(rustgis_data::DataError::Cancelled),
+                Some(Err(e)) if past_allowance(&e) => {
+                    past = Some(e);
+                    break;
+                }
+                rows => opened.rows = rows,
+            }
+        }
+        // The whole table is, and holds nothing: added by name, it comes in whole.
+        if let Some(e) = past {
+            table.families = Err(e);
+            held.held.set(before);
         }
     }
     rustgis_data::progress::check()?;
@@ -8897,6 +8948,10 @@ fn land_live(
         };
         let families = match families {
             Ok(f) => f,
+            Err(e) if past_allowance(&e) => {
+                past.push(t.label());
+                continue;
+            }
             Err(e) => {
                 fail_data(s, &e)?;
                 continue;
@@ -8921,11 +8976,6 @@ fn land_live(
             };
             if src.info().count == Some(0) {
                 empty_losses.extend(retained_empty_losses(&src.info().notes, &name));
-                continue;
-            }
-            if past_allowance(rows.as_ref()) {
-                failed = true;
-                past.push(name);
                 continue;
             }
             let (database, table, family, crs) = (original.clone(), t.label(), Some(family), crs.map(str::to_string));
@@ -8984,17 +9034,17 @@ fn land_live(
             empty += 1;
         }
     }
-    let past = held.past_note(&label, &past);
+    let note = held.past_note(&label, &past);
     if ids.is_empty() {
         let error = if empty > 0 && single {
             format!("{label}: the table is empty")
-        } else if empty > 0 {
+        } else if empty > 0 && past.is_empty() {
             format!("{label}: the tables with a geometry column are empty")
         } else {
             format!("{label}: none of its tables could be added")
         };
         let mut losses: Vec<String> = empty_losses.iter().map(|note| note.text.clone()).collect();
-        losses.extend(past.iter().map(|note| note.english()));
+        losses.extend(note.iter().map(NoticeText::english));
         return Err(with_left(with_left(error, &said), &losses));
     }
     for note in empty_losses {
@@ -9010,16 +9060,14 @@ fn land_live(
     for note in said {
         s.notify(format!("{label}: {note}"), false);
     }
-    if let Some(note) = past {
+    if let Some(note) = note {
         s.notify_loss(rustgis_data::loss::LossCode::DroppedTable, note);
     }
     let mut out = json!({"layer": ids.first(), "layers": ids, "features": features, "streamed": streamed});
     if !skipped.is_empty() {
         s.notify(format!("{label}: added the first {MAX_TABLES} of {total} tables; add others by name with \"layer\" (info.databaseTables lists them)"), false);
-        out["tables"] = json!(total);
-        out["skippedCount"] = json!(skipped.len());
-        out["skipped"] = json!(skipped.iter().take(MAX_SKIPPED_NAMED).collect::<Vec<_>>());
     }
+    say_skipped(&mut out, total, past, skipped);
     Ok(out)
 }
 
@@ -9242,7 +9290,7 @@ fn materialize_sql_parts(
         let part_name = if mixed { format!("{name} ({})", part.family.label()) } else { name.to_string() };
         let q = converted_part_params(&part_name, None, stream);
         let read = match ParquetSource::open_converted_path(&part.path, &part_name, original, None) {
-            Ok(opened) => held.read(|| materialize_if_not_streamed(&opened, &q)),
+            Ok(opened) => held.read(false, || materialize_if_not_streamed(&opened, &q)),
             Err(rustgis_data::DataError::Cancelled) => {
                 return Err(super::data_error_message(&rustgis_data::DataError::Cancelled));
             }
@@ -9507,6 +9555,7 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             "the query",
             full.as_deref().unwrap_or("DuckDB query"),
             parts,
+            0,
             recorded_out.is_some().then_some(&mut recorded_reports),
         )?;
         // A "may": DuckDB doesn't say what its KML reader left out, so this isn't a counted loss.
@@ -9661,9 +9710,11 @@ enum ConvertedOrigin {
 /// the layers' source.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &str, converted: Vec<Converted>) -> CmdResult {
-    add_converted_inner(s, p, label, original, converted, None)
+    add_converted_inner(s, p, label, original, converted, 0, None)
 }
 
+/// [`add_converted`], with how many more tables were left out before landing: the one that comes in
+/// beside them isn't the only one, so a `name` isn't its.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_converted_inner(
     s: &mut Session,
@@ -9671,11 +9722,12 @@ fn add_converted_inner(
     label: &str,
     original: &str,
     converted: Vec<Converted>,
+    left_out: usize,
     mut recorded_reports: Option<&mut Vec<(String, Option<rustgis_data::ReadReport>)>>,
 ) -> CmdResult {
     let empty_before = super::map_is_empty(s);
     let parts = converted.len();
-    let single = parts == 1;
+    let single = parts + left_out == 1;
     let (mut ids, mut features, mut streamed) = (Vec::new(), 0u64, false);
     let mut converted_lonlat: Vec<String> = Vec::new();
     let source_layer = |o: &ConvertedOrigin| match o {
@@ -16661,9 +16713,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The tables of one add share an allowance (#6242): those past it are left out, named in one
-    /// notice with the ways to add them, and the ones kept hold no more than it together. The rows
-    /// of a table that failed by itself keep their error.
+    /// The tables of one add share an allowance (#6242): those past it are left out whole, named in
+    /// one notice with the ways to add them, and the ones kept hold no more than it together. One
+    /// too large on its own keeps its error.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_databases_tables_share_one_allowance() {
@@ -16671,30 +16723,43 @@ mod tests {
         use rustgis_data::{Field, FieldType, Value};
         let dir = std::env::temp_dir().join(format!("rustgis-add-allowance-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut ds = Dataset::new("t", GeometryType::Point, vec![Field::new("note", FieldType::Text)]);
-        for i in 0..5_000 {
-            ds.push(Some(Geometry::Point(Coord::new(f64::from(i) / 100.0, 1.0))), vec![Value::Text(format!("{i:0400}"))]);
-        }
-        let path = dir.join("t.parquet");
-        std::fs::write(&path, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+        let write = |name: &str, rows: u32, width: usize| {
+            let mut ds = Dataset::new("t", GeometryType::Point, vec![Field::new("note", FieldType::Text)]);
+            for i in 0..rows {
+                ds.push(Some(Geometry::Point(Coord::new(f64::from(i % 5_000) / 100.0, 1.0))), vec![Value::Text(format!("{i:0width$}"))]);
+            }
+            let path = dir.join(name);
+            std::fs::write(&path, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+            duckdb::Part { path, family: Family::Points, count: u64::from(rows), zm_dropped: 0 }
+        };
+        let (small, large) = (write("t.parquet", 5_000, 400), write("large.parquet", 20_000, 1_500));
+        let part = |of: &duckdb::Part, family| duckdb::Part { path: of.path.clone(), family, count: of.count, zm_dropped: 0 };
         let db = duckdb::Database::File(dir.join("many.duckdb"));
         let label = dir.join("many.duckdb").display().to_string();
-        let add = |budget: u64, tables: usize| {
+        // Adds `kinds` (`s`mall, `l`arge or `m`ixed: small points and lines) as t0, t1 and so on.
+        let add = |budget: u64, kinds: &str, p: serde_json::Value| {
             with_bytes_for_test(budget, || {
-                let mut held = super::HeldRows::sharing();
-                let converted = (0..tables)
-                    .map(|i| {
-                        let part = duckdb::Part { path: path.clone(), family: Family::Points, count: 5_000, zm_dropped: 0 };
-                        let mut out = duckdb::Output { parts: vec![part], skipped: 0, other_family: 0 };
+                let mut held = super::HeldRows::sharing(kinds.len());
+                let converted: Vec<_> = kinds
+                    .chars()
+                    .enumerate()
+                    .map(|(i, kind)| {
+                        let parts = match kind {
+                            'l' => vec![part(&large, Family::Points)],
+                            'm' => vec![part(&small, Family::Points), part(&small, Family::Lines)],
+                            _ => vec![part(&small, Family::Points)],
+                        };
+                        let out = duckdb::Output { parts, skipped: 0, other_family: 0 };
                         let name = format!("t{i}");
-                        let rows = super::materialize_sql_parts(&mut out, &name, Some(&db), None, &mut held).unwrap();
-                        (duckdb::Table { schema: "main".into(), name }, Ok((out, rows)))
+                        let read = super::read_file_table(out, &name, &db, None, &mut held).unwrap();
+                        (duckdb::Table { schema: "main".into(), name }, read)
                     })
                     .collect();
                 let holds = held.held.bytes();
+                let total = kinds.len();
                 let read = super::ConvertedFile {
                     stamp: None,
-                    total: tables,
+                    total,
                     skipped: Vec::new(),
                     non_spatial: 0,
                     converted,
@@ -16703,27 +16768,82 @@ mod tests {
                 };
                 let mut s = Session::new(Default::default());
                 let mark = s.notice_mark();
-                let landed = super::land_file_tables(&mut s, &json!({}), &db, read);
-                assert!(landed.is_ok(), "{landed:?} {:?}", s.notices_since(mark));
-                let said: Vec<String> =
-                    s.notices_since(mark).iter().map(|n| n.text.to_string()).filter(|t| t.contains("not added")).collect();
-                (s.map().layers.len(), holds, said)
+                let out = super::land_file_tables(&mut s, &p, &db, read);
+                let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.to_string()).collect();
+                let names: Vec<String> = s.map().layers.iter().map(|l| l.name.clone()).collect();
+                (out, names, holds, said)
             })
         };
-        let (added, holds, said) = add(1 << 30, 24);
-        assert_eq!((added, said), (24, Vec::new()), "they fit: nothing is left out or said");
+        let left = |said: &[String]| said.iter().filter(|t| t.contains("not added")).cloned().collect::<Vec<_>>();
+        let all = "s".repeat(24);
+        let (out, names, holds, said) = add(1 << 30, &all, json!({}));
+        assert_eq!((names.len(), left(&said)), (24, Vec::new()), "they fit: nothing is left out or said");
+        assert!(out.unwrap().get("skipped").is_none());
         let budget = 24 << 20;
         assert!(holds > budget, "{holds}");
-        let (added, holds, said) = add(budget, 24);
-        assert!((2..24).contains(&added) && holds <= budget, "{added} tables, {holds} bytes");
-        let left: Vec<String> = (added..24).map(|i| format!("t{i}")).collect();
-        let text = format!(
-            "{label}: {} table(s) not added, as the tables loaded at once may hold 24 MiB together: {}. Add one by name with \"layer\", or read them in place with \"stream\": true",
-            left.len(),
-            super::first_names(&left),
-        );
-        assert_eq!(said, [text]);
+        let (out, names, holds, said) = add(budget, &all, json!({}));
+        let added = names.len();
+        assert!((3..24).contains(&added) && holds <= budget, "{added} tables, {holds} bytes: {said:?}");
+        let text = |tables: &[String]| {
+            format!(
+                "{label}: {} table(s) not added, as the tables loaded at once may hold 24 MiB together: {}. Add one by name with \"layer\", or read them in place with \"stream\": true",
+                tables.len(),
+                super::first_names(tables),
+            )
+        };
+        let past: Vec<String> = (added..24).map(|i| format!("t{i}")).collect();
+        assert_eq!(left(&said), [text(&past)]);
+        let out = out.unwrap();
+        assert_eq!((&out["tables"], &out["skippedCount"], &out["skipped"]), (&json!(24), &json!(24 - added), &json!(past)));
+
+        // The room of one more is left: a table of two types takes none of it, and is named once.
+        let mixed = format!("{}m{}", "s".repeat(added - 1), "s".repeat(4));
+        let (_, names, mixed_holds, said) = add(budget, &mixed, json!({}));
+        assert_eq!((names.len(), mixed_holds), (added, holds), "{names:?}");
+        let past: Vec<String> = (added - 1..added + 4).filter(|i| *i != added).map(|i| format!("t{i}")).collect();
+        assert_eq!(left(&said), [text(&past)]);
+
+        // One too large by itself says what it needs, not to add it by name.
+        let (_, names, _, said) = add(budget, "sls", json!({}));
+        assert_eq!((names.len(), left(&said)), (2, Vec::new()));
+        assert!(said.iter().any(|t| t.contains("t1") && t.contains("Read whole, it needs")), "{said:?}");
+
+        // The only one that fits isn't the only one asked for: the name isn't its.
+        let one = (8..24u64).map(|mib| add(mib << 20, "ss", json!({"name": "X"}))).find(|(out, names, ..)| out.is_ok() && names.len() == 1);
+        let (_, names, _, said) = one.unwrap();
+        assert_eq!((names, left(&said).len()), (vec!["t0".to_string()], 1), "{said:?}");
+        assert!(said.iter().any(|t| t.starts_with("Name 'X' was not used")), "{said:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A table whose mixed features were read without room to split them, for what the tables
+    /// before it hold, is left out rather than added with parts missing (#6242).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_table_short_of_room_for_its_split_is_left_out_whole() {
+        use rustgis_data::source::read_budget;
+        let mut ds = Dataset::new("t", GeometryType::Point, Vec::new());
+        ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), Vec::new());
+        let read = |held: &mut super::HeldRows, splits: bool| {
+            let rows = held.read(splits, || {
+                read_budget::reserve();
+                let mut report = rustgis_data::ReadReport::default();
+                report.messages.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedGeometry, "parts lost"));
+                Some(Ok((ds.clone(), report)))
+            });
+            rows.unwrap().map(|_| ()).map_err(|e| e.to_string())
+        };
+        read_budget::with_bytes_for_test(1 << 20, || {
+            let mut held = super::HeldRows::sharing(2);
+            assert_eq!(read(&mut held, true), Ok(()), "the first has its own budget");
+            let holds = held.held.bytes();
+            let past = rustgis_data::DataError::Format(super::PAST_ALLOWANCE.into()).to_string();
+            assert_eq!(read(&mut held, true), Err(past));
+            assert_eq!(held.held.bytes(), holds, "it holds nothing");
+            assert_eq!(read(&mut held, false), Ok(()), "a source that can't split reads it so on its own too");
+            let mut one = super::HeldRows::sharing(1);
+            assert_eq!((read(&mut one, true), read(&mut one, true)), (Ok(()), Ok(())), "a table added by itself");
+        });
     }
 
     /// `ds` with rows of its own, not looked through.
@@ -16793,9 +16913,10 @@ mod tests {
         let one = tables.iter().map(bytes).max().unwrap();
         let (mut tables, _) = probed(&[3; 40]);
         let held = rustgis_data::source::read_budget::with_bytes_for_test(one * 20, || read_rows(&mut tables, None)).unwrap();
-        let past = tables.iter().filter(|t| rows(t).contains(super::PAST_ALLOWANCE)).count();
+        let is_past = |t: &Probed| t.families.as_ref().is_err_and(super::past_allowance);
+        let past = tables.iter().filter(|t| is_past(t)).count();
         assert!(past > 0 && held.held.bytes() > 0 && held.held.bytes() <= one * 20, "{past} past, {} held", held.held.bytes());
-        assert_eq!(tables.iter().filter(|t| rows(t) == "3").count(), 40 - past);
+        assert_eq!(tables.iter().filter(|t| !is_past(t) && rows(t) == "3").count(), 40 - past);
         let (mut tables, reads) = probed(&[3]);
         read_rows(&mut tables, Some(&json!(true))).unwrap();
         assert_eq!((rows(&tables[0]).as_str(), reads.load(Relaxed)), ("in place", 0));

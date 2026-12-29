@@ -2368,6 +2368,13 @@ pub(crate) fn judged_total(held: u64, fixed: u64, read: u64, of: u64) -> Option<
 pub(crate) fn needing(e: DataError, need: Need) -> DataError {
     let DataError::Format(text) = e else { return e };
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+    let bytes = match need {
+        Need::AtLeast(bytes) => Some(bytes),
+        Need::Judged { held, fixed, read, of } => judged_total(held, fixed, read, of),
+    };
+    if let Some(bytes) = bytes {
+        read_budget::note_need(bytes);
+    }
     let said = match need {
         Need::AtLeast(bytes) => format!("{NEED_SAID}at least {} MiB.", mib(bytes)),
         Need::Judged { held, fixed, read, of } => match judged_total(held, fixed, read, of) {

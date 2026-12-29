@@ -1873,12 +1873,13 @@ feature count takes, when that alone is too much, or about what the part it read
 the whole file. When it can't determine total memory, the cap is given up to 4 GiB. The web app allows
 caps up to 1,024 MiB to leave space for the rest of the app. The preference is kept with the
 app's settings.
-The tables of a database added together (PostGIS, MySQL, MariaDB, SQL Server or a DuckDB file)
-also share one allowance: the memory RustGIS plans to hold, three-quarters of the computer's less
-what it already holds and no more than is free less a margin, or the custom cap when that is less;
-never under 256 MiB unless the cap is. A table loaded into memory that no longer fits is left out,
-and a notice names the tables left out: add one by name, or read them in place with
-`"stream": true`.
+Several tables of a database added at once (PostGIS, MySQL, MariaDB, SQL Server or a DuckDB file)
+also share one allowance for the rows loaded into memory: three-quarters of the computer's memory
+less what RustGIS already holds, and no more than is free less a margin, but at least 256 MiB; 4 GiB
+when total memory is unknown; or the custom cap when that is less. A table that would fit on its own
+but not beside those already loaded is left out whole. A notice counts these tables and names the
+first few, and the command's result lists them in `skipped`: add one by name with `"layer"`, or read
+them in place with `"stream": true`.
 
 For a command-line invocation, use `--read-budget-mib N`. In Python use
 `rustgis.Session(read_budget_mib=N)`, or `s.run("gp.readBudget", mib=N)` for an existing session.

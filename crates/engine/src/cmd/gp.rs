@@ -3399,7 +3399,7 @@ fn too_large_to_load(l: &rustgis_map::Layer, converts: bool) -> bool {
 /// [`area_read_of`]). Reads give their errors as text: these are the words their size refusals
 /// hold, the budget's and the feature counts' (past the most read at once, or the most an area's
 /// request may ask for).
-pub(crate) fn refused_for_size(error: &str) -> bool {
+fn refused_for_size(error: &str) -> bool {
     use rustgis_data::source::{AREA_OVER_BUDGET, FEATURE_READ_LIMIT, READ_AT_ONCE, WHOLE_READ_ADVICE};
     [WHOLE_READ_ADVICE, AREA_OVER_BUDGET, READ_AT_ONCE, FEATURE_READ_LIMIT].iter().any(|words| error.contains(words))
 }

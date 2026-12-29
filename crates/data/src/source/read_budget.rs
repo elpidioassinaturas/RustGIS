@@ -62,7 +62,7 @@ const FLOOR: u64 = 256 << 20;
 /// more than what is free less a margin, as an edit's copy is (#2431). The quarter left over is
 /// for drawing and the window. [`lowered`] says when that is less than the cap. With the memory
 /// unknown, the cap holds up to [`super::MAX_READ_BYTES`], the most Automatic gives there. Either
-/// way a cap of 256 MiB or less is never lowered.
+/// way a cap of 256 MiB or less is never lowered, but by an [`Allowance`] others have used.
 pub fn bytes() -> u64 {
     within_left(match setting() {
         None if memory::physical().is_none() => super::MAX_READ_BYTES,
@@ -77,19 +77,24 @@ pub fn bytes() -> u64 {
 /// What the layers one job loads may hold together, such as the tables of a database added whole
 /// (#6242): each read gets its own budget ([`bytes`]), and no more than the layers kept before it
 /// leave. Without it many small tables have no limit, as a budget never goes below 256 MiB.
+#[derive(Clone, Copy, Debug)]
 pub struct Allowance {
     total: u64,
-    left: u64,
+    alone: u64,
+    capped: bool,
 }
 
 impl Allowance {
     /// The allowance of a job starting now: the memory RustGIS plans to hold less what it holds
     /// ([`memory::room_now`]), at least 256 MiB, or the cap the user set when that is less. With
-    /// the memory unknown, up to [`super::MAX_READ_BYTES`]. A first read isn't limited by it.
+    /// the memory unknown, up to [`super::MAX_READ_BYTES`].
     pub fn now() -> Allowance {
-        let cap = setting().map_or(u64::MAX, |mib| u64::from(mib) << 20);
-        let total = TEST_BYTES.with(std::cell::Cell::get).unwrap_or_else(|| explicit(cap, memory::room_now()));
-        Allowance { total, left: total }
+        let cap = setting().map(|mib| u64::from(mib) << 20);
+        let (total, alone) = match TEST_BYTES.with(std::cell::Cell::get) {
+            Some(bytes) => (bytes, bytes),
+            None => (explicit(cap.unwrap_or(u64::MAX), memory::room_now()), bytes()),
+        };
+        Allowance { total, alone, capped: cap == Some(total) }
     }
 
     /// The bytes the job's layers may hold together.
@@ -97,34 +102,54 @@ impl Allowance {
         self.total
     }
 
-    /// Runs `read` with the budgets it takes on this thread within what is left, and says whether
-    /// one was cut to it: a read then refused for its size might fit on its own.
-    pub fn read<T>(&self, read: impl FnOnce() -> T) -> (T, bool) {
-        struct Restore(Option<(u64, bool)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                LEFT.with(|left| left.set(self.0));
-            }
-        }
-        let _restore = Restore(LEFT.with(|left| left.replace(Some((self.left, false)))));
-        let out = read();
-        (out, LEFT.with(std::cell::Cell::get).is_some_and(|(_, cut)| cut))
+    /// Whether the cap the user set is what limits it.
+    pub fn capped(&self) -> bool {
+        self.capped
     }
 
-    /// Takes the `bytes` of a layer kept.
-    pub fn keep(&mut self, bytes: u64) {
-        self.left = self.left.saturating_sub(bytes);
+    /// Runs `read` with the budgets it takes on this thread within what `kept` bytes of layers
+    /// leave, and says whether it had less than on its own only for them: its budget was under the
+    /// one at the job's start, which what it needs, when a refusal says that, doesn't pass. The
+    /// first layer isn't limited.
+    pub fn read<T>(&self, kept: u64, read: impl FnOnce() -> T) -> (T, bool) {
+        struct Restore(Option<Within>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                WITHIN.with(|within| within.set(self.0));
+            }
+        }
+        if kept == 0 {
+            return (read(), false);
+        }
+        let within = Within { left: self.total.saturating_sub(kept), given: u64::MAX, need: None };
+        let _restore = Restore(WITHIN.with(|w| w.replace(Some(within))));
+        let out = read();
+        let short = WITHIN.with(std::cell::Cell::get).is_some_and(|w| w.given < self.alone && w.need.is_none_or(|need| need <= self.alone));
+        (out, short)
     }
+}
+
+/// A read under an [`Allowance`]: what is left of it, the least budget the read was given, and what
+/// its last refusal said reading it whole needs.
+#[derive(Clone, Copy)]
+struct Within {
+    left: u64,
+    given: u64,
+    need: Option<u64>,
 }
 
 /// `budget`, or what is left of the [`Allowance`] this thread reads under when that is less.
 fn within_left(budget: u64) -> u64 {
-    match LEFT.with(std::cell::Cell::get) {
-        Some((left, _)) if left < budget => {
-            LEFT.with(|l| l.set(Some((left, true))));
-            left
-        }
-        _ => budget,
+    let Some(within) = WITHIN.with(std::cell::Cell::get) else { return budget };
+    let given = budget.min(within.left);
+    WITHIN.with(|w| w.set(Some(Within { given: given.min(within.given), ..within })));
+    given
+}
+
+/// Notes the bytes a refused read says it needs, for [`Allowance::read`].
+pub(crate) fn note_need(bytes: u64) {
+    if let Some(within) = WITHIN.with(std::cell::Cell::get) {
+        WITHIN.with(|w| w.set(Some(Within { need: Some(bytes), ..within })));
     }
 }
 
@@ -165,8 +190,8 @@ pub fn reserve() -> Reserved {
 thread_local! {
     /// The budget [`reserve`] gives on this thread in a test ([`with_bytes_for_test`]).
     static TEST_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// What is left of the [`Allowance`] this thread reads under, and whether a budget was cut to it.
-    static LEFT: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// The [`Allowance`] this thread reads under, if any.
+    static WITHIN: std::cell::Cell<Option<Within>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` with [`reserve`] giving `bytes` on this thread, as a smaller computer would. For tests,
@@ -228,15 +253,14 @@ mod tests {
     #[test]
     fn the_reads_of_a_job_share_its_allowance() {
         with_bytes_for_test(100, || {
-            let mut all = Allowance::now();
-            assert_eq!((all.total(), all.read(|| reserve().bytes())), (100, (100, false)), "the first has its own budget");
-            all.keep(70);
-            assert_eq!(all.read(|| reserve().bytes()), (30, true));
-            assert_eq!(all.read(|| ()), ((), false), "nothing read, nothing cut");
-            assert_eq!(all.read(bytes), (30, true));
+            let all = Allowance::now();
+            assert_eq!((all.total(), all.read(0, || reserve().bytes())), (100, (100, false)), "the first has its own budget");
+            assert_eq!(all.read(70, || reserve().bytes()), (30, true));
+            assert_eq!(all.read(70, || ()), ((), false), "nothing read, nothing short");
+            let needs = |need: u64| all.read(70, || (reserve(), note_need(need)).0.bytes());
+            assert_eq!((needs(100), needs(101)), ((30, true), (30, false)), "too large on its own too");
             assert_eq!(reserve().bytes(), 100, "a read outside the job");
-            all.keep(u64::MAX);
-            assert_eq!(all.read(|| reserve().bytes()), (0, true));
+            assert_eq!(all.read(u64::MAX, || reserve().bytes()), (0, true));
         });
     }
 
