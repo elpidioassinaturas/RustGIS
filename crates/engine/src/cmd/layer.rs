@@ -8458,7 +8458,7 @@ fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::
 ///
 /// A registered non-spatial table of an enterprise geodatabase is read whole instead (through its
 /// versioned view when it has one), up to [`table_rows`]: one copy of its rows, as any loaded table
-/// holds. That is a few statements the server answers or times out, with no look at Cancel between.
+/// holds. Cancel is looked at as its rows are made, not while the server answers or times out.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_live(
     db: &rustgis_data::source::duckdb::Database,

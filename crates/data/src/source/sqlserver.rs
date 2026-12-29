@@ -1763,11 +1763,15 @@ mod tests {
         });
     }
 
-    /// Only an address that signs in as the Windows user is kept as one projects may sign in to.
+    /// Only an address that signs in as the Windows user is kept as one projects may sign in to,
+    /// and connecting for an add that hasn't landed doesn't keep it.
     #[test]
     fn only_a_windows_sign_in_is_allowed_for_the_session() {
         let allowed = |address: &str| integrated_ok().lock().unwrap_or_else(|e| e.into_inner()).contains(address);
         let (windows, login) = ("mssql://allowed.test/gis", "mssql://sa@allowed.test/gis");
+        // Nothing listens on port 1.
+        let unlanded = "mssql://127.0.0.1:1/gis?connect-timeout=2";
+        assert!(connect_given(unlanded, None).is_err() && !allowed(unlanded));
         assert!(!allowed(windows));
         allow_integrated(windows);
         allow_integrated(login);
