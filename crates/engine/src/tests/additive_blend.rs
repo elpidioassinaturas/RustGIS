@@ -101,7 +101,10 @@ fn a_saved_feature_blend_opens() {
     let p = Project::from_json(include_str!("../../../../schema/fixtures/feature_blend.rgis")).unwrap();
     assert_eq!((p.maps[0].layers[0].blend, p.maps[0].layers[0].feature_blend), (Blend::Normal, Blend::Add));
     let saved = serde_json::to_value(&p).unwrap();
-    assert_eq!((&saved["requires"], &saved["maps"][0]["layers"][0]["feature_blend"]), (&json!(["blend-add", "feature-blend"]), &json!("Add")));
+    assert_eq!(
+        (&saved["requires"], &saved["maps"][0]["layers"][0]["feature_blend"]),
+        (&json!(["blend-add", "feature-blend"]), &json!("Add"))
+    );
     assert_eq!(Project::from_json(&saved.to_string()).unwrap().maps[0].layers[0].feature_blend, Blend::Add);
     let file: Value = serde_json::from_slice(&crate::project::layer_file_bytes(&p.maps[0].layers[0]).unwrap()).unwrap();
     assert_eq!(file["requires"], json!(["blend-add", "feature-blend"]));

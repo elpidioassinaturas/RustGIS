@@ -146,12 +146,14 @@ fn a_recording_blends_the_features_too() {
     let written = |blend| {
         let drawing = render_drawing(&mut photos_and_pair(blend).0, &view()).unwrap();
         let (file, said) = shadows_said(|| pdf::write(&[pdf::Page::drawing(drawing, 100.0, 20.0)], "Lights"));
-        let groups = String::from_utf8_lossy(&file).matches("/S /Transparency").count();
+        let text = String::from_utf8_lossy(&file);
+        let groups = ["/S /Transparency", "/BBox [-1000000 "].map(|t| text.matches(t).count());
         (groups, said.notices.into_iter().filter_map(|n| n.loss).collect::<Vec<_>>())
     };
-    let (none, _) = written(Blend::Normal);
-    assert_eq!(written(Blend::Multiply), (none + 3, vec![]), "the layer's and the two features'");
-    assert_eq!(written(Blend::Add), (none + 3, vec![LossCode::ApproximatedPdfBlend]));
+    let ([groups, unbounded], _) = written(Blend::Normal);
+    // The layer's and the two features', each of these no larger than its feature.
+    assert_eq!(written(Blend::Multiply), ([groups + 3, unbounded + 1], vec![]));
+    assert_eq!(written(Blend::Add), ([groups + 3, unbounded + 1], vec![LossCode::ApproximatedPdfBlend]));
 }
 
 /// With GPU Rendering on, the layer is a picture among the others' meshes; extruded, its features

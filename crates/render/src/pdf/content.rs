@@ -545,10 +545,13 @@ impl Writer<'_, '_> {
         let form = self.doc.reserve();
         let mut inner = Vec::new();
         self.items(&mut inner, &mut State::default(), &g.items);
-        // Room for anything the group's items can draw, in their own space: the page seen
-        // through every transform above the group is not known here.
+        // As far as the group's items reach, in their own space (a reader may keep a picture that
+        // large for each of many thousands of features), else room for anything they can draw: the
+        // page seen through every transform above the group is not known here.
+        let bbox = crate::vector::reach(&g.items, Transform::identity())
+            .map_or("-1000000 -1000000 1000000 1000000".to_string(), |r| [r.left(), r.top(), r.right(), r.bottom()].map(fnum).join(" "));
         let dict = format!(
-            "/Type /XObject /Subtype /Form /BBox [-1000000 -1000000 1000000 1000000] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources {} 0 R",
+            "/Type /XObject /Subtype /Form /BBox [{bbox}] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources {} 0 R",
             self.resources
         );
         self.doc.stream(form, &dict, &inner, false);

@@ -22,9 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustgis_map::Rgba;
-use tiny_skia::{
-    BlendMode, FillRule, Paint, Path, PathStroker, Pixmap, PixmapMut, PixmapPaint, Point, Rect, Shader, Stroke, Transform,
-};
+use tiny_skia::{BlendMode, FillRule, Paint, Path, PathStroker, Pixmap, PixmapMut, PixmapPaint, Point, Rect, Shader, Stroke, Transform};
 
 /// Rows of the frame in a band.
 pub(crate) const BAND_ROWS: u32 = 128;
@@ -112,9 +110,7 @@ impl PixelOp {
     fn reach(&self) -> ((f32, f32), (f32, f32)) {
         match self {
             PixelOp::Splat { cx, cy, .. } => ((cy - 2.0, cy + 2.0), (cx - 2.0, cx + 2.0)),
-            PixelOp::SmallPolygon { b, width, .. } => {
-                ((b[1] - width - 2.0, b[3] + width + 2.0), (b[0] - width - 2.0, b[2] + width + 2.0))
-            }
+            PixelOp::SmallPolygon { b, width, .. } => ((b[1] - width - 2.0, b[3] + width + 2.0), (b[0] - width - 2.0, b[2] + width + 2.0)),
             PixelOp::Sprite { pixmap, x, y } => (
                 (*y as f32 - 1.0, (*y + i64::from(pixmap.height())) as f32 + 1.0),
                 (*x as f32 - 1.0, (*x + i64::from(pixmap.width())) as f32 + 1.0),
@@ -478,7 +474,9 @@ fn draw_op(band: &mut PixmapMut, k: &Kept, (left, top): (u32, u32)) {
             let (x, y) = (x.saturating_sub_unsigned(left), y.saturating_sub_unsigned(top));
             band.draw_pixmap(x, y, Pixmap::as_ref(pixmap), paint, Transform::identity(), None)
         }
-        Op::Pixmap { x, y, pixmap, paint, ts } => band.draw_pixmap(*x, *y, Pixmap::as_ref(pixmap), paint, ts.post_translate(back, up), None),
+        Op::Pixmap { x, y, pixmap, paint, ts } => {
+            band.draw_pixmap(*x, *y, Pixmap::as_ref(pixmap), paint, ts.post_translate(back, up), None)
+        }
         Op::Pixels(p) => p.apply(band, (left, top)),
         // On a picture of the part of the band it reaches.
         Op::Feature { ops, blend } => {

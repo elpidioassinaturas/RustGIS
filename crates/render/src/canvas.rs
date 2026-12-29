@@ -436,6 +436,7 @@ impl Canvas {
     /// The pixels, for drawing that is pixels by nature (see the module); on a padded canvas the
     /// map lies on them moved by its pad ([`Canvas::pad`]).
     pub fn pixels(&mut self) -> &mut Pixmap {
+        debug_assert!(!self.bands.as_ref().is_some_and(|b| b.in_feature()), "a feature's pixels are `on_pixels`");
         self.draw_kept();
         if let Some(r) = &mut self.rec {
             r.dirty = true;
@@ -1004,8 +1005,6 @@ mod tests {
         assert_eq!(alpha(27), Some(0), "the clip past the child");
     }
 
-    /// Every blend a layer can have is kept by a recording: one it couldn't would draw a picture as
-    /// if nothing were beneath it.
     /// Features kept for bands are each composited whole, whatever they are drawn with: the same as
     /// each drawn on a canvas of its own and placed, but for the edges a band cuts.
     #[test]
@@ -1062,8 +1061,20 @@ mod tests {
                     want.place(own, Transform::identity(), 1.0, blend, None);
                 }
                 kept.end_features();
-                kept.fill_path(&PathBuilder::from_circle(50.0, 50.0, 9.0).unwrap(), &solid(9), FillRule::Winding, Transform::identity(), None);
-                want.fill_path(&PathBuilder::from_circle(50.0, 50.0, 9.0).unwrap(), &solid(9), FillRule::Winding, Transform::identity(), None);
+                kept.fill_path(
+                    &PathBuilder::from_circle(50.0, 50.0, 9.0).unwrap(),
+                    &solid(9),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                want.fill_path(
+                    &PathBuilder::from_circle(50.0, 50.0, 9.0).unwrap(),
+                    &solid(9),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
                 kept.end_bands();
                 let (kept, want) = (kept.into_pixmap(), want.into_pixmap());
                 let worst = kept.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max();
@@ -1072,6 +1083,8 @@ mod tests {
         }
     }
 
+    /// Every blend a layer can have is kept by a recording: one it couldn't would draw a picture as
+    /// if nothing were beneath it.
     #[test]
     fn a_recording_keeps_every_blend() {
         for b in Blend::ALL {

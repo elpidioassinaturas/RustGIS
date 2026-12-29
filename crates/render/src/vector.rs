@@ -765,7 +765,7 @@ impl Decoded {
 
 /// The box `items`, moved by `base`, are drawn in, a pixel wide of them; `None` where that isn't
 /// known without drawing them (text, groups).
-fn reach(items: &[Item], base: Transform) -> Option<tiny_skia::Rect> {
+pub(crate) fn reach(items: &[Item], base: Transform) -> Option<tiny_skia::Rect> {
     let of = |i: &Item| match i {
         Item::Fill { path, transform, .. } => path.bounds().transform(base.pre_concat(*transform)),
         Item::Stroke { path, stroke, transform, .. } => {
