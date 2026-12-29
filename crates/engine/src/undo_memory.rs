@@ -154,7 +154,7 @@ fn renderer_buffers(renderer: &rustgis_map::Renderer) -> usize {
         add(custom_ramp_buffers(ramp));
     }
     match renderer {
-        Renderer::Unique { classes, class_labels, class_strokes, class_fills, other_label, expression, off, .. } => {
+        Renderer::Unique { classes, class_labels, class_strokes, class_fills, other_label, expression, off, heading, .. } => {
             for text in classes
                 .iter()
                 .map(|(value, _)| value)
@@ -164,6 +164,7 @@ fn renderer_buffers(renderer: &rustgis_map::Renderer) -> usize {
                 .chain(class_fills.keys())
                 .chain(other_label)
                 .chain(expression)
+                .chain(heading)
             {
                 add(block(text.capacity()));
             }
@@ -1398,6 +1399,7 @@ mod tests {
                             keep_order: false,
                             off: Default::default(),
                             other_off: false,
+                            heading: Some(text()),
                         }
                     };
                     project.styles.push(StyleItem {
@@ -1409,7 +1411,7 @@ mod tests {
                         stroke_repairs: Default::default(),
                         levels_unread: Default::default(),
                     });
-                    (if family == "graduated" { 36 } else { 42 }, 256 * size_of::<(f64, Rgba)>())
+                    (if family == "graduated" { 36 } else { 43 }, 256 * size_of::<(f64, Rgba)>())
                 }
             };
             let added = super::owned_buffer_bytes(&project) - before;
