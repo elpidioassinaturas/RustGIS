@@ -53,8 +53,8 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   or expression back; layout legends don't show it. Applying the symbology again on the same field
   or expression keeps it, and it is saved with the project and its styles; a project or style file
   with one requires `unique-heading`, which an older RustGIS refuses. Exporting a QGIS style leaves
-  it out and says so. By command, `"heading"` given alone leaves the classes as they are, and `null` removes
-  it (`layer.symbology={"type": "unique", "heading": "Localities"}`).
+  it out and says so. By command, `"heading"` given alone leaves the classes as they are, and `null`
+  removes it (`layer.symbology={"type": "unique", "heading": "Localities"}`).
 - **Graduated Colors**: 1 to 12 classes of a numeric field by natural breaks (Jenks), equal
   interval, quantile, geometric interval, standard deviation, arithmetic progression or head/tail
   breaks (the Method list is in alphabetical order). A new field keeps the method and the number of
