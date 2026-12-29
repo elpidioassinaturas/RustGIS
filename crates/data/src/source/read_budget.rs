@@ -86,7 +86,9 @@ pub struct Allowance {
 
 impl Allowance {
     /// The allowance of a job starting now: the memory RustGIS plans to hold less what it holds
-    /// ([`memory::room_now`]), at least 256 MiB, or the cap the user set when that is less. With
+    /// ([`memory::room_now`]: it leaves the last quarter for drawing, and is what a set cap is given
+    /// up to, as Automatic's quarter is for one read and many small layers may fit in more), at
+    /// least 256 MiB, or the cap the user set when that is less. With
     /// the memory unknown, up to [`super::MAX_READ_BYTES`].
     pub fn now() -> Allowance {
         let cap = setting().map(|mib| u64::from(mib) << 20);
@@ -171,10 +173,10 @@ pub(crate) fn said(budget: u64) -> u64 {
 }
 
 /// Notes that a split by geometry type didn't fit, so the ordinary read follows, for
-/// [`Allowance::read`]. A need said until now was the split's.
-pub(crate) fn note_split_refused() {
+/// [`Allowance::read`]: it needs `need` bytes, else what was said until now, which was the split's.
+pub(crate) fn note_split_refused(need: Option<u64>) {
     if let Some(within) = WITHIN.with(std::cell::Cell::get) {
-        WITHIN.with(|w| w.set(Some(Within { split: Some(within.need), need: None, ..within })));
+        WITHIN.with(|w| w.set(Some(Within { split: Some(need.or(within.need)), need: None, ..within })));
     }
 }
 
@@ -293,7 +295,7 @@ mod tests {
             let needs = |need: u64| all.read(70, || (reserve(), note_need(need)).0.bytes());
             assert_eq!((needs(100), needs(101)), ((30, rows), (30, none)), "too large on its own too");
             // The split's need isn't the ordinary read's.
-            let split = |need: u64| all.read(70, || (reserve(), note_need(need), note_split_refused())).1;
+            let split = |need: u64| all.read(70, || (reserve(), note_split_refused(Some(need)))).1;
             assert_eq!((split(100), split(101)), (Short { rows: true, split: true }, rows));
             assert_eq!((said(30), all.read(70, || said(30)).0), (30, 100));
             assert_eq!(reserve().bytes(), 100, "a read outside the job");

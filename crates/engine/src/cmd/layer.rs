@@ -8287,7 +8287,7 @@ pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::so
         .map_err(|e| with_left(e, &note.iter().map(NoticeText::english).collect::<Vec<_>>()))?;
     // Said once the tables are in: a failure above is the error instead.
     if let Some(note) = note {
-        s.notify_loss(rustgis_data::loss::LossCode::DroppedTable, note);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedTableLimit, note);
     }
     if empty > 0 {
         s.notify(format!("{path}: {empty} empty tables were left out"), false);
@@ -8830,10 +8830,9 @@ fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Res
             let Some(opened) = opened.as_mut().ok().filter(|o| loaded(o)) else { continue };
             rustgis_data::progress::check()?;
             opened.rows = held.read(|| Some(materialize_copy(opened.source.as_ref(), &q, None)));
-            match &opened.rows {
-                Some(Err(rustgis_data::DataError::Cancelled)) => return Err(rustgis_data::DataError::Cancelled),
-                Some(Err(e)) if past_allowance(e) => break,
-                _ => {}
+            // One past the allowance doesn't stop the table's others: an error of theirs is said instead.
+            if matches!(opened.rows, Some(Err(rustgis_data::DataError::Cancelled))) {
+                return Err(rustgis_data::DataError::Cancelled);
             }
         }
         let past = |rows: &Option<MaterializedDataset>| matches!(rows, Some(Err(e)) if past_allowance(e));
@@ -9078,7 +9077,7 @@ fn land_live(
         s.notify(format!("{label}: {note}"), false);
     }
     if let Some(note) = note {
-        s.notify_loss(rustgis_data::loss::LossCode::DroppedTable, note);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedTableLimit, note);
     }
     let mut out = json!({"layer": ids.first(), "layers": ids, "features": features, "streamed": streamed});
     if !skipped.is_empty() {
@@ -16786,7 +16785,12 @@ mod tests {
                 let mut s = Session::new(Default::default());
                 let mark = s.notice_mark();
                 let out = super::land_file_tables(&mut s, &p, &db, read);
-                let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.to_string()).collect();
+                let limit = rustgis_data::loss::LossCode::DroppedTableLimit;
+                let mut said = Vec::new();
+                for n in s.notices_since(mark) {
+                    assert_eq!(n.loss == Some(limit), n.text.contains("not added"), "{n:?}");
+                    said.push(n.text.to_string());
+                }
                 let names: Vec<String> = s.map().layers.iter().map(|l| l.name.clone()).collect();
                 (out, names, holds, said)
             })
@@ -16945,11 +16949,16 @@ mod tests {
         // Those past what the add may hold together say so apart from a failure (#6242).
         let one = tables.iter().map(bytes).max().unwrap();
         let (mut tables, _) = probed(&[3; 40]);
+        // The last is past it too, but its other type fails by itself: that is what is said.
+        let (failing, _) = probed(&[1]);
+        let other = failing.into_iter().flat_map(|t| t.families.unwrap_or_default());
+        tables[39].families.as_mut().unwrap().extend(other);
         let held = rustgis_data::source::read_budget::with_bytes_for_test(one * 20, || read_rows(&mut tables, None)).unwrap();
         let is_past = |t: &Probed| t.families.as_ref().is_err_and(super::past_allowance);
         let past = tables.iter().filter(|t| is_past(t)).count();
         assert!(past > 0 && held.held.bytes() > 0 && held.held.bytes() <= one * 20, "{past} past, {} held", held.held.bytes());
-        assert_eq!(tables.iter().filter(|t| !is_past(t) && rows(t) == "3").count(), 40 - past);
+        assert_eq!(tables[39].families.as_ref().err().map(ToString::to_string), Some(failed));
+        assert_eq!(tables[..39].iter().filter(|t| !is_past(t) && rows(t) == "3").count(), 39 - past);
         let (mut tables, reads) = probed(&[3]);
         read_rows(&mut tables, Some(&json!(true))).unwrap();
         assert_eq!((rows(&tables[0]).as_str(), reads.load(Relaxed)), ("in place", 0));

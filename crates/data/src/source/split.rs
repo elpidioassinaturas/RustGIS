@@ -112,10 +112,7 @@ pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
         // Only copies that don't fit leave the table to the ordinary read; its other errors are its own.
         return match read_split(src, true)? {
             Some(read) => Ok(read),
-            None => {
-                super::read_budget::note_split_refused();
-                super::materialize(src)
-            }
+            None => super::materialize(src),
         };
     }
     let read = super::materialize(src)?;
@@ -127,12 +124,7 @@ pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
         Err(DataError::Cancelled) => Err(DataError::Cancelled),
         Ok(Some(read)) => Ok(read),
         // The ordinary read just succeeded: what the read by type refuses, it reads as before.
-        read => {
-            if read.is_ok() {
-                super::read_budget::note_split_refused();
-            }
-            super::materialize(src)
-        }
+        Ok(None) | Err(_) => super::materialize(src),
     }
 }
 
@@ -154,9 +146,14 @@ fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, R
             None => e,
         }
     };
+    // The split passed the budget: the ordinary read follows.
+    let no_room = || {
+        super::read_budget::note_split_refused(progress.need.get().and_then(super::Need::bytes));
+        Ok(None)
+    };
     if let Some(rows) = info.count.map(|n| n.saturating_mul(size_of::<Feature>() as u64)).filter(|&rows| rows > reserved.bytes()) {
         progress.note_need(super::Need::AtLeast(rows));
-        return if first { Err(refusal()) } else { Ok(None) };
+        return if first { Err(refusal()) } else { no_room() };
     }
     let too_large = || {
         progress.note_budget_refusal();
@@ -167,12 +164,14 @@ fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, R
     let (mut batch, held) = match read {
         Err(DataError::Cancelled) => return Err(DataError::Cancelled),
         // If the stop failed, the statement already drained. Never repeat it for a budget refusal.
-        Err(_) if progress.stop_failed() && progress.budget_refused() => return Err(refusal()),
+        Err(_) if progress.stop_failed() && progress.budget_refused() => {
+            return if first { Err(refusal()) } else { no_room() };
+        }
         // Retry even for the first mixed feature's extra cost.
-        Err(_) if progress.split_refused() => return Ok(None),
+        Err(_) if progress.split_refused() => return no_room(),
         // Without copies held, the ordinary read holds as much and is refused too.
         Err(_) if progress.budget_refused() && first && progress.mixed() == 0 => return Err(refusal()),
-        Err(_) if progress.budget_refused() => return Ok(None),
+        Err(_) if progress.budget_refused() => return no_room(),
         read => read?,
     };
     // The rows with their copies for the other types, within a whole read's cap.
@@ -183,7 +182,13 @@ fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, R
         return super::materialize_batch(src, batch, Some(held), None).map(Some);
     }
     let mut ds = super::batch_dataset(src, Vec::new(), Some(held), None)?;
-    let Some(split) = split(&mut ds, budget)? else { return Ok(None) };
+    let split = match split(&mut ds, budget)? {
+        Ok(split) => split,
+        Err(need) => {
+            progress.note_need(super::Need::AtLeast(need));
+            return no_room();
+        }
+    };
     batch.notes.push(mixed_note(progress.mixed()));
     let mut report = super::finish_batch(src, &ds, batch)?;
     if !src.says_unplaced_at_open() {
@@ -197,9 +202,9 @@ fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, R
 }
 
 /// Moves the features of other types than `ds`'s commonest out of it, into a dataset for each, and
-/// names them all by type. `None`, with `ds` as it was, when their copies would take more than
-/// `budget` with the rows held.
-pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Dataset>>> {
+/// names them all by type. When their copies would take more than `budget` with the rows held, what
+/// they would take, with `ds` as it was.
+pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<std::result::Result<Vec<Dataset>, u64>> {
     let width = ds.fields.len();
     let keep = crate::io::dominant_type(ds);
     // What keeping the other rows may take: which are kept, and their values, which a column held
@@ -215,10 +220,9 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Datase
             // The copy, and its place in a list that may grow to twice its length.
             held = held.saturating_add(row_bytes(row, width)).saturating_add(2 * size_of::<usize>());
         }
-        if held > budget {
-            return Ok(None);
-        }
-        if let Some(kind) = other
+        // Past the budget the rest is only counted.
+        if held <= budget
+            && let Some(kind) = other
             && let Some((_, rows)) = listed.iter_mut().find(|(k, _)| *k == kind)
         {
             rows.push(i);
@@ -229,8 +233,9 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Datase
         n.saturating_add(block(f.name.len())).saturating_add(block(f.alias.as_ref().map_or(0, String::len)))
     });
     let copies = listed.iter().filter(|(_, rows)| !rows.is_empty()).count();
-    if held.saturating_add(fields.saturating_mul(copies.saturating_add(1))) > budget {
-        return Ok(None);
+    held = held.saturating_add(fields.saturating_mul(copies.saturating_add(1)));
+    if held > budget {
+        return Ok(Err(held as u64));
     }
     let mut moved = Vec::new();
     for (kind, rows) in listed.into_iter().filter(|(_, rows)| !rows.is_empty()) {
@@ -253,7 +258,7 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Datase
     }
     ds.name = layer_name(&name, keep);
     ds.geometry_type = keep;
-    Ok(Some(split))
+    Ok(Ok(split))
 }
 
 /// The most one row's `width` values hold when an encoded column is unpacked into dense storage.
@@ -588,10 +593,19 @@ mod tests {
         assert!(report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)));
         assert_eq!((table.reads.load(Relaxed), table.by_type.load(Relaxed)), (1, 1));
         // Beside other layers of an add, that the split was refused is told apart (#6242).
-        let short = crate::source::read_budget::with_bytes_for_test(1 << 30, || {
-            crate::source::read_budget::Allowance::now().read(1, || materialize(&table).unwrap()).1
-        });
-        assert!(short.split);
+        let beside = |table: &Failing| {
+            crate::source::read_budget::with_bytes_for_test(1 << 30, || {
+                crate::source::read_budget::Allowance::now().read(1, || materialize(table).unwrap()).1
+            })
+        };
+        assert!(beside(&table).split);
+        // So it is after an ordinary read, when the server couldn't stop the statement; not when the
+        // read by type fails for another reason.
+        let mut file = Failing::new(false);
+        file.mode = FailureMode::SplitBudgetRefusedRedacted { mixed: 1, stop_failed: true };
+        assert!(beside(&file).split);
+        file.mode = FailureMode::DriverError;
+        assert!(!beside(&file).split);
     }
 
     /// A refusal before the first mixed feature is counted must not repeat a drained statement.
@@ -691,9 +705,12 @@ mod tests {
             ds.push(Some(g), Vec::new());
         }
         let held = ds.features.held_bytes();
-        assert!(split(&mut ds, held).unwrap().is_none());
+        let need = split(&mut ds, held).unwrap().unwrap_err();
         assert_eq!((ds.name.as_str(), ds.features.len()), ("c", 3));
-        let lines = split(&mut ds, usize::MAX).unwrap().unwrap();
+        // All it takes is counted, however soon the budget is passed.
+        assert_eq!(split(&mut ds, 0).unwrap().unwrap_err(), need);
+        assert_eq!(split(&mut ds, need as usize - 1).unwrap().unwrap_err(), need);
+        let lines = split(&mut ds, need as usize).unwrap().unwrap();
         assert_eq!((ds.name.as_str(), ds.features.len(), lines.len()), ("c points", 2, 1));
         assert_eq!((lines[0].name.as_str(), lines[0].features.rows().map(|r| r.id()).collect::<Vec<_>>()), ("c lines", vec![2]));
     }
@@ -719,7 +736,7 @@ mod tests {
         let held = ds.features.held_bytes();
         assert!(held < 32 * 1024, "expected encoded storage, got {held}");
         let budget = held + 16 * 1024;
-        assert!(split(&mut ds, budget).unwrap().is_none());
+        assert!(split(&mut ds, budget).unwrap().is_err());
         assert_eq!((ds.name.as_str(), ds.features.len()), ("c", 64));
         let lines = split(&mut ds, usize::MAX).unwrap().unwrap();
         assert_eq!((ds.name.as_str(), ds.features.len(), lines.len()), ("c points", 63, 1));

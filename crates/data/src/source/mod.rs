@@ -2355,6 +2355,16 @@ pub(crate) enum Need {
     Judged { held: u64, fixed: u64, read: u64, of: u64 },
 }
 
+impl Need {
+    /// The bytes it says, when it says any.
+    pub(crate) fn bytes(self) -> Option<u64> {
+        match self {
+            Need::AtLeast(bytes) => Some(bytes),
+            Need::Judged { held, fixed, read, of } => judged_total(held, fixed, read, of),
+        }
+    }
+}
+
 /// The bytes a partial read projects for the whole layer: `held` scaled from `read` to `of`,
 /// plus `fixed` counted once. `None` when nothing feature-dependent or all of it was read.
 pub(crate) fn judged_total(held: u64, fixed: u64, read: u64, of: u64) -> Option<u64> {
@@ -2368,11 +2378,7 @@ pub(crate) fn judged_total(held: u64, fixed: u64, read: u64, of: u64) -> Option<
 pub(crate) fn needing(e: DataError, need: Need) -> DataError {
     let DataError::Format(text) = e else { return e };
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
-    let bytes = match need {
-        Need::AtLeast(bytes) => Some(bytes),
-        Need::Judged { held, fixed, read, of } => judged_total(held, fixed, read, of),
-    };
-    if let Some(bytes) = bytes {
+    if let Some(bytes) = need.bytes() {
         read_budget::note_need(bytes);
     }
     let said = match need {
