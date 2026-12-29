@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Map;
 use crate::layout::{ElementKind, Layout, numbered_within};
+use crate::{Map, TileLayer};
 
 /// Most themes a map keeps (files are hostile).
 pub const MAX_THEMES: usize = 200;
@@ -332,6 +332,20 @@ impl Layout {
             Some(theme) => map.as_theme(theme).map(Cow::Owned),
         }
     }
+
+    /// The map of frame `frame` and its web tile layers, each with whether the frame shows it, as
+    /// in [`Layout::frame_shows`] but copying nothing: the window asks on each repaint while a
+    /// legend's pictures are on their way.
+    pub fn frame_tiles<'m>(&self, maps: &'m [Map], frame: u32) -> Option<(&'m Map, Vec<(&'m TileLayer, bool)>)> {
+        let ElementKind::MapFrame { map, theme, .. } = &self.element(frame)?.kind else { return None };
+        let map = maps.iter().find(|m| m.is_called(map))?;
+        let recorded = match theme {
+            None => Vec::new(),
+            Some(theme) => map.theme_state(map.theme_index(theme)?)?.tiles,
+        };
+        let recorded = recorded.into_iter().chain(std::iter::repeat(None));
+        Some((map, map.tiles.iter().zip(recorded).map(|(t, shown)| (t, shown.unwrap_or(t.visible))).collect()))
+    }
 }
 
 /// What frames call the copy of the map `map` showing its theme `theme`, added to `maps` unless
@@ -362,7 +376,7 @@ fn themed_copy(maps: &mut Vec<Map>, map: &str, theme: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LayerGroup, TileKind, TileLayer};
+    use crate::{LayerGroup, TileKind};
     use rustgis_data::{Dataset, GeometryType};
 
     fn layer(m: &mut Map, name: &str) -> u32 {
@@ -555,6 +569,32 @@ mod tests {
             assert_eq!([1, 2, 3, 4, 5, 6].map(|id| shows(&page, id)), wanted);
             assert_eq!([1, 2, 3, 4, 5, 6].map(|id| shows(&layout, id)), wanted, "without the page's copies");
         }
+    }
+
+    /// A frame's web tile layers, asked for alone, are those of the copy a page would draw.
+    #[test]
+    fn a_frame_s_tiles_are_told_without_a_copy_of_its_map() {
+        let mut m = Map::new("Map");
+        for name in ["On", "Off", "Twice", "Twice"] {
+            tile(&mut m, name, name == "On");
+        }
+        m.themes.push(m.record_theme("T".into()).unwrap());
+        for t in &mut m.tiles {
+            t.visible = !t.visible;
+        }
+        // One the theme doesn't record, and one whose record doesn't say which it is.
+        tile(&mut m, "New", true);
+        tile(&mut m, "Off", true);
+        let maps = [m];
+        let mut layout = Layout::new("L", 100.0, 100.0);
+        layout.elements = [Some("T"), None, Some("Gone")].iter().zip(1..).map(|(theme, id)| frame(id, "map", *theme)).collect();
+        let alone = |id: u32| Some(layout.frame_tiles(&maps, id)?.1.into_iter().map(|(_, shown)| shown).collect::<Vec<_>>());
+        for id in 1..=4 {
+            let copied = layout.frame_shows(&maps, id).map(|m| m.tiles.iter().map(|t| t.visible).collect::<Vec<_>>());
+            assert_eq!(alone(id), copied, "{id}");
+        }
+        assert_eq!(alone(1), Some(vec![true, true, false, false, true, true]));
+        assert_eq!((alone(2), alone(3)), (Some(vec![false, true, true, true, true, true]), None));
     }
 
     /// Maps whose names differ by the case of a letter past ASCII are told apart, and so are the

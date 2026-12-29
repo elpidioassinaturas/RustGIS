@@ -458,9 +458,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   map, and that is said when the theme is given. Renaming the theme renames it in the frame, and
   updating it changes the frame. A frame whose map doesn't have its theme (the theme removed,
   another map picked for the frame, a layout file read into a project without it) shows the layers
-  its map shows instead, and a notice names the layout, the frame and the theme; Undo brings the
-  theme back. Another map with a theme of the same name keeps it. A project or layout
-  file with such a frame can't be opened by an older RustGIS.
+  its map shows instead, and a notice names the layout, the frame and the theme. Undo takes the
+  whole change back: the theme or the frame's map returns and the frame follows the theme again; a
+  layout read from a file leaves the project. Another map with a theme of the same name keeps it. A
+  project or layout file with such a frame can't be opened by an older RustGIS.
 - **Frame borders**: the **Border** section of a frame's properties sets the line drawn round it,
   along its shape for a round or polygon frame: its **Color** and **Line width** (dark grey and
   0.8 pt to begin with, up to 20 pt). The line is centred on the frame's edge, as a rectangle's

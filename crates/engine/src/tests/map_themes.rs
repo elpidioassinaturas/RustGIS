@@ -524,6 +524,41 @@ fn importing_a_standalone_map_repairs_themes_before_converting_cog_tiles() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Exporting a page lists a file once however many of its frames show the map that reads it, by
+/// themes or not; a frame whose theme shows a tile archive read whole leaves the files unlisted.
+#[test]
+fn a_page_s_frames_of_one_map_list_its_files_once() {
+    let dir = std::env::temp_dir().join(format!("rustgis-frame-theme-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dem = dir.join("dem.tif");
+    std::fs::write(&dem, b"named, never read").unwrap();
+    let mut s = super::world();
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": super::two_class_b64()})).unwrap();
+    let id = s.map().layer_by_name("dem").unwrap().id;
+    let raster = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+    raster.tiled = true;
+    raster.path = Some(dem.display().to_string());
+    s.run("map.theme.add", &json!({"name": "Plain"})).unwrap();
+    s.map_mut().tiles.push(rustgis_map::TileLayer::new("Archive", rustgis_map::TileKind::PmTiles, "archive.pmtiles"));
+    s.run("map.theme.add", &json!({"name": "Archive"})).unwrap();
+    show_tiles(&mut s, "Archive", false);
+    s.run("layout.new", &json!({"name": "Page", "template": "blank"})).unwrap();
+    let out = dir.join("page.pdf");
+    let listed = |s: &Session| {
+        let spec = crate::cmd::all().into_iter().find(|c| c.id == "layout.export").unwrap();
+        let context = crate::cmd::InputSource::input_context(s);
+        spec.inputs.unwrap()(&context, &json!({"path": out})).unwrap().file_places
+    };
+    let once = Some(vec![dem.clone(), out.clone()]);
+    for theme in [None, None, Some("Plain")] {
+        s.run("layout.addFrame", &json!({"theme": theme})).unwrap();
+        assert_eq!(listed(&s), once, "{theme:?}");
+    }
+    s.run("layout.addFrame", &json!({"theme": "Archive"})).unwrap();
+    assert_eq!(listed(&s), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A frame shows the web tile layers of its theme, told apart by name, and exporting its page needs
 /// the network for one the map view hides.
 #[test]

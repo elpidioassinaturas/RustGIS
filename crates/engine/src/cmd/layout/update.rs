@@ -343,6 +343,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     res
 }
 
+/// A theme given to another element, even null.
+const ONLY_FRAMES_THEME: &str = "only map frames follow a theme";
+
 fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let id = element_id(s, p)?;
     // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
@@ -356,6 +359,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
         if p.get("divisionValue").is_some() {
             return Err(ONLY_SCALE_BAR_DETAILS.into());
+        }
+        // Nor is a theme (#4887): a map frame's alone, even null.
+        if p.get("theme").is_some() {
+            return Err(ONLY_FRAMES_THEME.into());
         }
         return update_profile(s, p, li, id);
     }
@@ -510,8 +517,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             return Err("only map frames take mapGraticule".into());
         }
         // The map theme it follows is read with its map, below (#4887).
-        if gives(p, "theme") && !matches!(kind, ElementKind::MapFrame { .. }) {
-            return Err("only map frames follow a theme".into());
+        if p.get("theme").is_some() && !matches!(kind, ElementKind::MapFrame { .. }) {
+            return Err(ONLY_FRAMES_THEME.into());
         }
         // `"border": null` gives the frame the default border back; an object changes the colour
         // and width it names, a width of 0 drawing none (#2557).

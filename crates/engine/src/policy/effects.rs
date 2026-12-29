@@ -113,6 +113,7 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
     if matches!(
         spec.id,
         "layout.export"
+            | "report.export"
             | "presentation.export"
             | "share.exportMap"
             | "animation.export"

@@ -306,6 +306,7 @@ fn a_frame_takes_a_theme_of_its_map_and_null_clears_it() {
         ("layout.update", json!({"element": id, "theme": false}), "theme is a map theme's name, or null for none"),
         ("layout.update", json!({"element": id, "theme": "  "}), "theme is a map theme's name, or null for none"),
         ("layout.update", json!({"element": legend, "theme": "Reds"}), "only map frames follow a theme"),
+        ("layout.update", json!({"element": legend, "theme": null}), "only map frames follow a theme"),
         ("layout.addFrame", json!({"map": "Map", "theme": "Nope"}), "no map theme 'Nope'"),
         ("layout.addFrame", json!({"theme": "Reds"}), "no map theme 'Reds'"),
         ("layout.addFrame", json!({"map": "Map", "theme": 1}), "theme is a map theme's name, or null for none"),

@@ -1482,6 +1482,30 @@ fn only_an_on_page_legend_is_waited_for_by_the_redraw() {
     fetch.recv_timeout(std::time::Duration::from_secs(5)).unwrap()(Ok(red_picture()));
 }
 
+/// The redraw waits for the pictures of the web tile layers the legend's frame shows by its theme
+/// (#4887), not of those the map shows.
+#[test]
+fn the_redraw_waits_for_the_pictures_of_the_frame_s_theme() {
+    let url = "https://tiles.test/waits/theme-legend.png";
+    let fetch = crate::tiles::tests::hold_fetch(url);
+    let (mut page, mut maps) = legend_page(url);
+    let shown = maps[0].record_theme("Shown".into()).unwrap();
+    maps[0].tiles.iter_mut().for_each(|t| t.visible = false);
+    let hidden = maps[0].record_theme("Hidden".into()).unwrap();
+    maps[0].themes = vec![shown, hidden];
+    let mut follow = |name: Option<&str>| {
+        let ElementKind::MapFrame { theme, .. } = &mut page.elements[0].kind else { panic!("the frame") };
+        *theme = name.map(Into::into);
+        page.clone()
+    };
+    assert!(!legends_pending(&follow(None), &maps), "the map hides it");
+    assert!(fetch.try_recv().is_err(), "nor is its picture asked for");
+    assert!(legends_pending(&follow(Some("Shown")), &maps), "the theme shows it");
+    maps[0].tiles.iter_mut().for_each(|t| t.visible = true);
+    assert!(!legends_pending(&follow(Some("Hidden")), &maps), "the theme hides it");
+    fetch.recv_timeout(std::time::Duration::from_secs(5)).unwrap()(Ok(red_picture()));
+}
+
 #[test]
 fn the_drawing_and_the_redraw_gate_agree_on_a_legend_at_the_pages_edge() {
     // The page is 120 mm wide: 0.01 mm of the legend on it counts; none does not, at whatever
