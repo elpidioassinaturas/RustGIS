@@ -376,12 +376,15 @@ fn has_layer(items: &[Item]) -> bool {
     items.iter().any(|i| matches!(i, Item::Group(g) if g.layer.is_some() || has_layer(&g.items)))
 }
 
-/// What in `items` is blended additively: the layers (map layers, layout elements) it is in, by id
-/// and name, or None for web tile layers under them all, which a recording doesn't name.
-fn additive<'a>(items: &'a [Item], layer: Option<(u64, &'a str)>, found: &mut BTreeSet<Option<(u64, &'a str)>>) {
+/// What is blended additively: the layer (a map layer, a layout element) it is in, by its id, if it
+/// has one, and its name; None for the web tile layers of a map alone, which a recording doesn't name.
+type Blended<'a> = Option<(Option<u64>, &'a str)>;
+
+/// What in `items`, themselves in `layer`, is blended additively, added to `found`.
+fn additive<'a>(items: &'a [Item], layer: Blended<'a>, found: &mut BTreeSet<Blended<'a>>) {
     for item in items {
         let Item::Group(g) = item else { continue };
-        let layer = g.layer_id.zip(g.layer.as_deref()).or(layer);
+        let layer = g.layer.as_deref().map(|name| (g.layer_id, name)).or(layer);
         if g.blend == Blend::Add {
             found.insert(layer);
         }

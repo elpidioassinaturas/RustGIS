@@ -542,7 +542,7 @@ loss_codes! {
     DroppedWebBlend => (
         "dropped.web-blend",
         Dropped,
-        "A layer's blend mode was left out of a web map, web layer, web style or web tiles, which draw each layer in the Normal blend.",
+        "A layer's blend mode was left out of a web map, web scene, web layer, web style or web tiles, which draw each layer in the Normal blend.",
         "Set the blend again in the program that shows the item, if it has one, or share a picture of the map, which keeps it.",
     ),
     DroppedExclusion => (

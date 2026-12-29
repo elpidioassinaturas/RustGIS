@@ -625,6 +625,7 @@ fn share_bytes_inner(
             for note in scene.notes() {
                 s.say(note);
             }
+            say_unblended(s, "the web scene", m.layers.iter().filter(|l| shared_layer("webScene", l)));
             Ok((m.name.clone(), scene.bytes, m.name.clone()))
         }
         "linkChart" => {
