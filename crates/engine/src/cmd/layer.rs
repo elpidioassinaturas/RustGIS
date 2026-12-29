@@ -1531,12 +1531,19 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         s.notify(said, false);
     }
     if undrawn_colors > 0 {
-        s.notify(format!("{undrawn_colors} stroke(s) keep a colour but aren't drawn in it: their gradient is drawn"), false);
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{n} stroke(s) keep a colour but aren't drawn in it: their gradient is drawn",
+                [("n", undrawn_colors.to_string().into())],
+            ),
+            false,
+        );
     }
     if undrawn_gradients > 0 {
-        s.notify(
-            format!(
-                "{undrawn_gradients} stroke(s) drawn as markers or an arrow keep a gradient but aren't drawn with it: it applies to a line"
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{n} stroke(s) drawn as markers or an arrow keep a gradient but aren't drawn with it: it applies to a line",
+                [("n", undrawn_gradients.to_string().into())],
             ),
             false,
         );

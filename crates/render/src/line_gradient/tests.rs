@@ -201,6 +201,59 @@ fn it_covers_what_a_plain_stroke_covers() {
     }
 }
 
+/// Where a dashed line crosses itself, the dash that shows gives its colour, not a gap over it.
+#[test]
+fn a_gap_leaves_the_dash_it_crosses_its_colour() {
+    // 60 pixels long, crossing itself after 10, on the first dash, and after 50, in the second gap.
+    let pts = [(0.0, 0.0), (20.0, 0.0), (20.0, -10.0), (10.0, -10.0), (10.0, 10.0)];
+    let dash = rustgis_map::symbology::Dash::new(&[15.0, 15.0]);
+    let st = LineStroke { dash, cap: LineCap::Butt, ..stroke(4.0) };
+    let pm = drawn(&mut line(&[&pts], st), (0.0, 0.0), 1.0);
+    assert_along(&pm, (210, 100), 10.5 / 60.0);
+}
+
+/// A closed line, as a legend's box is, is joined at its first corner as at its others, not capped.
+#[test]
+fn a_closed_line_joins_its_first_corner() {
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(20.0, 20.0);
+    [(150.0, 20.0), (150.0, 90.0), (20.0, 90.0)].into_iter().for_each(|(x, y)| pb.line_to(x, y));
+    pb.close();
+    let path = pb.finish().unwrap();
+    for line_join in [tiny_skia::LineJoin::Miter, tiny_skia::LineJoin::Round, tiny_skia::LineJoin::Bevel] {
+        let stroke = tiny_skia::Stroke { width: 12.0, line_join, line_cap: tiny_skia::LineCap::Butt, ..Default::default() };
+        let [mut fades, mut plain] = [(); 2].map(|()| crate::Canvas::new(170, 110).unwrap());
+        super::draw(&mut fades, &super::Along::of_path(&path), FADE, &stroke, None, 0.0);
+        plain.stroke_path(&path, &crate::paint(RED, 1.0), &stroke, tiny_skia::Transform::identity(), None);
+        let apart = fades
+            .into_pixmap()
+            .pixels()
+            .iter()
+            .zip(plain.into_pixmap().pixels())
+            .filter(|(a, b)| a.alpha().abs_diff(b.alpha()) > 48)
+            .count();
+        assert_eq!(apart, 0, "{line_join:?}");
+    }
+}
+
+/// A layer too large for memory to hold whole draws its fade from the thinned copy, and says so.
+#[test]
+fn a_layer_past_memory_fades_thinned_and_says_so() {
+    let n = rustgis_map::lod::THIN_ABOVE as u32 + 2_000;
+    let pts: Vec<(f64, f64)> = (0..=n).map(|i| (-200_000.0 + f64::from(i) * 2.0, if i % 2 == 0 { 0.0 } else { 2.0 })).collect();
+    for (room, whole) in [(Some(pts.len() - 1), false), (Some(pts.len()), true)] {
+        let mut map = line(&[&pts], stroke(8.0));
+        crate::approximations::take();
+        rustgis_map::merge::ROOM_AT_MOST.with(|a| a.set(room));
+        let pm = drawn(&mut map, (0.0, 0.0), 2_000.0);
+        rustgis_map::merge::ROOM_AT_MOST.with(|a| a.set(None));
+        assert_along(&pm, (200, 100), 0.5);
+        assert_eq!(map.layers[0].projected_cache().len(), usize::from(whole), "the whole copy held");
+        let said: Vec<String> = crate::approximations::take().into_iter().map(|n| n.text).collect();
+        assert_eq!(said.iter().any(|t| t.contains("may shift")), !whole, "{said:?}");
+    }
+}
+
 /// Between two opacities it fades through them, and a clear end shows nothing.
 #[test]
 fn it_fades_through_opacity() {

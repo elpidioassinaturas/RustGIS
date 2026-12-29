@@ -592,8 +592,8 @@ turned off. Every class drawn with the stroke fades in the same two colours, als
 **Color** is **From symbol**: pick a class in **Strokes for** to give it a gradient of its own. The colour follows the distance along the line, not its vertices, and stays where it is
 as the map zooms and pans. The patches of the Layers and Symbology panes and a layout's legend fade
 too. A line of several parts fades once, through its parts in turn; lines merged with **Merge
-features** each fade on their own. In a PDF or an SVG such a stroke is a picture, not a vector.
-Markers and arrows don't take a gradient, so a stroke drawn as them has no such row, and keeps the
+features** each fade on their own, and so does each piece of one that the edge of a world map cuts.
+In a PDF or an SVG such a stroke is a picture, not a vector. Markers and arrows don't take a gradient, so a stroke drawn as them has no such row, and keeps the
 gradient it had. By command, `"gradient"` on a stroke:
 
 ```text

@@ -10,7 +10,7 @@ use crate::{Canvas, Coord, Ctx, Globe, V3, clip_line, offset_polyline_at, paint}
 use rustgis_map::{LineGradient, Rgba};
 use std::collections::{BTreeMap, HashMap};
 use tiny_skia::{
-    BlendMode, LineCap, LineJoin, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint, PremultipliedColorU8, Stroke, StrokeDash, Transform,
+    BlendMode, LineCap, LineJoin, Path, PathBuilder, PathSegment, Pixmap, PixmapPaint, PremultipliedColorU8, Stroke, Transform,
 };
 
 /// The side of the pictures a line is drawn in, in pixels: those it doesn't reach are never made,
@@ -75,7 +75,7 @@ impl Along {
     pub(crate) fn of_path(path: &Path) -> Along {
         let mut out = Measure::default();
         for run in polylines(path) {
-            out.add(&run.iter().map(|p| (f64::from(p.0), f64::from(p.1))).collect::<Vec<_>>(), None, None);
+            out.add(&run, None, None);
         }
         out.done()
     }
@@ -214,17 +214,15 @@ const MARGIN: u32 = 2;
 /// dashed in `dash` pixels.
 pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Stroke, dash: Option<&[f32]>, shift: f32) {
     let lines: Vec<Vec<At>> = along.0.iter().map(|(_, p)| if shift == 0.0 { p.clone() } else { offset_polyline_at(p, shift) }).collect();
-    let dashed: Option<Vec<Vec<At>>> = dash.map(|steps| {
-        let cut = |(line, (start, _)): (&Vec<At>, &(f32, Vec<At>))| {
-            let dash = StrokeDash::new(steps.to_vec(), start.rem_euclid(steps.iter().sum()))?;
-            Some(polylines(&path(line)?.dash(&dash, 1.0)?))
-        };
-        lines.iter().zip(&along.0).filter_map(cut).flatten().collect()
-    });
-    let ink = dashed.as_ref().unwrap_or(&lines);
+    // Each dash with its places along the line: a gap has no colour to give where the line crosses
+    // itself.
+    let ink = match dash {
+        Some(steps) => lines.iter().zip(&along.0).flat_map(|(line, (start, _))| dashes(line, steps, *start)).collect(),
+        None => lines,
+    };
     // As far as a mitre or a square cap reaches, and the pixel its edge is blended in.
     let reach = stroke.width / 2.0 * if stroke.line_join == LineJoin::Miter { stroke.miter_limit.max(1.5) } else { 1.5 } + 2.0;
-    let Some(area) = shown(pm, ink, reach) else { return };
+    let Some(area) = shown(pm, &ink, reach) else { return };
     let cell = if pm.is_recording() { RECORDED_CELL } else { CELL.max(2.0 * reach).ceil().min(RECORDED_CELL) };
     let shades: [PremultipliedColorU8; 256] = std::array::from_fn(|i| {
         let [r, g, b, a] = g.from.lerp(g.to, i as f64 / 255.0).0;
@@ -233,8 +231,7 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
     // Coloured as far as the pixels its edge is blended in and, where it has corners, their tips.
     let near = stroke.width / 2.0 + 1.2;
     let tips = stroke.line_cap == LineCap::Square || matches!(stroke.line_join, LineJoin::Miter | LineJoin::MiterClip);
-    let covers = by_cell(&lines, area, reach, cell);
-    for (at, ink) in by_cell(ink, area, reach, cell) {
+    for (at, ink) in by_cell(&ink, area, reach, cell) {
         let (x, y) = (area.0 + at.0 as f32 * cell, area.1 + at.1 as f32 * cell);
         let (w, h) = ((area.2 - x).min(cell), (area.3 - y).min(cell));
         let picture = || crate::canvas::try_alloc_pixmap(w as u32, h as u32);
@@ -245,7 +242,7 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
         };
         let to = Transform::from_translate(-x, -y);
         for (reach, over) in [(near, true), (reach, false)].into_iter().take(1 + usize::from(tips)) {
-            for run in covers.get(&at).into_iter().flatten() {
+            for run in &ink {
                 colour(&mut colours, run, (x, y), reach, over, &shades);
             }
         }
@@ -374,22 +371,71 @@ fn add(pb: &mut PathBuilder, line: &[At]) {
     }
 }
 
-fn path(line: &[At]) -> Option<Path> {
-    let mut pb = PathBuilder::new();
-    add(&mut pb, line);
-    pb.finish()
+/// The most dashes a line is cut into, as tiny-skia cuts one drawn in one colour: past them none
+/// is drawn.
+const MAX_DASHES: f32 = 1_000_000.0;
+
+/// `line` cut into its dashes of `steps` (dash, gap, …) pixels, `start` pixels into the pattern, as
+/// tiny-skia cuts it; a dash of no length is a place twice, for its caps.
+fn dashes(line: &[At], steps: &[f32], start: f32) -> Vec<Vec<At>> {
+    let period: f32 = steps.iter().sum();
+    let length = |w: &[At]| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+    let many = line.windows(2).map(length).sum::<f32>() / period * steps.len() as f32 / 2.0;
+    let (true, Some(first)) = (period > 0.0 && many <= MAX_DASHES, line.first()) else { return Vec::new() };
+    // The step the line starts in, and what is left of it.
+    let (mut step, mut left) = (0, start.rem_euclid(period));
+    while step + 1 < steps.len() && (left > steps[step] || (left == steps[step] && left > 0.0)) {
+        left -= steps[step];
+        step += 1;
+    }
+    left = (steps[step] - left).max(0.0);
+    let mut out = Vec::new();
+    let mut dash = if step % 2 == 0 { vec![*first] } else { Vec::new() };
+    for w in line.windows(2) {
+        let long = length(w);
+        let mut on = 0.0;
+        while long > 0.0 && left < long - on {
+            on += left;
+            let t = on / long;
+            let p = (w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t, w[0].2 + (w[1].2 - w[0].2) * t);
+            step = (step + 1) % steps.len();
+            left = steps[step];
+            if step % 2 == 0 {
+                dash = vec![p];
+            } else {
+                dash.push(p);
+                out.push(std::mem::take(&mut dash));
+            }
+        }
+        left -= long - on;
+        if !dash.is_empty() {
+            dash.push(w[1]);
+        }
+    }
+    out.extend((dash.len() > 1).then_some(dash));
+    out
 }
 
-/// A path of straight lines as its polylines, a closed one ending where it starts.
-fn polylines(path: &Path) -> Vec<Vec<At>> {
-    let mut out: Vec<Vec<At>> = Vec::new();
+/// How far past its start a closed line goes on, in pixels: enough for its first corner to be
+/// joined as its others are, not capped.
+const JOINED: f64 = 0.5;
+
+/// A path of straight lines as its polylines, a closed one ending just past where it starts.
+fn polylines(path: &Path) -> Vec<Vec<(f64, f64)>> {
+    let mut out: Vec<Vec<(f64, f64)>> = Vec::new();
     for s in path.segments() {
         match s {
-            PathSegment::MoveTo(p) => out.push(vec![(p.x, p.y, 0.0)]),
+            PathSegment::MoveTo(p) => out.push(vec![(p.x.into(), p.y.into())]),
             PathSegment::LineTo(p) | PathSegment::QuadTo(_, p) | PathSegment::CubicTo(_, _, p) => {
-                out.last_mut().into_iter().for_each(|l| l.push((p.x, p.y, 0.0)));
+                out.last_mut().into_iter().for_each(|l| l.push((p.x.into(), p.y.into())));
             }
-            PathSegment::Close => out.last_mut().into_iter().for_each(|l| l.extend(l.first().copied())),
+            PathSegment::Close => {
+                let Some(l) = out.last_mut() else { continue };
+                let Some(&a) = l.first() else { continue };
+                l.push(a);
+                let next = l.iter().map(|b| (b.0 - a.0, b.1 - a.1)).find(|d| d.0.hypot(d.1) > JOINED);
+                l.extend(next.map(|(dx, dy)| (a.0 + dx / dx.hypot(dy) * JOINED, a.1 + dy / dx.hypot(dy) * JOINED)));
+            }
         }
     }
     out

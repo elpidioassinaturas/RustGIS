@@ -67,6 +67,8 @@ fn unread_keys_and_undrawn_gradients_are_said() {
     let mut said = |stroke: Value| {
         let mark = s.notice_mark();
         s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": [stroke]})).unwrap();
+        // What the window translates, but for the count: said by template.
+        assert!(s.notices_since(mark).iter().filter(|n| n.text.contains("stroke(s)")).all(|n| n.localized.is_some()));
         s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>()
     };
     let g = json!({"from": "#FF0000", "to": "#0000FF"});
