@@ -264,6 +264,35 @@ fn a_frame_drawn_below_the_pages_dpi_says_so() {
     assert_eq!(page_scale_notice(&hidden, 600.0, "PNG"), None);
 }
 
+/// A region past the page's edge is drawn cut to the page, so a frame it meets out there isn't named.
+#[test]
+fn a_region_says_nothing_of_a_frame_off_the_page() {
+    let mut layout = framed(1010.0, 30.0);
+    (layout.width, layout.height) = (100.0, 100.0);
+    let mut said = |x: f64, region: [f64; 4]| {
+        layout.elements[0].x = x;
+        region_scale_notice(&layout, 300.0, region, "PNG")
+    };
+    let across = [90.0, 0.0, 50.0, 20.0];
+    assert_eq!(said(110.0, across), None);
+    let on_it = said(95.0, across).unwrap();
+    assert!(on_it.ends_with("\"Map\" (1) at 208 dpi"), "{on_it}");
+    // None of this region is on the page.
+    assert_eq!(said(95.0, [100.0, 0.0, 50.0, 20.0]), None);
+}
+
+/// A map frame doesn't turn, so one with a rotation set all the same is named once, at the dpi of
+/// one without.
+#[test]
+fn a_frame_with_a_rotation_set_is_named_once() {
+    let mut layout = framed(1000.0, 15.0);
+    let upright = page_scale_notice(&layout, 300.0, "PNG").unwrap();
+    layout.elements[0].rotation = 30.0;
+    assert_eq!(turn_of(&layout.elements[0]), None);
+    assert_eq!(page_scale_notice(&layout, 300.0, "PNG").unwrap(), upright);
+    assert_eq!(upright.matches("\"Map\" (1)").count(), 1, "{upright}");
+}
+
 /// A page lowered itself says its own dpi, and then the frame's, lower still.
 #[test]
 fn a_lowered_page_says_a_frame_drawn_lower_still() {

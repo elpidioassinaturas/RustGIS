@@ -458,7 +458,9 @@ fn frame_scale(ppp: f64, w: f64, h: f64) -> f64 {
 
 /// What drawing `area` of a page, in millimetres, at `k` pixels a millimetre does to its map frames
 /// too large to be drawn at the page's resolution ([`frame_scale`]): each with the dpi it is drawn
-/// at, or `None` when there is none. A map frame doesn't turn.
+/// at, or `None` when there is none. A map frame doesn't turn ([`rustgis_map::layout::Element::rotation`]),
+/// so [`turned_scale_notice`] never names one. This reads the layout alone, so it can name a frame
+/// whose map is missing from the project, which is drawn as a placeholder.
 fn frame_scale_notice(layout: &Layout, k: f64, area: [f64; 4], format: &str) -> Option<String> {
     let lowered: Vec<String> = layout
         .elements
@@ -495,9 +497,16 @@ fn element_scale_notice(layout: &Layout, k: f64, area: [f64; 4], format: &str) -
 
 /// [`page_scale_notice`] for the `region` of a page drawn at `dpi` ([`render_region`]), which has a
 /// budget of its own: only the turned elements and the map frames in it that are drawn below its
-/// resolution.
+/// resolution. Its part off the page isn't drawn, so what is only there isn't named.
 pub fn region_scale_notice(layout: &Layout, dpi: f64, region: [f64; 4], format: &str) -> Option<String> {
-    element_scale_notice(layout, region_scale(dpi, region[2], region[3]), region, format)
+    let [x, y, w, h] = region;
+    let (x0, y0) = (x.max(0.0), y.max(0.0));
+    let (w_on, h_on) = ((x + w).min(layout.width) - x0, (y + h).min(layout.height) - y0);
+    if w_on <= 0.0 || h_on <= 0.0 {
+        return None;
+    }
+    // The scale is the whole region's, as it is drawn.
+    element_scale_notice(layout, region_scale(dpi, w, h), [x0, y0, w_on, h_on], format)
 }
 
 /// How far beyond its box, in millimetres, an element is first drawn for a picture
