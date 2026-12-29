@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustgis_map::Rgba;
-use tiny_skia::{FillRule, Paint, Path, PathStroker, Pixmap, PixmapMut, PixmapPaint, Point, Rect, Shader, Stroke, Transform};
+use tiny_skia::{
+    BlendMode, FillRule, Paint, Path, PathStroker, Pixmap, PixmapMut, PixmapPaint, Point, Rect, Shader, Stroke, Transform,
+};
 
 /// Rows of the frame in a band.
 pub(crate) const BAND_ROWS: u32 = 128;
@@ -90,30 +92,36 @@ impl PixelOp {
         }
     }
 
-    /// Draws it on `pm`, whose first row is the frame's row `top`. The positions are moved up by
-    /// whole rows, exactly, so a band's pixels are those of the whole frame.
-    pub(crate) fn apply(&self, pm: &mut PixmapMut, top: u32) {
+    /// Draws it on `pm`, whose first column and row are the frame's column and row `(left, top)`.
+    /// The positions are moved by whole pixels, exactly, so a band's pixels are those of the whole
+    /// frame.
+    pub(crate) fn apply(&self, pm: &mut PixmapMut, (left, top): (u32, u32)) {
+        let l = left as f32;
         match self {
-            PixelOp::Splat { cx, cy, color, coverage } => crate::splat_color(pm, *cx, cy - top as f32, *color, *coverage),
+            PixelOp::Splat { cx, cy, color, coverage } => crate::splat_color(pm, cx - l, cy - top as f32, *color, *coverage),
             PixelOp::SmallPolygon { b, width, fill, stroke, share } => {
-                crate::small_polygon_pixels(pm, top, *b, *width, *fill, *stroke, *share)
+                crate::small_polygon_pixels(pm, top, [b[0] - l, b[1], b[2] - l, b[3]], *width, *fill, *stroke, *share)
             }
-            PixelOp::Sprite { pixmap, x, y } => crate::blend_over(pm, pixmap, *x, y - i64::from(top)),
+            PixelOp::Sprite { pixmap, x, y } => crate::blend_over(pm, pixmap, x - i64::from(left), y - i64::from(top)),
+            PixelOp::Chart(c) if left > 0 => c.clone().moved(-l, 0.0).apply(pm, top),
             PixelOp::Chart(c) => c.apply(pm, top),
         }
     }
 
-    /// The frame rows it can touch, a little wide, and how many columns.
-    fn reach(&self) -> ((f32, f32), f32) {
+    /// The frame rows it can touch, a little wide, and the columns.
+    fn reach(&self) -> ((f32, f32), (f32, f32)) {
         match self {
-            PixelOp::Splat { cy, .. } => ((cy - 2.0, cy + 2.0), 4.0),
-            PixelOp::SmallPolygon { b, width, .. } => ((b[1] - width - 2.0, b[3] + width + 2.0), b[2] - b[0] + 2.0 * width + 4.0),
-            PixelOp::Sprite { pixmap, y, .. } => {
-                ((*y as f32 - 1.0, (*y + i64::from(pixmap.height())) as f32 + 1.0), pixmap.width() as f32 + 2.0)
+            PixelOp::Splat { cx, cy, .. } => ((cy - 2.0, cy + 2.0), (cx - 2.0, cx + 2.0)),
+            PixelOp::SmallPolygon { b, width, .. } => {
+                ((b[1] - width - 2.0, b[3] + width + 2.0), (b[0] - width - 2.0, b[2] + width + 2.0))
             }
+            PixelOp::Sprite { pixmap, x, y } => (
+                (*y as f32 - 1.0, (*y + i64::from(pixmap.height())) as f32 + 1.0),
+                (*x as f32 - 1.0, (*x + i64::from(pixmap.width())) as f32 + 1.0),
+            ),
             PixelOp::Chart(c) => {
                 let [l, t, r, b] = c.reach();
-                ((t - 1.0, b + 1.0), r - l + 2.0)
+                ((t - 1.0, b + 1.0), (l - 1.0, r + 1.0))
             }
         }
     }
@@ -147,17 +155,21 @@ enum Op {
         ts: Transform,
     },
     Pixels(PixelOp),
+    /// A feature's drawing, composited as one picture ([`Bands::next_feature`]).
+    Feature {
+        ops: Vec<Kept>,
+        blend: BlendMode,
+    },
     /// A stroke that draws nothing (one tiny-skia refuses to stroke or dash).
     Nothing,
 }
 
 /// One thing kept, the frame rows it can reach (a band past them skips it; a reach that isn't a
-/// number reaches every band), and how many columns (for the work it is: not a number, the frame's
-/// width).
+/// number reaches every band), and the columns (not a number, the frame's width).
 struct Kept {
     op: Op,
     rows: (f32, f32),
-    cols: f32,
+    cols: (f32, f32),
 }
 
 /// The drawing a canvas keeps for its bands (see the module).
@@ -168,18 +180,57 @@ pub(crate) struct Bands {
     /// The shared pixmaps kept (by address, each alive in `kept`), counted once each: a cache may
     /// let one go while it waits here.
     shared: HashSet<usize>,
+    /// The feature being kept: where it starts in `kept`, and its blend ([`Bands::next_feature`]).
+    feature: Option<(usize, BlendMode)>,
 }
 
 impl Bands {
+    /// Starts a feature, ending the one before: all that is kept until the next one, or
+    /// [`Bands::end_feature`], is drawn as one picture and composited with `blend`, so a feature's
+    /// outline covers its fill as ever and only features blend with each other.
+    pub(crate) fn next_feature(&mut self, blend: BlendMode) {
+        self.end_feature();
+        self.feature = Some((self.kept.len(), blend));
+    }
+
+    /// Whether a feature is being kept.
+    pub(crate) fn in_feature(&self) -> bool {
+        self.feature.is_some()
+    }
+
+    /// Ends the feature begun, if any ([`Bands::next_feature`]).
+    pub(crate) fn end_feature(&mut self) {
+        let Some((from, blend)) = self.feature.take() else { return };
+        let mut ops = self.kept.split_off(from.min(self.kept.len()));
+        // One thing alone, the most common (a plain marker, a line), blends as it is drawn: the
+        // same pixels, as each mode is linear in what it is given.
+        if let [one] = ops.as_mut_slice()
+            && one.op.blended(blend)
+        {
+            self.kept.append(&mut ops);
+            return;
+        }
+        // (A number and a not-a-number give the latter: the whole frame.)
+        let join = |a: (f32, f32), b: (f32, f32)| {
+            if a.0.is_nan() || a.1.is_nan() || b.0.is_nan() || b.1.is_nan() { (f32::NAN, f32::NAN) } else { (a.0.min(b.0), a.1.max(b.1)) }
+        };
+        let reach = ops.iter().map(|k| (k.rows, k.cols)).reduce(|a, b| (join(a.0, b.0), join(a.1, b.1)));
+        if let Some((rows, cols)) = reach {
+            self.bytes += ENTRY_BYTES;
+            self.kept.push(Kept { op: Op::Feature { ops, blend }, rows, cols });
+        }
+    }
+
     /// The bytes kept.
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
 
-    /// Whether what is kept has grown past [`MAX_KEPT_BYTES`]: time to draw it.
+    /// Whether what is kept has grown past [`MAX_KEPT_BYTES`]: time to draw it, once the feature
+    /// being kept, if any, is whole.
     pub(crate) fn full(&self) -> bool {
-        self.bytes >= MAX_KEPT_BYTES
+        self.bytes >= MAX_KEPT_BYTES && self.feature.is_none()
     }
 
     /// Keeps `path` filled with `paint`; `false` (nothing kept: draw it straight away) for a paint
@@ -254,6 +305,12 @@ impl Bands {
         self.keep_pixmap(0, 0, pixmap.clone(), paint, ts);
     }
 
+    /// Keeps `pixmap`, a picture of part of the frame, its top left at (`x`, `y`).
+    pub(crate) fn picture(&mut self, x: i32, y: i32, pixmap: Pixmap) {
+        self.bytes += pixmap.data().len();
+        self.keep_pixmap(x, y, Arc::new(pixmap), &PixmapPaint::default(), Transform::identity());
+    }
+
     /// Counts a shared pixmap's pixels the first time it is kept.
     fn count_shared(&mut self, pixmap: &Arc<Pixmap>) {
         if self.shared.insert(Arc::as_ptr(pixmap) as usize) {
@@ -264,7 +321,7 @@ impl Bands {
     fn keep_pixmap(&mut self, x: i32, y: i32, pixmap: Arc<Pixmap>, paint: &PixmapPaint, ts: Transform) {
         let at = ts.pre_translate(x as f32, y as f32);
         let (rows, cols) = Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
-            .map_or(((f32::NAN, f32::NAN), f32::NAN), |r| rows_of(r, at, 0.0));
+            .map_or(((f32::NAN, f32::NAN), (f32::NAN, f32::NAN)), |r| rows_of(r, at, 0.0));
         self.bytes += ENTRY_BYTES;
         self.kept.push(Kept { op: Op::Pixmap { x, y, pixmap, paint: *paint, ts }, rows, cols });
     }
@@ -288,6 +345,7 @@ impl Bands {
 
     /// [`Bands::draw`] on at most `most` threads.
     fn draw_on(&mut self, pm: &mut Pixmap, most: usize) {
+        self.end_feature();
         if self.kept.is_empty() {
             return;
         }
@@ -342,7 +400,7 @@ impl Bands {
                     return;
                 }
                 if let Some(k) = kept.get(*k as usize) {
-                    draw_op(&mut band, &k.op, top);
+                    draw_op(&mut band, k, (0, top));
                 }
             }
         });
@@ -358,45 +416,87 @@ fn threads_for(kept: &[Kept], w: u32, h: u32, most: usize, scratch: usize) -> us
     let reach = |k: &Kept| -> u64 {
         let rows = (k.rows.1.min(h as f32) - k.rows.0.max(0.0)).max(0.0);
         let rows = if rows.is_finite() { rows as u64 } else { u64::from(h) };
-        let cols = if k.cols.is_finite() { k.cols.clamp(0.0, w as f32) as u64 } else { u64::from(w) };
+        let cols = k.cols.1 - k.cols.0;
+        let cols = if cols.is_finite() { cols.clamp(0.0, w as f32) as u64 } else { u64::from(w) };
         rows * cols + PER_OP_PIXELS
     };
     let work: u64 = kept.iter().map(reach).fold(0, u64::saturating_add);
     if work < THREADS_FROM_PIXELS {
         return 1;
     }
-    let biggest = kept
-        .iter()
-        .map(|k| match &k.op {
+    fn path_of(k: &Kept) -> usize {
+        match &k.op {
             Op::Fill { path, .. } => path_bytes(path),
             Op::Stroke { path, paint, stroke, ts } => path_bytes(path) * if hairline(paint, stroke, *ts) { 1 } else { OUTLINE_GROWTH },
+            Op::Feature { ops, .. } => ops.iter().map(path_of).max().unwrap_or(0),
             _ => 0,
-        })
-        .max()
-        .unwrap_or(0);
+        }
+    }
+    let biggest = kept.iter().map(path_of).max().unwrap_or(0);
     let affordable = (scratch / biggest.saturating_mul(SCRATCH_GROWTH).max(1)).saturating_add(1);
     most.min(affordable).clamp(1, h.div_ceil(BAND_ROWS).max(1) as usize)
 }
 
-/// Draws `op` on `band`, whose first row is the frame's row `top`.
-fn draw_op(band: &mut PixmapMut, op: &Op, top: u32) {
-    let up = -(top as f32);
-    match op {
-        Op::Fill { path, paint, rule, ts } => band.fill_path(path, paint, *rule, ts.post_translate(0.0, up), None),
-        Op::Stroke { path, paint, stroke, ts } => band.stroke_path(path, paint, stroke, ts.post_translate(0.0, up), None),
+impl Op {
+    /// Has it drawn with `blend`; `false` for one drawn straight on the pixels, which can't be.
+    fn blended(&mut self, blend: BlendMode) -> bool {
+        match self {
+            // In floating point: on the layer's transparent picture, tiny-skia's 8-bit pipeline
+            // subtracts a colour from its alpha, which rounding can leave a step below it (Overlay).
+            Op::Fill { paint, .. } | Op::Stroke { paint, .. } | Op::Rect { paint, .. } => {
+                (paint.blend_mode, paint.force_hq_pipeline) = (blend, true);
+            }
+            Op::Pixmap { paint, .. } => paint.blend_mode = blend,
+            // A marker's sprite: as the pixmap it is.
+            Op::Pixels(PixelOp::Sprite { pixmap, x, y }) => {
+                let (Ok(x), Ok(y)) = (i32::try_from(*x), i32::try_from(*y)) else { return false };
+                let paint = PixmapPaint { blend_mode: blend, ..PixmapPaint::default() };
+                *self = Op::Pixmap { x, y, pixmap: pixmap.clone(), paint, ts: Transform::identity() };
+            }
+            Op::Nothing => {}
+            Op::Pixels(_) | Op::Feature { .. } => return false,
+        }
+        true
+    }
+}
+
+/// Draws `k` on `band`, whose first column and row are the frame's column and row `(left, top)`.
+fn draw_op(band: &mut PixmapMut, k: &Kept, (left, top): (u32, u32)) {
+    let (back, up) = (-(left as f32), -(top as f32));
+    match &k.op {
+        Op::Fill { path, paint, rule, ts } => band.fill_path(path, paint, *rule, ts.post_translate(back, up), None),
+        Op::Stroke { path, paint, stroke, ts } => band.stroke_path(path, paint, stroke, ts.post_translate(back, up), None),
         // Without a transform, tiny-skia fills a rectangle as one (not as a path): moved itself. Only
         // in one colour: a gradient would stay where it was.
         Op::Rect { rect, paint, ts } if ts.is_identity() && matches!(paint.shader, Shader::SolidColor(_)) => {
-            if let Some(r) = Rect::from_xywh(rect.x(), rect.y() + up, rect.width(), rect.height()) {
+            if let Some(r) = Rect::from_xywh(rect.x() + back, rect.y() + up, rect.width(), rect.height()) {
                 band.fill_rect(r, paint, Transform::identity(), None);
             }
         }
-        Op::Rect { rect, paint, ts } => band.fill_rect(*rect, paint, ts.post_translate(0.0, up), None),
+        Op::Rect { rect, paint, ts } => band.fill_rect(*rect, paint, ts.post_translate(back, up), None),
         Op::Pixmap { x, y, pixmap, paint, ts } if ts.is_identity() => {
-            band.draw_pixmap(*x, y.saturating_sub_unsigned(top), Pixmap::as_ref(pixmap), paint, Transform::identity(), None)
+            let (x, y) = (x.saturating_sub_unsigned(left), y.saturating_sub_unsigned(top));
+            band.draw_pixmap(x, y, Pixmap::as_ref(pixmap), paint, Transform::identity(), None)
         }
-        Op::Pixmap { x, y, pixmap, paint, ts } => band.draw_pixmap(*x, *y, Pixmap::as_ref(pixmap), paint, ts.post_translate(0.0, up), None),
-        Op::Pixels(p) => p.apply(band, top),
+        Op::Pixmap { x, y, pixmap, paint, ts } => band.draw_pixmap(*x, *y, Pixmap::as_ref(pixmap), paint, ts.post_translate(back, up), None),
+        Op::Pixels(p) => p.apply(band, (left, top)),
+        // On a picture of the part of the band it reaches.
+        Op::Feature { ops, blend } => {
+            let part = |(lo, hi): (f32, f32), from: u32, size: u32| {
+                if lo.is_nan() || hi.is_nan() {
+                    return (0, size);
+                }
+                let at = |v: f32| (v - from as f32).clamp(0.0, size as f32);
+                (at(lo).floor() as u32, at(hi).ceil() as u32)
+            };
+            let ((x0, x1), (y0, y1)) = (part(k.cols, left, band.width()), part(k.rows, top, band.height()));
+            let Some(mut own) = Pixmap::new(x1.saturating_sub(x0), y1.saturating_sub(y0)) else { return };
+            for k in ops {
+                draw_op(&mut own.as_mut(), k, (left + x0, top + y0));
+            }
+            let paint = PixmapPaint { blend_mode: *blend, ..PixmapPaint::default() };
+            band.draw_pixmap(x0 as i32, y0 as i32, own.as_ref(), &paint, Transform::identity(), None);
+        }
         Op::Nothing => {}
     }
 }
@@ -414,18 +514,26 @@ fn stroke_wide(kept: &mut [Kept], threads: usize, stopped: &(dyn Fn() -> bool + 
             if n % LOOK_EVERY == LOOK_EVERY - 1 && stopped() {
                 return;
             }
-            let Op::Stroke { path, paint, stroke, ts } = &k.op else { continue };
-            if hairline(paint, stroke, *ts) {
-                continue;
+            match &mut k.op {
+                Op::Feature { ops, .. } => ops.iter_mut().for_each(outline_wide),
+                _ => outline_wide(k),
             }
-            let Some(outline) = path.stroke(stroke, PathStroker::compute_resolution_scale(ts)) else {
-                k.op = Op::Nothing;
-                continue;
-            };
-            (k.rows, k.cols) = rows_of(outline.bounds(), *ts, 0.0);
-            k.op = Op::Fill { path: outline, paint: paint.clone(), rule: FillRule::Winding, ts: *ts };
         }
     });
+}
+
+/// [`stroke_wide`] for one thing kept.
+fn outline_wide(k: &mut Kept) {
+    let Op::Stroke { path, paint, stroke, ts } = &k.op else { return };
+    if hairline(paint, stroke, *ts) {
+        return;
+    }
+    let Some(outline) = path.stroke(stroke, PathStroker::compute_resolution_scale(ts)) else {
+        k.op = Op::Nothing;
+        return;
+    };
+    (k.rows, k.cols) = rows_of(outline.bounds(), *ts, 0.0);
+    k.op = Op::Fill { path: outline, paint: paint.clone(), rule: FillRule::Winding, ts: *ts };
 }
 
 /// Whether tiny-skia draws a stroke as a hairline (its `treat_as_hairline`): a zero width, or an
@@ -449,8 +557,8 @@ fn hairline(paint: &Paint, stroke: &Stroke, ts: Transform) -> bool {
 }
 
 /// The frame rows `rect` reaches once moved by `ts`, `reach` further each way and a pixel more
-/// for anti-aliasing, and how many columns, as far.
-fn rows_of(rect: Rect, ts: Transform, reach: f32) -> ((f32, f32), f32) {
+/// for anti-aliasing, and the columns, as far.
+fn rows_of(rect: Rect, ts: Transform, reach: f32) -> ((f32, f32), (f32, f32)) {
     let mut corners = [
         Point::from_xy(rect.left(), rect.top()),
         Point::from_xy(rect.right(), rect.top()),
@@ -462,9 +570,9 @@ fn rows_of(rect: Rect, ts: Transform, reach: f32) -> ((f32, f32), f32) {
         |at: fn(&Point) -> f32| corners.iter().map(at).fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
     let ((lo, hi), (left, right)) = (span(|p| p.y), span(|p| p.x));
     if !(lo.is_finite() && hi.is_finite()) {
-        return ((f32::NAN, f32::NAN), f32::NAN);
+        return ((f32::NAN, f32::NAN), (f32::NAN, f32::NAN));
     }
-    ((lo - reach - 1.0, hi + reach + 1.0), right - left + 2.0 * (reach + 1.0))
+    ((lo - reach - 1.0, hi + reach + 1.0), (left - reach - 1.0, right + reach + 1.0))
 }
 
 fn path_bytes(path: &Path) -> usize {
@@ -651,7 +759,7 @@ mod tests {
         let mut all = a_layers_drawing(w as f32, h as f32, false);
         stroke_wide(&mut all.kept, 1, &|| false);
         for k in &all.kept {
-            draw_op(&mut whole.as_mut(), &k.op, 0);
+            draw_op(&mut whole.as_mut(), k, (0, 0));
         }
         a_layers_drawing(w as f32, h as f32, false).draw_on(&mut banded, 4);
         let (mut differ, mut most) = (0usize, 0u8);
@@ -717,7 +825,7 @@ mod tests {
         whole.fill(Color::WHITE);
         let mut banded = whole.clone();
         for op in ops() {
-            op.apply(&mut whole.as_mut(), 0);
+            op.apply(&mut whole.as_mut(), (0, 0));
         }
         let mut bands = Bands::default();
         ops().into_iter().for_each(|op| bands.pixels(op));

@@ -5466,15 +5466,29 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
     }
 }
 
-/// How the active layer, a raster or feature layer, blends with what is beneath it (`layer.blend`).
+/// How the active layer, a raster or feature layer, blends with what is beneath it (`layer.blend`),
+/// and a feature layer's features with each other.
 fn blend_menu(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Layer) {
     let cur = layer.blend;
+    let features = (!layer.is_raster()).then_some(layer.feature_blend);
     small_menu(ui, app, "transparency", "Layer Blend", "How the layer's colours combine with what's beneath.", move |ui, app| {
         for b in rustgis_engine::map::effects::Blend::ALL {
             if choice_row(ui, cur == b, tl!(b.label())).clicked() {
                 let _ = app.run("layer.blend", json!({"mode": b.code()}));
                 ui.close();
             }
+        }
+        if let Some(cur) = features {
+            ui.separator();
+            crate::widgets::submenu(ui, &crate::i18n::fmt("Feature Blend: {mode}", &[("mode", tl_raw!(cur.label()))]), |ui| {
+                for b in rustgis_engine::map::effects::Blend::ALL {
+                    if choice_row(ui, cur == b, tl!(b.label())).clicked() {
+                        let _ = app.run("layer.blend", json!({"features": b.code()}));
+                        ui.close();
+                    }
+                }
+            })
+            .on_hover_text(tl!("How the layer's features combine with each other where they overlap."));
         }
     });
 }
