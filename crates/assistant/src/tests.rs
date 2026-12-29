@@ -2511,6 +2511,14 @@ fn view_map_draws_a_layout_page_and_a_closer_look_at_it() {
     s.run("layout.addElement", &text).unwrap();
     let (_, caption) = look(&server, &mut s, json!({"layout": "Page", "width": 300})).unwrap();
     assert!(caption.contains("Drawing it said:") && caption.contains("cut off"), "{caption}");
+    // A program has it apart, beside the losses; a model's reply is as before.
+    let args = json!({"layout": "Page", "width": 300});
+    let r = rpc(&server, &mut s, "tools/call", json!({"name": "view_map", "arguments": args, "_meta": {"rustgis/program": true}}));
+    let said = &r["structuredContent"];
+    assert!(said["notices"][0].as_str().is_some_and(|t| t.contains("cut off")), "{said}");
+    assert_eq!(said["losses"], json!([]), "a cut text isn't a loss");
+    let r = rpc(&server, &mut s, "tools/call", json!({"name": "view_map", "arguments": args}));
+    assert!(r.get("structuredContent").is_none());
     // A region says it of the texts in it alone.
     let (_, caption) = look(&server, &mut s, json!({"layout": "Page", "region": [180, 10, 30, 40]})).unwrap();
     assert!(caption.contains("cut off"), "{caption}");
@@ -6183,6 +6191,44 @@ fn list_layers_includes_web_tile_layers() {
     }
     let ctx = tools::context(&s);
     assert!(ctx.contains("characters in all)\" (index ") && ctx.contains("raster, overlay, over \"Cities\", hidden)"), "{ctx}");
+}
+
+/// The model is told of a layer's heights and measures, and nothing of a layer without them.
+#[test]
+fn map_context_says_which_layers_have_heights_and_measures() {
+    let fixture = include_str!("../../../schema/fixtures/feature_heights.rgis");
+    let mut s = Session::new(rustgis_engine::Project::from_json(fixture).unwrap());
+    let ctx = tools::context(&s);
+    assert!(ctx.contains(", heights (Z) on some, measures (M) on some"), "{ctx}");
+
+    // Read in place: says "of those loaded", and nothing when none are loaded.
+    let zm_rows = s.map().layers[0].dataset.features.clone();
+    let dir = std::env::temp_dir().join(format!("rustgis-assistant-zm-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pts.geojson");
+    std::fs::write(
+        &path,
+        json!({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [0, 0]}, "properties": {}}]})
+            .to_string(),
+    )
+    .unwrap();
+    let mut streamed = Session::new(Project::default());
+    streamed.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "pts"})).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    streamed.map_mut().layers[0].dataset.features = Default::default();
+    let ctx = tools::context(&streamed);
+    assert!(!ctx.contains("heights") && !ctx.contains("measures"), "{ctx}");
+    streamed.map_mut().layers[0].dataset.features = zm_rows;
+    let ctx = tools::context(&streamed);
+    assert!(ctx.contains(", heights (Z) on some of those loaded, measures (M) on some of those loaded"), "{ctx}");
+
+    let rows = &mut s.map_mut().layers[0].dataset.features;
+    for row in 0..rows.len() {
+        let geometry = rows.row(row).and_then(|r| r.geometry()).map(|g| g.into_owned());
+        rows.set_geometry(row, geometry, &mut Default::default());
+    }
+    let ctx = tools::context(&s);
+    assert!(!ctx.contains("heights") && !ctx.contains("measures"), "{ctx}");
 }
 
 #[test]

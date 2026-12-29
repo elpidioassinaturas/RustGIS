@@ -9,9 +9,10 @@ use rustgis_data::query::{Env, SeriesPage};
 use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
     ArrowStyle, COLORBAR_TEXT_PT, ChartForm, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_INK, GRID_LABEL_PT, Grid, GridKind,
-    INK, LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT,
-    ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextFill, TextHalo,
-    TextOutline, TextVAlign, TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
+    INK, LAYOUT_TEXT_SIZE, LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, MAX_SECTION_TICKS, Orientation, PT_PER_MM,
+    SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase,
+    TextFill, TextHalo, TextOutline, TextVAlign, TickSide, UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale,
+    legend_columns_in_range, path_metres, path_points,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};
@@ -1958,9 +1959,9 @@ fn fill(pm: &mut Canvas, colour: Rgba, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
-/// The first case-insensitive frame-map name match; a missing reference renders no map.
+/// The first map a frame calls `name` ([`rustgis_map::Map::is_called`]); a missing reference renders no map.
 pub fn map_index(maps: &[rustgis_map::Map], name: &str) -> Option<usize> {
-    maps.iter().position(|map| map.name.eq_ignore_ascii_case(name))
+    maps.iter().position(|map| map.is_called(name))
 }
 
 /// Pages of one text each with none of the block settings, in the combinations main draws: each

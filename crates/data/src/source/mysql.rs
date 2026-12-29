@@ -543,9 +543,19 @@ fn finish_live(live: &mut Vec<Live>, address: &str, password: Option<String>, co
 /// database), the MySQL client's `MYSQL_PWD` serves too; a project opening never hands it to the
 /// server it names.
 pub fn connect(address: &str, ask: bool) -> Result<Arc<Conn>> {
+    connect_with(address, ask, None)
+}
+
+/// Connects to a database as the user adding it ([`connect`] with `ask`), with `password` when
+/// given: one typed for this add, not whatever was remembered for the address since (another
+/// add of it may have been asked for meanwhile).
+pub fn connect_given(address: &str, password: Option<&str>) -> Result<Arc<Conn>> {
+    connect_with(address, true, password)
+}
+
+fn connect_with(address: &str, ask: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let config = config(address)?;
-    let password =
-        super::duckdb::remembered_password(address).or_else(|| if ask { super::duckdb::ambient_password("mysql") } else { None });
+    let password = super::duckdb::password_for("mysql", address, ask, given);
     if let Some(c) = find_live(&mut live().lock().unwrap_or_else(|e| e.into_inner()), address, &password) {
         return Ok(c);
     }
@@ -942,6 +952,7 @@ impl MysqlSource {
         let mut fields = Vec::new();
         let mut casts = Vec::new();
         let mut columns = Vec::new();
+        let mut left_out = Vec::new();
         // (The key, an integer, is among the fields.)
         let mut raw = vec![format!("t.{}", ident(&table.column))];
         let mut keys = Vec::new();
@@ -962,8 +973,11 @@ impl MysqlSource {
                 casts.push(cast);
                 raw.push(format!("t.{}", ident(&name)));
                 fields.push(Field::new(name, ft));
+            } else {
+                left_out.push((name, ty));
             }
         }
+        notes.extend(super::columns_note(&left_out, super::NO_FIELD_FOR));
         let pk = match keys.as_slice() {
             [(k, ty)] if matches!(ty.as_str(), "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint") => Some(k.clone()),
             _ => None,

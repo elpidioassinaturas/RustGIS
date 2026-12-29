@@ -515,6 +515,7 @@ impl MapLook {
             // What a dialog tells groups apart by; nothing drawn.
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = map;
         MapLook {
             map: Map {
@@ -550,6 +551,7 @@ impl MapLook {
                 instance_id: *instance_id,
                 group_instances: Default::default(),
                 reads_left: false,
+                drawn_as: None,
             },
         }
     }
@@ -594,6 +596,7 @@ impl MapLook {
             instance_id,
             group_instances: _,
             reads_left: _,
+            drawn_as: _,
         } = &self.map;
         *name == map.name
             && groups.len() == map.groups.len()

@@ -17,6 +17,8 @@
 
 use std::collections::HashMap;
 
+use rustgis_data::loss::{LossCode, Note};
+use rustgis_data::memory::Holding;
 use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, SampleGrid, Transformer, max_samples};
 use rustgis_geom::Coord;
 
@@ -296,8 +298,20 @@ impl Sampler<'_> {
 /// `r` (in the full image's pixels, when `r` is an overview of it) and whose map coordinates are
 /// in `o.points_crs`. The grid covers the warped image's footprint. A colour or grey byte raster
 /// with neither alpha nor no-data gets an alpha band (0–255), so the cells outside the image are
-/// see-through. Geographic output cells are square in degrees.
+/// see-through. Geographic output cells are square in degrees. Without `o.cell`, a grid past the
+/// limit for one raster is made with wider cells, and the output's `lost` says so.
 pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
+    warp_holding(r, fit, o).map(|(out, _)| out)
+}
+
+/// [`warp`], with the output counted in [`rustgis_data::memory::held`] from before it is made until
+/// the caller drops the [`Holding`], so a job that plans meanwhile plans around it (#6156).
+pub fn warp_holding(r: &Raster, fit: &Fit, o: &Options) -> Result<(Raster, Holding), String> {
+    warp_within(r, fit, o, max_samples())
+}
+
+/// [`warp_holding`] within `max` samples.
+fn warp_within(r: &Raster, fit: &Fit, o: &Options, max: usize) -> Result<(Raster, Holding), String> {
     let re = Reproject::new(o.points_crs, o.crs)?;
     // A fit addresses file pixels. Keep its footprint and interpolation in
     // that grid, mapping each neighbour to the oriented bands only at lookup.
@@ -325,9 +339,9 @@ pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
     let cells = |cell: f64| -> (f64, f64) { cells_for(bounds, cell) };
     // The samples held, and the buffers a row needs (they add up on a long thin grid).
     let load = |(ow, oh): (f64, f64)| ow * (oh * out_bands as f64 + COLUMN_COST);
-    let max = max_samples();
     let too_many = |n: (f64, f64)| load(n) > max as f64;
-    let cell = match o.cell {
+    // With the image pixel's own cell, where the limit made a wider one.
+    let (cell, widened_from) = match o.cell {
         Some(c) if !(c.is_finite() && c > 0.0) => return Err("cellSize must be a positive number".into()),
         Some(c) => {
             if too_many(cells(c)) {
@@ -335,10 +349,11 @@ pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
                     "The output grid exceeds this operation's memory limit. Use a larger cell size.\n\nRequested cell size: {c}\nMemory limit: {max} samples"
                 )));
             }
-            c
+            (c, None)
         }
         None => {
-            let mut cell = pixel_size(w, h, &place).ok_or("the source pixel's size can't be worked out: give a cellSize")?;
+            let natural = pixel_size(w, h, &place).ok_or("the source pixel's size can't be worked out: give a cellSize")?;
+            let mut cell = natural;
             // Each step at least 1% coarser, so a grid rounded up past the limit still shrinks.
             for _ in 0..64 {
                 let n = cells(cell);
@@ -352,7 +367,7 @@ pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
                     "The warped image exceeds this operation's memory limit. Set cellSize to a larger value, or clip the source first.",
                 ));
             }
-            cell
+            (cell, (cell > natural).then_some(natural))
         }
     };
     let (ow, oh) = cells(cell);
@@ -364,7 +379,20 @@ pub fn warp(r: &Raster, fit: &Fit, o: &Options) -> Result<Raster, String> {
         let (c, row) = ((c - ox) / sx, (row - oy) / sy);
         (c.is_finite() && row.is_finite()).then_some((c, row))
     };
-    sampled(None, r, &g, canvas, o.resampling, &source, o.name.clone())
+    let held = Holding::of((g.width as u64).saturating_mul(g.height as u64).saturating_mul(out_bands as u64).saturating_mul(4));
+    let mut out = sampled(None, r, &g, canvas, o.resampling, &source, o.name.clone())?;
+    if let Some(natural) = widened_from {
+        out.lost.push(Note::loss(
+            LossCode::ApproximatedWarpGrid,
+            format!(
+                "warped as {} × {} cells, each {:.0}% wider than the image's pixels on the ground, to stay within this computer's limit for one raster",
+                g.width,
+                g.height,
+                (cell / natural - 1.0) * 100.0
+            ),
+        ));
+    }
+    Ok((out, held))
 }
 
 /// Output grid dimensions `(width, height)` for `bounds` (`[min x, min y, max x, max y]`) at `cell`.
@@ -608,6 +636,27 @@ pub fn project_values_on(threads: Option<usize>, r: &Raster, g: &Grid, method: M
 pub fn aggregated_threads(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, bands: usize) -> usize {
     let work = dst_w.saturating_mul(dst_h).saturating_add(src_w.saturating_mul(src_h)).saturating_mul(bands.saturating_add(1));
     crate::parallel::threads_for_rows(dst_h, work, dst_w.saturating_add(1).saturating_mul(56))
+}
+
+/// Samples (of 4 bytes) that `mode` keeps for each pixel of a cell of `bands` bands: values and
+/// weights by band and one band's opaque ones, in lists that grow by doubling, and the table that
+/// counts them.
+pub fn mode_samples_per_pixel(bands: usize) -> usize {
+    bands.saturating_mul(4).saturating_add(2 + MODE_TABLE_SAMPLES_PER_VALUE)
+}
+
+/// Per-distinct-value sample equivalent (in 4-byte `f32` samples) for [`mode_of`]'s
+/// `HashMap<u32, usize>` frequency table during growth: `(u32, usize)` is 16 bytes plus 1 control
+/// byte per bucket, and while doubling at 7/8 load both the old and new tables exist (~3.43×
+/// buckets/entry, ~58.3 bytes/entry <= 15 `f32` samples).
+const MODE_TABLE_SAMPLES_PER_VALUE: usize = 15;
+
+/// The most threads whose scratch for `mode` — `ow` output columns of corner edges plus `cell`
+/// pixels in the largest cell — fits the budget.
+fn mode_threads(cell: usize, bands: usize, ow: usize) -> usize {
+    let edges = ow.saturating_add(1).saturating_mul(56);
+    let mode = cell.saturating_mul(mode_samples_per_pixel(bands)).saturating_mul(4);
+    crate::parallel::threads_for_scratch(usize::MAX, 1, edges.saturating_add(mode))
 }
 
 /// Source pixels inside the bounding box of one output cell's corners `quad` (matching
@@ -1329,8 +1378,15 @@ fn aggregated(
     let each = Aggregate { r, canvas: &canvas, nearest, mode, round, wrap, eastward: g.cell_x > 0.0 };
     // A cell's work in `MIN_ROW_WORK`'s units (some 30 ns): its corners, and the pixels it takes
     // per band (the source's pixels, shared among the cells that cover them).
-    // A thread's scratch: two edges of corners.
-    let threads = threads.unwrap_or_else(|| aggregated_threads(w, h, ow, oh, canvas.nb));
+    // A thread's scratch: two edges of corners and, for Mode, the pixels of its largest cell.
+    let threads = threads.unwrap_or_else(|| {
+        let threads = aggregated_threads(w, h, ow, oh, canvas.nb);
+        if !mode || threads <= 1 {
+            return threads;
+        }
+        let cell = mode_max_covered_pixels(r.width, r.height, r.transform, r.crs, g).unwrap_or(w.saturating_mul(h));
+        threads.min(mode_threads(cell, canvas.nb, ow))
+    });
     crate::control::begin(oh);
     crate::parallel::for_each_row(
         Rows::of(&mut bands, ow),
@@ -1609,6 +1665,30 @@ mod tests {
             }
         }
         v
+    }
+
+    /// A grid made wider than the image's pixels to fit the limit says so (#6156); one within it, or
+    /// with a cell asked for, doesn't. The output is counted as held either way.
+    #[test]
+    fn a_warp_made_coarser_for_memory_says_so() {
+        let r = scan(40, 30, vec![vec![1.0; 1200]], ColorHint::Gray, "Float32");
+        let map = |c: f64, rw: f64| (500_000.0 + 10.0 * c, 4_000_000.0 - 10.0 * rw);
+        let fit = georef::fit(Kind::Affine, &gcps(40.0, 30.0, map)).unwrap();
+        let said = |out: &Raster| -> Vec<String> {
+            out.lost.iter().filter(|n| n.loss == Some(LossCode::ApproximatedWarpGrid)).map(|n| n.text.clone()).collect()
+        };
+        let (out, held) = warp_within(&r, &fit, &opts(None, Resampling::Nearest), 600).unwrap();
+        assert!(out.width < 40, "{}", out.width);
+        let notes = said(&out);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let grid = format!("warped as {} × {} cells, each ", out.width, out.height);
+        assert!(notes[0].starts_with(&grid) && notes[0].contains("% wider than the image's pixels"), "{notes:?}");
+        assert_eq!(held.bytes(), u64::from(out.width) * u64::from(out.height) * 4);
+        for (cell, max) in [(None, 1_000_000), (Some(20.0), 600)] {
+            let (out, held) = warp_within(&r, &fit, &opts(cell, Resampling::Nearest), max).unwrap();
+            assert!(said(&out).is_empty(), "{cell:?} {max}");
+            assert_eq!(held.bytes(), u64::from(out.width) * u64::from(out.height) * 4);
+        }
     }
 
     #[test]
@@ -2621,6 +2701,17 @@ mod tests {
         let at_eight = |x: f64, y: f64| if x == 180.0 { Some((8.25, (90.0 - y) / 90.0)) } else { folded(x, y) };
         // Columns 0 to 3: (1 + 100 + 100 + 100) / 4.
         assert_eq!(one_cell(&r, 180.0, 360.0, false, &at_eight), Some(75.25));
+    }
+
+    /// Each thread of a Mode run holds its largest cell's pixels: more of them, fewer threads (#2008).
+    #[test]
+    fn mode_threads_follow_the_largest_cell() {
+        let all = rustgis_data::threads::max();
+        assert_eq!(mode_threads(4, 1, 0), all, "small cells keep every thread");
+        let cell = rustgis_data::memory::thread_scratch() / (4 * mode_samples_per_pixel(3));
+        assert_eq!(mode_threads(cell / 2 + 9, 3, 0), 2.min(all), "one beside the first");
+        assert_eq!(mode_threads(cell * 4, 3, 0), 1, "one thread always runs");
+        assert_eq!(mode_threads(usize::MAX, usize::MAX, usize::MAX), 1);
     }
 
     #[test]
