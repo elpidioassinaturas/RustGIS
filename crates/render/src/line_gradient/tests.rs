@@ -264,8 +264,11 @@ fn a_layer_past_memory_fades_thinned_and_says_so() {
         rustgis_map::merge::ROOM_AT_MOST.with(|a| a.set(None));
         assert_along(&pm, (200, 100), 0.5);
         assert_eq!(map.layers[0].projected_cache().len(), usize::from(whole), "the whole copy held");
-        let said: Vec<String> = crate::approximations::take().into_iter().map(|n| n.text).collect();
-        assert_eq!(said.iter().any(|t| t.contains("may shift")), !whole, "{said:?}");
+        let said = crate::approximations::take();
+        let coded = |n: &rustgis_data::loss::Note| {
+            n.loss == Some(rustgis_data::loss::LossCode::ApproximatedLineGradient) && n.text.contains("may shift")
+        };
+        assert_eq!(said.iter().filter(|n| coded(n)).count(), usize::from(!whole), "{said:?}");
     }
 }
 

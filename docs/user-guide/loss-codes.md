@@ -1217,6 +1217,14 @@ Arrow lines of an imported style were drawn otherwise than QGIS draws them: widt
 
 **What to do:** Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.
 
+### `approximated.line-gradient` { #approximated.line-gradient }
+
+A layer whose strokes change colour along the line (a stroke's gradient) was drawn from a copy with fewer vertices, because memory has no room for its full shapes. A winding stretch is shorter in that copy, so the colours along it may shift a little as the map zooms. The layer's own data is not changed.
+
+**Where you see it:** drawing a very large line layer with a gradient on one of its strokes, on a map, in a layout or in an export.
+
+**What to do:** Filter or clip the layer to fewer features, or close other work that holds memory, to keep the colours still.
+
 ### `approximated.mark-offset` { #approximated.mark-offset }
 
 Marks of an imported style were put nearer than QGIS puts them: a point's or a marker line's mark offset (with the line's own offset) past the farthest RustGIS puts a mark, 10,000 points along a line or 100 points to its side, drawn at that, and one that doesn't read as a number, or offsets infinite both ways whose sum isn't a number, drawn at none.
