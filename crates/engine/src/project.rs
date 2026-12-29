@@ -165,6 +165,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-section-line",
     "layout-profile-fills",
     "layout-section-scale",
+    "layout-section-points",
+    "layout-profile-highlight",
     "layout-bivariate",
     "layout-bivariate-shares",
     NATIVE_COORDINATES,
@@ -184,6 +186,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-subtitle",
     "layout-legend-patch-size",
     "layout-legend-patch-shape",
+    "layout-legend-line-patch",
+    "layout-legend-scaling",
     "layout-legend-wrap",
     "layout-legend-font",
     "layout-legend-level-style",
@@ -233,6 +237,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-credit",
     ATTENTION_EXCLUSIONS,
     "unique-keep-order",
+    UNIQUE_HEADING,
     CLASSES_OFF,
     FILL_LEVELS,
     LINE_ARROWS,
@@ -291,7 +296,11 @@ pub const CAPABILITIES: &[&str] = &[
     TABLE_DEFINITION_QUERY,
     "shaded-relief-tones",
     "layout-picture-clip",
+    BLEND_ADD,
 ];
+/// A layer or tile layer of additive blend (`Blend::Add`, #2521): an older reader doesn't know the
+/// mode, so it can't read the layer.
+pub(crate) const BLEND_ADD: &str = "blend-add";
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.
 pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
@@ -353,6 +362,8 @@ pub(crate) const POLYGONS_INVERTED: &str = "polygons-inverted";
 /// displacement renderer, #882 piece 8c), left out of the layer's groups: an older reader would
 /// group them, and save the project without them.
 pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
+/// A heading set by hand over Unique Values' classes (#2549).
+pub(crate) const UNIQUE_HEADING: &str = "unique-heading";
 /// A layer keeps exclusions from Needs attention (`layers[].exclusions`): an older reader would
 /// drop them on saving, and the features they covered would need attention again.
 pub(crate) const ATTENTION_EXCLUSIONS: &str = "attention-exclusions";

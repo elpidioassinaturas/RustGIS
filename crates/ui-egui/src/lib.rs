@@ -54,6 +54,7 @@ mod embeddingsui;
 mod exportjob;
 mod exprcomplete;
 mod extensionsui;
+mod extracttiles;
 mod failureui;
 mod fieldlists;
 mod fieldmenu;
@@ -100,6 +101,7 @@ pub mod layout_reach;
 mod matchcount;
 mod measure_units;
 mod modeldesigner;
+mod move_token;
 mod navui;
 mod nldiui;
 mod opendataui;
@@ -113,6 +115,7 @@ mod pointscaleui;
 mod popupmedia;
 mod portalsui;
 mod problemreport;
+mod profilelayout;
 mod publicationwizard;
 mod readbudgetui;
 mod scalelistui;
@@ -1789,6 +1792,8 @@ pub struct UiState {
     /// The recording the read (`readjob`) or background tool now landing was asked in: its step goes
     /// to no other.
     pub(crate) landing_read_recording: Option<Option<u64>>,
+    /// A command the Georeference pane asks again at every pause in its points is running: its refusal is said in the pane, not as a toast.
+    pub(crate) quiet_failure: bool,
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
     pub(crate) landing_download_recording: Option<Option<u64>>,
@@ -1834,6 +1839,9 @@ pub struct UiState {
     /// Add From Service's list: its filter, a time-enabled layer's date, and the directories
     /// opened on the way to the service shown (Back returns to them).
     pub service_browse: ServiceBrowse,
+    /// The form with an Address box shown last, and which opening of a dialog that was. Kept
+    /// here as a dialog replaced starts afresh ([`move_token::forget_closed`]).
+    pub(crate) address_form: Option<(&'static str, u64)>,
     /// Service layers added from the dialog or the Connections tree that wait on a document
     /// (a tileset list, a coverage's description) before they are added.
     pub service_steps: Vec<ServiceStep>,
@@ -2108,6 +2116,7 @@ impl Default for UiState {
             recorded_url_requests: std::collections::HashMap::new(),
             starting_recording_gen: None,
             landing_read_recording: None,
+            quiet_failure: false,
             landing_download_recording: None,
             reads_opened: 0,
             window_reads: Vec::new(),
@@ -2123,6 +2132,7 @@ impl Default for UiState {
             starting_link: None,
             service: None,
             service_browse: ServiceBrowse::default(),
+            address_form: None,
             service_steps: Vec::new(),
             web_services: Default::default(),
             service_import: None,
@@ -4281,7 +4291,7 @@ impl RustGisApp {
                 if georef_asking && !save_asking && !model_asking {
                     georef_held += paths.len();
                 } else {
-                    held += 1;
+                    held += paths.len();
                 }
                 continue;
             }
@@ -4319,6 +4329,34 @@ impl RustGisApp {
             } else {
                 let names = paths.iter().map(|p| p.display().to_string()).collect();
                 assistantpictures::attach_paths(self, names);
+            }
+            return Ok(Value::Null);
+        }
+        if purpose == "data" && paths.len() > 1 {
+            // A Shapefile reads its companions itself; the picker worker already drops
+            // filesystem-matched companions off the UI thread, and this catches exact-stem
+            // companions for paths arriving directly in tests or other pickers.
+            let paths = filedialog::drop_picked_shapefile_companions(paths.to_vec(), false);
+            let mut skipped = Vec::new();
+            for path in paths {
+                let path = path.display().to_string();
+                let mark = self.session.notice_mark();
+                // Imports that open a separate form or replace the project must be picked alone.
+                if !layerchooser::adds_in_batch(&path) {
+                    skipped.push(path);
+                } else if let Err(error) = layerchooser::add_file(self, &path) {
+                    let text = Session::redacted(&error);
+                    if !self.session.notices_since(mark).iter().any(|notice| notice.error && notice.text == text.as_str()) {
+                        self.session.notify_redacted(text, true);
+                    }
+                }
+            }
+            if skipped.len() == 1 {
+                let text = i18n::fmt("{file} wasn't opened. Choose it on its own.", &[("file", &skipped[0])]);
+                self.session.notify(text, true);
+            } else if skipped.len() > 1 {
+                let text = i18n::fmt("{n} files weren't opened. Choose them one at a time.", &[("n", &skipped.len().to_string())]);
+                self.session.notify(text, true);
             }
             return Ok(Value::Null);
         }
@@ -5440,8 +5478,17 @@ impl RustGisApp {
     /// Retires the off-frame reads of the project just replaced, noting the one now open.
     fn retire_reads_of_replaced_project(&mut self) {
         self.ui.reads_opened = self.session.opened;
+        // The Profile pane's chart, and a read of one under way, are of the old project's layers
+        // (#5194). One asked of the new project is kept.
+        if self.ws.profile_source.as_ref().is_some_and(|s| !s.of_project(self.session.opened)) {
+            (self.ws.profile, self.ws.profile_source) = (None, None);
+            self.ws.profile_request = self.ws.profile_request.wrapping_add(1);
+        }
         self.ui.data_links.clear();
         self.ui.starting_link = None;
+        if self.dialogs.open.is_none() {
+            self.dialogs.url_retry = None;
+        }
         self.ui.recorded_downloads.clear();
         self.ui.recorded_url_requests.clear();
         self.retire_cog_probes();
@@ -5805,6 +5852,14 @@ impl RustGisApp {
             {
                 return readjob::run(self, command, params);
             }
+            // A Zarr variable is read from its store, unless the dialog fetched the slice itself.
+            if id == "layer.addZarr" && params.get("ran").is_none_or(Value::is_null) {
+                return readjob::run(self, "layer.addZarr", params);
+            }
+            // A STAC cube's search, sample and first headers, and a catalogue entry's.
+            if let Some(command) = ["stac.addCube", "cube.open"].into_iter().find(|command| *command == id) {
+                return readjob::run(self, command, params);
+            }
             // The ribbon's Cancel stops the fill it was pressed for as well as the automatic ones.
             if id == "cache.cancel" {
                 self.reads.cancel_fill();
@@ -5866,15 +5921,6 @@ impl RustGisApp {
             // with progress and Cancel; the project is put in place as it lands.
             if id == "project.open" {
                 return readjob::run(self, "project.open", params);
-            }
-            // Publishing to GeoLens exports the layer and talks to the server: on a thread of its
-            // own, with progress and Cancel, the connection's login opened first as the command
-            // opens it when it runs here.
-            if let Some(command) = ["share.analyzeGeoLens", "share.publishGeoLens"].into_iter().find(|c| *c == id) {
-                return self.dispatch_background_start(command, params, |app, command, params| {
-                    rustgis_engine::cmd::geolens::open_login(&mut app.session, &params)?;
-                    exportjob::start(app, command, params)
-                });
             }
             // The same writer the export dialogs use. Save offered to a download service and
             // conversion returning text need their inline answers. A map export waits inline
@@ -5977,7 +6023,7 @@ impl RustGisApp {
 
     /// `id` refused as it would change the project another replaces as it opens: said, as the
     /// controls that ask for it (the Format pane's) don't say what they're answered.
-    fn refused_while_opening(&mut self, id: &str) -> String {
+    pub(crate) fn refused_while_opening(&mut self, id: &str) -> String {
         let error = tl!("A project is opening: wait for it, or cancel it, then try again.").to_string();
         let mark = self.session.notice_mark();
         self.command_failed(id, &error, mark);
@@ -6210,7 +6256,11 @@ impl RustGisApp {
             analysispane::georef_end_edit_and_selection(&mut self.workflow);
         }
         if let Err(e) = &r {
-            self.command_failed(id, e, notice_mark);
+            if self.ui.quiet_failure {
+                self.session.withdraw_error_notices_since(notice_mark, e);
+            } else {
+                self.command_failed(id, e, notice_mark);
+            }
         }
         // A field package from home opened: the rows it gave are kept on a thread of their own,
         // with progress and Cancel, rather than as it opens.
@@ -7999,6 +8049,7 @@ impl RustGisApp {
                 // A refusal is told with what the server said (#509).
                 let slot = fetch_detailed_into(&caps);
                 // The dialog shows the address connected to, however the connection was asked for.
+                self.dialogs.move_token = Default::default();
                 self.dialogs.text = rustgis_engine::data::login_address::inner(url).to_string();
                 self.dialogs.connection = connection;
                 self.ui.service = Some(ServiceConn {
@@ -9335,6 +9386,17 @@ impl RustGisApp {
                     });
                     return Ok(Value::Null);
                 }
+                if which == "extractTiles" {
+                    let form = extracttiles::Form::new(&self.session, p)?;
+                    self.dialogs.replace_with(dialogs::Dialogs {
+                        open: Some("extractTiles"),
+                        extract: Some(form),
+                        ask_focus: true,
+                        reset_collapse: true,
+                        ..Default::default()
+                    });
+                    return Ok(Value::Null);
+                }
                 if matches!(which, "repairSource" | "repairTiles") {
                     let form = (|| {
                         let target = if which == "repairSource" {
@@ -9605,6 +9667,9 @@ impl RustGisApp {
 
     fn start_url_download(&mut self) -> u64 {
         let id = self.session.download_started();
+        if let Some(retry) = &mut self.dialogs.url_retry {
+            retry.downloading(id);
+        }
         if let Some(link) = self.ui.starting_link.and_then(|i| self.ui.data_links.get_mut(i)) {
             link.downloads.push(id);
         }
@@ -9792,6 +9857,9 @@ impl RustGisApp {
                 if let Some(link) = self.ui.starting_link.and_then(|i| self.ui.data_links.get_mut(i)) {
                     link.probes.push(Arc::downgrade(&slot));
                 }
+                if let Some(retry) = &mut self.dialogs.url_retry {
+                    retry.probing(&slot);
+                }
                 self.ui.cog_probes.push((probe, claim, slot));
                 return Ok(Value::Null);
             }
@@ -9914,7 +9982,13 @@ impl RustGisApp {
                     let shown = rustgis_engine::sources::address_in_message(&url);
                     self.session.notify(i18n::fmt("Reading {url}…", &[("url", &shown)]), false);
                 }
-                return self.start_range_read(id, url, p.clone(), q, area);
+                let result = self.start_range_read(id, url, p.clone(), q, area);
+                if let Err(e) = &result
+                    && self.dialogs.open.is_none()
+                {
+                    move_token::finished(self, Some(id), Some(e));
+                }
+                return result;
             }
             let shown = rustgis_engine::sources::address_in_message(&url);
             self.session.notify(i18n::fmt("Downloading {url}…", &[("url", &shown)]), false);
@@ -10007,6 +10081,9 @@ impl RustGisApp {
                 self.session.notify(e, true);
                 continue;
             }
+            if let Some(retry) = &mut self.dialogs.url_retry {
+                retry.resume(&probe);
+            }
             let origin = connectiontree::take_origin_key(&mut p);
             let url = p.get("url").and_then(Value::as_str).unwrap_or("").to_string();
             // A Parquet table, this probe found: read by range instead of downloaded (`add_url`).
@@ -10039,10 +10116,12 @@ impl RustGisApp {
                             connectiontree::name_recent(self, before, origin.as_deref());
                             self.map.invalidate();
                             self.landed_in_dialog(&pending, Ok(()));
+                            move_token::finished(self, None, None);
                         }
                         Err(e) => {
                             self.session.request_failed(&pending, &e);
                             self.landed_in_dialog(&pending, Err(&e));
+                            move_token::finished(self, None, Some(&e));
                         }
                     }
                 }
@@ -10065,6 +10144,7 @@ impl RustGisApp {
                     if let Err(e) = started {
                         self.session.request_failed(&pending, &e);
                         self.landed_in_dialog(&pending, Err(&e));
+                        move_token::finished(self, None, Some(&e));
                         self.command_failed("layer.addUrl", &e, notice_mark);
                     }
                 }
@@ -10086,6 +10166,7 @@ impl RustGisApp {
                         self.session.download_failed(id);
                     }
                     self.landed_in_dialog(&p, Err(&e));
+                    move_token::finished(self, None, Some(&e));
                     let mark = self.session.notice_mark();
                     self.session.notify(e.clone(), true);
                     self.keep_download_failure(mark, asked, &url, &e);
@@ -10281,6 +10362,7 @@ impl RustGisApp {
             Some((landed.url, landed.params))
         });
         let Some((url, mut p)) = cancelled else { return };
+        move_token::finished(self, Some(id), None);
         self.ui.recorded_downloads.remove(&id);
         connectiontree::take_origin_key(&mut p);
         let e = tl!("cancelled");
@@ -10504,6 +10586,7 @@ impl RustGisApp {
         rustgis_engine::cmd::geolibre::discard_pending(&mut self.session, p);
         let why = rustgis_engine::sources::message_with_address(url, &e);
         self.landed_in_dialog(p, Err(&why));
+        move_token::finished(self, Some(id), Some(&why));
         let mark = self.session.notice_mark();
         self.session.notify(why.clone(), true);
         self.keep_download_failure(mark, asked, url, &why);
@@ -10773,6 +10856,7 @@ impl RustGisApp {
     fn add_download(&mut self, landed: serviceui::Landed, current: bool) {
         let serviceui::Landed { id, url, params: mut p, origin } = landed;
         if !current {
+            move_token::finished(self, Some(id), None);
             let shown = rustgis_engine::sources::address_in_message(&url);
             let why = i18n::fmt("{url}: downloaded after its project was closed, so it wasn't added", &[("url", &shown)]);
             self.session.request_failed(&p, &why);
@@ -10799,6 +10883,7 @@ impl RustGisApp {
                 }
                 self.map.invalidate();
                 self.landed_in_dialog(&pending, Ok(()));
+                move_token::finished(self, Some(id), None);
             }
             Err(e) => {
                 self.session.request_failed(&pending, &e);
@@ -10806,6 +10891,7 @@ impl RustGisApp {
                 // Running it said the error already; the dialog alone needs the address.
                 let why = rustgis_engine::sources::message_with_address(&url, &e);
                 self.landed_in_dialog(&pending, Err(&why));
+                move_token::finished(self, Some(id), Some(&why));
             }
         }
     }
@@ -11251,6 +11337,7 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         panes::poll_tool_run(self, ctx);
         self.poll_downloads();
+        extracttiles::poll(self, ctx);
         let _ = self.deliver_gp_files(Ok(Value::Null));
         // A value picked under Dynamic Text lasts while the text tool does, however the tool
         // changes (Esc, another tool, a text placed without Keep Tool, a command).
@@ -11711,6 +11798,7 @@ impl RustGisApp {
             return;
         }
         i18n::set_current(self.lang());
+        extracttiles::progress(self, &ctx);
         let t = theme::Tokens::get(&ctx);
         // Before the shortcuts and the panes: the text being typed in the Format pane is saved
         // while the window is behind another.
@@ -18067,15 +18155,62 @@ mod desktop_path_picker_tests {
     #[test]
     fn data_paths_open_through_add_data() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("points.csv");
+        let first = dir.path().join("points.csv");
+        let second = dir.path().join("more-points.csv");
+        let project = dir.path().join("other.rgis");
+        let drawing = dir.path().join("plan.dxf");
         let points = "name,lon,lat\nA,1,2\n";
-        std::fs::write(&path, points).unwrap();
+        std::fs::write(&first, points).unwrap();
+        std::fs::write(&second, points).unwrap();
         let (mut app, inbox, asked) = app_with_path_picker();
         app.run("ui.addData", Value::Null).unwrap();
         assert_eq!(*asked.lock().unwrap(), ["data"]);
-        inbox.lock().unwrap().push(PickedPaths::new("data", vec![path]));
-        app.take_picked_paths(&egui::Context::default());
-        assert!(app.session.map().layers.iter().any(|layer| layer.name == "points"), "{:?}", app.session.notices);
+        inbox.lock().unwrap().push(PickedPaths::new("data", vec![first, project.clone(), second]));
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+        output.textures_delta.clear();
+        for name in ["points", "more-points"] {
+            assert!(app.session.map().layers.iter().any(|layer| layer.name == name), "{name}: {:?}", app.session.notices);
+        }
+        assert!(app.session.notices.iter().any(|notice| notice.error && notice.text.contains("other.rgis")));
+        assert_eq!(app.session.project.name, "World Atlas");
+
+        // Several files that must be picked alone produce one counted notice.
+        let mark = app.session.notice_mark();
+        inbox.lock().unwrap().push(PickedPaths::new("data", vec![project, drawing]));
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+        output.textures_delta.clear();
+        let notices: Vec<_> = app.session.notices_since(mark).iter().filter(|n| n.error).collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].text.contains("2 files weren't opened"), "{notices:?}");
+    }
+
+    #[test]
+    fn a_data_pick_queues_one_shapefile_chooser_skips_companions_and_keeps_standalone_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let shape = dir.path().join("places.shp");
+        let index = dir.path().join("places.shx");
+        let attributes = dir.path().join("places.dbf");
+        let spatial_index = dir.path().join("places.sbn");
+        let metadata = dir.path().join("places.shp.xml");
+        let table = dir.path().join("table.dbf");
+        const ROW: &[u8] = include_bytes!("../../engine/testdata/reading-losses/shp-row.dbf");
+        std::fs::write(&shape, include_bytes!("../../engine/testdata/reading-losses/shp-point-xy.shp")).unwrap();
+        std::fs::write(&index, include_bytes!("../../engine/testdata/reading-losses/shp-point-xy.shx")).unwrap();
+        std::fs::write(&attributes, ROW).unwrap();
+        std::fs::write(&spatial_index, b"").unwrap();
+        std::fs::write(&metadata, b"<metadata/>").unwrap();
+        std::fs::write(&table, ROW).unwrap();
+        let (mut app, inbox, _) = app_with_path_picker();
+        app.run("ui.addData", Value::Null).unwrap();
+        inbox.lock().unwrap().push(PickedPaths::new("data", vec![attributes, index, spatial_index, metadata, shape.clone(), table]));
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.ui.choosing.len(), 1);
+        assert_eq!(std::path::Path::new(app.ui.choosing[0].path()).file_name(), shape.file_name());
+        assert!(!app.session.map().layers.iter().any(|layer| layer.name == "places"));
+        assert!(!app.session.project.tables.iter().any(|table| table.name == "places"));
+        assert!(app.session.project.tables.iter().any(|table| table.name == "table"), "{:?}", app.session.notices);
+        assert!(!app.session.notices.iter().any(|notice| notice.error), "{:?}", app.session.notices);
     }
 
     #[test]
@@ -18220,6 +18355,10 @@ mod desktop_path_picker_tests {
         app.take_picked_paths(&egui::Context::default());
         assert_eq!(app.session.project.name, before, "the project path waits for the model question");
         assert!(app.session.notices.iter().any(|notice| notice.text.contains("Another file wasn't opened")), "{:?}", app.session.notices);
+        let files = vec!["a.csv".into(), "b.csv".into(), "c.csv".into()];
+        inbox.lock().unwrap().push(PickedPaths::new("data", files));
+        app.take_picked_paths(&egui::Context::default());
+        assert!(app.session.notices.iter().any(|notice| notice.text.contains("3 other files weren't opened")), "{:?}", app.session.notices);
     }
 
     #[test]

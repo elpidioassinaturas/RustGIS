@@ -682,13 +682,18 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
   are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
   runs through (where several are at one place, the first's), and the one hull of a whole layer has
   them when every feature in it does.
-- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry, Clip, Erase
-  and Bend Lines. A repaired, cut or bent feature has none, nor has one written without its
-  geometry, with a notice.
+- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry and Bend
+  Lines. A repaired or bent feature has none, nor has one written without its geometry, with a
+  notice.
+- *Keeps source values and interpolates along source edges*: Clip, Erase, Intersect, Identity,
+  Union, Symmetrical Difference, Update and Split. Where both layers give a value the input
+  feature's value takes precedence. A cut vertex can use the other layer's value when both layers
+  record the same vertical system. A vertex without a source value is left empty. The run counts
+  interpolated and missing values.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
 - *Drops them*, with a notice: every other tool that makes features from its input's, such as
-  Buffer, Intersect and Dissolve, which work in x and y.
+  Buffer and Dissolve, which work in x and y.
 
 No tool makes up a height, and one the data doesn't give is never written as 0. A result's heights
 are recorded in the vertical system of the layer they came from. Heights are not converted: when
@@ -2488,7 +2493,7 @@ click them on the map:
 | Data Engineering | Counts, nulls, distinct values, min, max and mean of every field |
 | Exploratory Analysis | Histograms and correlations of numeric fields |
 | Embeddings | The features most like the selected one, by their numeric attributes |
-| Data Interop | KML, GPX, CSV with WKT, GeoJSON or CSV |
+| Data Interop | KML, GPX, CSV with WKT (including heights and measures), GeoJSON or CSV |
 
 Data Engineering uses every resident row, independently of the layer's selection and map filters.
 Its min, max and mean of a numeric field leave out values that aren't finite numbers (NaN,
@@ -3100,8 +3105,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   scale a north-up grid, as RustGIS's geotransform has no rotation. **Pick on Map** adds a
   control point from two clicks, on the image and then where it belongs on the map (column and
   row are the pixels of the file, also for a raster shown reduced), and stays on
-  for the next one; hide or fade the image if it covers the place. After **Check Fit** the table
-  shows each point's residual in pixels. Fitted to the view, the raster
+  for the next one; hide or fade the image if it covers the place. The table shows
+  each point's residual in pixels once the pane has fitted the points (see below). Fitted to the view, the raster
   is placed in the map's own system on a flat map of the Earth (Web Mercator's EPSG:3857, the map's
   EPSG or ESRI code, or a preset's definition), so it fills the view as drawn; on the globe and
   another body's map, over the longitude and latitude box the view shows. A turned or tilted map
@@ -3211,10 +3216,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   system, with an automatic cell size and bilinear resampling (nearest for a palette image): a fit made with other
   output options loses them. If its file is missing on open the layer opens with a notice and no pixels; Repair
   Data Source relinks it, keeping the fit.
-  **Check Fit** shows the RMSE and each point's residual and
-  leave-one-out error for the chosen transformation, and **Compare All** the RMSE and leave-one-out
+  The pane fits the points by itself with the chosen transformation, once they, the transformation, the points' system and the scan have
+  stayed as they are for a moment (so typing a cell makes one fit), and shows the RMSE and each point's residual and
+  leave-one-out error (the browser leaves the leave-one-out error to **Compare All**); it asks for no fit while fewer points are switched on than the transformation needs, a cell isn't a number yet or
+  there are more than 1000 points, and says why. A spline of more than 250 points isn't fitted by
+  itself: use **Compare All** or Apply. A fit stopped with Cancel waits for a point, the layer or the points' system to change
+  (not for another transformation) and says so. **Compare All** shows the RMSE and leave-one-out
   error of every transformation, the recommended one starred, with why one can't be fitted under the
-  table. A warp, Check Fit and Compare All run on a thread of their own with progress and Cancel, and so does
+  table. A warp, the pane's fit and Compare All run on a thread of their own with progress and Cancel, and so does
   a shift and scale; a warp with `path` writes its file beside the place it is for and puts it there as the layer
   lands, so a Cancel leaves what was there. The browser, the Assistant, MCP, scripts and tasks run them where the
   command runs.

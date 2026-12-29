@@ -226,6 +226,9 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
             keep_order,
             ..
         } => {
+            if layer.renderer.heading().is_some() {
+                said.dropped("the heading over its classes in the Layers pane, which a QGIS style doesn't hold");
+            }
             let attr = match expression {
                 Some(e) => {
                     if super::to_sql(e).as_deref() != Some(e.trim()) {
@@ -1288,6 +1291,7 @@ fn blend_mode(b: Blend) -> u8 {
         Blend::Normal => 0,
         Blend::Lighten => 1,
         Blend::Screen => 2,
+        Blend::Add => 4,
         Blend::Darken => 5,
         Blend::Multiply => 6,
         Blend::Overlay => 8,
