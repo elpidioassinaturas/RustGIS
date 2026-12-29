@@ -613,9 +613,22 @@ fn integrated_ok() -> &'static Mutex<HashSet<String>> {
 /// Shares a live connection. Project reopening sends only credentials supplied this session,
 /// never SQLCMDPASSWORD or the Windows identity to an address not explicitly added this session.
 pub fn connect(address: &str, ask: bool) -> Result<Arc<Conn>> {
+    connect_with(address, ask, None)
+}
+
+/// Connects to a database as the user adding it ([`connect`] with `ask`), with `password` when
+/// given: one typed for this add, not whatever was remembered for the address since (another
+/// add of it may have been asked for meanwhile).
+pub fn connect_given(address: &str, password: Option<&str>) -> Result<Arc<Conn>> {
+    connect_with(address, true, password)
+}
+
+fn connect_with(address: &str, ask: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let config = config(address)?;
-    let password =
-        super::duckdb::remembered_password(address).or_else(|| if ask { super::duckdb::ambient_password("sqlserver") } else { None });
+    let password = given
+        .map(str::to_string)
+        .or_else(|| super::duckdb::remembered_password(address))
+        .or_else(|| if ask { super::duckdb::ambient_password("sqlserver") } else { None });
     let _ = auth_method(&config.login, password.as_deref())?;
     if config.login == Login::Integrated && !ask && !integrated_ok().lock().unwrap_or_else(|e| e.into_inner()).contains(address) {
         return Err(DataError::Format("signing in as the Windows user needs the database added this session".into()));
