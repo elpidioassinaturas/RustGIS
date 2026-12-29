@@ -350,8 +350,14 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
     }
-    // Fields are matched by name; the rest are left empty.
-    let map: Vec<Option<usize>> = l.dataset.fields.iter().map(|f| src.field_index(&f.name)).collect();
+    // Fields are matched by name; the rest are left empty. A joined field is its join's to fill.
+    let joined = super::join::joined_columns(l);
+    let fields = l.dataset.fields.iter().enumerate();
+    let map: Vec<Option<usize>> = fields.map(|(i, f)| src.field_index(&f.name).filter(|_| !joined.contains(&i))).collect();
+    // The copied columns those fields don't take, and each value in them with its new row.
+    let theirs = joined.iter().filter_map(|&i| l.dataset.fields.get(i));
+    let theirs: Vec<(String, FieldType, usize)> = theirs.filter_map(|f| Some((f.name.clone(), f.ty, src.field_index(&f.name)?))).collect();
+    let mut left: Vec<(usize, &str, Attr)> = Vec::new();
     let first = l.dataset.features.len();
     // Per field, what converting the pasted values cut, and the values that aren't null but that
     // the field can't hold.
@@ -373,6 +379,11 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
         next = next.saturating_add(1);
+        for (name, ty, at) in &theirs {
+            if let Some(v) = values.get(*at).filter(|v| !v.is_null()) {
+                left.push((l.dataset.features.len(), name, coerce(v, *ty).0));
+            }
+        }
         let attrs = l
             .dataset
             .fields
@@ -441,6 +452,13 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     )?;
     s.map_mut().layers.iter_mut().filter(|o| o.id != id).for_each(|o| o.selection.clear());
     s.notify(format!("Pasted {n} features into {name}"), false);
+    if !left.is_empty() {
+        let lost = super::join::not_given(s, id, &left);
+        if lost > 0 {
+            let text = format!("Paste: {lost} pasted value(s) of joined fields differ from what the join gives, and were left to the join");
+            notices.push(Note::loss(LossCode::DroppedValue, text));
+        }
+    }
     for notice in said.into_iter().chain(notices) {
         s.say(notice);
     }

@@ -54,8 +54,9 @@ pub struct Applied {
     /// columns, and its own fields.
     pub from: Vec<Piece>,
     pub from_fields: Vec<Field>,
-    /// The join was refused for want of memory: the next command tries it again.
-    pub short: bool,
+    /// The bytes a join refused for want of memory needed: a command tries it again once that much
+    /// is planned.
+    pub short: Option<u64>,
     /// The join was refused as the layer's data design names a field it would add: the first
     /// command after the design no longer does brings it back.
     pub blocked: bool,
