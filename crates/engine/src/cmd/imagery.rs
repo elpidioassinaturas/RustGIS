@@ -4265,23 +4265,23 @@ impl Tiles {
         let name = if given.is_empty() { format!("{}_mosaic", first.name) } else { given };
         let at: Vec<(usize, usize)> = places.iter().map(|(pc, pr)| ((pc - c0) as usize, (pr - r0) as usize)).collect();
         let size = (w as usize, h as usize);
-        let bands = match overlap {
-            None => first_wins(&rs, &at, size, fill)?,
+        let (bands, data_type) = match overlap {
+            None => (first_wins(&rs, &at, size, fill)?, first.data_type.clone()),
             Some(overlap) => {
                 let placed: Vec<(&Raster, (usize, usize))> = rs.iter().map(|r| &**r).zip(at).collect();
-                let (bands, lost) = rasterops::mosaic_aligned(&placed, size, first.band_count(), overlap, fill)?;
+                let rasterops::Aligned { bands, data_type, lost } =
+                    rasterops::mosaic_aligned(&placed, size, first.band_count(), overlap, fill)?;
                 if lost > 0 {
                     let text =
                         format!("{name}: {lost} value(s) equal {fill}, the mosaic's no-data value ({}'s), and read as no-data", first.name);
                     losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text));
                 }
-                bands
+                (bands, data_type)
             }
         };
         let o = first.transform.to_world(c0 as f64, r0 as f64);
         let gt = GeoTransform { origin_x: o.x, origin_y: o.y, ..first.transform };
-        let mut out = Raster::new(name, w, h, bands, gt, first.crs, nodata, first.color.clone(), first.data_type.clone())
-            .map_err(|e| e.to_string())?;
+        let mut out = Raster::new(name, w, h, bands, gt, first.crs, nodata, first.color.clone(), data_type).map_err(|e| e.to_string())?;
         // Band metadata is the first input's, whichever operator settles the overlaps.
         // A later input's differing metadata is reported below.
         out.bands.iter_mut().zip(&first.bands).for_each(|(o, i)| {
@@ -4290,7 +4290,8 @@ impl Tiles {
         });
         out.copyright = first.copyright.clone();
         out.white_is_zero = first.white_is_zero;
-        out.sample_bits = first.sample_bits.filter(|bits| rs.iter().all(|r| r.sample_bits == Some(*bits)));
+        out.sample_bits =
+            first.sample_bits.filter(|bits| out.data_type == first.data_type && rs.iter().all(|r| r.sample_bits == Some(*bits)));
         // The first input's metadata accompanies its pixels; report other credits rather than
         // silently dropping them or attributing every input to the first one's owner.
         let credits = rs

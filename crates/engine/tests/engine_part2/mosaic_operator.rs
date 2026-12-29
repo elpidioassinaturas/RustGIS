@@ -113,25 +113,92 @@ fn a_mean_keeps_whole_number_types_and_does_not_overflow() {
         tile("i2", 0, 4, &[&[2.0, -2.0, 32767.0, 5.0]], Some(-32768.0), "Int16"),
         tile("i3", 0, 4, &[&[2.0, -2.0, 32767.0, 7.0]], Some(-32768.0), "Int16"),
         tile("f", 0, 4, &[&[2.0, 0.0, 32766.0, 5.5]], Some(-32768.0), "Float32"),
+        tile("whole", 0, 4, &[&[2.0, 3.0, 4.0, 5.0]], None, "Float32"),
         // Labelled whole, as a resampled raster is, but holding decimals.
         tile("half", 0, 4, &[&[1.5, -1.0, 32767.0, 5.0]], Some(-32768.0), "Int16"),
         tile("m1", 0, 2, &[&[big, -big]], None, "Float32"),
         tile("m2", 0, 2, &[&[big, -big]], None, "Float32"),
         tile("u1", 0, 2, &[&[65535.0, 0.0]], None, "UInt16"),
         tile("u2", 0, 2, &[&[65535.0, 1.0]], None, "UInt16"),
+        // 2^60 and its opposite cancel out, leaving what the ones beside them add.
+        tile("up", 0, 2, &[&[2f32.powi(60), 0.0]], None, "Int64"),
+        tile("down", 0, 2, &[&[-2f32.powi(60), 0.0]], None, "Int64"),
+        tile("one", 0, 2, &[&[1.0, 0.0]], None, "Int64"),
     ]);
     let m = mosaic(&mut s, &["i1", "i2"], "mean");
     assert_eq!((m.data_type.as_str(), m.bands[0].data.as_slice()), ("Int16", &[2.0, -2.0, 32767.0, 5.0][..]), "halves away from zero");
     let m = mosaic(&mut s, &["i1", "i2", "i3"], "mean");
     assert_eq!(m.bands[0].data, [2.0, -2.0, 32767.0, 6.0]);
     let m = mosaic(&mut s, &["i1", "f"], "mean");
-    assert_eq!(m.bands[0].data, [1.5, -0.5, 32766.5, 5.25], "a decimal input");
+    assert_eq!((m.data_type.as_str(), m.bands[0].data.as_slice()), ("Float32", &[1.5, -0.5, 32766.5, 5.25][..]), "a decimal input");
     let m = mosaic(&mut s, &["half", "i2"], "mean");
-    assert_eq!(m.bands[0].data, [1.75, -1.5, 32767.0, 5.0], "one input with a decimal: no cell is rounded");
+    let want = ("Float32", &[1.75, -1.5, 32767.0, 5.0][..]);
+    assert_eq!((m.data_type.as_str(), m.bands[0].data.as_slice()), want, "one input with a decimal: no cell is rounded");
+    let m = mosaic(&mut s, &["half", "i2"], "last");
+    assert_eq!((m.data_type.as_str(), m.bands[0].data[0]), ("Float32", 2.0), "decimals under a whole-number type");
+    // Whole numbers held as decimals, a class raster's say, leave the type as it was: no value needs it changed.
+    let m = mosaic(&mut s, &["i1", "whole"], "max");
+    assert_eq!((m.data_type.as_str(), m.bands[0].data.as_slice()), ("Int16", &[2.0, 3.0, 32767.0, 5.0][..]));
+    let m = mosaic(&mut s, &["i1", "whole"], "mean");
+    assert_eq!((m.data_type.as_str(), m.bands[0].data[0]), ("Float32", 1.5));
     let m = mosaic(&mut s, &["m1", "m2"], "mean");
     assert_eq!(m.bands[0].data, [big, -big]);
     let m = mosaic(&mut s, &["u1", "u2"], "mean");
     assert_eq!((m.data_type.as_str(), m.bands[0].data.as_slice()), ("UInt16", &[65535.0, 1.0][..]));
+    for order in [["up", "one", "down", "one"], ["up", "down", "one", "one"]] {
+        assert_eq!(mosaic(&mut s, &order, "mean").bands[0].data, [1.0, 0.0], "{order:?}");
+    }
+}
+
+/// Decimals that reach a mosaic whose first input is of bytes are in the file it writes: a colour
+/// file of one still labelled as bytes, with a no-data value bytes hold, would cut them.
+#[test]
+fn decimals_beside_a_byte_image_are_written() {
+    let image = |name: &str, bands: usize, v: f32, data_type: &str| {
+        let mut r = tile(name, 0, 2, &vec![&[v, v][..]; bands], Some(0.0), data_type);
+        r.color = ColorHint::Rgb { alpha: false };
+        r
+    };
+    let path = std::env::temp_dir().join(format!("rustgis-mosaic-decimals-{}.tif", std::process::id()));
+    for bands in [3, 5] {
+        let mut s = session([image("bytes", bands, 1.0, "UInt8"), image("floats", bands, 2.5, "Float32")]);
+        for (operator, want) in [("first", 1.0), ("last", 2.5), ("mean", 1.75), ("min", 1.0), ("max", 2.5)] {
+            let p = json!({"inputs": ["bytes", "floats"], "operator": operator, "path": path.display().to_string()});
+            s.run("raster.mosaic", &p).unwrap();
+            let written = rustgis_data::raster::read_path(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(written.bands.iter().take(3).all(|b| b.data == [want, want]), "{bands} {operator}: {:?}", written.bands[0].data);
+        }
+    }
+}
+
+/// Alpha is on its pixel type's scale (65535 is opaque in UInt16, 1 in Float32), so inputs of
+/// unlike types are brought to the mosaic's: opaque stays opaque, and half stays half.
+#[test]
+fn alpha_of_unlike_types_is_brought_to_one_scale() {
+    let image = |name: &str, alpha: [f32; 2], data_type: &str| {
+        let mut r = tile(name, 0, 2, &[&[9.0, 9.0], &alpha], None, data_type);
+        r.color = ColorHint::GrayAlpha;
+        r
+    };
+    let mut s = session([
+        image("bytes", [255.0, 128.0], "UInt8"),
+        image("shorts", [65535.0, 32768.0], "UInt16"),
+        image("floats", [1.0, 0.5], "Float32"),
+    ]);
+    for (inputs, data_type, alpha) in [
+        (["shorts", "floats"], "Float32", [1.0, 0.5]),
+        (["floats", "bytes"], "Float32", [1.0, 0.5]),
+        (["bytes", "shorts"], "UInt8", [255.0, 128.0]),
+    ] {
+        for operator in ["last", "mean", "min", "max"] {
+            let m = mosaic(&mut s, &inputs, operator);
+            assert_eq!((m.data_type.as_str(), &m.bands[0].data[..]), (data_type, &[9.0, 9.0][..]), "{inputs:?} {operator}");
+            let at = &m.bands[1].data;
+            assert!(at[0] == alpha[0] && (at[1] - alpha[1]).abs() < 0.003, "{inputs:?} {operator}: {at:?}");
+            assert!(data_type == "Float32" || at[1] == alpha[1], "{operator}: whole numbers stay whole");
+        }
+    }
 }
 
 /// A mean of class numbers is no class, so it is refused, by a colour table or by names; the
