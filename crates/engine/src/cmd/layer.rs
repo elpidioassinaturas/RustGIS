@@ -5253,7 +5253,7 @@ fn look_for_missing_codes(read: &(dyn std::any::Any + Send)) {
                 let tables = probed.iter().filter_map(|t| t.families.as_ref().ok()).flatten();
                 look_through(tables.filter_map(|(_, opened)| opened.as_ref().ok()?.rows.as_ref()?.as_ref().ok()));
             }
-            Prepared::Table(read) => look_through([&**read]),
+            Prepared::Table(read, _) => look_through([&**read]),
         }
     }
 }
@@ -7881,8 +7881,18 @@ enum Prepared {
         _reservations: Vec<crate::LivePostgisReservation>,
         _held: HeldRows,
     },
-    /// A registered table of an enterprise geodatabase, read whole.
-    Table(Box<(rustgis_data::Dataset, rustgis_data::ReadReport)>),
+    /// A registered table of an enterprise geodatabase, read whole ([`Prepared::table`]).
+    Table(Box<(rustgis_data::Dataset, rustgis_data::ReadReport)>, HeldRows),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Prepared {
+    /// A registered table's rows, counted as held until they land.
+    fn table(read: (rustgis_data::Dataset, rustgis_data::ReadReport)) -> Prepared {
+        let mut held = HeldRows::default();
+        held.add(&read);
+        Prepared::Table(Box::new(read), held)
+    }
 }
 
 /// A DuckDB file's tables converted ahead (#4605), or the add's error.
@@ -7911,8 +7921,10 @@ pub(crate) struct ConvertedFile {
 type ConvertedTable = (rustgis_data::source::duckdb::Output, Vec<PreparedSqlPart>);
 
 /// The rows read of a database's tables that haven't landed yet, counted in what the process holds
-/// ([`rustgis_data::memory::held`]): the next table's whole-read budget plans for what they leave,
-/// so one that doesn't fit is refused with its ways out, as other work's limits do meanwhile.
+/// ([`rustgis_data::memory::held`]). The next table's whole-read budget
+/// ([`rustgis_data::source::read_budget`]) plans for what they leave, as other work's limits do
+/// meanwhile, so one that doesn't fit is refused with its ways out; a table always gets the least a
+/// whole read does.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct HeldRows(rustgis_data::memory::Holding);
@@ -7920,8 +7932,7 @@ pub(crate) struct HeldRows(rustgis_data::memory::Holding);
 #[cfg(not(target_arch = "wasm32"))]
 impl HeldRows {
     /// Counts the rows `read` holds, those split off by geometry type included.
-    fn add(&mut self, read: &MaterializedDataset) {
-        let Ok((ds, report)) = read else { return };
+    fn add(&mut self, (ds, report): &(rustgis_data::Dataset, rustgis_data::ReadReport)) {
         let bytes = std::iter::once(ds).chain(&report.split).fold(0u64, |n, ds| n.saturating_add(ds.features.held_bytes() as u64));
         self.0.set(self.0.bytes().saturating_add(bytes));
     }
@@ -7992,8 +8003,8 @@ pub fn reads_database_ahead(p: &Value) -> bool {
 /// desktop app on a thread of its own: connecting, listing its tables and probing each (its
 /// geometry types, SRID, extent, count and columns), several PostGIS tables at once; a database of
 /// many tables over a slow link held the window for as long (#4302, #4605). The rows of a table small
-/// enough to load are read there too ([`read_rows`]). The layers are added where the command runs. A script or the command line reads where the command runs. Cancel is looked
-/// at after connecting, after listing and between tables; connecting and listing are steps without a
+/// enough to load are read there too ([`read_rows`]). The layers are added where the command runs.
+/// A script or the command line reads where the command runs. Cancel is looked at after connecting, after listing and between tables; connecting and listing are steps without a
 /// check, each held to the server's timeouts: 10 seconds to connect to PostGIS unless the connection
 /// says; signing in to MySQL and each statement (an enterprise geodatabase's listing makes several)
 /// up to about the statement timeout. It connects with the password this add was given (kept with
@@ -8113,8 +8124,7 @@ fn convert_file_tables(
     for (t, out) in converted {
         let out = match out {
             Ok(mut out) => {
-                let parts = materialize_sql_parts(&mut out, &t.label(), Some(&database), stream)?;
-                parts.iter().filter_map(|(_, rows)| rows.as_ref()).for_each(|rows| held.add(rows));
+                let parts = materialize_sql_parts(&mut out, &t.label(), Some(&database), stream, &mut held)?;
                 Ok((out, parts))
             }
             Err(e) => Err(e),
@@ -8537,7 +8547,7 @@ fn land_prepared(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::
             crs.land(s);
             land_live(s, p, db, &live, probed, listed)
         }
-        Prepared::Table(read) => {
+        Prepared::Table(read, _held) => {
             let rows = read.0.features.len();
             let added = add_read(s, p, *read, None)?;
             Ok(table_result(&added["id"], rows))
@@ -8575,7 +8585,7 @@ fn prepare_live(
                 .and_then(|catalog| catalog.find(l).filter(|i| i.kind == rustgis_data::source::geodatabase::ItemKind::Table).cloned());
             if let Some(item) = table {
                 let read = rustgis_data::source::sqlserver::read_table(conn, &item, table_rows()).map_err(err)?;
-                return Ok(Prepared::Table(Box::new(read)));
+                return Ok(Prepared::table(read));
             }
             let found = live.find(l).map_err(err)?;
             // A column asked for by name is the one wanted, so only the class's own choice is said.
@@ -8705,7 +8715,9 @@ fn read_rows(probed: &mut [Probed], stream: Option<&Value>) -> rustgis_data::Res
             Err(rustgis_data::DataError::Cancelled) => return Err(rustgis_data::DataError::Cancelled),
             read => read,
         };
-        held.add(&read);
+        if let Ok(rows) = &read {
+            held.add(rows);
+        }
         opened.rows = Some(read);
     }
     rustgis_data::progress::check()?;
@@ -9134,7 +9146,8 @@ fn materialize_if_not_streamed(src: &dyn rustgis_data::source::FeatureSource, q:
 /// [`rustgis_data::source::split::materialize`] path that [`add_converted_inner`] uses at
 /// landing (#5201). Sorts `out.parts` by [`bottom_first`] so part order matches [`duckdb_parts`].
 ///
-/// Checks Cancel before each part and after the loop and propagates
+/// The rows of each part are counted in `held` as they are read, before the next part's budget is
+/// planned. Checks Cancel before each part and after the loop and propagates
 /// [`rustgis_data::DataError::Cancelled`] immediately so a cancelled run drops all partially
 /// materialized datasets. Non-cancel open and materialization errors are carried per-part so
 /// [`add_converted_inner`] reports or skips them identically to synchronous execution without
@@ -9146,6 +9159,7 @@ fn materialize_sql_parts(
     name: &str,
     database: Option<&rustgis_data::source::duckdb::Database>,
     stream: Option<&Value>,
+    held: &mut HeldRows,
 ) -> Result<Vec<PreparedSqlPart>, String> {
     use rustgis_data::source::{duckdb::Database, parquet::ParquetSource};
     let original = match database {
@@ -9172,6 +9186,9 @@ fn materialize_sql_parts(
         if matches!(read, Some(Err(rustgis_data::DataError::Cancelled))) {
             return Err(super::data_error_message(&rustgis_data::DataError::Cancelled));
         }
+        if let Some(Ok(rows)) = &read {
+            held.add(rows);
+        }
         materialized.push((part.family, read));
     }
     rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
@@ -9186,18 +9203,19 @@ fn finish_sql_spec(spec: SqlSpec, mut out: rustgis_data::source::duckdb::Output)
     let SqlSpec { sql, database, crs, name, stream, .. } = spec;
     let full = database.as_ref().map(|d| d.label());
     let mut materialized_parts = Vec::new();
-    let result = match materialize_sql_parts(&mut out, &name, database.as_ref(), stream.map(|s| json!(s)).as_ref()) {
-        Ok(parts) => {
-            materialized_parts = parts;
-            Ok(out)
-        }
-        Err(e) => {
-            for part in &out.parts {
-                let _ = std::fs::remove_file(&part.path);
+    let result =
+        match materialize_sql_parts(&mut out, &name, database.as_ref(), stream.map(|s| json!(s)).as_ref(), &mut HeldRows::default()) {
+            Ok(parts) => {
+                materialized_parts = parts;
+                Ok(out)
             }
-            Err(e)
-        }
-    };
+            Err(e) => {
+                for part in &out.parts {
+                    let _ = std::fs::remove_file(&part.path);
+                }
+                Err(e)
+            }
+        };
     PreparedSql { sql, database: full, crs, stream: Some(stream), result, materialized_parts, created_layers: Vec::new() }
 }
 
@@ -16506,7 +16524,11 @@ mod tests {
             held: Default::default(),
         };
         let file: super::PreparedFile = Ok(file);
-        let server: super::PreparedDatabase = Ok(super::Prepared::Table(Box::new((unshared(&ds), Default::default()))));
+        let server: super::PreparedDatabase = Ok(super::Prepared::table((unshared(&ds), Default::default())));
+        // Counted as held until it lands, as other tables' rows are.
+        let Ok(super::Prepared::Table(read, held)) = &server else { panic!("the table as read") };
+        assert!(held.0.bytes() > 0);
+        assert_eq!(held.0.bytes(), read.0.features.held_bytes() as u64);
         for read in [&file as &(dyn std::any::Any + Send), &server] {
             let before = looks();
             super::look_for_missing_codes(read);
@@ -16517,6 +16539,36 @@ mod tests {
         let before = looks();
         let _ = landed.missing_codes();
         assert_eq!(looks(), before, "what was found is kept with the rows");
+    }
+
+    /// The rows of each part of a DuckDB table are counted as held before the next part is read, so
+    /// its budget plans for them: a read cancelled in the second part has counted the first.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_converted_tables_parts_are_counted_as_each_is_read() {
+        use rustgis_data::source::{Family, duckdb};
+        let dir = std::env::temp_dir().join(format!("rustgis-parts-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ds = Dataset::new("t", GeometryType::Point, Vec::new());
+        (0..20).for_each(|i| ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), Vec::new()));
+        let part = |name: &str, family| {
+            let path = dir.join(name);
+            std::fs::write(&path, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+            duckdb::Part { path, family, count: 20, zm_dropped: 0 }
+        };
+        let parts = vec![part("a.parquet", Family::Points), part("b.parquet", Family::Lines)];
+        let mut out = duckdb::Output { parts, skipped: 0, other_family: 0 };
+        let mut read = |look: u64| {
+            let control = rustgis_analysis::control::Control::cancelled_at_look(look);
+            let mut held = super::HeldRows::default();
+            let done = rustgis_analysis::run_under("t", &control, || super::materialize_sql_parts(&mut out, "t", None, None, &mut held));
+            (done.is_ok(), held.0.bytes())
+        };
+        let (done, all) = read(u64::MAX);
+        assert!(done && all > 0);
+        let cancelled: Vec<u64> = (1..500).map(&mut read).take_while(|(done, _)| !done).map(|(_, bytes)| bytes).collect();
+        assert!(cancelled.contains(&(all / 2)), "{cancelled:?} of {all}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `ds` with rows of its own, not looked through.
