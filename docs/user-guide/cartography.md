@@ -591,7 +591,8 @@ The colour follows the distance along the line, not its vertices, and stays wher
 zooms and pans. A line of several parts fades once, through its parts in turn; lines merged
 with **Merge features** each fade on their own, and so does each piece of one that the edge of a
 world map cuts. In a PDF or an SVG
-such a stroke is a picture, not a vector. Markers and arrows don't take a gradient, which the
+such a stroke is a picture, not a vector, and a notice says so. A shared web style, web layer, web
+map or web scene leaves out every stacked stroke, this one too, which a notice also says. Markers and arrows don't take a gradient, which the
 command says:
 
 ```text

@@ -59,6 +59,55 @@ fn line_strokes_take_a_gradient() {
     assert!(needs(&s), "a class's own");
 }
 
+/// A web style, layer, map or scene draws a line in its symbol's colour (and, but for a scene, its
+/// width): each says once
+/// which line layers have stacked strokes, theirs or a class's, that aren't in it, and nothing for
+/// a line layer without any or one switched off in a map.
+#[test]
+fn web_shares_say_the_stacked_strokes_they_leave_out() {
+    let mut s = Session::new(crate::sample::world_project());
+    let dir = std::env::temp_dir().join(format!("rustgis-stroke-shares-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let said = |s: &mut Session, kind: &str| {
+        let mark = s.notice_mark();
+        s.run(&format!("share.{kind}"), &json!({"layer": "Rivers", "path": dir.join(kind)})).unwrap();
+        let coded = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedStyle);
+        s.notices_since(mark).iter().filter(coded).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    let all = [("webStyle", "web style"), ("webLayer", "web layer"), ("webMap", "web map"), ("webScene", "web scene")];
+    for (kind, _) in all {
+        assert_eq!(said(&mut s, kind), Vec::<String>::new(), "{kind}: no stacked strokes");
+    }
+    s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": [{"gradient": {"from": "#FF0000", "to": "#0000FF"}}]})).unwrap();
+    let text = |name: &str| {
+        let width = if name == "web scene" { "" } else { " and width" };
+        format!("Rivers: its stacked strokes aren't in the {name}, which draws each line in its symbol's colour{width}")
+    };
+    for (kind, name) in all {
+        assert_eq!(said(&mut s, kind), [text(name)], "{kind}: the layer's");
+    }
+    s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": []})).unwrap();
+    let field = s.map().layer_by_name("Rivers").unwrap().dataset.fields[0].name.clone();
+    s.run("layer.symbology", &json!({"layer": "Rivers", "type": "unique", "field": field})).unwrap();
+    s.run("layer.lineStrokes", &json!({"layer": "Rivers", "other": true, "strokes": [{"width": 4}, {"width": 2}]})).unwrap();
+    for (kind, name) in all {
+        assert_eq!(said(&mut s, kind), [text(name)], "{kind}: a class's");
+    }
+    // Two layers in one notice; one switched off isn't in a map.
+    let roads = s.map().layer_by_name("Rivers").unwrap().dataset.clone();
+    let id = s.map_mut().add_dataset(roads);
+    let l = s.map_mut().layer_mut(id).unwrap();
+    (l.name, l.line_strokes) = ("Roads".into(), vec![rustgis_map::LineStroke::default(); 2]);
+    let both = said(&mut s, "webMap");
+    assert_eq!(both.len(), 1, "{both:?}");
+    assert!(both[0].starts_with("Roads, Rivers: their stacked strokes aren't in the web map, which draws"), "{both:?}");
+    s.map_mut().layer_mut(id).unwrap().visible = false;
+    for (kind, name) in [("webMap", "web map"), ("webScene", "web scene")] {
+        assert_eq!(said(&mut s, kind), [text(name)], "{kind}: one switched off");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Keys a gradient doesn't read are said, and so is one given to markers, which don't take it:
 /// once, not with every later change of the stroke. A gradient drawn whole says nothing.
 #[test]

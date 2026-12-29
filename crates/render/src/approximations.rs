@@ -1131,6 +1131,20 @@ pub(crate) fn fade_thinned(name: &str) {
     );
 }
 
+/// A stroke of the layer being drawn ([`layer`]) that fades along its line is kept as pictures in a
+/// PDF or SVG. Outside any layer (a legend's swatch), under a key no layer's can be.
+pub(crate) fn fade_pictured() {
+    let layer = LAYER.with_borrow(Clone::clone);
+    let key = layer.as_ref().map_or("\0fade picture\0outside".into(), |name| format!("{name}\0fade picture"));
+    let name = layer.as_deref().unwrap_or("Lines outside any layer");
+    let its = if layer.is_some() { "its" } else { "their" };
+    note_loss(
+        key,
+        LossCode::ApproximatedLineGradient,
+        format!("{name}: {its} colour gradients along lines are pictures, not vectors, in the exported file"),
+    );
+}
+
 /// What a block diagram's walls drew of walls layer `name`: `n` of the polygons along them fill
 /// with a gradient or shapeburst, which walls don't draw.
 pub(crate) fn walls_left_plain(name: &str, n: usize) {

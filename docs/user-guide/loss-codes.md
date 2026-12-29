@@ -1235,11 +1235,11 @@ Arrow lines of an imported style were drawn otherwise than QGIS draws them: widt
 
 ### `approximated.line-gradient` { #approximated.line-gradient }
 
-A layer whose strokes change colour along the line (a stroke's gradient) was drawn from a copy with fewer vertices, because memory has no room for its full shapes. A winding stretch is shorter in that copy, so the colours along it may shift a little as the map zooms. The layer's own data is not changed.
+A layer whose strokes change colour along the line (a stroke's gradient) was drawn otherwise than set: from a copy with fewer vertices, as memory has no room for its full shapes, so the colours along a winding stretch may shift a little as the map zooms; or as pictures rather than vectors in a PDF or SVG, which have no such stroke. The layer's own data is not changed.
 
-**Where you see it:** drawing a very large line layer with a gradient on one of its strokes, on a map, in a layout or in an export.
+**Where you see it:** drawing a very large line layer with a gradient on one of its strokes, on a map, in a layout or in an export; and exporting a map or layout with such a stroke, or its legend, to PDF or SVG.
 
-**What to do:** Filter or clip the layer to fewer features, or close other work that holds memory, to keep the colours still.
+**What to do:** To keep the colours still, filter or clip the layer to fewer features, or close other work that holds memory; for vector lines in a PDF or SVG, take the gradient off.
 
 ### `approximated.mark-offset` { #approximated.mark-offset }
 
@@ -1363,11 +1363,11 @@ A GeoLibre tool's vector layers were staged in one UTM zone though they reach fa
 
 ### `approximated.style` { #approximated.style }
 
-A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style, or labels whose priority the style leaves out.
+A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style, labels whose priority the style leaves out, or stacked strokes a web style, layer, map or scene leaves out.
 
-**Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values; or one whose label classes have a priority field, which the style doesn't hold. Also publishing a map to GeoLens (`share.analyzeGeoLens` and `share.publishGeoLens` with `"target": "webMap"`), for each part of a layer's symbology, labels or raster display GeoLens has no setting for; the notice names the layer and what is drawn otherwise.
+**Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values; or one whose label classes have a priority field, which the style doesn't hold. Sharing a web style, web layer, web map (`share.webMap`) or web scene (`share.webScene`) with a line layer that has stacked strokes, its own or a class's: each line is drawn in its symbol's colour (and, but for a scene, its width), and the notice names the layers. Also publishing a map to GeoLens (`share.analyzeGeoLens` and `share.publishGeoLens` with `"target": "webMap"`), for each part of a layer's symbology, labels or raster display GeoLens has no setting for; the notice names the layer and what is drawn otherwise.
 
-**What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
+**What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them; for stacked strokes, the symbol's own colour and width), then share or export the style again.
 
 ### `approximated.qgis-export` { #approximated.qgis-export }
 

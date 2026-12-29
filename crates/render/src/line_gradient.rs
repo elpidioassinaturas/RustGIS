@@ -40,6 +40,9 @@ impl Along {
     /// are lines of their own (`apart`: features merged), cut to the clip box. What is cut off,
     /// hidden behind the globe or on a later part still counts, so the colours stay where they are
     /// as the view moves; a stretch the map's projection can't show doesn't.
+    ///
+    /// It doesn't look at Cancel, and neither does [`draw`]: the frame does between features, and one
+    /// line takes about as long as drawn in one colour, which has no look inside a line either.
     pub(crate) fn of(ctx: &Ctx<'_>, parts: &[Vec<Coord>], apart: bool) -> Along {
         let ppp = ctx.view.pixels_per_point;
         let clip = ctx.clip_box();
@@ -223,6 +226,9 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
     // As far as a mitre or a square cap reaches, and the pixel its edge is blended in.
     let reach = stroke.width / 2.0 * if stroke.line_join == LineJoin::Miter { stroke.miter_limit.max(1.5) } else { 1.5 } + 2.0;
     let Some(area) = shown(pm, &ink, reach) else { return };
+    if pm.is_recording() {
+        crate::approximations::fade_pictured();
+    }
     let cell = if pm.is_recording() { RECORDED_CELL } else { CELL.max(2.0 * reach).ceil().min(RECORDED_CELL) };
     let shades: [PremultipliedColorU8; 256] = std::array::from_fn(|i| {
         let [r, g, b, a] = g.from.lerp(g.to, i as f64 / 255.0).0;
