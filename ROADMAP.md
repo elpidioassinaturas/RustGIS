@@ -76,7 +76,7 @@ A result is right, or RustGIS says what it lost or assumed
   DXF, LandXML and MapInfo, with height-loss cases for CityJSON, CityGML, GeoPackage,
   FlatGeobuf, GeoParquet and FileGDB, Z/M-loss and non-UTF-8 text cases for Shapefile, and
   ring-loss cases for OSM PBF, separate Z- and M-loss cases for feature-service PBF, and WKT
-  height/member losses for XLSX, ODS, XLS and XLSB, and
+  height and collection retention cases for XLSX, ODS, XLS and XLSB, and
   error-cell losses for XLSX and invalid-date losses for standalone DBF; other loss kinds remain.
   XLSM shares the XLSX parser; macros are untested.
   Exports are checked by `never_silent_roundtrip.rs` _(open)_.
@@ -111,10 +111,11 @@ features build on.
 - Heights and measures in the formats and tools that still leave them out, and a way to convert a
   layer's heights to another vertical system, the rest of Phase 1 of
   [#726](https://github.com/opengeos/RustGIS/issues/726) (projects, GeoPackage, FlatGeobuf,
-  GeoParquet, Shapefile, File Geodatabase, PostGIS, SQL Server, ArcGIS layers and several tools keep
-  both today, GeoJSON and TopoJSON heights only, and [Data formats](docs/user-guide/data-formats.md)
-  names the exceptions, such as measures in a GeoParquet 1.1 export, multipatch measures and SQL
-  Server curves; heights above the ellipsoid are converted when a layer goes to another datum).
+  GeoParquet, Shapefile, File Geodatabase, PostGIS, SQL Server, ArcGIS layers, sources read through
+  GDAL or DuckDB and several tools keep both today, GeoJSON and TopoJSON heights only, and
+  [Data formats](docs/user-guide/data-formats.md) names the exceptions, such as measures in a
+  GeoParquet 1.1 export, multipatch measures and the curves of SQL Server or GDAL; heights above the
+  ellipsoid are converted when a layer goes to another datum).
 - Persistent attribute joins and virtual fields. _Decide first_ (they change `Feature`; needs an
   issue).
 
