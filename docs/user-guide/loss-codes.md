@@ -651,7 +651,7 @@ A label class's priority, which orders its labels where they compete, was remove
 
 A join, or the fields it adds, was left out.
 
-**Where you see it:** saving a layer, group, map or template file without the table or layer a join reads (the file keeps the join, not its values); Package Map, where a join that has no fields at the time is left out; a field package, which holds no standalone tables; and a layer listing more than 16 joins, of which only the first 16 are worked out.
+**Where you see it:** saving a layer, group, map or template file without the table or layer a join reads (the file keeps the join, not its values); Package Map, where a join that has no fields at the time is left out; a field package, which holds no standalone tables; a join whose fields can't be worked out (its table or layer is missing or shares its name with another, a key field is gone, or there isn't the memory for it), as the notice says; and a layer listing more than 16 joins, of which only the first 16 are worked out.
 
 **What to do:** Save or package the project, which holds the table or layer a join reads, and give a layer at most 16 joins.
 
@@ -808,7 +808,7 @@ Elevation tiles that were asked for couldn't be read or were not heights, or hel
 
 Display filters that could not be read on a layer's reloaded fields were removed, or, after a cut-short answer, kept but not applied.
 
-**Where you see it:** refreshing a service layer (`service.refresh`), when one or more of a layer's display filters name a field the reloaded service no longer has or fail to parse. Readable display filters on the same layer are kept. When the service cut its answer short, the unreadable ones are kept and aren't applied, as their fields may be in what was left out.
+**Where you see it:** refreshing a service layer (`service.refresh`), when one or more of a layer's display filters name a field the reloaded service no longer has or fail to parse. Readable display filters on the same layer are kept. When the service cut its answer short, the unreadable ones are kept and aren't applied, as their fields may be in what was left out. Also a display filter that reads a field a join added, when that field is gone or changed: it is kept and isn't applied.
 
 **What to do:** Add the display filters again (Style › Drawing › Display Filters) once the fields return, or rewrite them for the current fields.
 
@@ -1521,7 +1521,7 @@ A DXF entity was placed using a fallback extrusion direction because the supplie
 
 A layer's definition query could not be read, so RustGIS read the layer as if it had no query. A service refresh removes the query, unless the service cut its answer short: the query is then kept, as its field may be in what was left out, and isn't applied. Other operations ignore it for that operation.
 
-**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Polygons to Raster, Process (a raster clipped to a polygon layer), Validate Topology, Route, Neighborhood, Simulate Points, the AlphaEarth similarity's reference layer, refreshing a service layer (`service.refresh`) and discarding edits on a PostGIS layer (`pg.discardEdits`), when a layer's saved query names a field it no longer has or does not parse.
+**Where you see it:** a chart in the Infographics pane (Chart a Layer), Table Statistics, geoprocessing tools, Polygons to Raster, Process (a raster clipped to a polygon layer), Validate Topology, Route, Neighborhood, Simulate Points, the AlphaEarth similarity's reference layer, refreshing a service layer (`service.refresh`) and discarding edits on a PostGIS layer (`pg.discardEdits`), when a layer's saved query names a field it no longer has or does not parse; and a layer whose query reads a field a join added, when that field is gone or changed (the query is kept).
 
 **What to do:** Fix or clear the layer's definition query (Data › Definition Query). After a service refresh, re-add the query when the field returns.
 

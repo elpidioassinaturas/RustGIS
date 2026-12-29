@@ -24,6 +24,9 @@ const BYTES_A_VALUE: u64 = 64;
 /// What a join past the [`MAX_JOINS`] a layer takes is kept as.
 const OVER: &str = "the layer has more joins than it takes";
 
+/// What a layer's definition query is called where it is said.
+const QUERY: &str = "definition query";
+
 /// How a join refused for want of memory begins.
 const SHORT: &str = "joining needs about";
 
@@ -280,14 +283,15 @@ fn key_field<'a>(ds: &'a Dataset, name: &str) -> Option<&'a Field> {
     ds.find_field(name).ok().flatten().and_then(|i| ds.fields.get(i))
 }
 
-/// Records the rows every join of the layer is now worked out for, and what of them it read.
+/// Records the rows every join of the layer is now worked out for, and what of them it read. Not
+/// for one past the most: a file can list any number, and each would hold the layer's field names.
 fn seal(layer: &mut Layer) {
     let names: Vec<String> = layer.own_field_names().map(String::from).collect();
     let Layer { joins, dataset, .. } = layer;
     let rows = dataset.features.allocation_key();
     let ids = dataset.features.id_pieces();
     let mut at = names.len();
-    for join in joins {
+    for join in joins.iter_mut().take(MAX_JOINS) {
         let applied = &mut join.applied;
         applied.rows = rows.clone();
         applied.ids.clone_from(&ids);
@@ -440,7 +444,7 @@ fn order(joins: &mut [Join]) {
 /// The layer's definition query and display filters that don't read now: each with its text,
 /// why, and whether it only waits for fields of joins ([`awaits`]).
 fn unread_filters(layer: &Layer) -> Vec<(String, String, String, bool)> {
-    let query = layer.definition_query.iter().map(|q| ("definition query".to_string(), q));
+    let query = layer.definition_query.iter().map(|q| (QUERY.to_string(), q));
     let filters = layer.display_filters.iter().map(|f| (format!("display filter '{}'", f.name), &f.where_));
     query
         .chain(filters)
@@ -516,7 +520,8 @@ fn apply(layers: &mut [Layer], tables: &[Table], at: usize, said: &mut Vec<Note>
                 // Tried again and still short of memory: the figures differ, it is said once.
                 let short = why.starts_with(SHORT);
                 if !(short && join.applied.short) && join.applied.failed.as_ref() != Some(&why) {
-                    said.push(Note::plain(format!("{}: the fields of join '{}' aren't there: {why}", layer.name, join.name)));
+                    let gone = format!("{}: the fields of join '{}' aren't there: {why}", layer.name, join.name);
+                    said.push(Note::loss(LossCode::DroppedJoin, gone));
                 }
                 join.applied.failed = Some(why);
                 join.applied.short = short;
@@ -533,22 +538,29 @@ fn apply(layers: &mut [Layer], tables: &[Table], at: usize, said: &mut Vec<Note>
     // for fields and either doesn't read with them, or waits for one its join came back without.
     let back = layer.joins.iter().filter(|j| j.applied.failed.is_none() && bare.contains(&j.name));
     let back: Vec<Join> = back.cloned().collect();
-    let lost: Vec<String> = unread_filters(layer)
+    let lost: Vec<(LossCode, String)> = unread_filters(layer)
         .into_iter()
         .filter(|(_, text, _, waits)| {
             let was = unread.iter().find(|u| u.1 == *text);
             was.is_none_or(|u| u.3 && (!*waits || awaits(&back, &layer.dataset, &[], text)))
         })
-        .map(|(what, _, why, _)| format!("{what} ({why})"))
+        .map(|(what, _, why, _)| {
+            let code = if what == QUERY { LossCode::AssumedNoQuery } else { LossCode::DroppedDisplayFilter };
+            (code, format!("{what} ({why})"))
+        })
         .collect();
-    if !lost.is_empty() {
-        let names: Vec<&str> = lost.iter().map(String::as_str).collect();
-        said.push(Note::plain(format!(
-            "{}: each of these filters nothing, as it can't be read with the joined fields as they are now ({}): {}",
-            layer.name,
-            names.len(),
-            super::items::listed(&names)
-        )));
+    // The features a filter hid are drawn, so each kind is a loss, as a service refresh says it.
+    for code in [LossCode::AssumedNoQuery, LossCode::DroppedDisplayFilter] {
+        let names: Vec<&str> = lost.iter().filter(|(c, _)| *c == code).map(|(_, name)| name.as_str()).collect();
+        if !names.is_empty() {
+            let said_so = format!(
+                "{}: each of these filters nothing, as it can't be read with the joined fields as they are now ({}): {}",
+                layer.name,
+                names.len(),
+                super::items::listed(&names)
+            );
+            said.push(Note::loss(code, said_so));
+        }
     }
 }
 
@@ -561,7 +573,7 @@ fn refresh_once(project: &mut Project, said: &mut Vec<Note>, retry: bool) -> boo
             let Some(layer) = map.layers.get(at).filter(|l| !l.joins.is_empty()) else { continue };
             // A rename is followed even where nothing else changed, so a save names it right.
             let names: Vec<Option<String>> =
-                layer.joins.iter().map(|j| find(&map.layers, tables, layer, j).ok().map(|s| s.name.to_string())).collect();
+                layer.joins.iter().take(MAX_JOINS).map(|j| find(&map.layers, tables, layer, j).ok().map(|s| s.name.to_string())).collect();
             let old = stale(&map.layers, tables, layer, retry);
             if let Some(layer) = map.layers.get_mut(at) {
                 let rows = layer.dataset.features.allocation_key();
@@ -1559,7 +1571,7 @@ mod tests {
         for (command, path) in [("project.saveAs", "p.rgis"), ("project.package", "p.rgispkg")] {
             let mark = s.notice_mark();
             s.run(command, &json!({"path": out.file(path)})).unwrap();
-            assert!(!said(&s, mark).iter().any(|t| t.starts_with("Joins saved without")), "{command}: {:?}", said(&s, mark));
+            assert!(!said(&s, mark).iter().any(|t| t.contains("saved without their values")), "{command}: {:?}", said(&s, mark));
         }
 
         s.run("table.remove", &json!({"table": "census"})).unwrap();
@@ -1807,6 +1819,16 @@ mod tests {
         s.run("map.package", &json!({"path": out.file("b.rgismpk")})).unwrap();
         has(&s, mark, "dropped.join", "Joins with no fields now are left out");
 
+        // Fields gone as the joined table is, and none lost while it is there.
+        let mut s = joined_session();
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        let mark = s.notice_mark();
+        s.run("edit.setValue", &json!({"table": "census", "row": 0, "field": "people", "value": 7})).unwrap();
+        assert!(codes(&s, mark).iter().all(|(code, _)| code.is_none()), "{:?}", codes(&s, mark));
+        let mark = s.notice_mark();
+        s.run("table.remove", &json!({"table": "census"})).unwrap();
+        has(&s, mark, "dropped.join", "the fields of join 'census' aren't there");
+
         let mut s = joined_session();
         let id = s.map().layer_by_name("areas").unwrap().id;
         let layer = s.map_mut().layer_mut(id).unwrap();
@@ -1817,6 +1839,9 @@ mod tests {
         let mark = s.notice_mark();
         s.refresh_joins();
         has(&s, mark, "dropped.join", "only the first 16 joins");
+        // The one past them holds nothing of the layer: a file can list any number of joins.
+        let joins = &s.map().layer(id).unwrap().joins;
+        assert!(!joins[15].applied.names.is_empty() && joins[16].applied.names.is_empty());
     }
 
     /// A restore judges the area a display filter reads even when the filter reads a join too.
@@ -2037,11 +2062,14 @@ mod tests {
         s.run("edit.deleteField", &json!({"table": "log", "field": "people"})).unwrap();
         let lost = unread(&s, mark);
         assert!(lost.len() == 1 && lost[0].contains("definition query") && lost[0].contains("log.people"), "{lost:?}");
+        let coded = |s: &Session, mark: u64| codes(s, mark).into_iter().filter_map(|(code, _)| code).collect::<Vec<_>>();
+        assert_eq!(coded(&s, mark), ["assumed.no-query"]);
         // The parser reads a field's type: a date isn't compared with one written another way.
         let mark = s.notice_mark();
         s.run("edit.convertField", &json!({"table": "log", "field": "when", "type": "date"})).unwrap();
         let lost = unread(&s, mark);
         assert!(lost.len() == 1 && lost[0].contains("display filter 'Day'"), "{lost:?}");
+        assert!(coded(&s, mark).contains(&"dropped.display-filter"), "{:?}", codes(&s, mark));
         // As after a service refresh: judged with the joined columns off, then joined again.
         let layer = s.map_mut().layer_mut(id).unwrap();
         layer.detach_joins();
