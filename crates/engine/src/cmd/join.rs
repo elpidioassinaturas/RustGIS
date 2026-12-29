@@ -1942,9 +1942,9 @@ mod tests {
         assert!(said(&s, mark).iter().any(|t| t == lost), "{:?}", said(&s, mark));
     }
 
-    /// Point 13: a plugin needs the edit permission for these (checked once, not kept).
+    /// A plugin needs the edit permission to change a layer's joins.
     #[test]
-    fn tmp_join_commands_declare_edits() {
+    fn the_join_commands_declare_edits() {
         for id in ["layer.addJoin", "layer.removeJoin", "layer.removeAllJoins"] {
             let spec = crate::cmd::spec(id).unwrap();
             assert!(crate::policy::command_effects(spec, &json!({})).contains(crate::policy::Effect::Edits), "{id}");
