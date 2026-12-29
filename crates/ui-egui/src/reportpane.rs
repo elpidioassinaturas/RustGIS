@@ -512,6 +512,10 @@ fn land(app: &mut RustGisApp, ctx: &egui::Context) {
         }
     }
     show(app, ctx, &drawing.key, drawing.built_for, made.drawn, made.drawn_at);
+    // Nor is the built report kept, which the drawing held: only its page is.
+    if drawing.trimmed {
+        app.reports.built = None;
+    }
 }
 
 /// Once the pane shows no preview, stops what was being drawn for it and takes it as it ends, so
@@ -835,6 +839,20 @@ mod tests {
         let app = h.state();
         assert!(app.reports.built.is_some());
         assert_eq!(app.reports.preview.as_ref().map(|p| p.key.clone()), Some(key(app, 0)));
+        // While a page is drawn, whether it builds the report or was given it: its page is shown, and
+        // the report it held isn't kept.
+        for page in [0, 1] {
+            let go = hold_next(&mut h);
+            h.state_mut().reports.page = page;
+            h.step();
+            assert!(h.state().reports.drawing.is_some());
+            h.state_mut().reports.release_memory();
+            go.send(()).unwrap();
+            settle(&mut h);
+            let app = h.state();
+            assert!(app.reports.built.is_none() && app.reports.drawing.is_none());
+            assert_eq!(app.reports.preview.as_ref().map(|p| p.key.clone()), Some(key(app, 0)));
+        }
     }
 
     /// The pane closed while a page is drawn stops the drawing and lets its copy go; opened again,
