@@ -212,6 +212,21 @@ fn a_gap_leaves_the_dash_it_crosses_its_colour() {
     assert_along(&pm, (210, 100), 10.5 / 60.0);
 }
 
+/// A dash that ends short of an earlier one it would cross leaves it its colour: flat ends give
+/// theirs no further than they are drawn.
+#[test]
+fn a_dash_ending_short_of_another_leaves_it_its_colour() {
+    // Along the top for 100 pixels, then back up to it: the dash ends 5 pixels under the middle of
+    // the first, whose lower edge is 10 under it.
+    let pts = [(-50.0, 0.0), (50.0, 0.0), (50.0, -100.0), (0.0, -100.0), (0.0, 60.0)];
+    // The first dash is the top; the last stretch starts at 250 and passes the top at 350.
+    // (The one of no length between them draws nothing.)
+    let dash = rustgis_map::symbology::Dash::new(&[100.0, 72.5, 0.0, 72.5]).unwrap();
+    let st = LineStroke { dash: Some(dash), cap: LineCap::Butt, ..stroke(20.0) };
+    let pm = drawn(&mut line(&[&pts], st), (0.0, 0.0), 1.0);
+    assert_along(&pm, (200, 98), 50.5 / 410.0);
+}
+
 /// A closed line, as a legend's box is, is joined at its first corner as at its others, not capped.
 #[test]
 fn a_closed_line_joins_its_first_corner() {
@@ -252,6 +267,24 @@ fn a_layer_past_memory_fades_thinned_and_says_so() {
         let said: Vec<String> = crate::approximations::take().into_iter().map(|n| n.text).collect();
         assert_eq!(said.iter().any(|t| t.contains("may shift")), !whole, "{said:?}");
     }
+}
+
+/// One of straight lines, which no thinning shortens, has no colours to move and says nothing.
+#[test]
+fn a_layer_past_memory_drawn_whole_says_nothing() {
+    let mut map = line(&[&[(-150.0, 0.0), (150.0, 0.0)]], stroke(8.0));
+    // Far off the view.
+    for i in 0..=rustgis_map::lod::THIN_ABOVE / 2 {
+        let ends = [(5e6, i as f64), (5e6 + 100.0, i as f64)].map(|(x, y)| merc_to_lonlat(Coord::new(x, y))).to_vec();
+        map.layers[0].dataset.push(Some(Geometry::Line(vec![ends])), Vec::new());
+    }
+    crate::approximations::take();
+    rustgis_map::merge::ROOM_AT_MOST.with(|a| a.set(Some(10)));
+    let pm = drawn(&mut map, (0.0, 0.0), 1.0);
+    rustgis_map::merge::ROOM_AT_MOST.with(|a| a.set(None));
+    assert_along(&pm, (200, 100), 0.5);
+    let said: Vec<String> = crate::approximations::take().into_iter().map(|n| n.text).collect();
+    assert_eq!(said, Vec::<String>::new());
 }
 
 /// Between two opacities it fades through them, and a clear end shows nothing.
