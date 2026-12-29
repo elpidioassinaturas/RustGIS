@@ -48,6 +48,8 @@ pub struct Applied {
     pub ids: Vec<Piece>,
     pub key: Vec<Piece>,
     pub names: Vec<String>,
+    /// The key field as it was defined: matching reads its time zone, which changes no storage.
+    pub key_field: Option<Field>,
     /// What of the joined side they were made from: the storage of its row ids and of its own
     /// columns, and its own fields.
     pub from: Vec<Piece>,

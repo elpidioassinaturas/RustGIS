@@ -455,6 +455,8 @@ leaves them out. `layer.removeJoin` and `layer.removeAllJoins` take them away. L
 and layers edited in a GeoPackage or PostGIS table, can't have joins. A saved project finds the
 joined side by its name, among tables for a join of a table and among layers for a join of a layer.
 A layer copied, or saved in a group file, together with the layer it joins reads that copy.
+A definition query or display filter that can no longer read a joined field, as after that column is
+deleted, filters nothing, and a notice says so.
 
 **Codes for missing values.** Some published tables write a missing value as a number, such as
 -99997, which then counts in means, sums and class breaks. When a layer or table added from a file
