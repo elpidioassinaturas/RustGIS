@@ -369,9 +369,11 @@ struct Made {
 }
 
 impl ReportState {
-    /// Low memory: the copy being drawn on holds caches the session has just cleared, which are
+    /// Low memory: the built report goes (its page stays shown, and it is built again for the next
+    /// one), and the copy being drawn on holds caches the session has just cleared, which are
     /// cleared again where it lands.
     pub(crate) fn release_memory(&mut self) {
+        self.built = None;
         if let Some(drawing) = &mut self.drawing {
             drawing.trimmed = true;
         }
@@ -814,6 +816,25 @@ mod tests {
         go.send(()).unwrap();
         settle(&mut h);
         assert!(h.state().reports.preview.is_some());
+    }
+
+    /// Low memory lets the built report go: the page shown stays, nothing is drawn for it, and the
+    /// next page builds the report again.
+    #[test]
+    fn low_memory_lets_the_built_report_go() {
+        let (mut h, go) = held_pane();
+        go.send(()).unwrap();
+        settle(&mut h);
+        assert!(h.state().reports.built.is_some());
+        h.state_mut().reports.release_memory();
+        h.step();
+        let reports = &h.state().reports;
+        assert!(reports.built.is_none() && reports.preview.is_some() && reports.drawing.is_none());
+        h.state_mut().reports.page = 1;
+        settle(&mut h);
+        let app = h.state();
+        assert!(app.reports.built.is_some());
+        assert_eq!(app.reports.preview.as_ref().map(|p| p.key.clone()), Some(key(app, 0)));
     }
 
     /// The pane closed while a page is drawn stops the drawing and lets its copy go; opened again,
