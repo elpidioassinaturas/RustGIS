@@ -344,6 +344,9 @@ fn a_damaged_file_changes_nothing_and_says_why() {
     assert!(crate::layerchooser::add_file(&mut app, &bad.display().to_string()).is_err());
     assert_eq!(app.session.notices[said..].iter().filter(|n| n.error).count(), 1);
     let huge = vec![b' '; crate::theme::MAX_THEME_BYTES as usize + 1];
+    assert!(super::file_too_large("Bad.RGISSETUP", huge.len() as f64).is_some());
+    assert_eq!(super::file_too_large("bad.rgissetup", huge.len() as f64 - 1.0), None);
+    assert_eq!(super::file_too_large("roads.geojson", huge.len() as f64), None);
     assert!(super::open_bytes(&mut app, "bad.rgissetup", &huge).unwrap_err().contains("too large"));
     assert_eq!(set_now(&app), before);
 }
@@ -370,6 +373,11 @@ fn command_search_knows_what_the_setup_hides() {
     ] {
         assert_eq!(super::hides(&app, location), hidden, "{location}");
     }
+    // The groups of Settings are always shown, though the user's list names one.
+    let mut app = started(&prefs(&[("hidden_groups", r#"[["Settings","Theme"]]"#)]));
+    open(&mut app, lesson()).unwrap();
+    assert!(app.ui.hidden_groups.iter().any(|(tab, _)| tab == "Settings"));
+    assert!(!super::hides(&app, "Settings › Theme"));
 }
 
 #[test]
@@ -492,7 +500,7 @@ fn a_switch_of_an_extension_the_setup_does_not_name_is_the_users() {
     app.run("extension.enable", json!({"id": "imagery", "enabled": true})).unwrap();
     app.run("extension.enable", json!({"id": "assistant", "enabled": true})).unwrap();
     app.run("extension.enable", json!({"id": "assistant", "enabled": false})).unwrap();
-    crate::extensionsui::persist(&mut app);
+    // Left before the frame that would write them.
     app.run("ui.setup", json!({"leave": true})).unwrap();
     assert!(app.session.extensions().is_on("imagery"));
     assert!(app.session.extensions().is_on("assistant"), "the setup's own switch goes with it");

@@ -1180,7 +1180,7 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   `{"keep": true}` or `{"leave": true}`; `ui.setup.open`, `ui.setup.save` and `ui.setup.leave` do
   one of them each. The parts are `ribbon`, `quickAccess`, `panes`, `basemap`, `projection`,
   `extent`, `start`, `theme`, `scale`, `language`, `worldview`, `units` and `extensions`; without
-  `parts`, all but `scale`.
+  `parts`, all but `scale` (and `start`, while RustGIS starts with a project file).
 - **Plugins**: **Plugins › Plugin Manager** installs, updates and removes [plugins](../plugins.md)
   from the registry at [plugins.rustgis.app](https://plugins.rustgis.app) or from a file.
 - **Language**: **Settings › Language** switches the interface among

@@ -122,6 +122,7 @@ mod scalelistui;
 mod setup;
 #[cfg(not(target_arch = "wasm32"))]
 pub use readbudgetui::read_budget_save_pending;
+pub use setup::file_too_large as setup_file_too_large;
 #[cfg(not(target_arch = "wasm32"))]
 mod readjob;
 #[cfg(any(target_arch = "wasm32", test))]

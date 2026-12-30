@@ -197,10 +197,16 @@ pub(crate) fn open_file(app: &mut RustGisApp, path: &str) -> Result<(), String> 
     open_text(app, &path.display().to_string(), &text)
 }
 
+/// Why the setup `file` of `size` bytes isn't read, when it is too large: the browser asks before
+/// it takes the file's contents into memory.
+pub fn file_too_large(file: &str, size: f64) -> Option<String> {
+    (is_setup(file) && size > theme::MAX_THEME_BYTES as f64).then(|| cant_open(file, tl!("it is too large to be a setup")))
+}
+
 /// Opens a setup the browser or a phone gave as bytes.
 pub(crate) fn open_bytes(app: &mut RustGisApp, file: &str, bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() as u64 > theme::MAX_THEME_BYTES {
-        return Err(cant_open(file, tl!("it is too large to be a setup")));
+    if let Some(why) = file_too_large(file, bytes.len() as f64) {
+        return Err(why);
     }
     let text = std::str::from_utf8(bytes).map_err(|e| cant_open(file, &e.to_string()))?;
     open_text(app, file, text)
@@ -715,6 +721,9 @@ fn keep(app: &mut RustGisApp) -> Result<(), String> {
 
 /// Goes back to the user's own settings.
 fn leave(app: &mut RustGisApp) -> Result<(), String> {
+    // An extension just turned on or off that the setup doesn't name is the user's: written before
+    // theirs are read again.
+    crate::extensionsui::persist(app);
     let active = app.setup.active.take().ok_or_else(none_in_use)?;
     // Off after this, it is by the user's own setting.
     app.extensions.off_by_setup = false;
@@ -929,6 +938,10 @@ pub(crate) fn hides(app: &RustGisApp, location: &str) -> bool {
     let caption = steps.next().unwrap_or_default();
     let extension = extensions::ALL.iter().find(|e| e.tab == Some(caption)).map(|e| extensions::tab_id(e.id));
     let tab = extension.as_deref().unwrap_or(caption);
+    // The tabs always whole, whatever a list names of them.
+    if crate::ribbon::FIXED_TABS.contains(&tab) {
+        return false;
+    }
     names("hidden_tabs") && app.ui.hidden_tabs.iter().any(|t| t == tab)
         || names("hidden_groups") && steps.next().is_some_and(|group| app.ui.hidden_groups.iter().any(|(t, g)| t == tab && g == group))
 }
