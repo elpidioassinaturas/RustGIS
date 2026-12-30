@@ -3323,6 +3323,7 @@ fn new_maps_start_on_the_chosen_basemap_and_colour() {
     for bad in [
         json!({"basemap": "nope"}),
         json!({"basemap": 1}),
+        json!({"basemap": "blank\u{7}"}),
         json!({"color": "#663344"}),
         json!({"basemap": "ocean", "color": "#663344"}),
         json!({"basemap": "blank", "color": "#66334480"}),
@@ -3368,7 +3369,9 @@ fn new_maps_start_on_the_chosen_basemap_and_colour() {
 
     // What a newer version saved follows the theme, and is left as it is.
     store.lock().unwrap().insert("start_basemap".into(), "satellite".into());
-    assert_eq!(start().ui.start_basemap, None);
+    let mut app = start();
+    assert_eq!(app.ui.start_basemap, None);
+    app.run("ui.startup", json!({"color": null})).unwrap();
     assert_eq!(saved().as_deref(), Some("satellite"));
 }
 

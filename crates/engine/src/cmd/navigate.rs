@@ -1442,7 +1442,7 @@ fn graticule(s: &mut Session, p: &Value) -> CmdResult {
 
 fn basemap(s: &mut Session, p: &Value) -> CmdResult {
     let n = s_name(p)?;
-    let basemap = basemap_named(n)?;
+    let basemap = basemap_named(n).ok_or_else(|| unknown_basemap(n))?;
     // Omit paper colour to keep it. Null restores the theme's canvas on screen and white in exports.
     let paper = super::opaque_color(p, "color")?;
     s.basemap_choices = s.basemap_choices.wrapping_add(1);
@@ -1470,10 +1470,9 @@ fn basemap(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// The built-in basemap called `n`, by its code or label.
-pub fn basemap_named(n: &str) -> Result<Basemap, String> {
+pub fn basemap_named(n: &str) -> Option<Basemap> {
     // "none" is the word people reach for when they mean the basemap that draws only paper.
-    let basemap = if n.trim().eq_ignore_ascii_case("none") { Some(Basemap::Blank) } else { Basemap::from_code(n) };
-    basemap.ok_or_else(|| unknown_basemap(n))
+    if n.trim().eq_ignore_ascii_case("none") { Some(Basemap::Blank) } else { Basemap::from_code(n) }
 }
 
 /// Puts `m` on the basemap new maps get, with its paper colour: only the blank one keeps one.
@@ -1483,7 +1482,7 @@ pub(crate) fn set_new_look(m: &mut Map, basemap: Basemap, paper: Option<rustgis_
 }
 
 /// The refusal of an unknown basemap, naming the ones there are (#3742).
-fn unknown_basemap(n: &str) -> String {
+pub fn unknown_basemap(n: &str) -> String {
     let codes: Vec<&str> = Basemap::ALL.iter().map(|b| b.code()).collect();
     let list = match codes.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),

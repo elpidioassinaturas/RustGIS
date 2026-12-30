@@ -4943,17 +4943,13 @@ fn start_basemap_menu(app: &mut RustGisApp, ui: &mut Ui) {
     let label = format!("{}\n{current}", tl!("Basemap"));
     let tip = "The basemap of new maps, and of the sample at start: the theme's, or one you choose. Open projects keep theirs.";
     big_form_menu(ui, app, "basemap", &label, tip, move |ui, app| {
-        if choice_row(ui, chosen.is_none(), tl!("Follow Theme")).clicked() {
+        // The menu stays open, for the colour of Blank.
+        if ui.radio(chosen.is_none(), tl!("Follow Theme")).clicked() {
             let _ = app.run("ui.startup", json!({"basemap": "theme"}));
-            ui.close();
         }
         for b in Basemap::ALL {
-            if choice_row(ui, chosen.is_some_and(|(c, _)| c == b), tl!(b.label())).clicked() {
+            if ui.radio(chosen.is_some_and(|(c, _)| c == b), tl!(b.label())).clicked() {
                 let _ = app.run("ui.startup", json!({"basemap": b.code()}));
-                // Blank has a colour to choose, so the menu stays.
-                if b != Basemap::Blank {
-                    ui.close();
-                }
             }
         }
         if let Some((Basemap::Blank, paper)) = chosen {
@@ -4964,16 +4960,19 @@ fn start_basemap_menu(app: &mut RustGisApp, ui: &mut Ui) {
 }
 
 /// The paper colour of new blank maps: saved when the pointer lets go, not at each step of a drag.
+/// A drag the menu closed on (Escape) is dropped: its colour is of a frame before the last.
 fn start_paper(ui: &mut Ui, app: &mut RustGisApp, saved: Option<rustgis_engine::map::Rgba>) {
     let id = ui.scope_id().with("dragged_paper");
-    let dragged = ui.data(|d| d.get_temp::<rustgis_engine::map::Rgba>(id));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let kept = ui.data(|d| d.get_temp::<(u64, rustgis_engine::map::Rgba)>(id));
+    let dragged = kept.filter(|(at, _)| frame.saturating_sub(*at) <= 1).map(|(_, c)| c);
     let current = dragged.or(saved).unwrap_or_else(|| crate::theme::rgba(Tokens::get(ui.ctx()).canvas));
     let picked = opaque_choice(ui, current).1.or(dragged);
     if let Some(c) = picked {
         if ui.input(|i| i.pointer.any_down()) {
-            ui.data_mut(|d| d.insert_temp(id, c));
+            ui.data_mut(|d| d.insert_temp(id, (frame, c)));
         } else {
-            ui.data_mut(|d| d.remove::<rustgis_engine::map::Rgba>(id));
+            ui.data_mut(|d| d.remove::<(u64, rustgis_engine::map::Rgba)>(id));
             let _ = app.run("ui.startup", json!({"color": c.hex()}));
         }
     }
@@ -5049,7 +5048,7 @@ fn start_projection_menu(app: &mut RustGisApp, ui: &mut Ui) {
     let current = if app.ui.start_projection.is_empty() { "mercator".to_string() } else { app.ui.start_projection.clone() };
     let shown = rustgis_engine::map::Projection::from_code(&current).map(|p| p.label()).unwrap_or_else(|_| current.clone());
     let label = format!("{}\n{}", tl!("Projection"), tl!(shown.as_str()));
-    big_form_menu(ui, app, "graticule", &label, "The projection the map opens in.", move |ui, app| {
+    big_form_menu(ui, app, "basemap", &label, "The projection the map opens in.", move |ui, app| {
         let mut items: Vec<(String, String)> = vec![("mercator".into(), "Web Mercator".into()), ("globe".into(), "Globe".into())];
         items.extend(rustgis_engine::map::projection::PRESETS.iter().map(|(id, label, _)| (id.to_string(), label.to_string())));
         // While a search is typed its list offers the matching ones of these, and the menu stays

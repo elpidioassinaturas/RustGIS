@@ -1053,7 +1053,7 @@ fn start_basemap_pref(chosen: Option<(rustgis_engine::map::Basemap, Option<rustg
 fn parse_start_basemap(text: &str) -> Option<(rustgis_engine::map::Basemap, Option<rustgis_engine::map::Rgba>)> {
     let (name, color) = text.trim().split_once(' ').unwrap_or((text, ""));
     let basemap = rustgis_engine::map::Basemap::from_code(name)?;
-    let paper = rustgis_engine::cmd::opaque_color(&serde_json::json!({"color": color}), "color").ok().flatten().flatten();
+    let paper = rustgis_engine::map::Rgba::from_opaque_hex(color);
     Some((basemap, paper.filter(|_| basemap == rustgis_engine::map::Basemap::Blank)))
 }
 
@@ -4889,6 +4889,8 @@ impl RustGisApp {
         if look {
             self.take_saved_look_with(false);
         }
+        // An agent given the session later in this frame makes its maps on what was read.
+        self.set_new_map_look();
     }
 
     /// What a new interface language needs: the fonts for its scripts asked again (those that
@@ -7582,15 +7584,29 @@ impl RustGisApp {
                     )),
                 };
                 // `"basemap": "theme"` (or null) follows the theme; `color` is the blank one's paper.
-                let basemap = match (p.get("basemap"), rustgis_engine::cmd::opaque_color(p, "color")?) {
+                let color = match p.get("color") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(v) => Some(Some(
+                        v.as_str()
+                            .and_then(rustgis_engine::map::Rgba::from_opaque_hex)
+                            .ok_or_else(|| tl!("color is \"#RRGGBB\" or null").to_string())?,
+                    )),
+                };
+                let basemap = match (p.get("basemap"), color) {
+                    // Nothing to change: what is saved stays, as a newer version's basemap may be.
                     (None, None) => None,
+                    (None, Some(None)) if self.ui.start_basemap.is_none() => None,
                     (chosen, color) => {
                         let (was, kept) = self.ui.start_basemap.unzip();
                         let basemap = match chosen {
                             None => was,
                             Some(Value::Null) => None,
                             Some(Value::String(name)) if name.trim().eq_ignore_ascii_case("theme") => None,
-                            Some(Value::String(name)) => Some(rustgis_engine::cmd::navigate::basemap_named(&theme::clip(name))?),
+                            Some(Value::String(name)) => {
+                                use rustgis_engine::cmd::navigate::{basemap_named, unknown_basemap};
+                                Some(basemap_named(name).ok_or_else(|| unknown_basemap(&theme::clip(name)))?)
+                            }
                             Some(_) => return Err(tl!("basemap is a basemap's name, \"theme\" or null").into()),
                         };
                         let blank = basemap == Some(rustgis_engine::map::Basemap::Blank);
@@ -17698,7 +17714,11 @@ mod look_tests {
         let mut app = app_with(&[("start_basemap", "blank #663344")]);
         app.ui.start_basemap = Some((Basemap::Ocean, None));
         app.reload_prefs(&["start_basemap".to_string()]);
-        assert_eq!(app.ui.start_basemap, Some((Basemap::Blank, Some(Rgba::rgb(0x66, 0x33, 0x44)))));
+        let plum = Some(Rgba::rgb(0x66, 0x33, 0x44));
+        assert_eq!(app.ui.start_basemap, Some((Basemap::Blank, plum)));
+        // Straight on the session, as the Assistant makes one.
+        app.session.run("map.new", &serde_json::Value::Null).unwrap();
+        assert_eq!((app.session.map().basemap, app.session.map().paper), (Basemap::Blank, plum));
         assert!(rustgis_engine::prefs::DROPPED_WHEN_OVERTAKEN.contains(&"start_basemap"));
     }
 

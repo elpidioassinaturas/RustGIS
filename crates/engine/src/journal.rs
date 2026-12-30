@@ -376,8 +376,9 @@ impl Before {
             caller: s.journal_caller(id),
             context: Context::of(s),
             merge,
-            new_map_basemap: (id == "map.new").then_some(s.new_map_basemap).flatten(),
-            new_map_paper: (id == "map.new").then_some(s.new_map_paper).flatten(),
+            // For every command: adding a layer can put a map on them too, or make one.
+            new_map_basemap: s.new_map_basemap,
+            new_map_paper: s.new_map_paper,
             map_uses_view: id == "map.new" && s.project.coordinate_system.is_some(),
             restores: s.restores,
         })
@@ -701,7 +702,7 @@ impl Replay {
         }
         let previous_context = context.apply(s).map_err(refuse)?;
         let previous_look = (s.new_map_basemap, s.new_map_paper);
-        if id == "map.new" {
+        if id == "map.new" || record.new_map_basemap.is_some() {
             (s.new_map_basemap, s.new_map_paper) = (record.new_map_basemap, record.new_map_paper);
         }
         let previous_merge = s.merge.take();
@@ -843,6 +844,28 @@ mod tests {
         assert_eq!(record["context"]["table_selected"], json!([]));
         replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
         assert!(restored.map().layer_by_name("Sites 2").is_some());
+    }
+
+    #[test]
+    fn a_layer_that_ends_a_drawings_map_is_replayed_on_the_same_basemap() {
+        use rustgis_map::{Basemap, Projection, Rgba};
+        let mut live = Session::new(Project::default());
+        crate::cmd::navigate::ready_map(live.map_mut(), true);
+        let mut restored = Session::new(live.project.clone());
+        let mut replay = Replay::new(live.state(), &restored);
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        live.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        let paper = Rgba::rgb(0x66, 0x33, 0x44);
+        (live.new_map_basemap, live.new_map_paper) = (Some(Basemap::Blank), Some(paper));
+        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        live.run("layer.addDataText", &json!({"fileName": "Sites.geojson", "text": text})).unwrap();
+        assert_eq!(live.map().projection, Projection::WebMercator);
+        let Recorded::Entry { bytes, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        for s in [&live, &restored] {
+            assert_eq!((s.map().basemap, s.map().paper), (Basemap::Blank, Some(paper)));
+        }
     }
 
     #[test]

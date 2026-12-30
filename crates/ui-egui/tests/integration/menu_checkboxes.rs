@@ -393,6 +393,23 @@ fn start_up_basemap_menu_saves_a_dragged_paper_once() {
     h.get_by_label("Use theme color").click();
     h.run_steps(4);
     assert_eq!(h.state().ui.start_basemap, Some((Basemap::Blank, None)));
+
+    // Escape during a drag drops its colour: not saved then, nor when the menu opens again.
+    let count = saved.lock().unwrap().len();
+    h.drag_at(at(40.0));
+    h.run_steps(2);
+    h.hover_at(at(60.0));
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(h.query_by_label("Use theme color").is_none(), "the menu closed");
+    h.drop_at(at(60.0));
+    h.run_steps(4);
+    h.get_by_label("Basemap Blank").click();
+    h.run_steps(8);
+    assert!(h.query_by_label("Use theme color").is_some());
+    assert_eq!(saved.lock().unwrap().len(), count);
+    assert_eq!(h.state().ui.start_basemap, Some((Basemap::Blank, None)));
 }
 
 #[test]
