@@ -331,6 +331,12 @@ fn command_search_knows_what_the_setup_hides() {
     open(&mut app, setup(json!({"settings": {"units": "imperial"}}))).unwrap();
     assert!(!super::hides(&app, "Edit › Features"), "hidden by the user, whatever setup is in use");
     open(&mut app, lesson()).unwrap();
+    let sql = crate::uicmds::ui_command("ui.pane.sql").and_then(|c| c.search).unwrap();
+    for shown in ["Geoprocessing", "Workflows"] {
+        open(&mut app, setup(json!({"interface": {"groups": {"Analyze": [shown]}}}))).unwrap();
+        assert_eq!(super::hides(&app, sql), shown == "Workflows", "SQL is a button of Geoprocessing");
+    }
+    open(&mut app, lesson()).unwrap();
     for (location, hidden) in [
         ("View › Windows", true),
         ("Style › Layer", true),
@@ -365,5 +371,55 @@ fn plugins_are_not_in_a_saved_setup_and_stay_as_the_user_has_them() {
     open(&mut app, file).unwrap();
     for (tab, group) in places {
         assert!(!app.ui.hidden_tabs.contains(&tab) && !app.ui.hidden_groups.contains(&(tab, group)));
+    }
+}
+
+#[test]
+fn hides_and_buttons_this_version_does_not_list_are_kept() {
+    let saved = prefs(&[
+        ("hidden_tabs", "Edit,extension:from-newer"),
+        ("hidden_groups", r#"[["Home","From newer"],["Home","Inspect"]]"#),
+        ("quick_access", "plugin:mine:run,ui.saveAs"),
+    ]);
+    let mut app = started(&saved);
+    open(&mut app, lesson()).unwrap();
+    app.run("ui.setup", json!({"keep": true})).unwrap();
+    let saved = saved.lock().unwrap();
+    assert!(saved["hidden_tabs"].contains("extension:from-newer"), "{}", saved["hidden_tabs"]);
+    assert!(saved["hidden_groups"].contains("From newer") && !saved["hidden_groups"].contains("Inspect"), "{}", saved["hidden_groups"]);
+    assert_eq!(saved["quick_access"], "map.zoomFull,plugin:mine:run");
+}
+
+#[test]
+fn leaving_a_setup_that_names_no_language_keeps_the_one_chosen_meanwhile() {
+    let saved = prefs(&[]);
+    let mut app = started(&saved);
+    open(&mut app, setup(json!({"settings": {"units": "imperial"}}))).unwrap();
+    app.run("ui.language", json!({"code": "fr"})).unwrap();
+    assert_eq!(saved.lock().unwrap().get("language").map(String::as_str), Some("fr"));
+    app.run("ui.setup", json!({"leave": true})).unwrap();
+    assert_eq!(app.ui.language, "fr");
+}
+
+#[test]
+fn a_setup_of_a_newer_version_is_not_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("newer.rgissetup");
+    let newer = r#"{"format": "rustgis-setup", "version": 2, "holograms": true}"#;
+    std::fs::write(&path, newer).unwrap();
+    let mut app = started(&prefs(&[]));
+    assert!(app.run("ui.setup", json!({"save": path})).unwrap_err().contains("newer"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+}
+
+#[test]
+fn a_new_map_says_when_the_setups_extent_is_beyond_its_projection() {
+    let mut app = started(&prefs(&[]));
+    app.session.view_size = (1000.0, 700.0);
+    open(&mut app, setup(json!({"map": {"extent": [-10.0, 86.0, 10.0, 89.0]}}))).unwrap();
+    for new in ["map.new", "project.new"] {
+        app.session.notices.clear();
+        app.run(new, Value::Null).unwrap();
+        assert!(app.session.notices.iter().any(|n| n.text.contains("beyond what the map's projection shows")), "{new}");
     }
 }

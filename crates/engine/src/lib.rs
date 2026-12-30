@@ -596,7 +596,7 @@ fn scale_text(scale: f64) -> String {
 }
 
 /// What a zoom to a place the map's projection doesn't reach says, once in a command.
-const BEYOND_PROJECTION: &str = "The place lies beyond what the map's projection shows, so the view wasn't moved to it.";
+pub(crate) const BEYOND_PROJECTION: &str = "The place lies beyond what the map's projection shows, so the view wasn't moved to it.";
 
 /// What a command (#194) or a tool (#2307) says of the parameters it was given but doesn't read,
 /// so a script or an agent can correct itself: "Buffer ignores 'unit' (it reads input, distance,

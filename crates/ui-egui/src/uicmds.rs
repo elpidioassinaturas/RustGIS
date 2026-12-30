@@ -71,7 +71,7 @@ pub(crate) const UI_COMMANDS: &[UiCommand] = &[
     UiCommand::listed("ui.pane.layerProperties", "Layer Properties Pane", "View › Windows"),
     UiCommand::listed("ui.pane.diagnosticLog", "Messages", "View › Windows"),
     UiCommand::listed("ui.pane.assistant", "AI Assistant", "Analyze › AI"),
-    UiCommand::listed("ui.pane.sql", "SQL Pane", "Analyze › Workflows"),
+    UiCommand::listed("ui.pane.sql", "SQL Pane", "Analyze › Geoprocessing"),
     UiCommand::listed("ui.pane.script", "Script", "Analyze › Geoprocessing"),
     UiCommand::listed("ui.script.window", "Script in Its Own Window", "Analyze › Geoprocessing"),
     UiCommand::listed("ui.table.window", "Attribute Table in Its Own Window", "Data › Table"),

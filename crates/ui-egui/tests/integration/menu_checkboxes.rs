@@ -791,6 +791,11 @@ fn save_setup_writes_the_ticked_parts() {
     h.run_steps(4);
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Language").click();
     h.run_steps(2);
+    // A name with no letter still gives a file with one, not a hidden file.
+    h.get_by_label("Name").focus();
+    h.run_steps(2);
+    h.get_by_label("Name").type_text("...");
+    h.run_steps(2);
     h.get_by_label("Save…").click();
     h.run_steps(4);
     assert!(h.query_by_label("Save…").is_none(), "the window closed");
@@ -801,4 +806,23 @@ fn save_setup_writes_the_ticked_parts() {
     assert!(file["settings"]["language"].is_null() && file["settings"]["scale"].is_null());
     assert_eq!(file["settings"]["units"], "metric");
     assert!(file["interface"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t == "Publish")));
+}
+
+/// In the narrowest window the setup's name gives way, not the Project button or the tabs.
+#[test]
+fn a_long_setup_name_leaves_the_project_button_and_the_tabs_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.rgissetup");
+    std::fs::write(&path, json!({"format": "rustgis-setup", "version": 1, "name": "W".repeat(60)}).to_string()).unwrap();
+    let mut app = empty_app().with_services(Default::default());
+    app.run("ui.setup", json!({"open": path})).unwrap();
+    app.session.tool = Tool::Measure;
+    let mut h = harness(app);
+    for width in [450.0, 600.0, 1366.0] {
+        h.set_size(egui::vec2(width, 400.0));
+        h.run_steps(4);
+        let project = h.get_by_role_and_label(egui::accesskit::Role::Button, "Project").rect();
+        let setup = h.get_by_label(&format!("Setup {}", "W".repeat(60))).rect();
+        assert!(setup.left() >= project.right() + 60.0 && setup.right() <= width, "{width}: {setup} over {project}");
+    }
 }

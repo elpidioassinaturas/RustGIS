@@ -441,16 +441,25 @@ fn read_interface(app: &RustGisApp, read: &mut Read, setup: &Value) {
         let used = match (key.as_str(), value) {
             ("tabs", Value::Array(shown)) => {
                 let shown = names(read, shown, |n| ribbon::FIXED_TABS.contains(&n) || tabs.iter().any(|t| t == n));
-                // A plugin's tab is never in a saved setup: it stays as the user has it.
-                let mine = |t: &String| t.starts_with("plugin:") && !app.ui.hidden_tabs.contains(t);
-                let hidden: Vec<&str> = tabs.iter().filter(|t| !shown.contains(t) && !mine(t)).map(String::as_str).collect();
+                // A plugin's tab is never in a saved setup: one the file doesn't list stays as the user has it.
+                let left_shown = |t: &String| t.starts_with("plugin:") && !app.ui.hidden_tabs.contains(t);
+                let mut hidden: Vec<&str> = tabs.iter().filter(|t| !shown.contains(t) && !left_shown(t)).map(String::as_str).collect();
+                // So does one that isn't here now (its extension is off, or a newer version wrote it).
+                hidden.extend(app.ui.hidden_tabs.iter().filter(|t| !tabs.contains(*t)).map(String::as_str));
                 read.set("hidden_tabs", hidden.join(","));
                 true
             }
             ("groups", Value::Object(by_tab)) => {
-                // The groups of plugins stay as the user has them, as their tabs do.
+                // The groups of plugins, and those that aren't here now, stay as the user has them, as
+                // their tabs do.
                 let plugin = |tab: &str, group: &str| tab.starts_with("plugin:") || group.starts_with("plugin:");
-                let mut hidden: Vec<(String, String)> = app.ui.hidden_groups.iter().filter(|(t, g)| plugin(t, g)).cloned().collect();
+                let mut hidden: Vec<(String, String)> = app
+                    .ui
+                    .hidden_groups
+                    .iter()
+                    .filter(|(t, g)| plugin(t, g) || !groups::of_tab(app, t).iter().any(|(id, _)| id == g))
+                    .cloned()
+                    .collect();
                 for (tab, shown) in by_tab {
                     let all: Vec<String> = groups::of_tab(app, tab).into_iter().map(|(id, _)| id).collect();
                     let Some(list) = shown.as_array().filter(|_| !all.is_empty()) else {
@@ -470,7 +479,9 @@ fn read_interface(app: &RustGisApp, read: &mut Read, setup: &Value) {
             }
             ("quickAccess", Value::Array(ids)) => {
                 let known = |id: &str| app.session.registry.get(id).is_some() || crate::uicmds::ui_command(id).is_some();
-                let ids = names(read, ids, known);
+                let mut ids = names(read, ids, known);
+                // The buttons of the user's plugins, which a saved setup leaves out, stay.
+                ids.extend(app.ui.quick_access.iter().filter(|id| id.contains(':') && !ids.contains(id)).cloned().collect::<Vec<_>>());
                 read.set("quick_access", ids.join(","));
                 true
             }
@@ -623,7 +634,7 @@ fn leave(app: &mut RustGisApp) -> Result<(), String> {
     let active = app.setup.active.take().ok_or_else(none_in_use)?;
     let keys: Vec<String> = std::mem::take(&mut *app.setup.overlay.borrow_mut()).into_keys().collect();
     app.reload_prefs(&keys);
-    if app.ui.language != active.language {
+    if keys.iter().any(|k| k == "language") && app.ui.language != active.language {
         app.ui.language = active.language;
         app.language_changed();
     }
@@ -660,6 +671,14 @@ fn save(app: &mut RustGisApp, p: &Value, path: Option<&str>) -> Result<Value, St
     let name = Some(name).filter(|n| !n.is_empty()).or(stem).unwrap_or_else(|| tl!("Setup").to_string());
     let text = format!("{:#}\n", to_file(app, &name, &chosen));
     let write = |app: &mut RustGisApp, path: &str, text: &str| {
+        // What a newer version wrote in it would be lost.
+        let there = theme::read_text(std::path::Path::new(path)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        if there.is_some_and(|f| f["format"] == FORMAT && f["version"].as_u64().is_some_and(|v| v > VERSION)) {
+            return Err(i18n::fmt(
+                "{name} is a setup of a newer RustGIS, so it isn't written over: save under another name",
+                &[("name", path)],
+            ));
+        }
         rustgis_engine::data::io::write_atomic(std::path::Path::new(path), text.as_bytes()).map_err(|e| e.to_string())?;
         app.session.notify(i18n::fmt("Saved {name}", &[("name", path)]), false);
         Ok(json!({"path": path}))
@@ -668,7 +687,8 @@ fn save(app: &mut RustGisApp, p: &Value, path: Option<&str>) -> Result<Value, St
         return write(app, path, &text);
     }
     let stem: String = name.chars().map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' }).collect();
-    let file = format!("{}.{EXT}", stem.trim_matches([' ', '.']));
+    let stem = stem.trim_matches([' ', '.']);
+    let file = format!("{}.{EXT}", if stem.is_empty() { "Setup" } else { stem });
     if app.services.download.is_some() {
         app.download_bytes(&file, text.into_bytes());
         return Ok(Value::Null);

@@ -3008,7 +3008,7 @@ impl RustGisApp {
         readbudgetui::load(&mut self, readbudgetui::OnMissing::Keep);
         pointscaleui::load(&mut self);
         scalelistui::load(&mut self);
-        self.read_worldview();
+        self.read_worldview(true);
         self.ui.start_with =
             self.services.load_pref.as_ref().and_then(|load| load("start_project")).map_or(StartWith::Sample, |v| StartWith::from_pref(&v));
         // A shell without file paths (the web app) can't open a file at start.
@@ -3202,8 +3202,9 @@ impl RustGisApp {
         self
     }
 
-    /// The saved worldview and its detail, applied; each is its default when none is saved.
-    fn read_worldview(&mut self) {
+    /// The saved worldview and its detail, applied; each is its default when none is saved. `say` one
+    /// this version doesn't know.
+    fn read_worldview(&mut self, say: bool) {
         self.ui.worldview = i18n::AUTO.into();
         self.ui.worldview_detail = rustgis_engine::sample::Detail::default().code().into();
         // A stored value that is neither `auto` nor a known worldview means `auto`; `china`, as
@@ -3214,6 +3215,7 @@ impl RustGisApp {
         if let Some(code) = stored.filter(|c| c != i18n::AUTO) {
             match rustgis_engine::sample::Worldview::from_code(&code) {
                 Some(w) => self.ui.worldview = w.code().to_string(),
+                None if !say => {}
                 None => self.session.notify(
                     i18n::fmt(
                         "The saved worldview '{code}' isn't one this version knows, so it is ignored until you choose one",
@@ -3226,6 +3228,7 @@ impl RustGisApp {
         if let Some(code) = stored_detail {
             match rustgis_engine::sample::Detail::from_code(&code) {
                 Some(d) => self.ui.worldview_detail = d.code().to_string(),
+                None if !say => {}
                 None => self.session.notify(
                     i18n::fmt(
                         "The saved worldview detail '{code}' isn't one this version knows; simplified borders are used",
@@ -4940,7 +4943,7 @@ impl RustGisApp {
             self.take_saved_look_with(false);
         }
         if worldview {
-            self.read_worldview();
+            self.read_worldview(false);
         }
         // An agent given the session later in this frame makes its maps on what was read.
         self.set_new_map_look();

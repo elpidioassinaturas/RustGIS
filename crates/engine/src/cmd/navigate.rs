@@ -1491,19 +1491,18 @@ pub(crate) fn set_new_look(m: &mut Map, basemap: Basemap, paper: Option<rustgis_
 }
 
 /// Puts `m` in the projection and at the extent new maps get, for a view of `size`: with a
-/// projection alone, at the world's.
-pub(crate) fn set_new_view(m: &mut Map, view: &(Option<Projection>, Option<Extent>), (w, h): (f64, f64)) {
+/// projection alone, at the world's. False when the extent lies beyond what the projection shows.
+pub(crate) fn set_new_view(m: &mut Map, view: &(Option<Projection>, Option<Extent>), (w, h): (f64, f64)) -> bool {
     if let Some(projection) = &view.0 {
         m.set_projection(projection.clone());
     }
     let world = view.0.as_ref().map(|_| Extent::new(-170.0, -58.0, 180.0, 78.0));
-    if let Some(e) = view.1.or(world).filter(|_| w > 1.0 && h > 1.0) {
-        if m.projection.is_globe() {
-            rustgis_map::Globe::fit(&mut m.camera, &e, w, h);
-        } else {
-            m.fit_lonlat(&e, w, h);
-        }
+    let Some(e) = view.1.or(world).filter(|_| w > 1.0 && h > 1.0) else { return true };
+    if m.projection.is_globe() {
+        rustgis_map::Globe::fit(&mut m.camera, &e, w, h);
+        return true;
     }
+    m.fit_lonlat(&e, w, h) || view.1.is_none()
 }
 
 /// The refusal of an unknown basemap, naming the ones there are (#3742).
@@ -1776,7 +1775,10 @@ fn new_map(s: &mut Session, p: &Value) -> CmdResult {
     let base = super::ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Map").to_string();
     let name = add_map(s, &base);
     if s.project.coordinate_system.is_none() {
-        set_new_view(s.project.map_mut(), &s.new_map_view, s.view_size);
+        let shown = set_new_view(s.project.map_mut(), &s.new_map_view, s.view_size);
+        if !shown {
+            s.notify(crate::BEYOND_PROJECTION, false);
+        }
     }
     Ok(json!({"name": name}))
 }

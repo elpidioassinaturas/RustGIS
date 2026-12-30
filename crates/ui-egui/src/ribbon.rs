@@ -307,7 +307,8 @@ fn tab_strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // button and the active tool indicator) when the window is too narrow for them.
         let tool = tool_indicator(app, ui);
         let tool_w = tool.as_ref().map_or(0.0, |(_, w)| w + ui.spacing().item_spacing.x);
-        let setup = setup_name(app, ui);
+        // At the narrowest its name gives way, down to its arrow: the Project button and the tabs stay clear.
+        let setup = setup_name(app, ui, ui.available_width() - COLLAPSE_W - 8.0 - tool_w - 60.0 - ui.spacing().item_spacing.x);
         let setup_w = setup.as_ref().map_or(0.0, |(_, w)| w + ui.spacing().item_spacing.x);
         let room = (ui.available_width() - COLLAPSE_W - 8.0 - tool_w - setup_w).max(60.0);
         // Each caption measured once, in semibold (the active tab's face) whichever tab is active, so
@@ -405,7 +406,7 @@ fn tab_strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
             if let Some((name, w)) = setup {
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
-                let said = crate::i18n::fmt("Setup {name}", &[("name", &name)]);
+                let said = crate::i18n::fmt("Setup {name}", &[("name", app.setup.name().unwrap_or_default())]);
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &said));
                 let fill = if resp.hovered() { t.hover } else { t.ribbon };
                 ui.painter().rect_filled(r, CornerRadius::same(11), fill);
@@ -421,16 +422,22 @@ fn tab_strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     });
 }
 
-/// The setup in use at the right of the tab strip: its name, short enough to leave the
-/// tabs room, and its width.
-fn setup_name(app: &RustGisApp, ui: &Ui) -> Option<(String, f32)> {
+/// The setup in use at the right of the tab strip: its name, cut to 24 characters and to `room`
+/// points, and its width. With no room for a letter it is the menu's arrow alone.
+fn setup_name(app: &RustGisApp, ui: &Ui, room: f32) -> Option<(String, f32)> {
     let name = app.setup.name()?;
-    let mut shown: String = name.chars().take(24).collect();
-    if shown.len() < name.len() {
-        shown.push('…');
+    let count = name.chars().count();
+    for take in (1..=count.min(24)).rev() {
+        let mut shown: String = name.chars().take(take).collect();
+        if take < count {
+            shown.push('…');
+        }
+        let w = text_w(ui, &crate::i18n::display(&shown), regular(11.5)) + 34.0;
+        if w <= room {
+            return Some((shown, w));
+        }
     }
-    let w = text_w(ui, &crate::i18n::display(&shown), regular(11.5)) + 34.0;
-    Some((shown, w))
+    Some((String::new(), 28.0))
 }
 
 fn tool_btn(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, tool: Tool) {
