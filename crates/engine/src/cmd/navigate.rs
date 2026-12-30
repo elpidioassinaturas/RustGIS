@@ -28,7 +28,7 @@ pub fn commands() -> Vec<C> {
         .view()
         .when(|s| if s.can_extent_forward() { None } else { Some("no next extent") }),
         C::new("map.zoomWorld", "Zoom To World", "Home › Navigate", |s, _| {
-            s.zoom_to(&Extent::new(-170.0, -58.0, 180.0, 78.0));
+            s.zoom_to(&world());
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
@@ -388,7 +388,7 @@ fn zoom_full(s: &mut Session, _: &Value) -> CmdResult {
         // Layers shown that give no extent (a definition query that picks nothing, say): said, so
         // the world isn't taken for their extent. An empty map has nothing to say.
         // Said only when the world is shown: a view too small to zoom leaves the camera as it was.
-        if s.zoom_to(&Extent::new(-170.0, -58.0, 180.0, 78.0)) && !ids.is_empty() {
+        if s.zoom_to(&world()) && !ids.is_empty() {
             s.notify(
                 "Full Extent: the shown layers have nothing to zoom to (no feature or cell they draw), so the map shows the world",
                 false,
@@ -1490,13 +1490,18 @@ pub(crate) fn set_new_look(m: &mut Map, basemap: Basemap, paper: Option<rustgis_
     m.paper = paper.filter(|_| basemap == Basemap::Blank);
 }
 
+/// What a map of the world shows: the lands, without the poles.
+fn world() -> Extent {
+    Extent::new(-170.0, -58.0, 180.0, 78.0)
+}
+
 /// Puts `m` in the projection and at the extent new maps get, for a view of `size`: with a
 /// projection alone, at the world's. False when the extent lies beyond what the projection shows.
 pub(crate) fn set_new_view(m: &mut Map, view: &(Option<Projection>, Option<Extent>), (w, h): (f64, f64)) -> bool {
     if let Some(projection) = &view.0 {
         m.set_projection(projection.clone());
     }
-    let world = view.0.as_ref().map(|_| Extent::new(-170.0, -58.0, 180.0, 78.0));
+    let world = view.0.as_ref().map(|_| world());
     let Some(e) = view.1.or(world).filter(|_| w > 1.0 && h > 1.0) else { return true };
     if m.projection.is_globe() {
         rustgis_map::Globe::fit(&mut m.camera, &e, w, h);

@@ -443,7 +443,8 @@ fn saving_writes_over_only_a_setup_this_version_reads() {
 fn a_switch_of_an_extension_the_setup_does_not_name_is_the_users() {
     let saved = prefs(&[]);
     let mut app = started(&saved);
-    open(&mut app, setup(json!({"settings": {"extensions": {"assistant": false}}}))).unwrap();
+    // A switch that can't be used names nothing.
+    open(&mut app, setup(json!({"settings": {"extensions": {"imagery": "invalid", "assistant": false}}}))).unwrap();
     app.run("extension.enable", json!({"id": "imagery", "enabled": true})).unwrap();
     app.run("extension.enable", json!({"id": "assistant", "enabled": true})).unwrap();
     app.run("extension.enable", json!({"id": "assistant", "enabled": false})).unwrap();
@@ -465,6 +466,23 @@ fn leaving_opens_again_the_pane_an_extension_the_setup_turned_off_had_closed() {
     assert_eq!(app.ui.right, Some(crate::RightPane::History));
     app.run("ui.setup", json!({"leave": true})).unwrap();
     assert_eq!((app.ui.right, app.ui.right_open.clone()), before);
+}
+
+#[test]
+fn a_pane_the_setup_does_not_name_or_that_is_not_here_stays() {
+    use crate::{LeftPane::Contents, RightPane::Symbology};
+    let opened = |panes: Value| {
+        let mut app = started(&prefs(&[]));
+        app.ui.left = Some(Contents);
+        app.ui.open_right(Symbology);
+        open(&mut app, setup(json!({"interface": {"panes": panes}}))).unwrap();
+        (app.ui.left, app.ui.right, app.ui.right_open.contains(&Symbology))
+    };
+    let kept = (Some(Contents), Some(Symbology), true);
+    assert_eq!(opened(json!({"left": "futurePane", "right": "futurePane", "open": ["futurePane"]})), kept);
+    assert_eq!(opened(json!({})), kept);
+    assert_eq!(opened(json!({"left": null})), (None, Some(Symbology), true));
+    assert_eq!(opened(json!({"left": null, "right": null, "open": []})), (None, None, false));
 }
 
 #[test]

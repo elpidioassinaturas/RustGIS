@@ -113,6 +113,8 @@ struct Read {
     prefs: BTreeMap<String, String>,
     panes: Option<Panes>,
     tab: Option<String>,
+    /// The extensions it turns on or off.
+    extensions: BTreeSet<String>,
     /// What it names that isn't here, or that can't be used.
     skipped: Vec<String>,
 }
@@ -237,8 +239,7 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
     // The extensions first: they bring tabs the setup may name.
     read_settings(app, &mut read, &setup);
     if let Some(on) = read.prefs.get(crate::extensionsui::SETTING) {
-        let named = setup["settings"]["extensions"].as_object().into_iter().flat_map(Map::keys).cloned();
-        *app.setup.extensions.borrow_mut() = named.collect();
+        *app.setup.extensions.borrow_mut() = std::mem::take(&mut read.extensions);
         app.setup.overlay.borrow_mut().insert(crate::extensionsui::SETTING.into(), on.clone());
         crate::extensionsui::reload(app);
     }
@@ -396,6 +397,7 @@ fn read_settings(app: &RustGisApp, read: &mut Read, setup: &Value) {
                     for (id, on) in chosen {
                         if extensions::get(id).is_some() && on.is_boolean() {
                             all.insert(id.clone(), on.clone());
+                            read.extensions.insert(id.clone());
                         } else {
                             read.skip(id);
                         }
@@ -517,23 +519,43 @@ fn read_interface(app: &RustGisApp, read: &mut Read, setup: &Value) {
             }
             ("panes", Value::Object(panes)) => {
                 let find_right = |n: &str| RIGHT.iter().find(|(id, _)| *id == n).map(|(_, p)| *p);
-                let left = panes.get("left").and_then(Value::as_str);
-                let right = panes.get("right").and_then(Value::as_str);
-                let open = panes.get("open").and_then(Value::as_array).cloned().unwrap_or_default();
-                let open = names(read, &open, |n| find_right(n).is_some());
-                let left_pane = left.and_then(|n| LEFT.iter().find(|(id, _)| *id == n).map(|(_, p)| *p));
+                let find_left = |n: &str| LEFT.iter().find(|(id, _)| *id == n).map(|(_, p)| *p);
+                // A side it doesn't name, or can't be used, stays as it is; null closes it.
+                let (mut left, mut right, mut open) = (app.ui.left, app.ui.right, app.ui.right_open.clone());
                 for (key, value) in panes {
-                    let used = match key.as_str() {
-                        "left" => value.is_null() || left_pane.is_some(),
-                        "right" => value.is_null() || right.and_then(find_right).is_some(),
-                        "open" => value.is_array(),
+                    let pane = value.as_str();
+                    let used = match (key.as_str(), value) {
+                        ("left", Value::Null) => {
+                            left = None;
+                            true
+                        }
+                        ("right", Value::Null) => {
+                            right = None;
+                            true
+                        }
+                        ("left", _) => pane.and_then(find_left).is_some_and(|p| {
+                            left = Some(p);
+                            true
+                        }),
+                        ("right", _) => pane.and_then(find_right).is_some_and(|p| {
+                            right = Some(p);
+                            true
+                        }),
+                        ("open", Value::Array(list)) => {
+                            let known: Vec<RightPane> =
+                                names(read, list, |n| find_right(n).is_some()).iter().filter_map(|n| find_right(n)).collect();
+                            if !known.is_empty() || list.is_empty() {
+                                open = known;
+                            }
+                            true
+                        }
                         _ => false,
                     };
                     if !used {
                         read.skip(&named(key, value));
                     }
                 }
-                read.panes = Some((left_pane, right.and_then(find_right), open.iter().filter_map(|n| find_right(n)).collect()));
+                read.panes = Some((left, right, open));
                 true
             }
             ("tab", Value::String(tab)) if ribbon::tab_exists(app, tab) => {
