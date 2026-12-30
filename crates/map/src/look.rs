@@ -58,6 +58,7 @@ fn bare(layer: &Layer) -> Layer {
         selectable,
         graphics,
         blend,
+        feature_blend,
         mask,
         raster_mask,
         shadow,
@@ -153,6 +154,7 @@ fn bare(layer: &Layer) -> Layer {
         selectable: *selectable,
         graphics: *graphics,
         blend: *blend,
+        feature_blend: *feature_blend,
         mask: mask.clone(),
         raster_mask: raster_mask.clone(),
         shadow: *shadow,
@@ -278,6 +280,7 @@ impl LayerLook {
             selectable,
             graphics,
             blend,
+            feature_blend,
             mask,
             raster_mask,
             shadow,
@@ -366,6 +369,7 @@ impl LayerLook {
             && *selectable == layer.selectable
             && *graphics == layer.graphics
             && *blend == layer.blend
+            && *feature_blend == layer.feature_blend
             && *mask == layer.mask
             && *raster_mask == layer.raster_mask
             && *shadow == layer.shadow
