@@ -31,6 +31,11 @@ pub struct Join {
     /// kind. `None` (not said) reads either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_table: Option<bool>,
+    /// The id of that table or layer, so the project read again finds it under another name, or
+    /// beside another that has its name. Only a project read from its file looks it up: in a layer
+    /// file, a map file or another project the number names something else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_id: Option<u32>,
     /// What the engine has worked out; not saved.
     #[serde(skip)]
     pub applied: Applied,
@@ -67,6 +72,9 @@ pub struct Applied {
     /// The joined table's or layer's runtime identity, which follows it through a rename. 0: not
     /// found yet.
     pub from_instance: u64,
+    /// The identity of what `from_id` named in the file the project was read from, for a join not
+    /// found yet. 0: none.
+    pub bound: u64,
     /// Why the join's fields aren't there, as last said: said again only when it changes.
     pub failed: Option<String>,
     /// The repeated keys of the joined side, as last counted.

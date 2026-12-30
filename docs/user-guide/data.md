@@ -459,9 +459,11 @@ The fields are named `census.people` and are read-only; quote the name in an exp
 (`"census.people" > 100`). The join is saved with the project, its values follow changes to the keys,
 the layer's rows and the joined side, and an export keeps the values as fields of its own. Saving to the layer's source
 leaves them out. `layer.removeJoin` and `layer.removeAllJoins` take them away. Layers read in place,
-and layers edited in a GeoPackage or PostGIS table, can't have joins. A saved project finds the
-joined side by its name, among tables for a join of a table and among layers for a join of a layer.
-A layer copied, or saved in a group file, together with the layer it joins reads that copy.
+and layers edited in a GeoPackage or PostGIS table, can't have joins. A saved project keeps which
+table or layer is joined, so a rename, or another layer given its name, changes nothing. A layer
+file, a map file, an imported map or a layer copied elsewhere finds the joined side by its name,
+among tables for a join of a table and among layers for a join of a layer. A layer copied, or saved
+in a group file, together with the layer it joins reads that copy.
 A definition query or display filter that can no longer read a joined field, as after that column is
 deleted, filters nothing, and a notice says so.
 

@@ -355,10 +355,12 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     let joined = super::join::joined_columns(l);
     let fields = l.dataset.fields.iter().enumerate();
     let map: Vec<Option<usize>> = fields.map(|(i, f)| src.field_index(&f.name).filter(|_| !joined.contains(&i))).collect();
-    // The copied columns those fields don't take, and each value in them with its new row.
+    // The copied columns those fields don't take, compared with the join's once it is worked out.
     let theirs = joined.iter().filter_map(|&i| l.dataset.fields.get(i));
     let theirs: Vec<(String, FieldType, usize)> = theirs.filter_map(|f| Some((f.name.clone(), f.ty, src.field_index(&f.name)?))).collect();
-    let mut left: Vec<(usize, &str, Attr)> = Vec::new();
+    // The copied rows taken, in the order of their new rows. What they hold for joined fields is
+    // read from the copy then, not kept a second time until it: that doubles a large paste (#4161).
+    let mut taken: Vec<usize> = Vec::new();
     let first = l.dataset.features.len();
     // Per field, what converting the pasted values cut, and the values that aren't null but that
     // the field can't hold.
@@ -366,7 +368,8 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     let mut wrong_shape = 0usize;
     let (mut changing, mut unchecked) = (0usize, 0usize);
     // Each feature's shape whole, with the heights and measures of its vertices (#726).
-    for (_, shape, values) in src.features.into_iter().map(Feature::into_shape_parts) {
+    for (at_row, row) in src.features.rows().enumerate() {
+        let (_, shape, values) = row.to_feature().into_shape_parts();
         if shape.as_ref().is_some_and(|shape| want != GeometryType::None && shape.geometry().kind() != want) {
             wrong_shape += 1;
             continue;
@@ -380,10 +383,8 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
         next = next.saturating_add(1);
-        for (name, ty, at) in &theirs {
-            if let Some(v) = values.get(*at).filter(|v| !v.is_null()) {
-                left.push((l.dataset.features.len(), name, coerce(v, *ty).0));
-            }
+        if !theirs.is_empty() {
+            taken.push(at_row);
         }
         let attrs = l
             .dataset
@@ -453,8 +454,15 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     )?;
     s.map_mut().layers.iter_mut().filter(|o| o.id != id).for_each(|o| o.selection.clear());
     s.notify(format!("Pasted {n} features into {name}"), false);
-    if !left.is_empty() {
-        let lost = super::join::not_given(s, id, &left);
+    if !taken.is_empty() {
+        let pasted = taken.iter().enumerate().flat_map(|(n, &row)| {
+            let copied = &src.features;
+            theirs.iter().filter_map(move |(name, ty, at)| {
+                let value = copied.value(row, *at).to_value();
+                (!value.is_null()).then(|| (first + n, name.as_str(), coerce(&value, *ty).0))
+            })
+        });
+        let lost = super::join::not_given(s, id, pasted);
         if lost > 0 {
             let text = format!("Paste: {lost} pasted value(s) of joined fields differ from what the join gives, and were left to the join");
             notices.push(Note::loss(LossCode::DroppedValue, text));
