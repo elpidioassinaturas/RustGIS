@@ -680,8 +680,8 @@ fn keep(app: &mut RustGisApp) -> Result<(), String> {
         extensions::State::from_setting(own_pref(app, crate::extensionsui::SETTING).as_deref()).0.to_setting().is_none();
     let name = app.setup.active.take().map(|a| a.name).unwrap_or_default();
     let mut left_out = false;
-    // Off is the user's own choice now.
-    app.extensions.off_by_setup = false;
+    // Off is the user's own choice now, unless it couldn't be saved over their setting.
+    app.extensions.off_by_setup &= extensions_unreadable;
     let hidden_before = own_pref(app, "hidden_tabs").unwrap_or_default();
     for (key, mut value) in std::mem::take(&mut *app.setup.overlay.borrow_mut()) {
         if key == "hidden_tabs" {

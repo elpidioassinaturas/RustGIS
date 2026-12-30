@@ -540,6 +540,19 @@ fn the_assistants_own_window_comes_back_as_the_setup_that_turned_it_off_is_left(
     app.run("ui.setup", json!({"leave": true})).unwrap();
     assert!(out(&app) && app.session.extensions().is_on("assistant"));
 
+    // Kept where the user's own switches can't be read, and so aren't written over: both stay.
+    let saved = prefs(&[("extensions", "[damaged")]);
+    let mut app = started(&saved);
+    app.run("ui.pane.window", json!({"pane": "Assistant", "detached": true})).unwrap();
+    crate::panewindow::show(&mut app, &ctx);
+    open(&mut app, off()).unwrap();
+    frame(&mut app);
+    app.run("ui.setup", json!({"keep": true})).unwrap();
+    frame(&mut app);
+    assert!(!app.session.extensions().is_on("assistant"), "until the app closes");
+    assert_eq!(saved.lock().unwrap().get("detached_windows").cloned(), windows);
+    assert_eq!(saved.lock().unwrap().get("extensions").map(String::as_str), Some("[damaged"));
+
     // Kept as the user's own, or turned on and off by them, it closes as ever.
     for own in [json!(["ui.setup", {"keep": true}]), json!(["extension.enable", {"id": "assistant", "enabled": true}])] {
         let mut app = started(&prefs(&[]));
