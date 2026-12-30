@@ -13382,14 +13382,15 @@ impl<'g> EdgeIndexes<'g> {
     }
 }
 
-/// Whether `a`, with its index when it has one, meets `b`.
+/// Whether `a`, with its index when it has one, meets `b`; without an answer from it, geo's for `a`
+/// with `b`, in that order.
 fn geo_meets(a: &geo::Geometry<f64>, a_edges: Option<&EdgeIndex<'_>>, b: &geo::Geometry<f64>) -> bool {
     a_edges.and_then(|e| e.meets(b)).unwrap_or_else(|| a.intersects(b))
 }
 
 /// Whether two features satisfy a spatial predicate (`Intersects`, `Contains`, or `Within`),
-/// given their extents, plane geometries, the second's edges where indexed, and reached poles. Shared by Spatial Join and Select
-/// Layer By Location so both tools agree.
+/// given their extents, plane geometries, the second's edges where indexed, and reached poles.
+/// Shared by Spatial Join and Select Layer By Location so both tools agree.
 fn spatial_match(
     mode: JoinMatch,
     t_ext: &Extent,
@@ -13403,7 +13404,12 @@ fn spatial_match(
     match mode {
         JoinMatch::Contains => extent_contains(t_ext, j_ext) && geo_contains(t_geo, j_geo),
         JoinMatch::Within => extent_contains(j_ext, t_ext) && geo_contains(j_geo, t_geo),
-        _ => meet_at_a_pole(t_poles, j_poles) || (t_ext.intersects(j_ext) && geo_meets(j_geo, j_edges, t_geo)),
+        _ => {
+            // The target first where the index leaves it to geo, whose answer for a vertex that
+            // isn't finite depends on the order.
+            let meet = || j_edges.and_then(|e| e.meets(t_geo)).unwrap_or_else(|| t_geo.intersects(j_geo));
+            meet_at_a_pole(t_poles, j_poles) || (t_ext.intersects(j_ext) && meet())
+        }
     }
 }
 
@@ -27924,6 +27930,50 @@ mod tests {
         assert_eq!(select(serde_json::json!({"input": "pts", "select": "polys", "relationship": "Within"})), vec![2, 3]);
         assert_eq!(select(serde_json::json!({"input": "polys", "select": "pts", "relationship": "Contains"})), vec![0, 1]);
         assert_eq!(select(serde_json::json!({"input": "pts", "select": "polys", "relationship": "Intersects"})), vec![2, 3, 4]);
+    }
+
+    /// geo doesn't answer the same in both orders where a vertex isn't finite, so without an index's
+    /// answer the target goes first, as it did before there was one.
+    #[test]
+    fn a_damaged_target_meets_what_it_met_before_the_index() {
+        use geo::{Coord, LineString, MultiLineString, MultiPolygon, Polygon};
+        let nan = f64::NAN;
+        let at = |x: f64, y: f64| Coord { x, y };
+        let line = |c: Vec<Coord<f64>>| geo::Geometry::MultiLineString(MultiLineString(vec![LineString(c)]));
+        let area = |c: Vec<Coord<f64>>| geo::Geometry::MultiPolygon(MultiPolygon(vec![Polygon::new(LineString(c), vec![])]));
+        let spots = [0.0, 1.0, 2.0, 3.0].map(|x| [0.0, 1.0, 2.0, 3.0].map(|y| at(x, y))).concat();
+        let mut targets = Vec::new();
+        for &c in &spots {
+            for bad in [at(nan, 1.0), at(1.0, nan), at(nan, nan)] {
+                targets.push(line(vec![c, bad]));
+                targets.push(line(vec![bad, c]));
+                targets.push(area(vec![c, at(3.0, 0.5), bad, c]));
+            }
+        }
+        let mut joined = Vec::new();
+        for &a in &spots {
+            for &b in &spots {
+                joined.push(line(vec![a, b]));
+                joined.push(area(vec![a, b, at(1.5, 2.5), a]));
+            }
+        }
+        let mut detailed: Vec<_> = (0..300).map(|i| at(f64::from(i) / 100.0, 1.0)).collect();
+        detailed.push(at(0.0, 3.0));
+        detailed.push(at(0.0, 1.0));
+        joined.push(area(detailed));
+        let ext = Extent::new(0.0, 0.0, 3.0, 3.0);
+        let mut one_way = [0, 0];
+        for t in &targets {
+            for j in &joined {
+                let edges = EdgeIndex::new(j, crate::control::check).unwrap();
+                let direct = t.intersects(j);
+                let kind = usize::from(matches!(t, geo::Geometry::MultiPolygon(_)));
+                one_way[kind] += usize::from(direct != j.intersects(t));
+                let met = spatial_match(JoinMatch::Intersects, &ext, t, (false, false), &ext, j, edges.as_ref(), (false, false));
+                assert_eq!(met, direct, "{t:?} with {j:?}");
+            }
+        }
+        assert!(one_way.iter().all(|&n| n > 0), "the order matters for lines and areas here: {one_way:?}");
     }
 
     /// Intersects against a detailed outline goes through its edges' index (#6273), and selects and
