@@ -72,7 +72,11 @@ fn alike(a: Rgba, b: Rgba) -> bool {
 fn colours(l: Node, p: &Props, layer: &str, report: &mut Report) -> Option<LineGradient> {
     let same = |c: Rgba| LineGradient { from: c, to: c };
     if prop(p, "coloring_method") != Some("1") {
-        return prop(p, "single_color").and_then(color).map(same);
+        let one = prop(p, "single_color").and_then(color);
+        if one.is_none() {
+            report.lost(layer, NoteKind::Skipped, LossCode::DroppedSymbolLayers, "interpolated lines whose colour doesn't read");
+        }
+        return one.map(same);
     }
     let setting = |name: &str| nested(l, name).and_then(|o| o.attribute("value")).unwrap_or("0");
     // Blended between its colours; else in steps, or each colour at its own value alone.

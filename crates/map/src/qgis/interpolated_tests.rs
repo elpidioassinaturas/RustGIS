@@ -163,6 +163,7 @@ fn what_an_interpolated_line_loses_is_said() {
         (&RED_TO_BLUE, &clipped, from_to("-1", "-1"), outside),
         (&RED_TO_BLUE, &[("color_ramp_shader_type", "1")], from_to("12", "15"), outside),
         (&three, &[("color_ramp_shader_type", "2")], from_to("3", "3"), outside),
+        (&[], &[("coloring_method", "0"), ("single_color", "red-ish")], from_to("0", "10"), "interpolated lines whose colour doesn't read"),
         (&[], &widths, [("lineStartWidthValue", "20"), ("lineEndWidthValue", "30")], narrow),
     ] {
         let (s, report) = read(&style("line", "1", &interpolated(stops, settings, &by)));
