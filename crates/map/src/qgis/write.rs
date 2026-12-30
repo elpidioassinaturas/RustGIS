@@ -866,6 +866,13 @@ fn sorted_differently(r: &Renderer) -> bool {
 /// Said of a marker smaller than RustGIS draws one.
 const SMALLEST: &str = "markers smaller than a point, written at a point, as RustGIS draws them";
 
+/// Says a gradient that a stroke of markers or an arrow keeps, which isn't drawn.
+fn undrawn_gradient(st: &LineStroke, said: &mut Said) {
+    if st.gradient.is_some() {
+        said.dropped("its colour gradients on markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn");
+    }
+}
+
 /// A point's marker, or its stacked marks (`marks`, a point layer's strokes of markers), bottom
 /// first, each a marker layer of its own as Import QGIS Style reads them back: drawn in place of
 /// the marker, as RustGIS draws them, a hash mark as QGIS's line marker. Strokes with no marker draw
@@ -881,6 +888,7 @@ fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said
     let mut out = Vec::new();
     for (i, st) in marks.iter().enumerate() {
         let Some(m) = st.markers else { continue };
+        undrawn_gradient(st, said);
         let width = st.width.unwrap_or(s.stroke_width).max(0.0);
         let fill = st.color.unwrap_or(s.fill);
         let size = mark_size(&m);
@@ -1007,9 +1015,7 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
             });
             continue;
         }
-        if st.gradient.is_some() {
-            said.dropped("its colour gradients on lines of markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn");
-        }
+        undrawn_gradient(st, said);
         // A stroke of an arrow and markers draws both, the arrow under them: two layers at its
         // level, read back as two strokes.
         if let Some(a) = st.arrow {

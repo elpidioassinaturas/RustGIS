@@ -45,7 +45,8 @@ fn ramp(l: Node, layer: &str, report: &mut Report) -> Vec<(f64, Rgba)> {
     stops.sort_by(|a, b| a.0.total_cmp(&b.0));
     let unread = items.count().saturating_sub(stops.len());
     if unread > 0 {
-        report.skipped(layer, format!("{unread} of an interpolated line's colour ramp colours, which don't read"));
+        let text = format!("{unread} of an interpolated line's colour ramp colours, which don't read");
+        report.lost(layer, NoteKind::Skipped, LossCode::ApproximatedQgisImport, text);
     }
     stops
 }
@@ -88,7 +89,7 @@ fn colours(l: Node, p: &Props, layer: &str, report: &mut Report) -> Option<LineG
     let known = ends(l, COLOR_ENDS);
     // The values that are drawn: up to the last step, and, where QGIS leaves out those past the
     // ramp's own range, in it.
-    let bound = |name: &str| setting(name).trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    let bound = |name: &str| nested(l, name)?.attribute("value")?.trim().parse::<f64>().ok().filter(|v| v.is_finite());
     let clipped = setting("color_ramp_shader_value_out_of_range") == "1";
     let bottom = if clipped { bound("color_ramp_shader_minimum_value").unwrap_or(first.0) } else { f64::NEG_INFINITY };
     let top = if clipped { bound("color_ramp_shader_maximum_value").unwrap_or(last.0) } else { f64::INFINITY };

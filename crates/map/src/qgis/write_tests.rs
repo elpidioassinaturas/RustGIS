@@ -1895,7 +1895,7 @@ fn a_gradient_along_a_line_reads_back_as_written() {
 
     let one = crate::LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::rgb(255, 0, 0) };
     let plain = LineStroke { gradient: None, ..line };
-    let kept = "its colour gradients on lines of markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn";
+    let kept = "its colour gradients on markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn";
     let arrow = LineStroke { arrow: Some(Default::default()), ..line };
     for (plain, said) in [
         (plain, None),
@@ -1916,6 +1916,11 @@ fn a_gradient_along_a_line_reads_back_as_written() {
     l.merged = true;
     let merged = "the gradients along its merged lines: RustGIS fades each merged line on its own, which QGIS may not do";
     assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::ApproximatedQgisExport), merged)]);
+    l.line_strokes = vec![LineStroke { dash, ..line }];
+    assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::ApproximatedQgisExport), halfway)], "written in one colour");
+    let mut points = layer(GeometryType::Point);
+    points.line_strokes = vec![LineStroke { markers: Some(Default::default()), ..line }];
+    assert!(codes(&write_style(&points).unwrap()).contains(&(Some(LossCode::DroppedQgisExport), kept)));
 }
 
 /// Markers and hash marks along a line, and arrows, read back as written: their places, interval,

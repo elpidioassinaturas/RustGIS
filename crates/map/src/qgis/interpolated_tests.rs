@@ -93,6 +93,20 @@ fn an_interpolated_line_fades_between_its_ends_colours() {
         let Some(Renderer::Single(symbol)) = s.renderer else { panic!("{:?}", s.renderer) };
         assert_eq!(symbol.stroke, want.from.lerp(want.to, 0.5));
     }
+    // A ramp that leaves out the values past it, with its range saved, saved as none, or not saved.
+    let clipped = interpolated(&RED_TO_BLUE, &[("color_ramp_shader_value_out_of_range", "1")], &from_to("5", "10"));
+    let range = |low: &str, high: &str| {
+        let bound = |k: &str, v: &str| format!(r#"<Option name="color_ramp_shader_{k}_value" type="double" value="{v}"/>"#);
+        let at = r#"<Option name="color_ramp_shader_type""#;
+        clipped.replace(at, &format!("{}{}{at}", bound("minimum", low), bound("maximum", high)))
+    };
+    for layers in [clipped.clone(), range("nan", "nan"), range("5", "10")] {
+        let (s, report) = read(&style("line", "1", &layers));
+        assert_eq!(texts(&report), Vec::<&str>::new(), "{layers}");
+        assert_eq!(s.line_strokes.unwrap()[0].gradient, Some(LineGradient { from: HALFWAY, to: BLUE }));
+    }
+    let (_, report) = read(&style("line", "1", &range("0", "4")));
+    assert_eq!(texts(&report), ["interpolated lines whose values are all outside their colour ramp"]);
     let (s, _) = read(&style("line", "0.5", &interpolated(&RED_TO_BLUE, &[], &from_to("0", "10"))));
     let faded = LineGradient { from: Rgba::new(255, 0, 0, 128), to: Rgba::new(0, 0, 255, 128) };
     assert_eq!(s.line_strokes.unwrap()[0].gradient, Some(faded));
@@ -160,6 +174,7 @@ fn what_an_interpolated_line_loses_is_said() {
     let unread = [RED_TO_BLUE[0], ("five", "0,255,0,255"), RED_TO_BLUE[1]];
     let (s, report) = read(&style("line", "1", &interpolated(&unread, &[], &from_to("0", "10"))));
     assert_eq!(texts(&report), ["1 of an interpolated line's colour ramp colours, which don't read"]);
+    assert_eq!(report.notes[0].loss, Some(LossCode::ApproximatedQgisImport));
     assert_eq!(s.line_strokes.unwrap()[0].gradient, ends);
 }
 
