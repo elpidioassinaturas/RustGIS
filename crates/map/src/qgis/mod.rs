@@ -1209,7 +1209,7 @@ impl Style {
     }
 
     /// Says a style's lines that fade along them, on a layer they were applied to that isn't one of
-    /// lines, which doesn't draw them.
+    /// lines, which doesn't draw them, or that draws its features merged.
     pub fn check_line_gradients(&self, layer: &crate::Layer, name: &str, report: &mut Report) {
         let fades = |strokes: &[LineStroke]| strokes.iter().any(|s| s.fade().is_some());
         let any = self.line_strokes.as_deref().is_some_and(fades) || self.renderer.as_ref().is_some_and(|r| r.any_class_strokes(fades));
@@ -1218,7 +1218,14 @@ impl Style {
                 name,
                 NoteKind::Approximated,
                 LossCode::ApproximatedQgisImport,
-                "its interpolated lines, which draw only on a line layer (a polygon's outline takes the colour halfway along them)",
+                "its interpolated lines, which draw only on a line layer (a polygon's outline has one colour)",
+            );
+        } else if any && layer.merges() && layer.merged_apart_on(false).is_none() {
+            report.lost(
+                name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedQgisImport,
+                "its merged features' interpolated lines: each merged line fades on its own, which QGIS may not do",
             );
         }
     }

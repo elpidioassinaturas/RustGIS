@@ -550,7 +550,7 @@ doesn't name.
 
 ### `dropped.symbol-layers` { #dropped.symbol-layers }
 
-Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones. A fill symbol's outlines under its last one are left out too, as a polygon draws one outline, and a symbol nested more than 64 elements deep in its file (pattern fills' and arrow lines' symbols inside one another).
+Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones. A fill symbol's outlines under its last one are left out too, as a polygon draws one outline, and a symbol nested more than 64 elements deep in its file (pattern fills' and arrow lines' symbols inside one another). An interpolated line's layer is left out where nothing of it is drawn, its values or widths all outside what it draws, or where it shows only between two clear ends.
 
 **Where you see it:** importing a QGIS project or style (`.qgs`, `.qgz`, `.qml`).
 

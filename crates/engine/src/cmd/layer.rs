@@ -1515,12 +1515,14 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     }
     // Gradients that markers or an arrow now leave undrawn, and colours a gradient now does. And
     // strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
-    // (given, or the default for one left out), which they keep but don't draw with.
+    // (given, or the default for one left out), which they keep but don't draw with: not one that the
+    // stroke at its place had, as a script may change one stroke and add another in one call.
     let (mut undrawn_gradients, mut undrawn_colors, mut undrawn_line_keys) = (0, 0, 0);
-    for (st, was) in strokes.iter().zip(earlier_strokes(&before, &strokes)) {
-        let was = was.unwrap_or_default();
+    let line_keys = |st: &LineStroke| (st.cap, st.join, st.dash);
+    for (i, (st, was)) in strokes.iter().zip(earlier_strokes(&before, &strokes)).enumerate() {
+        let (was, placed) = (was.unwrap_or_default(), before.get(i).copied().unwrap_or_default());
         let drawn_as_marks = st.markers.is_some() || st.arrow.is_some();
-        undrawn_line_keys += usize::from(drawn_as_marks && (st.cap, st.join, st.dash) != (was.cap, was.join, was.dash));
+        undrawn_line_keys += usize::from(drawn_as_marks && ![line_keys(&was), line_keys(&placed)].contains(&line_keys(st)));
         if st.fade().is_some() {
             undrawn_colors += usize::from(st.color.is_some() && st.color != was.color);
         } else if st.gradient.is_some() {

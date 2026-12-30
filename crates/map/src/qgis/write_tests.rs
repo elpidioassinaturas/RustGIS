@@ -1895,11 +1895,27 @@ fn a_gradient_along_a_line_reads_back_as_written() {
 
     let one = crate::LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::rgb(255, 0, 0) };
     let plain = LineStroke { gradient: None, ..line };
-    for plain in [plain, LineStroke { gradient: Some(one), ..line }, LineStroke { markers: Some(Default::default()), ..line }] {
+    let kept = "its colour gradients on lines of markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn";
+    let arrow = LineStroke { arrow: Some(Default::default()), ..line };
+    for (plain, said) in [
+        (plain, None),
+        (LineStroke { gradient: Some(one), ..line }, None),
+        (LineStroke { markers: Some(Default::default()), ..line }, Some(kept)),
+        (arrow, Some(kept)),
+    ] {
         l.line_strokes = vec![plain];
         let written = write_style(&l).unwrap();
-        assert_eq!((codes(&written), written.text.contains("InterpolatedLine")), (vec![], false), "{plain:?}");
+        let said: Vec<_> = said.into_iter().map(|t| (Some(LossCode::DroppedQgisExport), t)).collect();
+        assert_eq!((codes(&written), written.text.contains("InterpolatedLine")), (said, false), "{plain:?}");
     }
+
+    // A colour kept under the gradient is the one QGIS shows with its ramp turned off.
+    l.line_strokes = vec![LineStroke { color: Some(Rgba::rgb(1, 2, 3)), ..line }];
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains("name=\"single_color\" type=\"QString\" value=\"1,2,3,255"), "{}", written.text);
+    l.merged = true;
+    let merged = "the gradients along its merged lines: RustGIS fades each merged line on its own, which QGIS may not do";
+    assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::ApproximatedQgisExport), merged)]);
 }
 
 /// Markers and hash marks along a line, and arrows, read back as written: their places, interval,

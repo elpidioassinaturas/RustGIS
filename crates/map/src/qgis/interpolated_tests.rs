@@ -113,11 +113,12 @@ fn an_interpolated_line_of_one_colour_is_a_plain_line() {
 
 /// What a fade between two colours doesn't hold is drawn as near as it can, and said once with the
 /// import's code: other colours between, colours in steps, parts left undrawn past the ramp, ends
-/// by a field. A ramp of no colours, or one that shows only between the ends, draws nothing, said too.
+/// by a field. A ramp of no colours, one that shows only between the ends, and values or widths that
+/// are all outside what is drawn draw nothing, said too.
 #[test]
 fn what_an_interpolated_line_loses_is_said() {
     let uneven = "interpolated lines whose colours aren't one even fade, drawn with the colours at their ends alone";
-    let by_data = "interpolated lines coloured by a field or an expression, drawn in one colour, the middle of their ramp";
+    let by_data = "interpolated lines whose values at their ends aren't two numbers (a field, an expression or none), drawn in one colour, the middle of their ramp";
     let three = [("0", "255,0,0,255"), ("5", "0,255,0,255"), ("10", "0,0,255,255")];
     let ends = Some(LineGradient { from: RED, to: BLUE });
     for (stops, settings, by, gradient, said) in [
@@ -137,16 +138,29 @@ fn what_an_interpolated_line_loses_is_said() {
         assert_eq!(symbol.stroke, HALFWAY);
     }
     let middle = [("0", "255,0,0,0"), ("5", "255,0,0,255"), ("10", "255,0,0,0")];
-    for (stops, said) in [
-        (&[][..], "interpolated lines whose colour ramp has no colours"),
-        (&middle, "interpolated lines clear at both ends, which show only between them"),
+    let outside = "interpolated lines whose values are all outside their colour ramp";
+    let narrow = "interpolated lines whose widths are all outside the range they are drawn in";
+    let clipped = [("color_ramp_shader_value_out_of_range", "1")];
+    let widths = [("coloring_method", "0"), ("width_varying_is_variable_width", "1"), ("width_varying_ignore_out_of_range", "1")];
+    for (stops, settings, by, said) in [
+        (&[][..], &[][..], from_to("0", "10"), "interpolated lines whose colour ramp has no colours"),
+        (&middle, &[], from_to("0", "10"), "interpolated lines clear at both ends, which show only between them"),
+        (&RED_TO_BLUE, &clipped, from_to("20", "30"), outside),
+        (&RED_TO_BLUE, &clipped, from_to("-1", "-1"), outside),
+        (&RED_TO_BLUE, &[("color_ramp_shader_type", "1")], from_to("12", "15"), outside),
+        (&three, &[("color_ramp_shader_type", "2")], from_to("3", "3"), outside),
+        (&[], &widths, [("lineStartWidthValue", "20"), ("lineEndWidthValue", "30")], narrow),
     ] {
-        let (s, report) = read(&style("line", "1", &interpolated(stops, &[], &from_to("0", "10"))));
-        assert_eq!(texts(&report), [said]);
+        let (s, report) = read(&style("line", "1", &interpolated(stops, settings, &by)));
+        assert_eq!(texts(&report), [said], "{settings:?} {by:?}");
         assert_eq!(report.notes[0].kind, NoteKind::Skipped);
         let Some(Renderer::Single(symbol)) = s.renderer else { panic!("{:?}", s.renderer) };
         assert_eq!(symbol.stroke.a(), 0);
     }
+    let unread = [RED_TO_BLUE[0], ("five", "0,255,0,255"), RED_TO_BLUE[1]];
+    let (s, report) = read(&style("line", "1", &interpolated(&unread, &[], &from_to("0", "10"))));
+    assert_eq!(texts(&report), ["1 of an interpolated line's colour ramp colours, which don't read"]);
+    assert_eq!(s.line_strokes.unwrap()[0].gradient, ends);
 }
 
 /// A ramp in steps gives an end the colour of the first step its value isn't past, the last one
@@ -163,6 +177,11 @@ fn an_interpolated_lines_ends_take_their_own_step() {
         (&steps, &discrete, "7", "12", (green, BLUE), true),
         (&steps, &discrete, "6", "9", (green, green), false),
         (&steps[2..], &discrete, "0", "1", (BLUE, BLUE), false),
+        // Past the last step, nothing.
+        (&steps[..2], &discrete, "7", "12", (green, green), true),
+        // Exact values: a line of one value takes its colour.
+        (&steps[..2], &[("color_ramp_shader_type", "2")], "10", "10", (green, green), false),
+        (&steps[..2], &[("color_ramp_shader_type", "2")], "6", "10", (green, green), true),
         (&jump, &[], "5", "10", (BLUE, RED), false),
         (&jump, &[], "10", "5", (RED, BLUE), false),
         (&jump, &[], "5", "0", (green, RED), false),
@@ -216,6 +235,14 @@ fn an_interpolated_lines_width_is_the_one_halfway() {
     }
 }
 
+/// A line wider than a stroke can be is drawn as wide as it can, and said.
+#[test]
+fn an_interpolated_line_too_wide_is_said() {
+    let (s, report) = read(&style("line", "1", &interpolated(&RED_TO_BLUE, &[("line_width", "20")], &from_to("0", "10"))));
+    assert_eq!(texts(&report), ["interpolated lines wider than 50 points, drawn 50 wide"]);
+    assert_eq!(s.line_strokes.unwrap()[0].width, Some(50.0));
+}
+
 /// Where a line has one colour only, a fading one takes the colour halfway, and that is said: the
 /// lines of a pattern fill, an annotation, a layout's line (also one with another over the fade); and
 /// a style put on a layer of points or polygons, or of graphics.
@@ -254,9 +281,18 @@ fn a_fading_line_where_only_one_colour_draws_is_said() {
         s.apply(&mut l);
         let mut report = Report::default();
         s.check_line_gradients(&l, "l", &mut report);
-        let note = "its interpolated lines, which draw only on a line layer (a polygon's outline takes the colour halfway along them)";
+        let note = "its interpolated lines, which draw only on a line layer (a polygon's outline has one colour)";
         assert_eq!(texts(&report), if said { vec![note] } else { vec![] }, "{kind:?}");
     }
+    // Merged lines, whose fade QGIS may run over all of them at once.
+    let mut l = crate::Layer::new(1, rustgis_data::Dataset::new("l", line, vec![]));
+    let mut report = Report::default();
+    Style { merged: true, ..s }.apply(&mut l);
+    Style::default().check_line_gradients(&l, "l", &mut report);
+    assert_eq!(texts(&report), Vec::<&str>::new(), "not this style's");
+    let (s, _) = read(&style("line", "1", &fading));
+    s.check_line_gradients(&l, "l", &mut report);
+    assert_eq!(texts(&report), ["its merged features' interpolated lines: each merged line fades on its own, which QGIS may not do"]);
 }
 
 /// An annotation's interpolated line is drawn in the colour halfway, counted with the other symbols

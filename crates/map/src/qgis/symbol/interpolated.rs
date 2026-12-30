@@ -31,17 +31,22 @@ fn nested<'a, 'i>(l: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     l.children().filter(|c| c.has_tag_name("Option")).flat_map(|c| c.descendants()).find(|o| o.attribute("name") == Some(name))
 }
 
-/// The colours of the line's ramp by their value, lowest first. In steps, the last may have no
-/// bound (infinity).
-fn ramp(l: Node) -> Vec<(f64, Rgba)> {
+/// The colours of the line's ramp by their value, lowest first; those that don't read are noted. In
+/// steps, the last may have no bound (infinity).
+fn ramp(l: Node, layer: &str, report: &mut Report) -> Vec<(f64, Rgba)> {
     let Some(items) = nested(l, "color_ramp_shader_items_list") else { return Vec::new() };
+    let items = items.children().filter(|i| i.has_tag_name("Option"));
     let mut stops: Vec<(f64, Rgba)> = items
-        .children()
+        .clone()
         .filter_map(|i| {
             Some((option(i, "value")?.trim().parse::<f64>().ok().filter(|v| !v.is_nan())?, option(i, "color").and_then(color)?))
         })
         .collect();
     stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let unread = items.count().saturating_sub(stops.len());
+    if unread > 0 {
+        report.skipped(layer, format!("{unread} of an interpolated line's colour ramp colours, which don't read"));
+    }
     stops
 }
 
@@ -69,8 +74,9 @@ fn colours(l: Node, p: &Props, layer: &str, report: &mut Report) -> Option<LineG
         return prop(p, "single_color").and_then(color).map(same);
     }
     let setting = |name: &str| nested(l, name).and_then(|o| o.attribute("value")).unwrap_or("0");
-    let stepped = setting("color_ramp_shader_type") != "0";
-    let mut stops = ramp(l);
+    // Blended between its colours; else in steps, or each colour at its own value alone.
+    let (stepped, exact) = (setting("color_ramp_shader_type") != "0", setting("color_ramp_shader_type") == "2");
+    let mut stops = ramp(l, layer, report);
     if !stepped {
         stops.retain(|s| s.0.is_finite());
     }
@@ -78,16 +84,34 @@ fn colours(l: Node, p: &Props, layer: &str, report: &mut Report) -> Option<LineG
         report.lost(layer, NoteKind::Skipped, LossCode::DroppedSymbolLayers, "interpolated lines whose colour ramp has no colours");
         return None;
     };
+    let mut left_out = |text: &str| report.lost(layer, NoteKind::Skipped, LossCode::DroppedSymbolLayers, text);
+    let known = ends(l, COLOR_ENDS);
+    // The values that are drawn: up to the last step, and, where QGIS leaves out those past the
+    // ramp's own range, in it.
+    let bound = |name: &str| setting(name).trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    let clipped = setting("color_ramp_shader_value_out_of_range") == "1";
+    let bottom = if clipped { bound("color_ramp_shader_minimum_value").unwrap_or(first.0) } else { f64::NEG_INFINITY };
+    let top = if clipped { bound("color_ramp_shader_maximum_value").unwrap_or(last.0) } else { f64::INFINITY };
+    let top = if stepped { top.min(last.0) } else { top };
+    if let Some((start, end)) = known {
+        let (low, high) = (start.min(end), start.max(end));
+        if low > top || high < bottom || (exact && !stops.iter().any(|s| s.0 >= low && s.0 <= high)) {
+            left_out("interpolated lines whose values are all outside their colour ramp");
+            return None;
+        }
+    }
     let mut near = |text: &str| report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, text);
-    let Some((start, end)) = ends(l, COLOR_ENDS) else {
-        near("interpolated lines coloured by a field or an expression, drawn in one colour, the middle of their ramp");
+    let Some((start, end)) = known else {
+        near(
+            "interpolated lines whose values at their ends aren't two numbers (a field, an expression or none), drawn in one colour, the middle of their ramp",
+        );
         let middle = if stepped { stops.get(stops.len() / 2).map(|s| s.1) } else { None };
         return middle.or_else(|| color_at(&stops, first.0 + (last.0 - first.0) / 2.0, false, true)).map(same);
     };
     let at = |v: f64, above: bool| color_at(&stops, v, stepped, above);
     let fade = LineGradient { from: at(start, end > start)?, to: at(end, start > end)? };
     let (low, high) = (start.min(end), start.max(end));
-    let undrawn = setting("color_ramp_shader_value_out_of_range") == "1" && (low < first.0 || high > last.0);
+    let undrawn = low < bottom || high > top || (exact && low < high);
     let mut between = stops.iter().filter(|s| s.0 > low && s.0 < high);
     let uneven = (stepped && fade.from != fade.to) || undrawn;
     if uneven || between.any(|(v, c)| !alike(*c, fade.from.lerp(fade.to, (v - start) / (end - start)))) {
@@ -102,10 +126,10 @@ fn colours(l: Node, p: &Props, layer: &str, report: &mut Report) -> Option<LineG
 }
 
 /// The width of an interpolated line (its settings `p`), in points: one that changes along it, the
-/// one halfway.
-fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut Report) -> f32 {
+/// one halfway. `None` where its widths are all left undrawn.
+fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut Report) -> Option<f32> {
     if prop(p, "width_varying_is_variable_width") != Some("1") {
-        return size(p, "line_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4);
+        return Some(size(p, "line_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4));
     }
     let number = |k: &str, new: f64| prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(new);
     let (low, high) = (number("width_varying_minimum_value", 0.0), number("width_varying_maximum_value", 10.0));
@@ -122,7 +146,13 @@ fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut R
     let (start, end) = known.unwrap_or((low, high));
     // It runs evenly from one of these values to the next: the ends, and where it turns between them.
     let turns = [low, high, 0.0, -low, -high].into_iter().filter(|v| *v > start.min(end) && *v < start.max(end));
-    if known.is_none() || turns.chain([end]).any(|v| at(v) != at(start)) || at(start).is_none() {
+    let widths: Vec<Option<f64>> = [start, end].into_iter().chain(turns).map(at).collect();
+    if widths.iter().all(Option::is_none) {
+        let text = "interpolated lines whose widths are all outside the range they are drawn in";
+        report.lost(layer, NoteKind::Skipped, LossCode::DroppedSymbolLayers, text);
+        return None;
+    }
+    if known.is_none() || widths.iter().any(|w| w.is_none() || *w != at(start)) {
         report.lost(
             layer,
             NoteKind::Approximated,
@@ -132,7 +162,7 @@ fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut R
     }
     let unit = prop(p, "line_width_unit").or(prop(p, SYMBOL_UNIT));
     let halfway = start + (end - start) / 2.0;
-    points(at(halfway).or(at(start)).or(at(end)).unwrap_or(least), unit, reference, layer, report)
+    Some(points(at(halfway).or(at(start)).or(at(end)).unwrap_or(least), unit, reference, layer, report))
 }
 
 /// An interpolated line (its settings `p`) as a stroke, drawn from its first vertex to its last;
@@ -150,14 +180,17 @@ pub(super) fn interpolated_line(
         return None;
     }
     let one = fade.from == fade.to;
-    Some(
-        LineStroke {
-            color: one.then_some(fade.from),
-            gradient: (!one).then_some(fade),
-            width: Some(width(l, p, reference, layer, report)),
-            level: pass_of(l, levels, layer, report),
-            ..LineStroke::default()
-        }
-        .clamped(),
-    )
+    let stroke = LineStroke {
+        color: one.then_some(fade.from),
+        gradient: (!one).then_some(fade),
+        width: Some(width(l, p, reference, layer, report)?),
+        level: pass_of(l, levels, layer, report),
+        ..LineStroke::default()
+    };
+    let clamped = stroke.clamped();
+    if clamped.width != stroke.width {
+        let text = format!("interpolated lines wider than {MAX_STROKE_WIDTH} points, drawn {MAX_STROKE_WIDTH} wide");
+        report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, text);
+    }
+    Some(clamped)
 }

@@ -1007,6 +1007,9 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
             });
             continue;
         }
+        if st.gradient.is_some() {
+            said.dropped("its colour gradients on lines of markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn");
+        }
         // A stroke of an arrow and markers draws both, the arrow under them: two layers at its
         // level, read back as two strokes.
         if let Some(a) = st.arrow {
@@ -1028,7 +1031,8 @@ fn interpolated_line(st: &LineStroke, g: LineGradient, s: &Symbol, pass: u8, sai
     let (halfway, w) = st.resolve(s);
     let props = vec![
         ("coloring_method", "1".into()),
-        ("single_color", color(halfway)),
+        // What QGIS shows with the ramp turned off: the stroke's own colour, where it keeps one.
+        ("single_color", color(st.color.unwrap_or(halfway))),
         ("line_width", mm(w)),
         ("line_width_unit", "MM".into()),
         ("width_varying_is_variable_width", "0".into()),
