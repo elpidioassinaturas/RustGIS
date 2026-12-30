@@ -1510,7 +1510,7 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         if st.fade().is_none() {
             let kept = |s: &LineStroke| s.gradient == Some(g) && s.fade().is_none();
             if !earlier.iter().any(kept) {
-                undrawn_gradients += newly_undrawn(&before, &strokes, kept, |s| s.fade() == Some(g), |_| false);
+                undrawn_gradients += newly_undrawn(&before, &strokes, kept, |s| !kept(s), |_| false);
             }
         } else if st.color.is_some() {
             let kept = |s: &LineStroke| s.color == st.color && s.fade() == Some(g);

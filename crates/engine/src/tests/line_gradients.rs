@@ -162,6 +162,15 @@ fn a_copy_does_not_hide_what_its_twin_loses() {
     assert_eq!(said(json!([picked, line])), [unseen]);
     assert_eq!(said(json!([line, picked])), Vec::<String>::new(), "swapped");
     assert_eq!(said(json!([picked, picked])), [unseen]);
+    // A gradient given to markers beside others that hold it.
+    said(json!([{"markers": {"mark": "circle"}}, marked]));
+    assert_eq!(said(json!([marked, marked])), [undrawn]);
+    // A gradient turned on over a stroke's own colour, then one of its ends picked: the colour isn't
+    // what was given.
+    said(json!([{"color": "#00FF00"}]));
+    assert_eq!(said(json!([picked])), Vec::<String>::new(), "turned on");
+    let other_end = json!({"color": "#00FF00", "gradient": {"from": "#FF0000", "to": "#FFFF00"}});
+    assert_eq!(said(json!([other_end])), Vec::<String>::new(), "an end picked");
 }
 
 /// Strokes added, moved or removed round one that keeps a colour or a gradient it isn't drawn in,
