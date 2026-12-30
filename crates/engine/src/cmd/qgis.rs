@@ -3964,7 +3964,12 @@ fn raster_wrappers(style: &qgis::Style, name: &str, report: &mut Report) {
 /// tiles.
 fn unblended_features(style: &qgis::Style, name: &str, report: &mut Report) {
     if style.feature_blend.is_some_and(|b| !b.is_normal()) {
-        report.approximated(name, "its features' blending mode, which blends only a feature layer's features");
+        report.lost(
+            name,
+            NoteKind::Approximated,
+            LossCode::ApproximatedQgisImport,
+            "its features' blending mode, which blends only a feature layer's features",
+        );
     }
 }
 

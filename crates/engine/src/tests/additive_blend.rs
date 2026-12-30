@@ -87,8 +87,22 @@ fn the_command_blends_a_layers_features() {
     }
     // Nor from a QGIS style: it would ask for what the raster can't use, and no command would undo it.
     let style = "<qgis><blendMode>6</blendMode><featureBlendMode>4</featureBlendMode></qgis>";
+    let mark = s.notice_mark();
     let out = s.run("style.importQgis", &json!({"layer": "dem", "text": style})).unwrap();
-    assert!(out["notes"].to_string().contains("its features' blending mode"), "{out}");
+    let notes = out["notes"].as_array().unwrap();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n["loss"] == "approximated.qgis-import"
+                && n["text"].as_str().is_some_and(|t| t.contains("its features' blending mode"))),
+        "{out}"
+    );
+    assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::ApproximatedQgisImport)));
+    let normal_style = "<qgis><blendMode>6</blendMode><featureBlendMode>0</featureBlendMode></qgis>";
+    let mark = s.notice_mark();
+    let out = s.run("style.importQgis", &json!({"layer": "dem", "text": normal_style})).unwrap();
+    assert!(out["notes"].as_array().is_none_or(|a| a.is_empty()), "{out}");
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()));
     assert_eq!((blends(&s, "Cities"), blends(&s, "dem")), ((Blend::Normal, Blend::Add), (Blend::Multiply, Blend::Normal)));
     s.run("layer.copySymbology", &json!({"layer": "Cities"})).unwrap();
     s.run("layer.blend", &json!({"layer": "Cities", "features": "normal"})).unwrap();
@@ -123,7 +137,7 @@ fn a_qgis_web_layer_takes_its_features_blend_or_says_it_is_left_out() {
         let mut report = qgis::Report::default();
         let project = qgis::read_project(&qgs, "", &mut |_, _| Err((qgis::IMAGE_UNOPENED, false)), &mut report).unwrap();
         crate::cmd::qgis::web_settings(s, added, None, &project.layers[0], &mut report);
-        format!("{report:?}").contains("its features' blending mode")
+        report.notes.iter().any(|n| n.loss == Some(LossCode::ApproximatedQgisImport) && n.text.contains("its features' blending mode"))
     };
     let mut s = super::world();
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": super::dem_b64()})).unwrap();
