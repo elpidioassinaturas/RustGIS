@@ -137,6 +137,33 @@ fn unread_keys_and_undrawn_gradients_are_said() {
     assert_eq!(said(marked), [undrawn]);
 }
 
+/// A stroke that stops being drawn in its gradient, or is given a colour over it, is said beside
+/// another that holds the same already, as a copy does.
+#[test]
+fn a_copy_does_not_hide_what_its_twin_loses() {
+    let mut s = Session::new(crate::sample::world_project());
+    let mut said = |strokes: Value| {
+        let mark = s.notice_mark();
+        s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": strokes})).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    let g = json!({"from": "#FF0000", "to": "#0000FF"});
+    let line = json!({"gradient": g});
+    let marked = json!({"gradient": g, "markers": {"mark": "circle"}});
+    let arrow = json!({"gradient": g, "arrow": {}});
+    let undrawn = "1 stroke(s) drawn as markers or an arrow keep a gradient but aren't drawn with it: it applies to a line";
+    assert_eq!(said(json!([line, line])), Vec::<String>::new());
+    assert_eq!(said(json!([line, marked])), [undrawn]);
+    assert_eq!(said(json!([marked, line])), Vec::<String>::new(), "swapped");
+    assert_eq!(said(json!([marked, arrow])), [undrawn]);
+    let picked = json!({"color": "#00FF00", "gradient": g});
+    let unseen = "1 stroke(s) keep a colour but aren't drawn in it: their gradient is drawn";
+    said(json!([line, line]));
+    assert_eq!(said(json!([picked, line])), [unseen]);
+    assert_eq!(said(json!([line, picked])), Vec::<String>::new(), "swapped");
+    assert_eq!(said(json!([picked, picked])), [unseen]);
+}
+
 /// Strokes added, moved or removed round one that keeps a colour or a gradient it isn't drawn in,
 /// or given to a class drawn with the layer's, say nothing: neither was given in that call.
 #[test]

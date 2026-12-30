@@ -1350,6 +1350,24 @@ fn symbol_by(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"size": b.size, "fill": b.fill, "stroke": b.stroke, "strokeWidth": b.stroke_width, "angle": b.angle}))
 }
 
+/// How many strokes of `after` hold what isn't drawn (`kept`) that they didn't `before`. Strokes are
+/// added, moved and removed: beside one that held it already another is its copy, unless as many
+/// strokes that didn't (`other`) are gone. Where none did, one whose place `had` it all along isn't
+/// counted.
+fn newly_undrawn(
+    before: &[LineStroke],
+    after: &[LineStroke],
+    kept: impl Fn(&LineStroke) -> bool,
+    other: impl Fn(&LineStroke) -> bool,
+    had: impl Fn(&LineStroke) -> bool,
+) -> usize {
+    let count = |of: &[LineStroke], f: &dyn Fn(&LineStroke) -> bool| of.iter().filter(|s| f(s)).count();
+    match count(before, &kept) {
+        0 => after.iter().enumerate().filter(|(i, s)| kept(s) && !before.get(*i).is_some_and(&had)).count(),
+        n => count(after, &kept).saturating_sub(n).min(count(before, &other).saturating_sub(count(after, &other))),
+    }
+}
+
 /// `layer.lineStrokes`: sets a line layer's stacked strokes, or one class's own.
 fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     let mut adjusted = 0usize;
@@ -1383,8 +1401,6 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     let mut unseen_arrows = 0;
     // The same of its gradient.
     let (mut unread_gradient_keys, mut seen_gradient_keys) = (Vec::new(), std::collections::HashSet::new());
-    let mut undrawn_gradients = 0;
-    let mut undrawn_colors = 0;
     for (i, v) in list.iter().enumerate() {
         let o = v.as_object().ok_or_else(|| format!("stroke {} is not an object", i + 1))?;
         let color = match o.get("color") {
@@ -1468,11 +1484,6 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         let was = before.get(i).copied().unwrap_or_default();
         let drawn_as_marks = arrow.is_some() || marks.last().is_some_and(Option::is_some);
         undrawn_line_keys += usize::from(drawn_as_marks && (cap != was.cap || join != was.join || dash != was.dash));
-        // Not of a stroke that was so already, wherever it was: strokes are added, moved and removed.
-        let undrawn = gradient.is_some() && !before.iter().any(|w| w.gradient == gradient && w.fade().is_none());
-        undrawn_gradients += usize::from(drawn_as_marks && undrawn);
-        let same_color = color == was.color || before.iter().any(|w| w.color == color && w.gradient == gradient);
-        undrawn_colors += usize::from(!drawn_as_marks && gradient.is_some() && color.is_some() && !same_color);
         strokes.push(LineStroke { color, width, offset, cap, join, level, dash, markers: None, arrow, gradient });
     }
     // Every stroke's markers read without their images first, then those checked: a call refused
@@ -1490,6 +1501,24 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         let (kept, changed) = st.clamped_counted();
         *st = kept;
         adjusted = adjusted.saturating_add(changed);
+    }
+    // Gradients that markers or an arrow now leave undrawn, and colours a gradient now does.
+    let (mut undrawn_gradients, mut undrawn_colors) = (0, 0);
+    for (i, st) in strokes.iter().enumerate() {
+        let earlier = strokes.get(..i).unwrap_or_default();
+        let Some(g) = st.gradient else { continue };
+        if st.fade().is_none() {
+            let kept = |s: &LineStroke| s.gradient == Some(g) && s.fade().is_none();
+            if !earlier.iter().any(kept) {
+                undrawn_gradients += newly_undrawn(&before, &strokes, kept, |s| s.fade() == Some(g), |_| false);
+            }
+        } else if st.color.is_some() {
+            let kept = |s: &LineStroke| s.color == st.color && s.fade() == Some(g);
+            if !earlier.iter().any(kept) {
+                let shown = |s: &LineStroke| s.color != st.color && s.fade() == Some(g);
+                undrawn_colors += newly_undrawn(&before, &strokes, kept, shown, |was| was.color == st.color);
+            }
+        }
     }
     // Every stroke checked: their new images are kept.
     let slots = strokes.iter_mut().filter_map(|st: &mut LineStroke| match st.markers.as_mut().map(|m| &mut m.mark) {
