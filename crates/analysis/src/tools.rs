@@ -8791,7 +8791,7 @@ fn select_by_location_on(
         let at_poles = AtPoles::new(selectors.iter().map(|(_, _, at)| *at));
         storage.charge(index.storage_bytes().saturating_add(at_poles.storage_bytes()))?;
         // Last, as a selector whose index is past the budget is tested without one.
-        let edges = EdgeIndexes::new(selectors.iter().map(|(g, _, _)| g), |bytes| storage.charge(bytes).is_ok())?;
+        let edges = EdgeIndexes::new(selectors.iter().map(|(g, _, _)| g), &storage)?;
         let bounded_checks = selectors.len() > ExtentIndex::MAX_LINEAR_FEATURES;
         // How many selectors may still be tested: the run's demand for them is the same however its
         // features are shared among threads, so whether it runs out is too.
@@ -8834,7 +8834,8 @@ fn select_by_location_on(
         };
         let nearby = Nearby { feats: &selectors, index: &index };
         let edges = if rel == JoinMatch::Intersects {
-            EdgeIndexes::new(selectors.iter().map(|s| &s.geo), |_| true)?
+            let budget = BufferStorage::new(bytes);
+            EdgeIndexes::new(selectors.iter().map(|s| &s.geo), &budget)?
         } else {
             EdgeIndexes::default()
         };
@@ -13305,16 +13306,57 @@ fn geo_contains(a: &geo::Geometry<f64>, b: &geo::Geometry<f64>) -> bool {
 struct EdgeIndexes<'g>(Vec<(usize, EdgeIndex<'g>)>);
 
 impl<'g> EdgeIndexes<'g> {
-    /// Indexes the detailed ones of `features` ([`EdgeIndex::new`]) that `keep` agrees to hold,
-    /// given the bytes it takes.
-    fn new(features: impl Iterator<Item = &'g geo::Geometry<f64>>, mut keep: impl FnMut(usize) -> bool) -> Result<Self, String> {
-        let mut held = Vec::new();
+    /// Indexes the detailed ones of `features` ([`EdgeIndex::new`]) that fit in `storage`.
+    /// Estimates each index and any vector growth before allocating, dropping any that don't fit.
+    fn new(features: impl Iterator<Item = &'g geo::Geometry<f64>>, storage: &BufferStorage) -> Result<Self, String> {
+        let mut held: Vec<(usize, EdgeIndex<'g>)> = Vec::new();
+        let entry_size = std::mem::size_of::<(usize, EdgeIndex<'_>)>();
         for (i, g) in features.enumerate() {
-            let Some(index) = EdgeIndex::new(g, crate::control::check)? else { continue };
-            // Its place in the list too, twice as the list doubles to grow.
-            if keep(index.storage_bytes().saturating_add(2 * std::mem::size_of::<(usize, EdgeIndex<'_>)>())) {
-                held.push((i, index));
+            let Some(est) = EdgeIndex::estimate_bytes(g, crate::control::check)? else { continue };
+            let old_cap = held.capacity();
+            let grow_cap = if held.len() == old_cap { old_cap.saturating_mul(2).max(4) } else { old_cap };
+            let grow_bytes = grow_cap.saturating_sub(old_cap).saturating_mul(entry_size);
+            let pre = est.saturating_add(grow_bytes);
+            if storage.charge(pre).is_err() {
+                continue;
             }
+            let index = match EdgeIndex::new(g, crate::control::check) {
+                Ok(Some(index)) => index,
+                Ok(None) => {
+                    storage.release(pre);
+                    continue;
+                }
+                Err(e) => {
+                    storage.release(pre);
+                    return Err(e.into());
+                }
+            };
+            let actual_index = index.storage_bytes();
+            if actual_index > est {
+                if storage.charge(actual_index - est).is_err() {
+                    storage.release(pre);
+                    continue;
+                }
+            } else {
+                storage.release(est - actual_index);
+            }
+            if grow_cap > old_cap {
+                if held.try_reserve_exact(grow_cap - held.len()).is_err() {
+                    storage.release(actual_index.saturating_add(grow_bytes));
+                    continue;
+                }
+                let actual_grow = held.capacity().saturating_sub(old_cap).saturating_mul(entry_size);
+                if actual_grow > grow_bytes {
+                    if storage.charge(actual_grow - grow_bytes).is_err() {
+                        // `held`'s extra capacity stays allocated; release only the dropped index.
+                        storage.release(actual_index);
+                        continue;
+                    }
+                } else {
+                    storage.release(grow_bytes - actual_grow);
+                }
+            }
+            held.push((i, index));
         }
         Ok(Self(held))
     }
@@ -14000,7 +14042,8 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         let index = ExtentIndex::with_checks(join_geoms.iter().map(|j| j.ext), crate::control::check)?;
         let nearby = Nearby { feats: &join_geoms, index: &index };
         let edges = if mode == JoinMatch::Intersects {
-            EdgeIndexes::new(join_geoms.iter().map(|j| &j.geo), |_| true)?
+            let budget = BufferStorage::new(max_buffer_bytes());
+            EdgeIndexes::new(join_geoms.iter().map(|j| &j.geo), &budget)?
         } else {
             EdgeIndexes::default()
         };
@@ -27877,9 +27920,19 @@ mod tests {
         };
         let shapes: Vec<Geometry> = (0..2).map(|r| outline.features.geometry(r).unwrap().into_owned()).collect();
         let plain: Vec<_> = shapes.iter().map(to_geo).collect();
-        let held = EdgeIndexes::new(plain.iter().rev().chain(&plain), |_| true).unwrap();
+        let full = BufferStorage::new(MAX_BUFFER_BYTES);
+        let held = EdgeIndexes::new(plain.iter().rev().chain(&plain), &full).unwrap();
         assert_eq!([0, 1, 2, 3, 4].map(|i| held.of(i).is_some()), [false, true, true, false, false], "only the outline is indexed");
-        assert!(EdgeIndexes::new(plain.iter(), |_| false).unwrap().of(0).is_none(), "and not past the budget");
+        // Verify first-push 4-slot Vec capacity is charged alongside the index bytes.
+        let one_est = EdgeIndex::estimate_bytes(&plain[0], || Ok::<_, String>(())).unwrap().unwrap();
+        let four_slots = 4 * std::mem::size_of::<(usize, EdgeIndex<'_>)>();
+        let short_of_four = BufferStorage::new(one_est + 2 * std::mem::size_of::<(usize, EdgeIndex<'_>)>());
+        assert!(EdgeIndexes::new(plain.iter(), &short_of_four).unwrap().of(0).is_none(), "initial 4-slot Vec capacity must fit");
+        let exact_one = BufferStorage::new(one_est + four_slots);
+        let kept_one = EdgeIndexes::new(plain.iter().chain(&plain), &exact_one).unwrap();
+        assert!(kept_one.of(0).is_some() && kept_one.of(2).is_none(), "second outline dropped past budget");
+        let zero_budget = BufferStorage::new(0);
+        assert!(EdgeIndexes::new(plain.iter(), &zero_budget).unwrap().of(0).is_none(), "and not past the budget");
         let buffered: Vec<_> = shapes
             .iter()
             .map(|g| to_geo(geodesic_buffer_with_limit(g, 5_000.0, MAX_BUFFER_VERTICES).unwrap().geometry.as_ref().unwrap()))
@@ -27893,7 +27946,8 @@ mod tests {
             other => panic!("expected a selection: {:?}", other.err()),
         };
         let zero = serde_json::json!({"input": "feats", "select": "outline", "relationship": "Intersects"});
-        assert_eq!(select(zero, MAX_BUFFER_BYTES), near);
+        assert_eq!(select(zero.clone(), MAX_BUFFER_BYTES), near);
+        assert_eq!(select(zero, 0), near, "unbuffered select falls back cleanly when index budget is 0");
         let far =
             serde_json::json!({"input": "feats", "select": "outline", "relationship": "Intersects", "distance": 5, "units": "Kilometers"});
         assert_eq!(select(far, MAX_BUFFER_BYTES), nearer);

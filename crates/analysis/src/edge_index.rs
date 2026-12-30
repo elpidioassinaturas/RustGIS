@@ -10,6 +10,9 @@ use crate::extent_index::ExtentIndex;
 /// The edges a run holds. A run is the least the index finds, by the extent of its edges.
 const RUN_EDGES: usize = 16;
 
+/// How many parts or vertices to scan between Cancel checks during index preparation.
+const CHECK_EVERY: usize = 4096;
+
 /// Consecutive edges of one ring or line.
 struct Run<'g> {
     /// The vertices of the edges, one more than there are edges.
@@ -53,13 +56,28 @@ impl<'g> EdgeIndex<'g> {
     /// layer of many small features doesn't hold an index for each.
     pub(crate) const MIN_VERTICES: usize = 256;
 
-    /// An index of `g`, or `None` where `g` is tested without one: it has few vertices, is made of
-    /// points, or is one [`parts_and_runs`] can't take apart.
-    pub(crate) fn new<E>(g: &'g Geometry<f64>, check: impl FnMut() -> Result<(), E>) -> Result<Option<Self>, E> {
-        if vertices(g) < Self::MIN_VERTICES {
+    /// Estimated heap memory [`Self::new`] would retain for `g`, or `None` when `g` is not
+    /// eligible for an index (too few vertices, points, or a shape [`parts_and_runs_checked`]
+    /// leaves to geo). Scans only ring/line counts without allocating.
+    pub(crate) fn estimate_bytes<E>(g: &Geometry<f64>, mut check: impl FnMut() -> Result<(), E>) -> Result<Option<usize>, E> {
+        let Some(counts) = count_parts_and_runs(g, &mut check)? else { return Ok(None) };
+        if counts.vertices < Self::MIN_VERTICES {
             return Ok(None);
         }
-        let Some((parts, runs)) = parts_and_runs(g) else { return Ok(None) };
+        let parts = counts.parts.saturating_mul(std::mem::size_of::<Part<'_>>());
+        let runs = counts.runs.saturating_mul(std::mem::size_of::<Run<'_>>());
+        let index = ExtentIndex::estimated_storage_bytes(counts.runs);
+        Ok(Some(parts.saturating_add(runs).saturating_add(index)))
+    }
+
+    /// An index of `g`, or `None` where `g` is tested without one: it has few vertices, is made of
+    /// points, or is one [`parts_and_runs_checked`] can't take apart.
+    pub(crate) fn new<E>(g: &'g Geometry<f64>, mut check: impl FnMut() -> Result<(), E>) -> Result<Option<Self>, E> {
+        let Some(counts) = count_parts_and_runs(g, &mut check)? else { return Ok(None) };
+        if counts.vertices < Self::MIN_VERTICES {
+            return Ok(None);
+        }
+        let Some((parts, runs)) = parts_and_runs_checked(g, counts, &mut check)? else { return Ok(None) };
         let index = ExtentIndex::build(runs.iter().map(|r| r.ext), false, check)?;
         Ok(Some(Self { parts, runs, index }))
     }
@@ -119,67 +137,185 @@ fn extent(coords: &[Coord<f64>]) -> Extent {
     })
 }
 
-/// How many vertices a polygon or line geometry has; 0 for any other.
-fn vertices(g: &Geometry<f64>) -> usize {
-    match g {
-        Geometry::MultiLineString(lines) => lines.0.iter().map(|l| l.0.len()).sum(),
-        Geometry::MultiPolygon(MultiPolygon(polygons)) => {
-            polygons.iter().map(|p| p.exterior().0.len() + p.interiors().iter().map(|r| r.0.len()).sum::<usize>()).sum()
+fn extent_if_finite(coords: &[Coord<f64>]) -> Option<Extent> {
+    let mut e = Extent::EMPTY;
+    for c in coords {
+        if !c.x.is_finite() || !c.y.is_finite() {
+            return None;
         }
-        _ => 0,
+        e.expand(rustgis_geom::Coord::new(c.x, c.y));
     }
+    Some(e)
+}
+
+#[derive(Clone, Copy)]
+struct Counts {
+    vertices: usize,
+    parts: usize,
+    runs: usize,
+}
+
+/// Counts a geometry's vertices, non-empty parts and edge runs without allocating. Returns
+/// `Ok(None)` for points or shapes geo handles specially (1-vertex rings/lines, holes without an
+/// exterior ring).
+fn count_parts_and_runs<E>(g: &Geometry<f64>, check: &mut impl FnMut() -> Result<(), E>) -> Result<Option<Counts>, E> {
+    let mut counts = Counts { vertices: 0, parts: 0, runs: 0 };
+    let mut seen = 0usize;
+    let mut step = |seen: &mut usize| -> Result<(), E> {
+        *seen += 1;
+        if *seen >= CHECK_EVERY {
+            *seen = 0;
+            check()?;
+        }
+        Ok(())
+    };
+    let mut add_line = |len: usize| -> bool {
+        if len == 1 {
+            return false;
+        }
+        counts.vertices = counts.vertices.saturating_add(len);
+        if len > 1 {
+            counts.runs = counts.runs.saturating_add((len - 1).div_ceil(RUN_EDGES));
+        }
+        true
+    };
+    match g {
+        Geometry::MultiLineString(lines) => {
+            for l in &lines.0 {
+                step(&mut seen)?;
+                let len = l.0.len();
+                if !add_line(len) {
+                    return Ok(None);
+                }
+                if len > 0 {
+                    counts.parts += 1;
+                }
+            }
+        }
+        Geometry::MultiPolygon(MultiPolygon(polygons)) => {
+            for p in polygons {
+                step(&mut seen)?;
+                let ext_len = p.exterior().0.len();
+                if ext_len == 0 && !p.interiors().is_empty() {
+                    return Ok(None);
+                }
+                if !add_line(ext_len) {
+                    return Ok(None);
+                }
+                for hole in p.interiors() {
+                    step(&mut seen)?;
+                    if !add_line(hole.0.len()) {
+                        return Ok(None);
+                    }
+                }
+                if ext_len > 0 {
+                    counts.parts += 1;
+                }
+            }
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(counts))
 }
 
 /// A geometry's polygons or lines and their edges in runs. `None` for points, and for what geo
 /// tests in ways of its own: a vertex that isn't finite, a ring or line of one vertex, and holes
 /// without an exterior ring.
 fn parts_and_runs(g: &Geometry<f64>) -> Option<(Vec<Part<'_>>, Vec<Run<'_>>)> {
+    let mut never = || Ok::<(), std::convert::Infallible>(());
+    let counts = match count_parts_and_runs(g, &mut never) {
+        Ok(counts) => counts?,
+        Err(e) => match e {},
+    };
+    match parts_and_runs_checked(g, counts, &mut never) {
+        Ok(res) => res,
+        Err(e) => match e {},
+    }
+}
+
+/// Like [`parts_and_runs`], reserving exact capacity from `counts` and calling `check` periodically
+/// across parts and vertices so long decompositions observe Cancel.
+fn parts_and_runs_checked<'g, E>(
+    g: &'g Geometry<f64>,
+    counts: Counts,
+    check: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<(Vec<Part<'g>>, Vec<Run<'g>>)>, E> {
     let mut parts = Vec::new();
-    let mut runs = Vec::with_capacity(vertices(g).div_ceil(RUN_EDGES));
+    let mut runs = Vec::new();
+    if parts.try_reserve_exact(counts.parts).is_err() || runs.try_reserve_exact(counts.runs).is_err() {
+        return Ok(None);
+    }
+    let mut seen = 0usize;
     match g {
         Geometry::MultiLineString(lines) => {
-            parts.reserve_exact(lines.0.len());
             for l in &lines.0 {
-                let ext = add_runs(l, parts.len(), false, &mut runs)?;
+                seen = seen.saturating_add(1);
+                if seen >= CHECK_EVERY {
+                    seen = 0;
+                    check()?;
+                }
+                let Some(ext) = add_runs_checked(l, parts.len(), false, &mut runs, &mut seen, check)? else {
+                    return Ok(None);
+                };
                 parts.extend(l.0.first().map(|first| Part { shape: Shape::Line, first: *first, ext }));
             }
         }
         Geometry::MultiPolygon(polygons) => {
-            parts.reserve_exact(polygons.0.len());
             for p in &polygons.0 {
-                if p.exterior().0.is_empty() && !p.interiors().is_empty() {
-                    return None;
+                seen = seen.saturating_add(1);
+                if seen >= CHECK_EVERY {
+                    seen = 0;
+                    check()?;
                 }
-                let ext = add_runs(p.exterior(), parts.len(), false, &mut runs)?;
+                if p.exterior().0.is_empty() && !p.interiors().is_empty() {
+                    return Ok(None);
+                }
+                let Some(ext) = add_runs_checked(p.exterior(), parts.len(), false, &mut runs, &mut seen, check)? else {
+                    return Ok(None);
+                };
                 for hole in p.interiors() {
-                    add_runs(hole, parts.len(), true, &mut runs)?;
+                    if add_runs_checked(hole, parts.len(), true, &mut runs, &mut seen, check)?.is_none() {
+                        return Ok(None);
+                    }
                 }
                 parts.extend(p.exterior().0.first().map(|first| Part { shape: Shape::Polygon(p), first: *first, ext }));
             }
         }
-        _ => return None,
+        _ => return Ok(None),
     }
-    Some((parts, runs))
+    Ok(Some((parts, runs)))
 }
 
-/// Adds the edges of a ring or line of the part at `part` to `runs` and gives its extent, or `None`
-/// where [`parts_and_runs`] can't take it.
-fn add_runs<'g>(line: &'g LineString<f64>, part: usize, hole: bool, runs: &mut Vec<Run<'g>>) -> Option<Extent> {
+/// Adds the edges of a ring or line of the part at `part` to `runs` and gives its extent, or
+/// `Ok(None)` where [`parts_and_runs_checked`] can't take it.
+fn add_runs_checked<'g, E>(
+    line: &'g LineString<f64>,
+    part: usize,
+    hole: bool,
+    runs: &mut Vec<Run<'g>>,
+    seen: &mut usize,
+    check: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<Extent>, E> {
     let coords = line.0.as_slice();
-    if coords.len() == 1 || coords.iter().any(|c| !c.x.is_finite() || !c.y.is_finite()) {
-        return None;
+    if coords.len() == 1 {
+        return Ok(None);
     }
     let mut all = Extent::EMPTY;
     let mut rest = coords;
     while rest.len() > 1 {
         // A run ends on the vertex the next one starts at.
         let run = rest.get(..=RUN_EDGES).unwrap_or(rest);
-        let ext = extent(run);
+        *seen = seen.saturating_add(run.len());
+        if *seen >= CHECK_EVERY {
+            *seen = 0;
+            check()?;
+        }
+        let Some(ext) = extent_if_finite(run) else { return Ok(None) };
         all = all.union(&ext);
         runs.push(Run { coords: run, ext, part, hole });
         rest = rest.get(RUN_EDGES..).unwrap_or_default();
     }
-    Some(all)
+    Ok(Some(all))
 }
 
 #[cfg(test)]
@@ -336,5 +472,32 @@ mod tests {
         assert_eq!(index.meets(&Geometry::MultiPolygon(MultiPolygon(vec![bare]))), None, "a hole of nothing");
         assert_eq!(index.meets(&line(vec![])), Some(false));
         assert!(EdgeIndex::new(&outline, || Err("stopped")).is_err(), "Cancel is looked at");
+    }
+
+    #[test]
+    fn cancel_stops_decomposition_before_tree_build() {
+        // A ring ending in NaN never reaches ExtentIndex::build, so returning Err proves cancel is
+        // checked while decomposing its vertices.
+        let mut big = ring(0.0, 0.0, 10.0, 10_000);
+        big.0.push(Coord { x: f64::NAN, y: 0.0 });
+        let g = Geometry::MultiPolygon(MultiPolygon(vec![Polygon::new(big, vec![])]));
+        assert!(EdgeIndex::new(&g, || Ok::<_, ()>(())).unwrap().is_none());
+        assert!(EdgeIndex::new(&g, || Err("stopped")).is_err());
+    }
+
+    #[test]
+    fn estimate_bytes_matches_retained_storage() {
+        let poly = Geometry::MultiPolygon(MultiPolygon(vec![Polygon::new(ring(0.0, 0.0, 10.0, 1000), vec![ring(0.0, 0.0, 2.0, 200)])]));
+        let est = EdgeIndex::estimate_bytes(&poly, || Ok::<_, ()>(())).unwrap().unwrap();
+        let actual = index(&poly).storage_bytes();
+        assert!(est >= actual && est - actual <= 4096, "poly est={est} actual={actual}");
+
+        // Many tiny two-vertex lines produce one run per line, not vertices / RUN_EDGES.
+        let lines = Geometry::MultiLineString(MultiLineString(
+            (0..300).map(|i| LineString(vec![Coord { x: f64::from(i), y: 0.0 }, Coord { x: f64::from(i) + 0.5, y: 1.0 }])).collect(),
+        ));
+        let est = EdgeIndex::estimate_bytes(&lines, || Ok::<_, ()>(())).unwrap().unwrap();
+        let actual = index(&lines).storage_bytes();
+        assert!(est >= actual && est - actual <= 4096, "lines est={est} actual={actual}");
     }
 }
