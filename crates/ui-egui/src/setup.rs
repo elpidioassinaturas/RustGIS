@@ -256,10 +256,13 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
 
     let keys: Vec<String> = read.prefs.keys().cloned().collect();
     app.setup.overlay.borrow_mut().extend(std::mem::take(&mut read.prefs));
-    let before = read.panes.take().map(|named| {
+    // Put back as the setup is left, when it changes them: by naming panes, or an extension with one.
+    let closed = panes != (app.ui.left, app.ui.right, app.ui.right_open.clone());
+    let named = read.panes.take();
+    let before = (closed || named.is_some()).then_some(panes);
+    if let Some(named) = named {
         set_panes(app, named);
-        panes
-    });
+    }
     app.setup.active = Some(Active { name: name.clone(), everything: None, panes: before, language });
     app.reload_prefs(&keys);
     app.set_new_map_look();

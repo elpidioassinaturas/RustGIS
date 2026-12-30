@@ -1490,6 +1490,10 @@ pub(crate) fn set_new_look(m: &mut Map, basemap: Basemap, paper: Option<rustgis_
     m.paper = paper.filter(|_| basemap == Basemap::Blank);
 }
 
+/// Said when the extent set for new maps can't be shown.
+pub(crate) const NEW_VIEW_BEYOND: &str =
+    "The extent set for new maps lies beyond what the map's projection shows, so the new map doesn't start there.";
+
 /// What a map of the world shows: the lands, without the poles.
 fn world() -> Extent {
     Extent::new(-170.0, -58.0, 180.0, 78.0)
@@ -1788,7 +1792,7 @@ fn new_map(s: &mut Session, p: &Value) -> CmdResult {
     if s.project.coordinate_system.is_none() {
         let shown = set_new_view(s.project.map_mut(), &s.new_map_view, s.view_size);
         if !shown {
-            s.notify(crate::BEYOND_PROJECTION, false);
+            s.notify(NEW_VIEW_BEYOND, false);
         }
     }
     Ok(json!({"name": name}))

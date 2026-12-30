@@ -336,6 +336,13 @@ fn a_damaged_file_changes_nothing_and_says_why() {
     let said = app.session.notices.len();
     assert!(app.open_picked("bad.rgissetup", b"{").is_err());
     assert!(app.session.notices[said..].iter().any(|n| n.text.contains("bad.rgissetup")), "said, not only returned");
+    // A file dropped on the window or double-clicked in the Browser pane, whose callers drop the error.
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("dropped.rgissetup");
+    std::fs::write(&bad, "{").unwrap();
+    let said = app.session.notices.len();
+    assert!(crate::layerchooser::add_file(&mut app, &bad.display().to_string()).is_err());
+    assert_eq!(app.session.notices[said..].iter().filter(|n| n.error).count(), 1);
     let huge = vec![b' '; crate::theme::MAX_THEME_BYTES as usize + 1];
     assert!(super::open_bytes(&mut app, "bad.rgissetup", &huge).unwrap_err().contains("too large"));
     assert_eq!(set_now(&app), before);
@@ -498,11 +505,16 @@ fn leaving_opens_again_the_pane_an_extension_the_setup_turned_off_had_closed() {
     app.run("ui.pane.assistant", Value::Null).unwrap();
     let before = (app.ui.right, app.ui.right_open.clone());
     assert_eq!(before.0, Some(crate::RightPane::Assistant));
-    let file = json!({"settings": {"extensions": {"assistant": false}}, "interface": {"panes": {"right": "history", "open": ["history"]}}});
-    open(&mut app, setup(file)).unwrap();
-    assert_eq!(app.ui.right, Some(crate::RightPane::History));
-    app.run("ui.setup", json!({"leave": true})).unwrap();
-    assert_eq!((app.ui.right, app.ui.right_open.clone()), before);
+    let off = json!({"extensions": {"assistant": false}});
+    let history = json!({"panes": {"right": "history", "open": ["history"]}});
+    for (file, shown) in
+        [(json!({"settings": off, "interface": history}), Some(crate::RightPane::History)), (json!({"settings": off}), None)]
+    {
+        open(&mut app, setup(file)).unwrap();
+        assert_eq!(app.ui.right, shown);
+        app.run("ui.setup", json!({"leave": true})).unwrap();
+        assert_eq!((app.ui.right, app.ui.right_open.clone()), before);
+    }
 }
 
 #[test]

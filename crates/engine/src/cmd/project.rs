@@ -1155,7 +1155,7 @@ fn new(s: &mut Session, p: &Value) -> CmdResult {
     let shown = super::navigate::set_new_view(project.map_mut(), &s.new_map_view, s.view_size);
     reset(s, project)?;
     if !shown {
-        s.notify(crate::BEYOND_PROJECTION, false);
+        s.notify(super::navigate::NEW_VIEW_BEYOND, false);
     }
     s.path = None;
     Ok(Value::Null)
