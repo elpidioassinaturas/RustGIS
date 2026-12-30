@@ -8610,6 +8610,11 @@ fn strokes_preview(p: &egui::Painter, (x0, x1): (f32, f32), y: f32, strokes: &[L
         } else {
             runs.push((x0, x1));
         }
+        let mut y = y;
+        if fade.is_some() {
+            // On the pixels egui puts a plain segment on, so a thin line is as sharp.
+            Stroke::new(w, c32(c)).round_center_to_pixel(p.ctx().pixels_per_point(), &mut y);
+        }
         for (from, to) in runs {
             if st.cap == LineCap::Round {
                 p.circle_filled(pos2(from, y), w / 2.0, ink(from));
@@ -8621,10 +8626,7 @@ fn strokes_preview(p: &egui::Painter, (x0, x1): (f32, f32), y: f32, strokes: &[L
             } else {
                 // A point at least every 4 points: between two, egui blends the colours, which
                 // isn't the map's blend where their opacities differ.
-                let n = ((b - a) / 4.0).ceil().clamp(1.0, 256.0) as usize;
-                // On the pixels egui puts a plain segment on, so a thin line is as sharp.
-                let mut y = y;
-                Stroke::new(w, c32(c)).round_center_to_pixel(p.ctx().pixels_per_point(), &mut y);
+                let n = ((b - a) / 4.0).ceil().clamp(1.0, 65_536.0) as usize;
                 let at = (0..=n).map(|i| pos2(a + (b - a) * i as f32 / n as f32, y)).collect();
                 p.add(egui::Shape::line(at, egui::epaint::PathStroke::new_uv(w, move |_, at| ink(at.x))));
             }
@@ -11829,15 +11831,19 @@ pub(crate) mod tests {
 
     /// A line's patch (the Layers pane's rows, the Symbology pane's class rows) and the Strokes
     /// preview fade as the line does on the map: across the whole patch, dashes and round caps
-    /// too, blended as the map blends them where one end is clear.
+    /// too, blended as the map blends them where one end is clear, however long the patch. A line of
+    /// an odd width is moved onto the pixels, its caps with it.
     #[test]
     fn a_gradient_fades_across_its_patch() {
         use rustgis_engine::map::Rgba;
-        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(104.0, 14.0));
         let g = LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::new(0, 0, 255, 0) };
-        let want = |x: f32| c32(g.from.lerp(g.to, f64::from((x - 2.0) / 100.0)));
-        let line = LineStroke { width: Some(4.0), gradient: Some(g), ..LineStroke::default() };
-        for (dash, lines) in [(None, 1), (Dash::new(&[20.0, 20.0]), 3)] {
+        for (dash, lines, width, long) in
+            [(None, 1, 4.0, 100.0), (Dash::new(&[20.0, 20.0]), 3, 4.0, 100.0), (None, 1, 3.0, 100.0), (None, 1, 4.0, 2000.0)]
+        {
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(long + 4.0, 14.0));
+            let want = |x: f32| c32(g.from.lerp(g.to, f64::from((x - 2.0) / long)));
+            let line = LineStroke { width: Some(width), gradient: Some(g), ..LineStroke::default() };
+            let y = if width == 3.0 { 7.5 } else { 7.0 };
             for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
                 let strokes = [LineStroke { dash, cap, ..line }];
                 let stack = Stack { strokes: &strokes, ..Stack::default() };
@@ -11851,11 +11857,11 @@ pub(crate) mod tests {
                         egui::Shape::Path(p) => {
                             let egui::epaint::ColorMode::UV(ink) = &p.stroke.color else { panic!("one colour: {p:?}") };
                             assert!(p.points.windows(2).all(|w| w[1].x - w[0].x <= 4.0 + 1e-3), "{:?}", p.points);
-                            assert!(p.points.iter().all(|at| ink(r, *at) == want(at.x)));
+                            assert!(p.points.iter().all(|at| ink(r, *at) == want(at.x) && at.y == y), "{:?}", p.points);
                             fades += 1;
                         }
                         egui::Shape::Circle(c) => {
-                            assert_eq!(c.fill, want(c.center.x));
+                            assert_eq!((c.fill, c.center.y), (want(c.center.x), y));
                             caps += 1;
                         }
                         egui::Shape::LineSegment { .. } => panic!("a line in one colour"),
