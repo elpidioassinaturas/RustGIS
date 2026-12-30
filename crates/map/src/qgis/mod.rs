@@ -786,9 +786,6 @@ impl Style {
         if let Some(b) = self.blend {
             layer.blend = b;
         }
-        if let Some(b) = self.feature_blend {
-            layer.feature_blend = b;
-        }
         if let Some(s) = self.min_scale {
             layer.min_scale = s;
         }
@@ -802,6 +799,9 @@ impl Style {
                 r.set_explicit_style(st.clone());
             }
             return;
+        }
+        if let Some(b) = self.feature_blend {
+            layer.feature_blend = b;
         }
         if let Some(r) = &self.renderer {
             layer.renderer = r.clone();

@@ -84,7 +84,10 @@ fn the_command_blends_a_layers_features() {
     ] {
         assert_eq!(s.run("layer.blend", &params).unwrap_err(), why, "{params}");
     }
-    assert_eq!((blends(&s, "Cities"), blends(&s, "dem")), ((Blend::Normal, Blend::Add), (Blend::Normal, Blend::Normal)));
+    // Nor from a QGIS style: it would ask for what the raster can't use, and no command would undo it.
+    let style = "<qgis><blendMode>6</blendMode><featureBlendMode>4</featureBlendMode></qgis>";
+    s.run("style.importQgis", &json!({"layer": "dem", "text": style})).unwrap();
+    assert_eq!((blends(&s, "Cities"), blends(&s, "dem")), ((Blend::Normal, Blend::Add), (Blend::Multiply, Blend::Normal)));
     s.run("layer.copySymbology", &json!({"layer": "Cities"})).unwrap();
     s.run("layer.blend", &json!({"layer": "Cities", "features": "normal"})).unwrap();
     assert_eq!(requires(&s), json!([]));

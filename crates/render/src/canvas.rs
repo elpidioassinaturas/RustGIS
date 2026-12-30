@@ -161,6 +161,7 @@ impl Canvas {
     /// The map alone, the pad round it cut off ([`Canvas::padded`]), on the same pixels; a canvas
     /// without a pad as it is. `None` for a map tiny-skia can't hold.
     pub(crate) fn into_map(mut self) -> Option<Canvas> {
+        self.draw_kept();
         // Pixels without part of the drawing are no layer's (a recording passes it on, placed).
         if self.alloc_failed && self.rec.is_none() {
             return None;
@@ -168,7 +169,6 @@ impl Canvas {
         if self.pad.is_none() {
             return Some(self);
         }
-        self.draw_kept();
         let (w, h) = (self.width() as usize, self.height() as usize);
         let size = tiny_skia::IntSize::from_wh(self.width(), self.height())?;
         let (across, left, top) = (self.pm.width() as usize, self.pad.left as usize, self.pad.top as usize);
@@ -347,8 +347,11 @@ impl Canvas {
 
     /// Draws what is kept for bands, if anything, keeping on.
     fn draw_kept(&mut self) {
-        if let Some(b) = &mut self.bands {
-            b.draw(&mut self.pm);
+        // (What lacks a feature is no layer's picture.)
+        if let Some(b) = &mut self.bands
+            && !b.draw(&mut self.pm)
+        {
+            self.mark_allocation_failed();
         }
     }
 
@@ -357,7 +360,10 @@ impl Canvas {
         let Some(b) = self.bands.as_mut().filter(|b| b.full()) else { return };
         if b.in_feature() {
             if let Some(own) = try_canvas_pixmap(self.pm.width(), self.pm.height()) {
-                return b.draw_within_feature(&mut self.pm, own);
+                if !b.draw_within_feature(&mut self.pm, own) {
+                    self.mark_allocation_failed();
+                }
+                return;
             }
             self.mark_allocation_failed();
         }
@@ -1120,6 +1126,24 @@ mod tests {
         c.on_pixels(Rect::from_xywh(5.0, 5.0, 10.0, 10.0), |_, _| panic!("no pixels to lend"));
         FAIL_SIDE.set(None);
         assert!(c.into_map().is_none());
+
+        // Nor for the picture its two shapes are composited as, when what waits is drawn: by the
+        // layer's end, or before it for want of room.
+        for pad in [Pad::default(), Pad { left: 7, top: 5, right: 3, bottom: 2 }] {
+            for full in [false, true] {
+                let mut c = Canvas::padded(Pixmap::new(40 + pad.left + pad.right, 30 + pad.top + pad.bottom).unwrap(), pad);
+                c.next_feature(Blend::Add);
+                c.stroke_path(&line, &paint, &Stroke::default(), Transform::identity(), None);
+                c.stroke_path(&line, &paint, &Stroke::default(), Transform::identity(), None);
+                crate::bands::NO_PICTURES.set(true);
+                if full {
+                    c.draw_kept();
+                }
+                let map = c.into_map();
+                crate::bands::NO_PICTURES.set(false);
+                assert!(map.is_none(), "pad {pad:?}, full {full}");
+            }
+        }
     }
 
     /// Every blend a layer can have is kept by a recording: one it couldn't would draw a picture as

@@ -1442,14 +1442,14 @@ such pages are.
 
 ### `approximated.pdf-blend` { #approximated.pdf-blend }
 
-A PDF blends a layer set to the Additive blend with Screen, as PDF has no blend mode that sums colours: it looks the same over black, and can be darker elsewhere.
+A PDF blends a layer, or a layer's features, set to the Additive blend with Screen, as PDF has no blend mode that sums colours: it looks the same over black, and can be darker elsewhere.
 
 **Where you see it:** exporting the map, a layout, a report or a presentation to PDF, when a
 raster, feature or tile layer on it has the [Additive blend](cartography.md#layer-effects), or a
 feature layer's features blend so with each other, and the
 page is kept as vectors. One notice names the layers, or the map frame that holds them.
 
-**What to do:** Export a PNG, or an SVG to open in a web browser, where the colours are summed; or set the layer's blend to Screen, so that the map and the PDF look alike.
+**What to do:** Export a PNG, or an SVG to open in a web browser, where the colours are summed; or set the blend that is Additive, the layer's or its features', to Screen, so that the map and the PDF look alike.
 
 ### `approximated.label-repel` { #approximated.label-repel }
 

@@ -5468,30 +5468,42 @@ fn effects_groups(app: &mut RustGisApp, ui: &mut Ui, layer: &rustgis_engine::map
 }
 
 /// How the active layer, a raster or feature layer, blends with what is beneath it (`layer.blend`),
-/// and a feature layer's features with each other.
+/// and a feature layer's features with each other: two settings, so its menu stays open on a pick.
 fn blend_menu(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Layer) {
+    use rustgis_engine::map::effects::Blend;
+    let (icon, label, tip) = ("transparency", "Layer Blend", "How the layer's colours combine with what's beneath.");
     let cur = layer.blend;
-    let features = (!layer.is_raster()).then_some(layer.feature_blend);
-    small_menu(ui, app, "transparency", "Layer Blend", "How the layer's colours combine with what's beneath.", move |ui, app| {
-        for b in rustgis_engine::map::effects::Blend::ALL {
-            if choice_row(ui, cur == b, tl!(b.label())).clicked() {
-                let _ = app.run("layer.blend", json!({"mode": b.code()}));
-                ui.close();
-            }
-        }
-        if let Some(cur) = features {
-            ui.separator();
-            crate::widgets::submenu(ui, &crate::i18n::fmt("Feature Blend: {mode}", &[("mode", tl_raw!(cur.label()))]), |ui| {
-                for b in rustgis_engine::map::effects::Blend::ALL {
-                    if choice_row(ui, cur == b, tl!(b.label())).clicked() {
-                        let _ = app.run("layer.blend", json!({"features": b.code()}));
-                        ui.close();
-                    }
+    if layer.is_raster() {
+        return small_menu(ui, app, icon, label, tip, move |ui, app| {
+            for b in Blend::ALL {
+                if choice_row(ui, cur == b, tl!(b.label())).clicked() {
+                    let _ = app.run("layer.blend", json!({"mode": b.code()}));
+                    ui.close();
                 }
-            })
-            .on_hover_text(tl!("How the layer's features combine with each other where they overlap."));
+            }
+        });
+    }
+    let features = layer.feature_blend;
+    let menu = holds_settings(move |ui, app| {
+        for b in Blend::ALL {
+            let row = ui.radio(cur == b, tl!(b.label()));
+            if row.clicked() {
+                let _ = app.run("layer.blend", json!({"mode": b.code()}));
+            }
+            picked(ui, &row);
         }
+        ui.separator();
+        submenu(ui, &crate::i18n::fmt("Feature Blend: {mode}", &[("mode", tl_raw!(features.label()))]), |ui| {
+            for b in Blend::ALL {
+                if choice_row(ui, features == b, tl!(b.label())).clicked() {
+                    let _ = app.run("layer.blend", json!({"features": b.code()}));
+                    ui.close();
+                }
+            }
+        })
+        .on_hover_text(tl!("How the layer's features combine with each other where they overlap."));
     });
+    small_form_menu(ui, app, icon, label, tip, menu);
 }
 
 /// A feature layer's drop shadow (#3734): on or off, then its offset, blur, opacity and colour,
@@ -7985,8 +7997,8 @@ mod tests {
         assert_eq!(enabled, [true, false]);
     }
 
-    /// A pick leaves a menu that holds several settings open: Graticule's, Page Size's and
-    /// Worldview's (#5298). A click outside still closes it.
+    /// A pick leaves a menu that holds several settings open: Graticule's, Page Size's, Worldview's
+    /// (#5298) and a feature layer's Layer Blend, which holds Feature Blend too (#2521). A click outside still closes it.
     #[test]
     fn menus_that_hold_several_settings_stay_open_on_a_pick() {
         use egui::accesskit::{Role, Toggled};
@@ -8006,7 +8018,8 @@ mod tests {
             app
         };
         type Case<'a> = (fn(&mut RustGisApp, &mut Ui), fn() -> RustGisApp, &'a str, Vec<&'a str>);
-        let cases: [Case; 3] = [
+        let cases: [Case; 4] = [
+            (feature_style_groups, cities, "Layer Blend", vec!["Multiply", "Additive"]),
             (view_tab, RustGisApp::with_sample, "Graticule options", vec!["Measured Grid", "UTM Zones"]),
             (layout_groups, paged, "Page Size", vec![&a3, "Portrait", "Landscape"]),
             // Built-in choices only: any other worldview starts a download.
@@ -8033,6 +8046,7 @@ mod tests {
                 let (session, ui) = (&h.state().session, &h.state().ui);
                 let page = session.active_layout.map(|i| (session.project.layouts[i].width, session.project.layouts[i].height));
                 let applied = match pick {
+                    "Multiply" | "Additive" => session.map().layers.iter().any(|l| l.blend.label() == pick),
                     "Measured Grid" => session.map().graticule_type == GraticuleType::Measured,
                     "UTM Zones" => session.map().graticule_type == GraticuleType::Utm,
                     "Portrait" => page.is_some_and(|(w, h)| h > w),

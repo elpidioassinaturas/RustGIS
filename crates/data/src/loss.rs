@@ -740,8 +740,8 @@ loss_codes! {
     ApproximatedPdfBlend => (
         "approximated.pdf-blend",
         Approximated,
-        "A PDF blends a layer set to the Additive blend with Screen, as PDF has no blend mode that sums colours: it looks the same over black, and can be darker elsewhere.",
-        "Export a PNG, or an SVG to open in a web browser, where the colours are summed; or set the layer's blend to Screen, so that the map and the PDF look alike.",
+        "A PDF blends a layer, or a layer's features, set to the Additive blend with Screen, as PDF has no blend mode that sums colours: it looks the same over black, and can be darker elsewhere.",
+        "Export a PNG, or an SVG to open in a web browser, where the colours are summed; or set the blend that is Additive, the layer's or its features', to Screen, so that the map and the PDF look alike.",
     ),
     ApproximatedLabelRepel => (
         "approximated.label-repel",

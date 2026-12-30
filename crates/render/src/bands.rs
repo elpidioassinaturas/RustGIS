@@ -19,10 +19,12 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rustgis_map::Rgba;
-use tiny_skia::{BlendMode, FillRule, Paint, Path, PathStroker, Pixmap, PixmapMut, PixmapPaint, Point, Rect, Shader, Stroke, Transform};
+use tiny_skia::{
+    BlendMode, FillRule, Paint, Path, PathStroker, Pixmap, PixmapMut, PixmapPaint, PixmapRef, Point, Rect, Shader, Stroke, Transform,
+};
 
 /// Rows of the frame in a band.
 pub(crate) const BAND_ROWS: u32 = 128;
@@ -197,15 +199,14 @@ impl Bands {
     /// Ends the feature begun, if any ([`Bands::next_feature`]).
     pub(crate) fn end_feature(&mut self) {
         let Some((from, blend)) = self.feature.take() else { return };
-        let mut ops = self.kept.split_off(from.min(self.kept.len()));
         // One thing alone, the most common (a plain marker, a wide line), blends as it is drawn:
         // the same pixels, as each mode is linear in what it is given.
-        if let [one] = ops.as_mut_slice()
+        if let Some([one]) = self.kept.get_mut(from..)
             && one.op.blended(blend)
         {
-            self.kept.append(&mut ops);
             return;
         }
+        let ops = self.kept.split_off(from.min(self.kept.len()));
         // (A number and a not-a-number give the latter: the whole frame.)
         let join = |a: (f32, f32), b: (f32, f32)| {
             if a.0.is_nan() || a.1.is_nan() || b.0.is_nan() || b.1.is_nan() { (f32::NAN, f32::NAN) } else { (a.0.min(b.0), a.1.max(b.1)) }
@@ -230,19 +231,20 @@ impl Bands {
 
     /// Draws what is kept before the feature begun on `pm`, and the feature so far on `own`, a clear
     /// picture as large, which is kept in its place: for one feature with more than may wait (a
-    /// multipoint of millions).
-    pub(crate) fn draw_within_feature(&mut self, pm: &mut Pixmap, mut own: Pixmap) {
+    /// multipoint of millions). `false` as for [`Bands::draw`].
+    pub(crate) fn draw_within_feature(&mut self, pm: &mut Pixmap, mut own: Pixmap) -> bool {
         let Some((from, blend)) = self.feature.take() else { return self.draw(pm) };
         let ops = self.kept.split_off(from.min(self.kept.len()));
-        self.draw(pm);
+        let mut whole = self.draw(pm);
         for k in &ops {
-            draw_op(&mut own.as_mut(), k, (0, 0));
+            whole &= draw_op(&mut own.as_mut(), k, (0, 0), &mut Vec::new());
         }
         self.feature = Some((0, blend));
         self.picture(0, 0, own);
         // (Not counted, or it could be more than may wait by itself.)
         self.bytes = 0;
         self.shared.clear();
+        whole
     }
 
     /// Keeps `path` filled with `paint`; `false` (nothing kept: draw it straight away) for a paint
@@ -350,16 +352,17 @@ impl Bands {
 
     /// Draws everything kept on `pm`, in bands, on up to the user's thread count
     /// ([`rustgis_data::threads::max`]), and forgets it. A frame asked to stop ([`crate::cancel`])
-    /// draws none of it, or stops part-way: it is no frame.
-    pub(crate) fn draw(&mut self, pm: &mut Pixmap) {
-        self.draw_on(pm, rustgis_data::threads::max());
+    /// draws none of it, or stops part-way: it is no frame. `false` when a feature is missing from
+    /// `pm`, there being no memory for its picture ([`Bands::next_feature`]; true without any).
+    pub(crate) fn draw(&mut self, pm: &mut Pixmap) -> bool {
+        self.draw_on(pm, rustgis_data::threads::max())
     }
 
     /// [`Bands::draw`] on at most `most` threads.
-    fn draw_on(&mut self, pm: &mut Pixmap, most: usize) {
+    fn draw_on(&mut self, pm: &mut Pixmap, most: usize) -> bool {
         self.end_feature();
         if self.kept.is_empty() {
-            return;
+            return true;
         }
         let mut kept = std::mem::take(&mut self.kept);
         self.bytes = 0;
@@ -367,7 +370,7 @@ impl Bands {
         let stop = crate::cancel::current();
         let stopped = || stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed));
         if stopped() {
-            return;
+            return true;
         }
         let (w, h) = (pm.width(), pm.height());
         let bands = h.div_ceil(BAND_ROWS) as usize;
@@ -375,7 +378,7 @@ impl Bands {
         let threads = threads_for(&kept, w, h, most, scratch);
         stroke_wide(&mut kept, threads, &stopped);
         if stopped() {
-            return;
+            return true;
         }
         // Again with the wide strokes' outlines as made, for the bands.
         let threads = threads.min(threads_for(&kept, w, h, most, scratch));
@@ -402,20 +405,26 @@ impl Bands {
         let slots: Vec<std::sync::Mutex<Option<&mut [u8]>>> =
             pm.data_mut().chunks_mut(BAND_ROWS as usize * stride).map(|rows| std::sync::Mutex::new(Some(rows))).collect();
         let (kept, lists) = (&kept, &lists);
+        let short = AtomicBool::new(false);
         on_threads(slots.len(), threads, |i| {
             let Some(data) = slots.get(i).and_then(|s| s.lock().ok().and_then(|mut s| s.take())) else { return };
             let rows = data.len() / stride.max(1);
             let Some(mut band) = PixmapMut::from_bytes(data, w, rows as u32) else { return };
             let top = i as u32 * BAND_ROWS;
+            // The band's features' pictures, each in the memory of the one before.
+            let mut own = Vec::new();
             for (n, k) in lists.get(i).into_iter().flatten().enumerate() {
                 if n % LOOK_EVERY == LOOK_EVERY - 1 && stopped() {
                     return;
                 }
-                if let Some(k) = kept.get(*k as usize) {
-                    draw_op(&mut band, k, (0, top));
+                if let Some(k) = kept.get(*k as usize)
+                    && !draw_op(&mut band, k, (0, top), &mut own)
+                {
+                    short.store(true, Ordering::Relaxed);
                 }
             }
         });
+        !short.into_inner()
     }
 }
 
@@ -423,7 +432,7 @@ impl Bands {
 /// [`THREADS_FROM_PIXELS`] of work, counted as the pixels each kept thing reaches; and no more than
 /// `scratch` bytes ([`rustgis_data::memory::thread_scratch`]) hold, beyond one thread's, when each
 /// band draws the biggest kept path at once ([`SCRATCH_GROWTH`]; a wide stroke not yet outlined as
-/// [`OUTLINE_GROWTH`] times its path).
+/// [`OUTLINE_GROWTH`] times its path), and a band's picture of a feature.
 fn threads_for(kept: &[Kept], w: u32, h: u32, most: usize, scratch: usize) -> usize {
     let reach = |k: &Kept| -> u64 {
         let rows = (k.rows.1.min(h as f32) - k.rows.0.max(0.0)).max(0.0);
@@ -445,7 +454,8 @@ fn threads_for(kept: &[Kept], w: u32, h: u32, most: usize, scratch: usize) -> us
         }
     }
     let biggest = kept.iter().map(path_of).max().unwrap_or(0);
-    let affordable = (scratch / biggest.saturating_mul(SCRATCH_GROWTH).max(1)).saturating_add(1);
+    let picture = if kept.iter().any(|k| matches!(k.op, Op::Feature { .. })) { w as usize * BAND_ROWS as usize * 4 } else { 0 };
+    let affordable = (scratch / biggest.saturating_mul(SCRATCH_GROWTH).saturating_add(picture).max(1)).saturating_add(1);
     most.min(affordable).clamp(1, h.div_ceil(BAND_ROWS).max(1) as usize)
 }
 
@@ -474,8 +484,9 @@ impl Op {
     }
 }
 
-/// Draws `k` on `band`, whose first column and row are the frame's column and row `(left, top)`.
-fn draw_op(band: &mut PixmapMut, k: &Kept, (left, top): (u32, u32)) {
+/// Draws `k` on `band`, whose first column and row are the frame's column and row `(left, top)`: a
+/// feature first on a picture of its own, in `own`'s memory. `false` when there isn't enough for it.
+fn draw_op(band: &mut PixmapMut, k: &Kept, (left, top): (u32, u32), own: &mut Vec<u8>) -> bool {
     let (back, up) = (-(left as f32), -(top as f32));
     match &k.op {
         Op::Fill { path, paint, rule, ts } => band.fill_path(path, paint, *rule, ts.post_translate(back, up), None),
@@ -506,15 +517,39 @@ fn draw_op(band: &mut PixmapMut, k: &Kept, (left, top): (u32, u32)) {
                 (at(lo).floor() as u32, at(hi).ceil() as u32)
             };
             let ((x0, x1), (y0, y1)) = (part(k.cols, left, band.width()), part(k.rows, top, band.height()));
-            let Some(mut own) = Pixmap::new(x1.saturating_sub(x0), y1.saturating_sub(y0)) else { return };
-            for k in ops {
-                draw_op(&mut own.as_mut(), k, (left + x0, top + y0));
+            let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+            if w == 0 || h == 0 {
+                return true;
             }
+            // (No larger than the band, whose own bytes are counted so.)
+            let bytes = w as usize * h as usize * 4;
+            own.clear();
+            #[cfg(test)]
+            if NO_PICTURES.get() {
+                return false;
+            }
+            if own.try_reserve(bytes).is_err() {
+                return false;
+            }
+            own.resize(bytes, 0);
+            let Some(mut picture) = PixmapMut::from_bytes(own, w, h) else { return false };
+            for k in ops {
+                // (A feature holds no other: nothing needs memory of its own here.)
+                draw_op(&mut picture, k, (left + x0, top + y0), &mut Vec::new());
+            }
+            let Some(picture) = PixmapRef::from_bytes(own, w, h) else { return false };
             let paint = PixmapPaint { blend_mode: *blend, ..PixmapPaint::default() };
-            band.draw_pixmap(x0 as i32, y0 as i32, own.as_ref(), &paint, Transform::identity(), None);
+            band.draw_pixmap(x0 as i32, y0 as i32, picture, &paint, Transform::identity(), None);
         }
         Op::Nothing => {}
     }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: a band's picture of a feature fails on this thread, as when memory runs out.
+    pub(crate) static NO_PICTURES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Strokes wider than a hairline turned into the fills tiny-skia would draw for them
@@ -775,7 +810,7 @@ mod tests {
         let mut all = a_layers_drawing(w as f32, h as f32, false);
         stroke_wide(&mut all.kept, 1, &|| false);
         for k in &all.kept {
-            draw_op(&mut whole.as_mut(), k, (0, 0));
+            draw_op(&mut whole.as_mut(), k, (0, 0), &mut Vec::new());
         }
         a_layers_drawing(w as f32, h as f32, false).draw_on(&mut banded, 4);
         let (mut differ, mut most) = (0usize, 0u8);
