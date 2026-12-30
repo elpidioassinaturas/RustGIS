@@ -1792,6 +1792,8 @@ pub struct UiState {
     /// The recording the read (`readjob`) or background tool now landing was asked in: its step goes
     /// to no other.
     pub(crate) landing_read_recording: Option<Option<u64>>,
+    /// A command the Georeference pane asks again at every pause in its points is running: its refusal is said in the pane, not as a toast.
+    pub(crate) quiet_failure: bool,
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
     pub(crate) landing_download_recording: Option<Option<u64>>,
@@ -2114,6 +2116,7 @@ impl Default for UiState {
             recorded_url_requests: std::collections::HashMap::new(),
             starting_recording_gen: None,
             landing_read_recording: None,
+            quiet_failure: false,
             landing_download_recording: None,
             reads_opened: 0,
             window_reads: Vec::new(),
@@ -5685,6 +5688,12 @@ impl RustGisApp {
             if id == "service.add" {
                 return readjob::run(self, "service.add", params);
             }
+            // Widening a STAC search area takes longer the more its shapes cross, and a file of them is read (#5956).
+            if let Some(command) = ["stac.area", "stac.search", "stac.exportScript"].into_iter().find(|command| *command == id)
+                && rustgis_engine::cmd::stac_area::makes_ahead(command, &params)
+            {
+                return readjob::run(self, command, params);
+            }
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
@@ -6253,7 +6262,11 @@ impl RustGisApp {
             analysispane::georef_end_edit_and_selection(&mut self.workflow);
         }
         if let Err(e) = &r {
-            self.command_failed(id, e, notice_mark);
+            if self.ui.quiet_failure {
+                self.session.withdraw_error_notices_since(notice_mark, e);
+            } else {
+                self.command_failed(id, e, notice_mark);
+            }
         }
         // A field package from home opened: the rows it gave are kept on a thread of their own,
         // with progress and Cancel, rather than as it opens.
@@ -9083,12 +9096,15 @@ impl RustGisApp {
                 rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
                 rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
                 if table {
-                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                    rustgis_engine::cmd::share::refuse_layer_keys_for_table(p)?;
+                }
+                if !table && let Some(l) = self.session.map().layer(id) {
+                    rustgis_engine::cmd::share::selected_only(p, l)?;
                 }
                 let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
                 let (command, target) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
                 let mut args = json!({target: id});
-                for key in PARQUET_KEYS {
+                for key in std::iter::once("selectedOnly").chain(PARQUET_KEYS) {
                     if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
                         args[key] = v.clone();
                     }
@@ -9223,9 +9239,12 @@ impl RustGisApp {
                 let gpkg = rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
                 rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
                 if table {
-                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                    rustgis_engine::cmd::share::refuse_layer_keys_for_table(p)?;
                 }
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
+                if !table && let Some(l) = self.session.map().layer(id) {
+                    rustgis_engine::cmd::share::selected_only(p, l)?;
+                }
                 let name = self.export_file_name(id, &ext, table, annotation_export)?;
                 let opened = self.session.opened;
                 let owner = dialogs::MapOwner::of(&self.session);
@@ -9254,6 +9273,7 @@ impl RustGisApp {
                 let base = json!({
                     "mode": p.get("mode").cloned(),
                     "tableName": p.get("tableName").cloned(),
+                    "selectedOnly": p.get("selectedOnly").cloned(),
                     "geoparquet": p.get("geoparquet").cloned(),
                     "covering": p.get("covering").cloned(),
                     "spatialOrder": p.get("spatialOrder").cloned(),
@@ -9274,7 +9294,7 @@ impl RustGisApp {
                         }
                         let mut args = json!({"path": path});
                         args[target_key] = json!(id);
-                        for key in ["mode", "tableName"].into_iter().chain(PARQUET_KEYS) {
+                        for key in ["mode", "tableName", "selectedOnly"].into_iter().chain(PARQUET_KEYS) {
                             if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                                 args[key] = v.clone();
                             }
@@ -9300,7 +9320,7 @@ impl RustGisApp {
                     let path = if typed { path } else { format!("{path}.{ext_for_path}") };
                     let mut args = json!({"path": path});
                     args[target_key] = json!(id);
-                    for key in ["mode", "tableName"].into_iter().chain(PARQUET_KEYS) {
+                    for key in ["mode", "tableName", "selectedOnly"].into_iter().chain(PARQUET_KEYS) {
                         if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                             args[key] = v.clone();
                         }
@@ -16459,6 +16479,76 @@ mod download_service_tests {
         }
     }
 
+    /// Export Features' Selected Features Only writes the selected features alone, on the web and on
+    /// the desktop. It starts off each time the dialog opens, and with nothing selected it can't be
+    /// ticked (#5686).
+    #[test]
+    fn export_features_writes_the_selected_features_alone() {
+        use crate::dialogs;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        const CHOICE: &str = "Selected Features Only";
+        let file = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let downloaded = file.clone();
+        let mut app = RustGisApp::with_sample().with_services(Services {
+            download: Some(Box::new(move |_, bytes| {
+                *downloaded.lock().unwrap() = std::sync::Arc::unwrap_or_clone(bytes);
+                Ok(())
+            })),
+            ..Default::default()
+        });
+        let layer = app.session.map().layer_by_name("Cities").unwrap();
+        let (id, total) = (layer.id, layer.dataset.features.len());
+        let kept = |bytes: &[u8]| {
+            let data: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            data["features"].as_array().unwrap().len()
+        };
+        app.session.active_layer = Some(id);
+        app.run("ui.dialog", json!({"name": "exportLayer"})).unwrap();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(900.0, 700.0))
+            .with_context_setup(|ctx| crate::theme::install_fonts(ctx, &[], None))
+            .build_ui_state(|ui, app: &mut RustGisApp| dialogs::show(app, &ui.ctx().clone()), app);
+        h.run_steps(4);
+        assert!(h.get_by_label(CHOICE).accesskit_node().is_disabled());
+        h.state_mut().run("select.rows", json!({"layer": id, "rows": [0, 2]})).unwrap();
+        h.run_steps(4);
+        for tick in [true, false] {
+            if tick {
+                h.get_by_label(CHOICE).click();
+                h.run_steps(4);
+            }
+            h.get_by_label("Download").click();
+            h.run_steps(4);
+            assert_eq!(kept(&file.lock().unwrap()), if tick { 2 } else { total });
+            h.state_mut().run("ui.dialog", json!({"name": "exportLayer"})).unwrap();
+            h.run_steps(4);
+        }
+        // The count is of the dialog's layer, never of one that has its id in another map.
+        h.get_by_label("2 selected");
+        h.state_mut().dialogs.export_layer.as_mut().unwrap().1 = 0;
+        h.run_steps(4);
+        h.get_by_label("0 selected");
+        assert!(h.get_by_label(CHOICE).accesskit_node().is_disabled());
+        // The desktop asks for a file only when there is something to write.
+        let mut app = RustGisApp::with_sample();
+        let id = app.session.map().layer_by_name("Cities").unwrap().id;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.geojson");
+        dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.display().to_string()));
+        let params = json!({"layer": id, "format": "geojson", "selectedOnly": true});
+        let e = app.run("ui.exportLayer", params.clone()).unwrap_err();
+        assert!(e.contains("no features are selected"), "{e}");
+        assert!(dialogs::PICKED.with(|p| p.borrow().is_some()), "no file was asked for");
+        app.run("select.rows", json!({"layer": id, "rows": [0, 2]})).unwrap();
+        app.run("ui.exportLayer", params).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while crate::exportjob::land(&mut app) {
+            assert!(std::time::Instant::now() < end, "the export did not end");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the export's thread
+        }
+        assert_eq!(kept(&std::fs::read(&path).unwrap()), 2);
+    }
+
     /// The web Export Table downloads a standalone table and says what the file lost, once the
     /// browser takes it: nothing for a clean table, a refused download, or contents that are gone.
     #[test]
@@ -16524,6 +16614,10 @@ mod download_service_tests {
         // A table is written as plain Parquet: the GeoParquet options are refused, not dropped.
         let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "parquet", "geoparquet": "2.0"})).unwrap_err();
         assert!(e.contains("a table is written as plain Parquet"), "{e}");
+        assert!(taken.lock().unwrap().is_empty());
+        // Nor has it a selection to write alone.
+        let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "csv", "selectedOnly": true})).unwrap_err();
+        assert!(e.contains("selectedOnly is for a layer's export"), "{e}");
         assert!(taken.lock().unwrap().is_empty());
         // Contents other than those the dialog was opened on, and no table at all.
         let e = app.run("ui.exportTable", json!({"table": "Totals", "format": "csv", "instance": 0})).unwrap_err();

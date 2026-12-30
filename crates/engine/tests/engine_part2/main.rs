@@ -17,6 +17,7 @@ mod graphics_delete;
 #[cfg(not(target_arch = "wasm32"))]
 mod held_databases;
 mod label_keys;
+mod mosaic_operator;
 mod own_grid_edits;
 mod own_segments;
 mod qgis_atlas;
@@ -286,6 +287,9 @@ fn a_layer_exports_as_geoparquet_2() {
     s.project.add_table(totals);
     let e = s.run("share.exportTable", &json!({"table": "totals", "path": dir.join("totals.parquet"), "geoparquet": "2.0"})).unwrap_err();
     assert!(e.to_string().contains("a table is written as plain Parquet"), "{e}");
+    // Nor has it a selection to write alone: refused, not written whole.
+    let e = s.run("share.exportTable", &json!({"table": "totals", "path": dir.join("totals.csv"), "selectedOnly": true})).unwrap_err();
+    assert!(e.to_string().contains("selectedOnly is for a layer's export"), "{e}");
     let mut refused = |p: Value| s.run("share.exportLayer", &p).unwrap_err().to_string();
     let geojson = dir.join("cities.geojson");
     assert!(refused(json!({"layer": "Cities", "path": geojson, "geoparquet": "2.0"})).contains("for a GeoParquet"));
