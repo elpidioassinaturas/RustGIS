@@ -6912,6 +6912,12 @@ impl Session {
             .ok_or_else(|| format!("unknown colour scheme '{name}'"))
     }
 
+    /// Puts `state` in place of which extensions are on, giving what was: for the front end to read
+    /// something as if they were others, then put it back.
+    pub fn replace_extensions(&mut self, state: extensions::State) -> extensions::State {
+        std::mem::replace(&mut self.extensions, state)
+    }
+
     /// Which extensions are on (#1752).
     pub fn extensions(&self) -> &extensions::State {
         &self.extensions

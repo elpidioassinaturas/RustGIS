@@ -1166,19 +1166,20 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   whose borders follow the worldview. New Map and New Project take the setup's projection and extent
   too, and a project's own coordinate system comes before them. While it is in use, a setting it
   names that you change is changed in the setup only; any other is saved as yours. Its name at the
-  end of the tab row opens a menu: **Keep as My Default** makes its settings your own (the panes and
-  the tab in front last until RustGIS closes), **Show Everything** shows every tab and group until
-  you clear it, which brings back the setup's own choice, without what you hid meanwhile, and
-  **Leave This Setup** goes back to your own settings and panes. Opening another setup leaves the
-  one in use first. What a setup names that this version doesn't have, such as a theme file, is
-  skipped with a notice; a setup made by a newer RustGIS isn't opened, and saving never writes over
-  a file with something this version can't use. Hiding is for clarity, not security: every command
-  still runs, and Command Search finds it, saying when the setup hides its button. The command is
-  `ui.setup={"open": "lesson1.rgissetup"}`, `{"save": "lesson1.rgissetup", "name": "Lesson 1",
-  "parts": ["ribbon", "basemap"]}`, `{"everything": true}`, `{"keep": true}` or `{"leave": true}`;
-  `ui.setup.open`, `ui.setup.save` and `ui.setup.leave` are the buttons of **Settings › Setup**. The
-  parts are `ribbon`, `quickAccess`, `panes`, `basemap`, `projection`, `extent`, `start`, `theme`,
-  `scale`, `language`, `worldview`, `units` and `extensions`; without `parts`, all but `scale`.
+  end of the tab row opens a menu, which is also **Settings › Setup › Setup in Use**: **Keep as My
+  Default** makes its settings your own (the panes and the tab in front last until RustGIS closes),
+  **Show Everything** shows every tab and group until you clear it, which brings back the setup's
+  own choice, without what you hid meanwhile, and **Leave This Setup** goes back to your own
+  settings and panes. Opening another setup leaves the one in use first. What a setup names that
+  this version doesn't have, such as a theme file, is skipped with a notice; a setup made by a newer
+  RustGIS isn't opened, and saving never writes over a file with something this version can't use.
+  Hiding is for clarity, not security: every command still runs, and Command Search finds it, saying
+  when the setup hides its button. The command is `ui.setup={"open": "lesson1.rgissetup"}`,
+  `{"save": "lesson1.rgissetup", "name": "Lesson 1", "parts": ["ribbon", "basemap"]}`,
+  `{"everything": true}`, `{"keep": true}` or `{"leave": true}`; `ui.setup.open`, `ui.setup.save`
+  and `ui.setup.leave` do one of them each. The parts are `ribbon`, `quickAccess`, `panes`,
+  `basemap`, `projection`, `extent`, `start`, `theme`, `scale`, `language`, `worldview`, `units` and
+  `extensions`; without `parts`, all but `scale`.
 - **Plugins**: **Plugins › Plugin Manager** installs, updates and removes [plugins](../plugins.md)
   from the registry at [plugins.rustgis.app](https://plugins.rustgis.app) or from a file.
 - **Language**: **Settings › Language** switches the interface among

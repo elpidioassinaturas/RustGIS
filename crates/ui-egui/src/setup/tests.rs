@@ -299,6 +299,16 @@ fn what_this_version_does_not_have_is_skipped_and_said() {
 }
 
 #[test]
+fn a_name_that_is_not_text_gives_way_to_the_files_and_is_said() {
+    let mut app = started(&prefs(&[]));
+    let mut file = lesson();
+    file["name"] = json!(7);
+    open(&mut app, file).unwrap();
+    assert_eq!(app.setup.name(), Some("class"));
+    assert!(app.session.notices.iter().any(|n| n.text.contains("skipped (1)") && n.text.contains("name 7")));
+}
+
+#[test]
 fn a_damaged_file_changes_nothing_and_says_why() {
     let saved = mine();
     let mut app = started(&saved);
@@ -425,8 +435,22 @@ fn saving_writes_over_only_a_setup_this_version_reads() {
     assert!(app.ui.measurement_imperial && app.session.notices.iter().any(|n| n.text.contains("futureOption")));
     app.run("ui.setup.leave", Value::Null).unwrap();
     let section = r#"{"format":"rustgis-setup","version":1,"holograms":{}}"#;
+    // A section or a group of a newer version, though named as or under the tab of an extension that is off.
+    let tab_section = r#"{"format":"rustgis-setup","version":1,"extension:imagery":{"future":true}}"#;
+    let future_group = r#"{"format":"rustgis-setup","version":1,"interface":{"groups":{"extension:imagery":["future-group"]}}}"#;
     let large = " ".repeat(crate::theme::MAX_THEME_BYTES as usize + 1);
-    for there in [newer, &with_mark, more, section, "{damaged", r#"{"type": "FeatureCollection"}"#, &large] {
+    for there in [
+        newer,
+        &with_mark,
+        more,
+        section,
+        tab_section,
+        future_group,
+        "{\"format\":\"rustgis-setup\",\"version\":1,\"name\":7}",
+        "{damaged",
+        r#"{"type": "FeatureCollection"}"#,
+        &large,
+    ] {
         std::fs::write(&path, there).unwrap();
         let why = app.run("ui.setup", json!({"save": path})).unwrap_err();
         assert!(why.contains("isn't written over"), "{why}");
@@ -441,10 +465,14 @@ fn saving_writes_over_only_a_setup_this_version_reads() {
     // So is one with the tab of an extension that is off.
     let imagery = setup(json!({"interface": {"tabs": ["Home", "extension:imagery"], "tab": "extension:imagery"}}));
     assert!(!app.session.extensions().is_on("imagery"));
-    for there in [String::new(), lesson().to_string(), imagery.to_string()] {
+    // And one that turns on the extension whose group it names, off here.
+    app.run("extension.enable", json!({"id": "assistant", "enabled": false})).unwrap();
+    let assistant = setup(json!({"settings": {"extensions": {"assistant": true}}, "interface": {"groups": {"Analyze": ["AI"]}}}));
+    for there in [String::new(), lesson().to_string(), imagery.to_string(), assistant.to_string()] {
         std::fs::write(&path, there).unwrap();
         app.run("ui.setup", json!({"save": path, "name": "New"})).unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("New"));
+        assert!(!app.session.extensions().is_on("assistant") && !app.session.extensions().is_on("imagery"), "left as they were");
     }
 }
 

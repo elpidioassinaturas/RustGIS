@@ -2542,6 +2542,9 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
             if id == "ui.touchInterface" && app.touch.is_none() {
                 continue;
             }
+            if id == "ui.setup.leave" && app.setup.name().is_none() {
+                continue;
+            }
             if command_matches(id, label, loc, &ql) {
                 hits.push((id.into(), tl!(label).into(), found_at(app, loc)));
             }

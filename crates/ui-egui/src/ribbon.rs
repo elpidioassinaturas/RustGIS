@@ -4574,10 +4574,10 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
         big(ui, app, "open", "Open\nSetup…", tip, "ui.setup.open", Value::Null, false, false);
         let tip = "Save how RustGIS looks and starts now to a setup file, to share it.";
         big(ui, app, "save", "Save\nSetup…", tip, "ui.setup.save", Value::Null, false, false);
-        // The route that stays where the setup's name doesn't fit on the tab row.
+        // The menu of the setup's name on the tab row, which stays where the name doesn't fit.
         if app.setup.name().is_some() {
-            let tip = "Go back to your own settings and panes.";
-            big(ui, app, "undo", "Leave\nSetup", tip, "ui.setup.leave", Value::Null, false, false);
+            let tip = "Keep the setup in use as your own settings, show everything, or leave it.";
+            big_form_menu(ui, app, "settings", "Setup\nin Use", tip, |ui, app| crate::setup::menu(app, ui));
         }
     });
     group(ui, "Language", |ui| {

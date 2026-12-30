@@ -284,12 +284,15 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Skips the sections this version doesn't have.
+/// Skips the sections this version doesn't have, and a name that isn't text (the file's is used).
 fn read_rest(read: &mut Read, setup: &Value) {
     for key in setup.as_object().into_iter().flat_map(Map::keys) {
         if !["format", "version", "name", "interface", "map", "settings"].contains(&key.as_str()) {
             read.skip(key);
         }
+    }
+    if let Some(name) = setup.get("name").filter(|n| !n.is_string()) {
+        read.skip(&format!("name {name}"));
     }
 }
 
@@ -726,7 +729,7 @@ fn parts(app: &RustGisApp) -> Vec<(&'static str, &'static str, bool)> {
 
 /// Whether a setup can be saved at `path`: nothing is there, an empty file (as some file dialogs
 /// leave) or a setup of which this version uses everything. Else why not.
-fn replaceable(app: &RustGisApp, path: &std::path::Path) -> Result<(), String> {
+fn replaceable(app: &mut RustGisApp, path: &std::path::Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
@@ -738,15 +741,13 @@ fn replaceable(app: &RustGisApp, path: &std::path::Path) -> Result<(), String> {
     }
     let mut read = Read::default();
     let setup = parse(&text)?;
+    // Read with every extension on: the tab and groups of one that is off are ones this version knows.
+    let was = app.session.replace_extensions(extensions::State::default());
     read_settings(app, &mut read, &setup);
     read_map(&mut read, &setup);
     read_interface(app, &mut read, &setup);
+    app.session.replace_extensions(was);
     read_rest(&mut read, &setup);
-    // The tab of an extension that is off is one this version knows.
-    let off = |name: &String| {
-        extensions::ALL.iter().any(|e| [extensions::tab_id(e.id), format!("tab {}", extensions::tab_id(e.id))].contains(name))
-    };
-    read.skipped.retain(|name| !off(name));
     if read.skipped.is_empty() {
         return Ok(());
     }
