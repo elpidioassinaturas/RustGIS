@@ -7601,9 +7601,9 @@ impl RustGisApp {
                     (None, None) => None,
                     (None, Some(None)) if self.ui.start_basemap.is_none() => None,
                     (chosen, color) => {
-                        let (was, kept) = self.ui.start_basemap.unzip();
+                        let (saved_basemap, saved_paper) = self.ui.start_basemap.unzip();
                         let basemap = match chosen {
-                            None => was,
+                            None => saved_basemap,
                             Some(Value::Null) => None,
                             Some(Value::String(name)) if name.trim().eq_ignore_ascii_case("theme") => None,
                             Some(Value::String(name)) => {
@@ -7616,7 +7616,7 @@ impl RustGisApp {
                         if !blank && color.is_some_and(|c| c.is_some()) {
                             return Err(tl!("color is for the blank basemap only: give \"basemap\": \"blank\" with it").into());
                         }
-                        Some(basemap.map(|b| (b, color.unwrap_or(kept.flatten()).filter(|_| blank))))
+                        Some(basemap.map(|b| (b, color.unwrap_or(saved_paper.flatten()).filter(|_| blank))))
                     }
                 };
                 if let Some(b) = basemap {

@@ -1194,9 +1194,9 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   **Extent** it opens on (the full extent, or **Use Current View** to keep the view you are looking
   at), and the **Basemap** (**Follow Theme**, or one of the built-in basemaps; **Blank** also takes a
   **Paper color**, the map's background). The basemap is also that of every new map and project
-  (`ui.startup={"basemap": "blank", "color": "#F4EFE6"}`, `"theme"` to follow the theme). A project
-  opened at start keeps its own projection, view and basemap; these
-  settings apply to the sample and a blank map. If the project no longer opens (moved or deleted), RustGIS starts with the sample
+  (`ui.startup={"basemap": "blank", "color": "#F4EFE6"}`, or `{"basemap": "theme"}` to follow the
+  theme). A project opened at start keeps its own projection, view and basemap; these settings
+  apply to the sample and a blank map. If the project no longer opens (moved or deleted), RustGIS starts with the sample
   and says why. After a crash it starts with the sample too, in case the project is what crashed, and offers
   back the [recovery copy](#autosave-and-recovery) autosave kept of unsaved work, if any;
   starting `rustgis --sample` also skips the start-up project. The choices are remembered on this
