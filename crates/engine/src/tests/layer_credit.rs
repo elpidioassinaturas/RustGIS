@@ -158,6 +158,28 @@ fn add_data_bytes_gives_its_layer_the_credit() {
     assert_eq!(s.map().layers[0].credit.as_deref(), Some("Example Agency"));
 }
 
+/// An app that reads off its window refuses such a credit before it reads the grid, too.
+#[test]
+fn a_refused_credit_starts_no_read_ahead() {
+    use base64::Engine;
+    let grid = "ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n";
+    let dir = Dir::new("credit-ahead");
+    let path = dir.0.join("grid.asc");
+    std::fs::write(&path, grid).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(grid);
+    let mut s = Session::new(Project::default());
+    for (command, mut p) in [
+        ("layer.addData", json!({"path": path.display().to_string()})),
+        ("layer.addDataBytes", json!({"fileName": "grid.asc", "data": data})),
+    ] {
+        p["credit"] = json!("Example Agency");
+        assert!(crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().reads(), "{command}");
+        p["credit"] = json!(7);
+        let refused = crate::cmd::reads::read_ahead(&mut s, command, &p).err();
+        assert_eq!(refused.as_deref(), Some("credit is text, \"\" for none, or null for what the file says"), "{command}");
+    }
+}
+
 #[test]
 fn layer_credit_refuses_what_it_cant_keep_and_undoes() {
     let mut s = gridded(None);
@@ -237,4 +259,15 @@ fn the_layer_credit_fixture_opens_with_its_credit() {
     let p = Project::from_json(include_str!("../../../../schema/fixtures/layer_credit.rgis")).unwrap();
     assert_eq!(p.map().layers[0].credit.as_deref(), Some("Sites: Example Survey Office"));
     assert_eq!(serde_json::to_value(&p).unwrap()["requires"], json!(["layer-credit"]));
+}
+
+/// A step that adds data with its credit isn't one a reader of `layer.credit` alone runs whole.
+#[test]
+fn the_add_data_credit_fixture_runs_with_its_credit() {
+    let p = Project::from_json(include_str!("../../../../schema/fixtures/add_data_credit.rgis")).unwrap();
+    assert_eq!(serde_json::to_value(&p).unwrap()["requires"], json!(["add-data-credit"]));
+    let step = p.tasks[0].steps[0].clone();
+    let mut s = Session::new(p);
+    s.run(&step.command, &step.params).unwrap();
+    assert_eq!(s.map().layers[0].credit.as_deref(), Some("Survey Office"));
 }

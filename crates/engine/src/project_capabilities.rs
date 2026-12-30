@@ -904,6 +904,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("terrain-method", command_uses_terrain_method),
     ("terrain-edges", command_uses_terrain_edges),
     ("layer-credit", command_sets_layer_credit),
+    ("add-data-credit", command_adds_with_credit),
     (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
     ("tabulate-intersection-empty-zones", command_uses_tabulate_empty_zones),
@@ -1442,13 +1443,21 @@ fn command_sets_generalize(id: &str, params: &Value) -> bool {
 }
 
 /// A saved `layer.credit` step, whatever it sets (text, none or the file's): an older reader has no
-/// such command, so the step would fail where it runs. Or a saved `layer.addData` or
-/// `layer.addDataBytes` that gives a `credit`, which an older reader leaves out, saying nothing (null is the file's, as there).
+/// such command, so the step would fail where it runs.
 fn command_sets_layer_credit(id: &str, params: &Value) -> bool {
     match id {
         "layer.credit" => true,
-        "layer.addData" | "layer.addDataBytes" => params.get("credit").is_some_and(|v| !v.is_null()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_layer_credit)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.addData` or `layer.addDataBytes` step that gives a `credit`: a reader that has
+/// `layer.credit` alone adds the data without it, saying nothing. Null is the file's, as without it.
+fn command_adds_with_credit(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.addData" | "layer.addDataBytes" => params.get("credit").is_some_and(|v| !v.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_adds_with_credit)),
         _ => false,
     }
 }
@@ -7392,10 +7401,12 @@ mod tests {
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
-            (&["layer-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": "Example Agency"})),
-            (&["layer-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": ""})),
+            (&["add-data-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": "Example Agency"})),
+            (&["add-data-credit"], "layer.addData", json!({"path": "sites.geojson", "credit": ""})),
             (&[], "layer.addData", json!({"path": "sites.geojson", "credit": null})),
-            (&["layer-credit"], "layer.addDataBytes", json!({"fileName": "sites.geojson", "data": "", "credit": "Example Agency"})),
+            (&["add-data-credit"], "layer.addDataBytes", json!({"fileName": "sites.geojson", "data": "", "credit": "Example Agency"})),
+            (&["add-data-credit"], "layer.addDataBytes", json!({"fileName": "sites.geojson", "data": "", "credit": ""})),
+            (&[], "layer.addDataBytes", json!({"fileName": "sites.geojson", "data": ""})),
             // An SVG image is a picture marker as well, in a node as in a saved command.
             (&["picture-markers", "svg-markers"], "layer.marker", json!({"image": svg})),
             (&[], "buffer", json!({"input": "Cities", "distance": 1})),

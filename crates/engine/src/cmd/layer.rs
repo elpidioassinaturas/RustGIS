@@ -3632,7 +3632,7 @@ pub(crate) fn with_credit(s: &mut Session, p: &Value, add: impl FnOnce(&mut Sess
 
 /// The `credit` a command gives a layer: its text, trimmed ("" for none), or None, for what the
 /// file says, where it is null or left out.
-fn credit_given(p: &Value) -> Result<Option<String>, String> {
+pub(super) fn credit_given(p: &Value) -> Result<Option<String>, String> {
     match p.get("credit") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(t)) => {
