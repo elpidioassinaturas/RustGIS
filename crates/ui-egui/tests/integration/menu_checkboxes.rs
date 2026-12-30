@@ -818,11 +818,14 @@ fn a_long_setup_name_leaves_the_project_button_and_the_tabs_clear() {
     app.run("ui.setup", json!({"open": path})).unwrap();
     app.session.tool = Tool::Measure;
     let mut h = harness(app);
-    for width in [450.0, 600.0, 1366.0] {
+    for width in [360.0, 450.0, 600.0, 1366.0] {
         h.set_size(egui::vec2(width, 400.0));
         h.run_steps(4);
         let project = h.get_by_role_and_label(egui::accesskit::Role::Button, "Project").rect();
-        let setup = h.get_by_label(&format!("Setup {}", "W".repeat(60))).rect();
+        // In the narrowest, with a tool active, there may be no room even for its arrow.
+        let setup = h.query_by_label(&format!("Setup {}", "W".repeat(60))).map(|n| n.rect());
+        assert!(setup.is_some() || width < 600.0, "{width}: not drawn");
+        let Some(setup) = setup else { continue };
         assert!(setup.left() >= project.right() + 60.0 && setup.right() <= width, "{width}: {setup} over {project}");
     }
 }

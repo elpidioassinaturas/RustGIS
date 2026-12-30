@@ -292,6 +292,10 @@ fn what_this_version_does_not_have_is_skipped_and_said() {
     for name in ["Holograms", "Telepathy", "Nowhere", "Gone", "mars", "projection", "extent", "Mine", "smell", "warp"] {
         assert!(said.contains(name), "{name}: {said}");
     }
+    assert!(said.contains("skipped (12)"), "{said}");
+    let before = app.session.notices.len();
+    open(&mut app, lesson()).unwrap();
+    assert!(!app.session.notices[before..].iter().any(|n| n.text.contains("skipped")), "all of it was used");
 }
 
 #[test]
@@ -308,6 +312,9 @@ fn a_damaged_file_changes_nothing_and_says_why() {
         b"[]",
         br#"{"format": "other", "version": 1}"#,
         br#"{"format": "rustgis-setup"}"#,
+        // A newer version's, whole or with a byte order mark: refused before the one in use is left.
+        br#"{"format": "rustgis-setup", "version": 2, "settings": {"units": "metric"}}"#,
+        b"\xef\xbb\xbf{\"format\": \"rustgis-setup\", \"version\": 2}",
     ];
     for bytes in files {
         let why = super::open_bytes(&mut app, "bad.rgissetup", bytes).unwrap_err();
@@ -377,17 +384,19 @@ fn plugins_are_not_in_a_saved_setup_and_stay_as_the_user_has_them() {
 #[test]
 fn hides_and_buttons_this_version_does_not_list_are_kept() {
     let saved = prefs(&[
-        ("hidden_tabs", "Edit,extension:from-newer"),
+        ("hidden_tabs", "Edit,Terrain,extension:from-newer"),
         ("hidden_groups", r#"[["Home","From newer"],["Home","Inspect"]]"#),
-        ("quick_access", "plugin:mine:run,ui.saveAs"),
+        ("quick_access", "plugin:mine:run,ui.saveAs,ui.fromNewer"),
     ]);
     let mut app = started(&saved);
     open(&mut app, lesson()).unwrap();
     app.run("ui.setup", json!({"keep": true})).unwrap();
     let saved = saved.lock().unwrap();
-    assert!(saved["hidden_tabs"].contains("extension:from-newer"), "{}", saved["hidden_tabs"]);
+    let tabs: Vec<&str> = saved["hidden_tabs"].split(',').collect();
+    assert!(tabs.contains(&"extension:from-newer") && tabs.contains(&"Terrain"), "{tabs:?}");
+    assert_eq!(tabs.iter().filter(|t| **t == "Edit").count(), 1, "{tabs:?}");
     assert!(saved["hidden_groups"].contains("From newer") && !saved["hidden_groups"].contains("Inspect"), "{}", saved["hidden_groups"]);
-    assert_eq!(saved["quick_access"], "map.zoomFull,plugin:mine:run");
+    assert_eq!(saved["quick_access"], "map.zoomFull,plugin:mine:run,ui.fromNewer");
 }
 
 #[test]
@@ -402,14 +411,69 @@ fn leaving_a_setup_that_names_no_language_keeps_the_one_chosen_meanwhile() {
 }
 
 #[test]
-fn a_setup_of_a_newer_version_is_not_written_over() {
+fn saving_writes_over_only_a_setup_this_version_reads() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("newer.rgissetup");
-    let newer = r#"{"format": "rustgis-setup", "version": 2, "holograms": true}"#;
-    std::fs::write(&path, newer).unwrap();
+    let path = dir.path().join("there.rgissetup");
     let mut app = started(&prefs(&[]));
-    assert!(app.run("ui.setup", json!({"save": path})).unwrap_err().contains("newer"));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    app.services.path_picker = true;
+    app.services.open_async = Some(Box::new(|_| ()));
+    let newer = r#"{"format": "rustgis-setup", "version": 2, "holograms": true}"#;
+    let with_mark = format!("\u{feff}{newer}");
+    let large = " ".repeat(crate::theme::MAX_THEME_BYTES as usize + 1);
+    for there in [newer, &with_mark, "{damaged", r#"{"type": "FeatureCollection"}"#, &large] {
+        std::fs::write(&path, there).unwrap();
+        let why = app.run("ui.setup", json!({"save": path})).unwrap_err();
+        assert!(why.contains("isn't written over"), "{why}");
+        // The picker's way too.
+        app.run("ui.setup", json!({"save": true, "name": "Lesson"})).unwrap();
+        let id = *app.path_thens.keys().next().expect("a picker is open");
+        let then = app.path_thens.remove(&id).unwrap();
+        assert!(then(&mut app, Some(path.display().to_string())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), there.as_bytes());
+    }
+    // An empty file, as some dialogs leave, and a setup of this version are written over.
+    for there in [String::new(), lesson().to_string()] {
+        std::fs::write(&path, there).unwrap();
+        app.run("ui.setup", json!({"save": path, "name": "New"})).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("New"));
+    }
+}
+
+#[test]
+fn a_switch_of_an_extension_the_setup_does_not_name_is_the_users() {
+    let saved = prefs(&[]);
+    let mut app = started(&saved);
+    open(&mut app, setup(json!({"settings": {"extensions": {"assistant": false}}}))).unwrap();
+    app.run("extension.enable", json!({"id": "imagery", "enabled": true})).unwrap();
+    app.run("extension.enable", json!({"id": "assistant", "enabled": true})).unwrap();
+    app.run("extension.enable", json!({"id": "assistant", "enabled": false})).unwrap();
+    crate::extensionsui::persist(&mut app);
+    app.run("ui.setup", json!({"leave": true})).unwrap();
+    assert!(app.session.extensions().is_on("imagery"));
+    assert!(app.session.extensions().is_on("assistant"), "the setup's own switch goes with it");
+    assert_eq!(saved.lock().unwrap().get("extensions").map(String::as_str), Some(r#"{"imagery":true}"#));
+}
+
+#[test]
+fn leaving_opens_again_the_pane_an_extension_the_setup_turned_off_had_closed() {
+    let mut app = started(&prefs(&[]));
+    app.run("ui.pane.assistant", Value::Null).unwrap();
+    let before = (app.ui.right, app.ui.right_open.clone());
+    assert_eq!(before.0, Some(crate::RightPane::Assistant));
+    let file = json!({"settings": {"extensions": {"assistant": false}}, "interface": {"panes": {"right": "history", "open": ["history"]}}});
+    open(&mut app, setup(file)).unwrap();
+    assert_eq!(app.ui.right, Some(crate::RightPane::History));
+    app.run("ui.setup", json!({"leave": true})).unwrap();
+    assert_eq!((app.ui.right, app.ui.right_open.clone()), before);
+}
+
+#[test]
+fn a_download_the_host_refuses_is_an_error_said_once() {
+    let mut app = started(&prefs(&[]));
+    app.services.download = Some(Box::new(|_, _| Err("no room".into())));
+    let before = app.session.notices.len();
+    assert!(app.run_said("ui.setup", json!({"save": true, "name": "Lesson"})).is_err());
+    assert_eq!(app.session.notices[before..].iter().filter(|n| n.error).count(), 1);
 }
 
 #[test]

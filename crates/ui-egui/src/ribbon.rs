@@ -59,6 +59,11 @@ pub fn current_hidden_tabs(saved: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Whether a saved hidden tab is one this version doesn't know: a newer one may have written it.
+pub(crate) fn unknown_tab(name: &str) -> bool {
+    hideable_tab(name).is_none() && !FIXED_TABS.contains(&name)
+}
+
 /// The current name of a saved tab that can be hidden; `None` for a tab that always shows or is
 /// gone.
 fn hideable_tab(name: &str) -> Option<&str> {
@@ -307,7 +312,7 @@ fn tab_strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // button and the active tool indicator) when the window is too narrow for them.
         let tool = tool_indicator(app, ui);
         let tool_w = tool.as_ref().map_or(0.0, |(_, w)| w + ui.spacing().item_spacing.x);
-        // At the narrowest its name gives way, down to its arrow: the Project button and the tabs stay clear.
+        // At the narrowest its name gives way, down to its arrow and then nothing: the Project button and the tabs stay clear.
         let setup = setup_name(app, ui, ui.available_width() - COLLAPSE_W - 8.0 - tool_w - 60.0 - ui.spacing().item_spacing.x);
         let setup_w = setup.as_ref().map_or(0.0, |(_, w)| w + ui.spacing().item_spacing.x);
         let room = (ui.available_width() - COLLAPSE_W - 8.0 - tool_w - setup_w).max(60.0);
@@ -423,7 +428,8 @@ fn tab_strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 }
 
 /// The setup in use at the right of the tab strip: its name, cut to 24 characters and to `room`
-/// points, and its width. With no room for a letter it is the menu's arrow alone.
+/// points, and its width. With no room for a letter it is the menu's arrow alone, and with none for
+/// that (the narrowest window, while a tool is active) it isn't drawn.
 fn setup_name(app: &RustGisApp, ui: &Ui, room: f32) -> Option<(String, f32)> {
     let name = app.setup.name()?;
     let count = name.chars().count();
@@ -437,7 +443,7 @@ fn setup_name(app: &RustGisApp, ui: &Ui, room: f32) -> Option<(String, f32)> {
             return Some((shown, w));
         }
     }
-    Some((String::new(), 28.0))
+    (room >= 28.0).then(|| (String::new(), 28.0))
 }
 
 fn tool_btn(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, tool: Tool) {

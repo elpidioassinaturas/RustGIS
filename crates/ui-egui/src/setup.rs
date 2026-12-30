@@ -4,7 +4,7 @@
 //! are as they left them. It holds no path, password or connection, and runs nothing.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use egui::{Align2, Ui};
@@ -75,6 +75,8 @@ pub struct SetupState {
     overlay: Overlay,
     /// The shell's own hooks, once the overlay is laid over them.
     own: Option<(Option<Load>, Option<Save>)>,
+    /// The extensions the setup in use names: a switch of any other is saved as the user's own.
+    extensions: Rc<RefCell<BTreeSet<String>>>,
     /// Save Setup's window, while it is open.
     saving: Option<Saving>,
 }
@@ -182,13 +184,7 @@ pub(crate) fn is_setup(name: &str) -> bool {
 
 pub(crate) fn open_file(app: &mut RustGisApp, path: &str) -> Result<(), String> {
     let path = std::path::Path::new(path);
-    let text = theme::read_text(path).map_err(|e| {
-        let reason = match e {
-            theme::Over::TooBig => tl!("it is too large to be a setup").to_string(),
-            theme::Over::Reason(reason) => reason,
-        };
-        cant_open(&path.display().to_string(), &reason)
-    })?;
+    let text = theme::read_text(path).map_err(|e| cant_open(&path.display().to_string(), &too_large(e)))?;
     open_text(app, &path.display().to_string(), &text)
 }
 
@@ -205,17 +201,26 @@ fn cant_open(file: &str, reason: &str) -> String {
     i18n::fmt("The setup {file} can't be opened, so nothing changed: {reason}", &[("file", file), ("reason", reason)])
 }
 
+/// The setup in `text`, or why this version can't read it: a newer version's is refused whole.
+fn parse(text: &str) -> Result<Value, String> {
+    let setup = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    if setup.get("format").and_then(Value::as_str) != Some(FORMAT) {
+        return Err(tl!("it isn't a RustGIS setup").into());
+    }
+    match setup.get("version").and_then(Value::as_u64) {
+        Some(version) if version > VERSION => Err(tl!("it was made by a newer RustGIS, so update this one to use it").into()),
+        Some(_) => Ok(setup),
+        None => Err(tl!("it isn't a RustGIS setup").into()),
+    }
+}
+
 /// Applies the setup in `text` until the app closes, in place of one already in use.
 fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String> {
     if app.embedded {
         return Err(tl!("An embedded RustGIS takes no setups").into());
     }
     // Checked whole before anything changes, the setup in use included.
-    let setup = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).map_err(|e| cant_open(file, &e.to_string()))?;
-    if setup.get("format").and_then(Value::as_str) != Some(FORMAT) || !setup.get("version").is_some_and(Value::is_u64) {
-        return Err(cant_open(file, tl!("it isn't a RustGIS setup")));
-    }
-    let newer = setup["version"].as_u64().is_some_and(|v| v > VERSION);
+    let setup = parse(text).map_err(|reason| cant_open(file, &reason))?;
     let stem = || std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let name = setup.get("name").and_then(Value::as_str).map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| clean_name(&stem()));
     // What the setup before it changed goes first: this one's gaps are the user's own.
@@ -225,11 +230,15 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
     // An extension just turned on or off is the user's: written before the setup's are read.
     crate::extensionsui::persist(app);
     let language = app.ui.language.clone();
+    // The panes before the extensions: one that goes off closes its own.
+    let panes = (app.ui.left, app.ui.right, app.ui.right_open.clone());
     lay_over(app);
     let mut read = Read::default();
     // The extensions first: they bring tabs the setup may name.
     read_settings(app, &mut read, &setup);
     if let Some(on) = read.prefs.get(crate::extensionsui::SETTING) {
+        let named = setup["settings"]["extensions"].as_object().into_iter().flat_map(Map::keys).cloned();
+        *app.setup.extensions.borrow_mut() = named.collect();
         app.setup.overlay.borrow_mut().insert(crate::extensionsui::SETTING.into(), on.clone());
         crate::extensionsui::reload(app);
     }
@@ -243,10 +252,9 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
 
     let keys: Vec<String> = read.prefs.keys().cloned().collect();
     app.setup.overlay.borrow_mut().extend(std::mem::take(&mut read.prefs));
-    let before = read.panes.take().map(|panes| {
-        let before = (app.ui.left, app.ui.right, app.ui.right_open.clone());
-        set_panes(app, panes);
-        before
+    let before = read.panes.take().map(|named| {
+        set_panes(app, named);
+        panes
     });
     app.setup.active = Some(Active { name: name.clone(), everything: None, panes: before, language });
     app.reload_prefs(&keys);
@@ -264,14 +272,11 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
         let shown = read.skipped.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
         let more = if read.skipped.len() > 12 { ", …" } else { "" };
         let names = format!("{shown}{more}");
-        let text = if newer {
-            i18n::fmt(
-                "The setup {name} was made by a newer RustGIS. Skipped, as this one can't use them: {names}",
-                &[("name", &name), ("names", &names)],
-            )
-        } else {
-            i18n::fmt("Of the setup {name}, skipped, as they aren't here or can't be used: {names}", &[("name", &name), ("names", &names)])
-        };
+        let count = read.skipped.len().to_string();
+        let text = i18n::fmt(
+            "Of the setup {name}, skipped ({count}), as not here or not usable: {names}",
+            &[("name", &name), ("count", &count), ("names", &names)],
+        );
         app.session.notify(text, false);
     }
     Ok(())
@@ -295,9 +300,16 @@ fn lay_over(app: &mut RustGisApp) {
         let named = over.borrow().get(key).cloned();
         named.or_else(|| own.as_ref().and_then(|load| load(key)))
     }));
-    let (over, own) = (app.setup.overlay.clone(), save.clone());
+    let (over, own, own_load, extensions) = (app.setup.overlay.clone(), save.clone(), load.clone(), app.setup.extensions.clone());
     app.services.save_pref = Some(Box::new(move |key, value| {
         if let Some(named) = over.borrow_mut().get_mut(key) {
+            // One setting holds every extension's switch: those the setup doesn't name are the user's.
+            if key == crate::extensionsui::SETTING
+                && let Some(save) = &own
+                && let Some(text) = own_switches(own_load.as_ref().and_then(|load| load(key)), named, value, &extensions.borrow())
+            {
+                save(key, &text);
+            }
             *named = value.to_string();
             return;
         }
@@ -306,6 +318,21 @@ fn lay_over(app: &mut RustGisApp) {
         }
     }));
     app.setup.own = Some((load, save));
+}
+
+/// The user's own `extensions` setting with the switches changed from `was` to `now`, but for those
+/// a setup `named`; `None` when none of them changed, or when the user's can't be read.
+fn own_switches(own: Option<String>, was: &str, now: &str, named: &BTreeSet<String>) -> Option<String> {
+    let read = |text: &str| serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default();
+    let was = read(was);
+    let mut state = extensions::State::from_setting(own.as_deref()).0;
+    let mut changed = false;
+    for (id, on) in read(now) {
+        if let Some(switch) = on.as_bool().filter(|_| !named.contains(&id) && was.get(&id) != Some(&on)) {
+            changed |= state.set(&id, switch).is_ok();
+        }
+    }
+    state.to_setting().filter(|_| changed)
 }
 
 /// The user's own saved value of `key`, whatever the setup in use says.
@@ -480,8 +507,11 @@ fn read_interface(app: &RustGisApp, read: &mut Read, setup: &Value) {
             ("quickAccess", Value::Array(ids)) => {
                 let known = |id: &str| app.session.registry.get(id).is_some() || crate::uicmds::ui_command(id).is_some();
                 let mut ids = names(read, ids, known);
-                // The buttons of the user's plugins, which a saved setup leaves out, stay.
-                ids.extend(app.ui.quick_access.iter().filter(|id| id.contains(':') && !ids.contains(id)).cloned().collect::<Vec<_>>());
+                // The buttons of the user's plugins, which a saved setup leaves out, stay, and so do those
+                // of a newer version.
+                let kept = |id: &&String| (id.contains(':') || !known(id)) && !ids.contains(id);
+                let kept: Vec<String> = app.ui.quick_access.iter().filter(kept).cloned().collect();
+                ids.extend(kept);
                 read.set("quick_access", ids.join(","));
                 true
             }
@@ -609,7 +639,18 @@ fn keep(app: &mut RustGisApp) -> Result<(), String> {
         extensions::State::from_setting(own_pref(app, crate::extensionsui::SETTING).as_deref()).0.to_setting().is_none();
     let name = app.setup.active.take().map(|a| a.name).unwrap_or_default();
     let mut left_out = false;
-    for (key, value) in std::mem::take(&mut *app.setup.overlay.borrow_mut()) {
+    let hidden_before = own_pref(app, "hidden_tabs").unwrap_or_default();
+    for (key, mut value) in std::mem::take(&mut *app.setup.overlay.borrow_mut()) {
+        if key == "hidden_tabs" {
+            // The tabs of a newer version, which this one doesn't list, stay hidden there.
+            let mut tabs: Vec<&str> = value.split(',').filter(|t| !t.is_empty()).collect();
+            for tab in hidden_before.split(',').map(str::trim).filter(|t| !t.is_empty() && ribbon::unknown_tab(t)) {
+                if !tabs.contains(&tab) {
+                    tabs.push(tab);
+                }
+            }
+            value = tabs.join(",");
+        }
         if (key == "hidden_groups" && groups_unreadable) || (key == crate::extensionsui::SETTING && extensions_unreadable) {
             left_out = true;
             continue;
@@ -651,6 +692,25 @@ fn parts(app: &RustGisApp) -> Vec<(&'static str, &'static str, bool)> {
     PARTS.into_iter().filter(|(id, ..)| *id != "start" || !app.ui.start_with.opens_a_file()).collect()
 }
 
+/// Whether a setup can be saved at `path`: nothing is there, an empty file (as some file dialogs
+/// leave) or a setup this version reads. Else why not.
+fn replaceable(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
+    let text = theme::read_text(path).map_err(too_large)?;
+    if text.is_empty() { Ok(()) } else { parse(&text).map(|_| ()) }
+}
+
+fn too_large(e: theme::Over) -> String {
+    match e {
+        theme::Over::TooBig => tl!("it is too large to be a setup").to_string(),
+        theme::Over::Reason(reason) => reason,
+    }
+}
+
 /// `ui.setup {"save": …}`: writes what is set now to `path`, or to the file chosen.
 fn save(app: &mut RustGisApp, p: &Value, path: Option<&str>) -> Result<Value, String> {
     let name = match p.get("name") {
@@ -671,12 +731,12 @@ fn save(app: &mut RustGisApp, p: &Value, path: Option<&str>) -> Result<Value, St
     let name = Some(name).filter(|n| !n.is_empty()).or(stem).unwrap_or_else(|| tl!("Setup").to_string());
     let text = format!("{:#}\n", to_file(app, &name, &chosen));
     let write = |app: &mut RustGisApp, path: &str, text: &str| {
-        // What a newer version wrote in it would be lost.
-        let there = theme::read_text(std::path::Path::new(path)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        if there.is_some_and(|f| f["format"] == FORMAT && f["version"].as_u64().is_some_and(|v| v > VERSION)) {
+        // A file there is written over only when it is a setup this version reads whole: what a newer
+        // one wrote would be lost.
+        if let Err(reason) = replaceable(std::path::Path::new(path)) {
             return Err(i18n::fmt(
-                "{name} is a setup of a newer RustGIS, so it isn't written over: save under another name",
-                &[("name", path)],
+                "{name} isn't written over, so save under another name: {reason}",
+                &[("name", path), ("reason", &reason)],
             ));
         }
         rustgis_engine::data::io::write_atomic(std::path::Path::new(path), text.as_bytes()).map_err(|e| e.to_string())?;
@@ -690,8 +750,13 @@ fn save(app: &mut RustGisApp, p: &Value, path: Option<&str>) -> Result<Value, St
     let stem = stem.trim_matches([' ', '.']);
     let file = format!("{}.{EXT}", if stem.is_empty() { "Setup" } else { stem });
     if app.services.download.is_some() {
-        app.download_bytes(&file, text.into_bytes());
-        return Ok(Value::Null);
+        let mark = app.session.notice_mark();
+        if app.download_bytes(&file, text.into_bytes()) {
+            return Ok(Value::Null);
+        }
+        // The notice's own words, so it isn't said twice.
+        let said = app.session.notices_since(mark).iter().rev().find(|n| n.error).map(|n| n.text.to_string());
+        return Err(said.unwrap_or_else(|| tl!("The setup wasn't saved").into()));
     }
     app.ask_save(&file, &[EXT], tl!("RustGIS setup"), move |app, picked| picked.map_or(Ok(Value::Null), |path| write(app, &path, &text)))
 }
