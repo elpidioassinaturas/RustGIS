@@ -226,9 +226,6 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
     // As far as a mitre or a square cap reaches, and the pixel its edge is blended in.
     let reach = stroke.width / 2.0 * if stroke.line_join == LineJoin::Miter { stroke.miter_limit.max(1.5) } else { 1.5 } + 2.0;
     let Some(area) = shown(pm, &ink, reach) else { return };
-    if pm.is_recording() {
-        crate::approximations::fade_pictured();
-    }
     let cell = if pm.is_recording() { RECORDED_CELL } else { CELL.max(2.0 * reach).ceil().min(RECORDED_CELL) };
     let shades: [PremultipliedColorU8; 256] = std::array::from_fn(|i| {
         let [r, g, b, a] = g.from.lerp(g.to, i as f64 / 255.0).0;
@@ -266,6 +263,9 @@ pub(crate) fn draw(pm: &mut Canvas, along: &Along, g: LineGradient, stroke: &Str
         );
         let cut = PixmapPaint { blend_mode: BlendMode::DestinationIn, ..PixmapPaint::default() };
         colours.draw_pixmap(-(MARGIN as i32), -(MARGIN as i32), mask.as_ref(), &cut, Transform::identity(), None);
+        if (pm.is_recording() || pm.pictured) && colours.pixels().iter().any(|p| p.alpha() > 0) {
+            crate::approximations::fade_pictured();
+        }
         pm.draw_pixmap(x as i32, y as i32, colours.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
 }

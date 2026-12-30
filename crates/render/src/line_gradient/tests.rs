@@ -336,9 +336,23 @@ fn a_recorded_gradient_says_it_is_a_picture() {
     assert_eq!(said[0].text, "line: its colour gradients along lines are pictures, not vectors, in the exported file");
     let plain = recorded(LineStroke { gradient: None, ..stroke(8.0) });
     assert!(plain.is_empty(), "{plain:?}");
+    // Under a mask the whole layer is a picture, its gradients in it.
+    let mut masked = line(&parts, stroke(8.0));
+    let mut area = Dataset::new("area", GeometryType::Polygon, Vec::new());
+    let ring = [(-100.0, -50.0), (100.0, -50.0), (100.0, 50.0), (-100.0, 50.0), (-100.0, -50.0)];
+    area.push(Some(Geometry::Polygon(vec![vec![ring.map(|(x, y)| merc_to_lonlat(Coord::new(x, y))).to_vec()]])), Vec::new());
+    let id = masked.add_dataset(area);
+    masked.layer_mut(id).unwrap().visible = false;
+    masked.layers.iter_mut().find(|l| l.name == "line").unwrap().mask = Some("area".into());
+    crate::render_drawing(&mut masked, &view).unwrap();
+    let under = crate::approximations::take();
+    assert_eq!(under.iter().map(|n| (n.loss, n.text.as_str())).collect::<Vec<_>>(), [(said[0].loss, said[0].text.as_str())]);
+    drawn(&mut masked, (0.0, 0.0), 1.0);
     drawn(&mut line(&parts, stroke(8.0)), (0.0, 0.0), 1.0);
-    let screen = crate::approximations::take();
-    assert!(screen.is_empty(), "{screen:?}");
+    // Nor does one that passes a corner of the page without touching it.
+    crate::render_drawing(&mut line(&[&[(-300.0, 50.0), (-150.0, 200.0)]], stroke(8.0)), &view).unwrap();
+    let none = crate::approximations::take();
+    assert!(none.is_empty(), "{none:?}");
 }
 
 /// A drawing kept for PDF or SVG holds the same colours at the same places.

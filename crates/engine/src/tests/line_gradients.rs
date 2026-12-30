@@ -59,10 +59,9 @@ fn line_strokes_take_a_gradient() {
     assert!(needs(&s), "a class's own");
 }
 
-/// A web style, layer, map or scene draws a line in its symbol's colour (and, but for a scene, its
-/// width): each says once
-/// which line layers have stacked strokes, theirs or a class's, that aren't in it, and nothing for
-/// a line layer without any or one switched off in a map.
+/// A web style, layer, map or scene draws a line as one stroke in its symbol's colour: each says
+/// once which line layers have stacked strokes, theirs or a class's, that aren't in it, and nothing
+/// for a line layer without any or one switched off in a map.
 #[test]
 fn web_shares_say_the_stacked_strokes_they_leave_out() {
     let mut s = Session::new(crate::sample::world_project());
@@ -72,6 +71,8 @@ fn web_shares_say_the_stacked_strokes_they_leave_out() {
         let mark = s.notice_mark();
         s.run(&format!("share.{kind}"), &json!({"layer": "Rivers", "path": dir.join(kind)})).unwrap();
         let coded = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedStyle);
+        // What the window translates: said by template.
+        assert!(s.notices_since(mark).iter().filter(coded).all(|n| n.localized.is_some()));
         s.notices_since(mark).iter().filter(coded).map(|n| n.text.clone()).collect::<Vec<_>>()
     };
     let all = [("webStyle", "web style"), ("webLayer", "web layer"), ("webMap", "web map"), ("webScene", "web scene")];
@@ -79,10 +80,8 @@ fn web_shares_say_the_stacked_strokes_they_leave_out() {
         assert_eq!(said(&mut s, kind), Vec::<String>::new(), "{kind}: no stacked strokes");
     }
     s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": [{"gradient": {"from": "#FF0000", "to": "#0000FF"}}]})).unwrap();
-    let text = |name: &str| {
-        let width = if name == "web scene" { "" } else { " and width" };
-        format!("Rivers: its stacked strokes aren't in the {name}, which draws each line in its symbol's colour{width}")
-    };
+    let text =
+        |name: &str| format!("Rivers: stacked strokes aren't in the {name}, which draws each line as one stroke in its symbol's colour");
     for (kind, name) in all {
         assert_eq!(said(&mut s, kind), [text(name)], "{kind}: the layer's");
     }
@@ -100,7 +99,7 @@ fn web_shares_say_the_stacked_strokes_they_leave_out() {
     (l.name, l.line_strokes) = ("Roads".into(), vec![rustgis_map::LineStroke::default(); 2]);
     let both = said(&mut s, "webMap");
     assert_eq!(both.len(), 1, "{both:?}");
-    assert!(both[0].starts_with("Roads, Rivers: their stacked strokes aren't in the web map, which draws"), "{both:?}");
+    assert!(both[0].starts_with("Roads, Rivers: stacked strokes aren't in the web map, which draws"), "{both:?}");
     s.map_mut().layer_mut(id).unwrap().visible = false;
     for (kind, name) in [("webMap", "web map"), ("webScene", "web scene")] {
         assert_eq!(said(&mut s, kind), [text(name)], "{kind}: one switched off");
