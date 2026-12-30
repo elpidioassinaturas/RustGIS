@@ -124,6 +124,13 @@ impl Read {
         self.skipped.push(theme::clip(what));
     }
 
+    /// What was skipped, the first of it when it is long.
+    fn names(&self) -> String {
+        let shown = self.skipped.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+        let more = if self.skipped.len() > 12 { ", …" } else { "" };
+        format!("{shown}{more}")
+    }
+
     fn set(&mut self, key: &str, value: impl Into<String>) {
         self.prefs.insert(key.into(), value.into());
     }
@@ -245,11 +252,7 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
     }
     read_map(&mut read, &setup);
     read_interface(app, &mut read, &setup);
-    for key in setup.as_object().into_iter().flat_map(Map::keys) {
-        if !["format", "version", "name", "interface", "map", "settings"].contains(&key.as_str()) {
-            read.skip(key);
-        }
-    }
+    read_rest(&mut read, &setup);
 
     let keys: Vec<String> = read.prefs.keys().cloned().collect();
     app.setup.overlay.borrow_mut().extend(std::mem::take(&mut read.prefs));
@@ -270,9 +273,7 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
         false,
     );
     if !read.skipped.is_empty() {
-        let shown = read.skipped.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
-        let more = if read.skipped.len() > 12 { ", …" } else { "" };
-        let names = format!("{shown}{more}");
+        let names = read.names();
         let count = read.skipped.len().to_string();
         let text = i18n::fmt(
             "Of the setup {name}, skipped ({count}), as not here or not usable: {names}",
@@ -281,6 +282,15 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
         app.session.notify(text, false);
     }
     Ok(())
+}
+
+/// Skips the sections this version doesn't have.
+fn read_rest(read: &mut Read, setup: &Value) {
+    for key in setup.as_object().into_iter().flat_map(Map::keys) {
+        if !["format", "version", "name", "interface", "map", "settings"].contains(&key.as_str()) {
+            read.skip(key);
+        }
+    }
 }
 
 /// A setup's name on one line, without what a tab row can't draw.
@@ -322,14 +332,14 @@ fn lay_over(app: &mut RustGisApp) {
 }
 
 /// The user's own `extensions` setting with the switches changed from `was` to `now`, but for those
-/// a setup `named`; `None` when none of them changed, or when the user's can't be read.
-fn own_switches(own: Option<String>, was: &str, now: &str, named: &BTreeSet<String>) -> Option<String> {
+/// of the setup, `setup_ids`; `None` when none of them changed, or when the user's can't be read.
+fn own_switches(own: Option<String>, was: &str, now: &str, setup_ids: &BTreeSet<String>) -> Option<String> {
     let read = |text: &str| serde_json::from_str::<Map<String, Value>>(text).unwrap_or_default();
     let was = read(was);
     let mut state = extensions::State::from_setting(own.as_deref()).0;
     let mut changed = false;
     for (id, on) in read(now) {
-        if let Some(switch) = on.as_bool().filter(|_| !named.contains(&id) && was.get(&id) != Some(&on)) {
+        if let Some(switch) = on.as_bool().filter(|_| !setup_ids.contains(&id) && was.get(&id) != Some(&on)) {
             changed |= state.set(&id, switch).is_ok();
         }
     }
@@ -715,15 +725,32 @@ fn parts(app: &RustGisApp) -> Vec<(&'static str, &'static str, bool)> {
 }
 
 /// Whether a setup can be saved at `path`: nothing is there, an empty file (as some file dialogs
-/// leave) or a setup this version reads. Else why not.
-fn replaceable(path: &std::path::Path) -> Result<(), String> {
+/// leave) or a setup of which this version uses everything. Else why not.
+fn replaceable(app: &RustGisApp, path: &std::path::Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
         Ok(_) => {}
     }
     let text = theme::read_text(path).map_err(too_large)?;
-    if text.is_empty() { Ok(()) } else { parse(&text).map(|_| ()) }
+    if text.is_empty() {
+        return Ok(());
+    }
+    let mut read = Read::default();
+    let setup = parse(&text)?;
+    read_settings(app, &mut read, &setup);
+    read_map(&mut read, &setup);
+    read_interface(app, &mut read, &setup);
+    read_rest(&mut read, &setup);
+    // The tab of an extension that is off is one this version knows.
+    let off = |name: &String| {
+        extensions::ALL.iter().any(|e| [extensions::tab_id(e.id), format!("tab {}", extensions::tab_id(e.id))].contains(name))
+    };
+    read.skipped.retain(|name| !off(name));
+    if read.skipped.is_empty() {
+        return Ok(());
+    }
+    Err(i18n::fmt("it holds what this RustGIS can't use, which would be lost ({names})", &[("names", &read.names())]))
 }
 
 fn too_large(e: theme::Over) -> String {
@@ -755,7 +782,7 @@ fn save(app: &mut RustGisApp, p: &Value, path: Option<&str>) -> Result<Value, St
     let write = |app: &mut RustGisApp, path: &str, text: &str| {
         // A file there is written over only when it is a setup this version reads whole: what a newer
         // one wrote would be lost.
-        if let Err(reason) = replaceable(std::path::Path::new(path)) {
+        if let Err(reason) = replaceable(app, std::path::Path::new(path)) {
             return Err(i18n::fmt(
                 "{name} isn't written over, so save under another name: {reason}",
                 &[("name", path), ("reason", &reason)],

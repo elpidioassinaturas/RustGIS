@@ -1171,14 +1171,14 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   you clear it, which brings back the setup's own choice, without what you hid meanwhile, and
   **Leave This Setup** goes back to your own settings and panes. Opening another setup leaves the
   one in use first. What a setup names that this version doesn't have, such as a theme file, is
-  skipped with a notice; a setup made by a newer RustGIS isn't opened, nor written over. Hiding is
-  for clarity, not security: every command still runs, and Command Search finds it, saying when the
-  setup hides its button. The command is `ui.setup={"open": "lesson1.rgissetup"}`, `{"save":
-  "lesson1.rgissetup", "name": "Lesson 1", "parts": ["ribbon", "basemap"]}`, `{"everything": true}`,
-  `{"keep": true}` or `{"leave": true}`; `ui.setup.open` and `ui.setup.save` are the two buttons.
-  The parts are `ribbon`, `quickAccess`, `panes`, `basemap`, `projection`, `extent`, `start`,
-  `theme`, `scale`, `language`, `worldview`, `units` and `extensions`; without `parts`, all but
-  `scale`.
+  skipped with a notice; a setup made by a newer RustGIS isn't opened, and saving never writes over
+  a file with something this version can't use. Hiding is for clarity, not security: every command
+  still runs, and Command Search finds it, saying when the setup hides its button. The command is
+  `ui.setup={"open": "lesson1.rgissetup"}`, `{"save": "lesson1.rgissetup", "name": "Lesson 1",
+  "parts": ["ribbon", "basemap"]}`, `{"everything": true}`, `{"keep": true}` or `{"leave": true}`;
+  `ui.setup.open`, `ui.setup.save` and `ui.setup.leave` are the buttons of **Settings › Setup**. The
+  parts are `ribbon`, `quickAccess`, `panes`, `basemap`, `projection`, `extent`, `start`, `theme`,
+  `scale`, `language`, `worldview`, `units` and `extensions`; without `parts`, all but `scale`.
 - **Plugins**: **Plugins › Plugin Manager** installs, updates and removes [plugins](../plugins.md)
   from the registry at [plugins.rustgis.app](https://plugins.rustgis.app) or from a file.
 - **Language**: **Settings › Language** switches the interface among

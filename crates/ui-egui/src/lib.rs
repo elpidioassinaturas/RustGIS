@@ -9099,6 +9099,7 @@ impl RustGisApp {
             "ui.setup" => return setup::command(self, p),
             "ui.setup.open" => return setup::command(self, &json!({"open": true})),
             "ui.setup.save" => return setup::command(self, &json!({"save": true})),
+            "ui.setup.leave" => return setup::command(self, &json!({"leave": true})),
             "ui.quickAccess" => {
                 let id = p.get("command").and_then(Value::as_str).ok_or("command is required")?;
                 let id = keymap::current_id(id).to_string();

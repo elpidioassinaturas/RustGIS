@@ -395,6 +395,7 @@ mod tests {
             "ui.setup",
             "ui.setup.open",
             "ui.setup.save",
+            "ui.setup.leave",
             "ui.jupyterLab",
             "ui.mcpRelay",
             "ui.dialog",

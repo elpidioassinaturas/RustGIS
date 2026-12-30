@@ -1496,7 +1496,8 @@ fn world() -> Extent {
 }
 
 /// Puts `m` in the projection and at the extent new maps get, for a view of `size`: with a
-/// projection alone, at the world's. False when the extent lies beyond what the projection shows.
+/// projection alone, at the world's. False when the extent asked for lies beyond what the projection
+/// shows; the world's, only a default, is never said.
 pub(crate) fn set_new_view(m: &mut Map, view: &(Option<Projection>, Option<Extent>), (w, h): (f64, f64)) -> bool {
     if let Some(projection) = &view.0 {
         m.set_projection(projection.clone());
@@ -1504,6 +1505,11 @@ pub(crate) fn set_new_view(m: &mut Map, view: &(Option<Projection>, Option<Exten
     let world = view.0.as_ref().map(|_| world());
     let Some(e) = view.1.or(world).filter(|_| w > 1.0 && h > 1.0) else { return true };
     if m.projection.is_globe() {
+        // The globe's camera is a Web Mercator one: near a pole it can't be centred on a small extent.
+        let whole = e.width() > 100.0 || e.height() > 70.0;
+        if !whole && (e.max_y > rustgis_geom::MAX_LAT || e.min_y < -rustgis_geom::MAX_LAT) {
+            return false;
+        }
         rustgis_map::Globe::fit(&mut m.camera, &e, w, h);
         return true;
     }

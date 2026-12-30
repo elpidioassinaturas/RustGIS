@@ -829,3 +829,25 @@ fn a_long_setup_name_leaves_the_project_button_and_the_tabs_clear() {
         assert!(setup.left() >= project.right() + 60.0 && setup.right() <= width, "{width}: {setup} over {project}");
     }
 }
+
+/// Leaving a setup stays in reach where its name doesn't fit on the tab row.
+#[test]
+fn a_setup_is_left_from_the_settings_tab_in_the_narrowest_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lesson.rgissetup");
+    std::fs::write(&path, json!({"format": "rustgis-setup", "version": 1, "name": "Lesson 1"}).to_string()).unwrap();
+    let mut app = empty_app().with_services(Default::default());
+    app.run("ui.setup", json!({"open": path})).unwrap();
+    app.session.tool = Tool::Measure;
+    app.ui.tab = "Settings".into();
+    let mut h = harness(app);
+    h.set_size(egui::vec2(360.0, 400.0));
+    h.run_steps(4);
+    assert!(h.query_by_label("Setup Lesson 1").is_none(), "no room for the name");
+    let leave = h.get_by_label_contains("Leave Setup");
+    leave.scroll_to_me();
+    h.run_steps(6);
+    h.get_by_label_contains("Leave Setup").click();
+    h.run_steps(3);
+    assert!(h.state().setup.name().is_none());
+}

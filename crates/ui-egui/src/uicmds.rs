@@ -45,6 +45,7 @@ pub(crate) const UI_COMMANDS: &[UiCommand] = &[
     UiCommand::listed("ui.shortcuts.export", "Export Keyboard Shortcuts…", "Settings › Customize › Keyboard Shortcuts"),
     UiCommand::listed("ui.setup.open", "Open Setup…", "Settings › Setup"),
     UiCommand::listed("ui.setup.save", "Save Setup…", "Settings › Setup"),
+    UiCommand::listed("ui.setup.leave", "Leave This Setup", "Settings › Setup"),
     UiCommand::listed("ui.customizeShortcuts", "Keyboard Shortcuts", "Settings › Customize"),
     UiCommand::listed("ui.addData", "Add Data…", "Home › Add"),
     UiCommand::listed("ui.addDelimited", "Add Delimited Text…", "Home › Add › Add Data"),

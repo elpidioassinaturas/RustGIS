@@ -419,8 +419,14 @@ fn saving_writes_over_only_a_setup_this_version_reads() {
     app.services.open_async = Some(Box::new(|_| ()));
     let newer = r#"{"format": "rustgis-setup", "version": 2, "holograms": true}"#;
     let with_mark = format!("\u{feff}{newer}");
+    // Of this version, but with what this RustGIS can't use, which it says as it opens it.
+    let more = r#"{"format":"rustgis-setup","version":1,"settings":{"units":"imperial","futureOption":true}}"#;
+    super::open_bytes(&mut app, "more.rgissetup", more.as_bytes()).unwrap();
+    assert!(app.ui.measurement_imperial && app.session.notices.iter().any(|n| n.text.contains("futureOption")));
+    app.run("ui.setup.leave", Value::Null).unwrap();
+    let section = r#"{"format":"rustgis-setup","version":1,"holograms":{}}"#;
     let large = " ".repeat(crate::theme::MAX_THEME_BYTES as usize + 1);
-    for there in [newer, &with_mark, "{damaged", r#"{"type": "FeatureCollection"}"#, &large] {
+    for there in [newer, &with_mark, more, section, "{damaged", r#"{"type": "FeatureCollection"}"#, &large] {
         std::fs::write(&path, there).unwrap();
         let why = app.run("ui.setup", json!({"save": path})).unwrap_err();
         assert!(why.contains("isn't written over"), "{why}");
@@ -432,7 +438,10 @@ fn saving_writes_over_only_a_setup_this_version_reads() {
         assert_eq!(std::fs::read(&path).unwrap(), there.as_bytes());
     }
     // An empty file, as some dialogs leave, and a setup of this version are written over.
-    for there in [String::new(), lesson().to_string()] {
+    // So is one with the tab of an extension that is off.
+    let imagery = setup(json!({"interface": {"tabs": ["Home", "extension:imagery"], "tab": "extension:imagery"}}));
+    assert!(!app.session.extensions().is_on("imagery"));
+    for there in [String::new(), lesson().to_string(), imagery.to_string()] {
         std::fs::write(&path, there).unwrap();
         app.run("ui.setup", json!({"save": path, "name": "New"})).unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().contains("New"));
@@ -498,10 +507,21 @@ fn a_download_the_host_refuses_is_an_error_said_once() {
 fn a_new_map_says_when_the_setups_extent_is_beyond_its_projection() {
     let mut app = started(&prefs(&[]));
     app.session.view_size = (1000.0, 700.0);
-    open(&mut app, setup(json!({"map": {"extent": [-10.0, 86.0, 10.0, 89.0]}}))).unwrap();
-    for new in ["map.new", "project.new"] {
-        app.session.notices.clear();
-        app.run(new, Value::Null).unwrap();
-        assert!(app.session.notices.iter().any(|n| n.text.contains("beyond what the map's projection shows")), "{new}");
+    let polar = json!([-10.0, 86.0, 10.0, 89.0]);
+    for (map, said) in [
+        (json!({"extent": polar}), true),
+        (json!({"projection": "globe", "extent": polar}), true),
+        (json!({"projection": "globe", "extent": [-10.0, 35.0, 30.0, 60.0]}), false),
+        (json!({"projection": "globe", "extent": [-180.0, 60.0, 180.0, 90.0]}), false),
+        (json!({"projection": "globe"}), false),
+        (json!({"projection": "EPSG:3031"}), false),
+    ] {
+        open(&mut app, setup(json!({"map": map}))).unwrap();
+        for new in ["map.new", "project.new"] {
+            app.session.notices.clear();
+            app.run(new, Value::Null).unwrap();
+            let beyond = app.session.notices.iter().any(|n| n.text.contains("beyond what the map's projection shows"));
+            assert_eq!(beyond, said, "{new}: {map}");
+        }
     }
 }
