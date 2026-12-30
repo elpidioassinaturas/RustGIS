@@ -1395,9 +1395,6 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         None => l.line_strokes.clone(),
     };
     let (mut strokes, mut new) = (Vec::with_capacity(list.len()), Vec::new());
-    // Strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
-    // (given, or the default for one left out), which they keep but don't draw with.
-    let mut undrawn_line_keys = 0;
     // Each stroke's markers, read once every stroke's other fields are: a call refused for any of
     // them checks no new image, so it spends none of the run's image budget.
     let mut marks: Vec<Option<&Value>> = Vec::with_capacity(list.len());
@@ -1487,9 +1484,6 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
             }
         };
         let (width, offset) = (num("width")?, num("offset")?.unwrap_or(0.0));
-        let was = before.get(i).copied().unwrap_or_default();
-        let drawn_as_marks = arrow.is_some() || marks.last().is_some_and(Option::is_some);
-        undrawn_line_keys += usize::from(drawn_as_marks && (cap != was.cap || join != was.join || dash != was.dash));
         strokes.push(LineStroke { color, width, offset, cap, join, level, dash, markers: None, arrow, gradient });
     }
     // Every stroke's markers read without their images first, then those checked: a call refused
@@ -1519,10 +1513,14 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
             keep_font(marker, m);
         }
     }
-    // Gradients that markers or an arrow now leave undrawn, and colours a gradient now does.
-    let (mut undrawn_gradients, mut undrawn_colors) = (0, 0);
+    // Gradients that markers or an arrow now leave undrawn, and colours a gradient now does. And
+    // strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
+    // (given, or the default for one left out), which they keep but don't draw with.
+    let (mut undrawn_gradients, mut undrawn_colors, mut undrawn_line_keys) = (0, 0, 0);
     for (st, was) in strokes.iter().zip(earlier_strokes(&before, &strokes)) {
         let was = was.unwrap_or_default();
+        let drawn_as_marks = st.markers.is_some() || st.arrow.is_some();
+        undrawn_line_keys += usize::from(drawn_as_marks && (st.cap, st.join, st.dash) != (was.cap, was.join, was.dash));
         if st.fade().is_some() {
             undrawn_colors += usize::from(st.color.is_some() && st.color != was.color);
         } else if st.gradient.is_some() {

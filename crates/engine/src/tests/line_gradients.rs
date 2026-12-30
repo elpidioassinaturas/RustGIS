@@ -220,12 +220,22 @@ fn moved_strokes_dont_say_it_again_and_copies_do() {
         s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": []})).unwrap();
     }
     // A cap too, which markers don't draw with.
-    let capped = json!([{"cap": "flat", "markers": {"mark": "circle"}}]);
-    for call in [json!({"layer": "Rivers", "strokes": capped}), json!({"layer": "Rivers", "index": 0, "strokes": capped})] {
+    let capped = json!({"cap": "flat", "markers": {"mark": "circle"}});
+    let calls = [
+        (json!({"strokes": [capped]}), true),
+        (json!({"strokes": [plain, capped]}), false),
+        (json!({"strokes": [capped, plain]}), false),
+        (json!({"strokes": [capped, plain, capped]}), true),
+        (json!({"strokes": [plain, capped]}), false),
+        (json!({"index": 0, "strokes": [capped]}), true),
+    ];
+    for (mut call, want) in calls {
+        call["layer"] = json!("Rivers");
         let mark = s.notice_mark();
         s.run("layer.lineStrokes", &call).unwrap();
         let said = s.notices_since(mark);
-        assert!(said.len() == 1 && said[0].text.contains("a cap, join or dash"), "{call}: {said:?}");
+        assert_eq!(said.len(), usize::from(want), "{call}: {said:?}");
+        assert!(said.iter().all(|n| n.text.starts_with("1 stroke(s)") && n.text.contains("a cap, join or dash")), "{said:?}");
     }
 }
 
