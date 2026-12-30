@@ -1858,13 +1858,13 @@ pub(crate) fn note_export(s: &mut Session, kind: &str, p: &Value, target: &str) 
 }
 
 /// Says which line layers of a web style, layer, map or scene (`kind`) have stacked strokes, their
-/// own or a class's: it draws each line in its symbol's colour and, but for a scene, its width.
+/// own or a class's: it draws each line as one stroke, in its symbol's colour.
 fn note_strokes(s: &mut Session, kind: &str, p: &Value) {
-    let (item, width) = match kind {
-        "webStyle" => ("web style", " and width"),
-        "webLayer" => ("web layer", " and width"),
-        "webMap" => ("web map", " and width"),
-        "webScene" => ("web scene", ""),
+    let item = match kind {
+        "webStyle" => "web style",
+        "webLayer" => "web layer",
+        "webMap" => "web map",
+        "webScene" => "web scene",
         _ => return,
     };
     let stacked = |l: &&Layer| l.geometry_type() == GeometryType::Polyline && l.has_strokes();
@@ -1878,12 +1878,13 @@ fn note_strokes(s: &mut Session, kind: &str, p: &Value) {
     if names.is_empty() {
         return;
     }
-    let their = if names.len() == 1 { "its" } else { "their" };
-    let text = format!(
-        "{}: {their} stacked strokes aren't in the {item}, which draws each line in its symbol's colour{width}",
-        crate::names_said(&names)
+    use crate::notice_text::NoticeText;
+    let layers = NoticeText::list_capped(names.into_iter().map(Into::into).collect());
+    let text = NoticeText::format(
+        "{layers}: stacked strokes aren't in the {item}, which draws each line as one stroke in its symbol's colour",
+        [("layers", layers), ("item", NoticeText::term(item))],
     );
-    s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text.into());
+    s.notify_loss(rustgis_data::loss::LossCode::ApproximatedStyle, text);
 }
 
 /// Says what a web layer or style (`kind`) leaves out of the labels: it labels every feature with

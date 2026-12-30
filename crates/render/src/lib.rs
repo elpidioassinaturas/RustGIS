@@ -7778,6 +7778,7 @@ fn draw_frame_attempt(
             (true, false, None) => Canvas::new(w, h)?,
             (false, ..) => Canvas::new(1, 1)?,
         };
+        target.pictured = pm.is_recording() && !records;
         if let Some(s) = drop_shadow.filter(|_| records) {
             target.keep_past(crate::shadow::Pad::of(s, ctx.ppp * size_factor));
         }

@@ -1017,7 +1017,7 @@ loss_codes! {
         "approximated.style",
         Approximated,
         "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style, labels whose priority the style leaves out, or stacked strokes a web style, layer, map or scene leaves out.",
-        "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them; for stacked strokes, the symbol's own colour and width), then share or export the style again."
+        "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them; for stacked strokes, Use a Single Stroke, and Use the Layer's Strokes for each class with its own), then share or export the style again."
     ),
     ApproximatedQgisExport => (
         "approximated.qgis-export",
