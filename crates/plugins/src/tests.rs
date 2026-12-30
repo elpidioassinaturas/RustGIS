@@ -3596,6 +3596,43 @@ fn tool_layer_crs_absent_or_wgs84_keeps_the_request_as_it_was() {
     crate::unload("unit-crs-none");
 }
 
+/// Each collection names its layer's fields in the layer's order, by the names its features'
+/// `properties` have them under: a JSON object holds those sorted by name (#6349).
+#[test]
+fn a_tool_is_given_each_layers_fields_in_the_layers_order() {
+    let mut inputs = Utm::new();
+    let (mut own, _) = rustgis_data::io::read_geojson(
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"zeta":1,"Beta":"x","again":2,"alpha":0.5},"geometry":{"type":"Point","coordinates":[39,30]}}]}"#,
+        "Wells",
+    )
+    .unwrap();
+    // A name a layer has twice is numbered in GeoJSON.
+    own.fields[2].name = "zeta".into();
+    let utm = rustgis_data::raster::Crs::from_epsg(32637).unwrap();
+    own.hold_as(utm, Some(utm)).unwrap();
+    inputs.lonlat = own.in_lonlat().unwrap().into_owned();
+    inputs.own = own;
+    let want = json!([
+        {"name": "zeta", "type": "Integer"},
+        {"name": "Beta", "type": "Text"},
+        {"name": "zeta_1", "type": "Integer"},
+        {"name": "alpha", "type": "Double"},
+    ]);
+    for (n, crs) in [None, Some(json!("layer"))].into_iter().enumerate() {
+        let id = format!("unit-fields-{n}");
+        let plugin = load_manifest(&crs_manifest(&id, crs.clone(), None));
+        for selection in [vec![], vec![0]] {
+            inputs.selection = selection;
+            let job = crate::tools::prepare_pinned(&plugin, "m", &inputs, &json!({"input": "Wells"})).unwrap();
+            let sent = &job.request["layers"]["Wells"];
+            assert_eq!(sent["fields"], want, "{crs:?}");
+            let properties = sent["features"][0]["properties"].as_object().unwrap();
+            let named = |f: &Value| properties.contains_key(f["name"].as_str().unwrap());
+            assert!(properties.len() == 4 && want.as_array().unwrap().iter().all(named), "{properties:?}");
+        }
+    }
+}
+
 /// A layer parameter's `crs` gives the tool its features in that system, with the GeoJSON `crs`
 /// member naming it: the layer's own exactly as held, the map's, or an EPSG code; and its
 /// schema's help says so (#1934).

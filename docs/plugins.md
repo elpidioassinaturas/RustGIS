@@ -1248,6 +1248,14 @@ language's code (`en` for English). Commands of a plugin with a [panel](#a-panel
 Tools get `"kind": "tool"` and their local tool id, plus `layers`, which maps layer names
 (not parameter names) to FeatureCollections. When they have file inputs, `files` maps each
 parameter name to `{"name": "...", "data": "..."}`, with the contents in standard padded base64.
+
+Each collection in `layers` lists the layer's `fields` in the layer's order, as `host.layers` does:
+`"fields": [{"name": "zone", "type": "Text"}, {"name": "area", "type": "Double"}]`. Use it to
+write columns in that order, or to know the fields of a layer given with no features: a feature's
+`properties`, here and in `host.features`, are sorted by name. The names are the ones in
+`properties`, where a field name the layer repeats is numbered (`area`, `area_1`). RustGIS 0.14 and
+earlier don't send `fields` to tools, so fall back to the `properties` when it is missing.
+
 A tool's `ok` value can contain:
 
 - `layers`: `[{"name": "...", "geojson": {...}}]`.

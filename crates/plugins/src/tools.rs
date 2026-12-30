@@ -309,6 +309,20 @@ impl InputFields {
     }
 }
 
+/// `sent` as the FeatureCollection a tool is given, with its `fields` in the layer's order, as
+/// `host.layers` lists them: the features' `properties` are sorted by name, and a tool can't ask
+/// for the layers (#6349). A field is named as its property is, so one of a repeated name is
+/// numbered here too.
+fn collection(sent: &rustgis_data::Dataset) -> Value {
+    let mut gj = rustgis_data::io::to_geojson(sent);
+    let names = rustgis_data::io::geojson_names(&sent.fields);
+    let fields: Vec<Value> = names.iter().zip(&sent.fields).map(|(name, f)| json!({"name": name, "type": format!("{:?}", f.ty)})).collect();
+    if let Some(o) = gj.as_object_mut() {
+        o.insert("fields".into(), fields.into());
+    }
+    gj
+}
+
 /// The layer `name`, given as the parameter `key`, as a GeoJSON FeatureCollection: its selected
 /// features when it has a selection (tools honour a selection like the built-in ones do).
 fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, zm: exchange::Asked, fields: &mut InputFields) -> Result<Value, String> {
@@ -331,14 +345,14 @@ fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, zm: exchange::Asked
             fields.changes.add_geojson(sent);
         }
         if sent.coord_crs() == rustgis_data::raster::Crs::Engineering {
-            let mut gj = rustgis_data::io::to_geojson(sent);
+            let mut gj = collection(sent);
             if let Some(o) = gj.as_object_mut() {
                 o.insert("crs".into(), json!({"type": "name", "properties": {"name": "ENGINEERING"}}));
             }
             exchange::add(&mut gj, sent, own, sent.coord_crs(), zm);
             return Ok(gj);
         }
-        let mut gj = rustgis_data::io::to_geojson(&*sent.in_lonlat()?);
+        let mut gj = collection(&*sent.in_lonlat()?);
         // Converted row for row, each keeping its measures.
         exchange::add(&mut gj, sent, own, rustgis_data::raster::Crs::LonLat, zm);
         Ok(gj)
@@ -434,7 +448,7 @@ fn layer_geojson_in(
     if !sent.features.is_empty() && fields.counted.insert(std::ptr::from_ref(ds)) {
         fields.changes.add_geojson(&sent);
     }
-    let mut gj = rustgis_data::io::to_geojson(&sent);
+    let mut gj = collection(&sent);
     if let (Some(m), Some(o)) = (member, gj.as_object_mut()) {
         o.insert("crs".into(), m);
     }
@@ -991,6 +1005,8 @@ mod tests {
                 "name": "Clean",
                 "geojson": {
                     "type": "FeatureCollection",
+                    // As a tool is given it, for one that hands its input back.
+                    "fields": [{"name": "a", "type": "Integer"}],
                     "features": [
                         {"type": "Feature", "properties": {"a": 1}, "geometry": {"type": "Point", "coordinates": [10.0, 50.0]}},
                         {"type": "Feature", "properties": {"a": 2}, "geometry": {"type": "Point", "coordinates": [11.0, 51.0, 30.0]}}
