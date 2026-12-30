@@ -25,6 +25,9 @@ pub struct ExtensionsState {
     /// The setting on disk can't be read, so it isn't written over, though the choices in use came
     /// from elsewhere (a setup kept over it).
     pub(crate) unreadable: bool,
+    /// The setup in use turned the AI Assistant off, not the user: its window isn't drawn, but stays
+    /// the user's choice for when the setup is left.
+    pub(crate) off_by_setup: bool,
 }
 
 /// Takes the saved choices (at start).
@@ -55,8 +58,13 @@ pub(crate) fn hidden(app: &RustGisApp, id: &str) -> bool {
 /// Closes the panes of extensions that are off: one open as it was turned off, or brought back
 /// by a saved pane set.
 pub(crate) fn close_panes(app: &mut RustGisApp) {
-    if !app.session.extensions().is_on(extensions::ASSISTANT.id) {
-        app.ui.close_right(RightPane::Assistant);
+    if app.session.extensions().is_on(extensions::ASSISTANT.id) {
+        // On again: turned off from here on, it is by the user.
+        app.extensions.off_by_setup = false;
+        return;
+    }
+    app.ui.close_right(RightPane::Assistant);
+    if !app.extensions.off_by_setup {
         crate::panewindow::close(app, RightPane::Assistant);
     }
 }

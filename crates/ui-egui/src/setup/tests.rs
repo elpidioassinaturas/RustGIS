@@ -305,7 +305,7 @@ fn a_name_that_is_not_text_gives_way_to_the_files_and_is_said() {
     file["name"] = json!(7);
     open(&mut app, file).unwrap();
     assert_eq!(app.setup.name(), Some("class"));
-    assert!(app.session.notices.iter().any(|n| n.text.contains("skipped (1)") && n.text.contains("name 7")));
+    assert!(app.session.notices.iter().any(|n| n.text.contains("skipped (1)") && n.text.ends_with("name")));
 }
 
 #[test]
@@ -514,6 +514,45 @@ fn leaving_opens_again_the_pane_an_extension_the_setup_turned_off_had_closed() {
         assert_eq!(app.ui.right, shown);
         app.run("ui.setup", json!({"leave": true})).unwrap();
         assert_eq!((app.ui.right, app.ui.right_open.clone()), before);
+    }
+}
+
+#[test]
+fn the_assistants_own_window_comes_back_as_the_setup_that_turned_it_off_is_left() {
+    let off = || setup(json!({"settings": {"extensions": {"assistant": false}}}));
+    let ctx = egui::Context::default();
+    let frame = |app: &mut RustGisApp| {
+        crate::extensionsui::persist(app);
+        crate::panewindow::show(app, &ctx);
+    };
+    let out = |app: &RustGisApp| app.ui.pane_out(crate::RightPane::Assistant);
+    let saved = prefs(&[]);
+    let mut app = started(&saved);
+    app.run("ui.pane.window", json!({"pane": "Assistant", "detached": true})).unwrap();
+    crate::panewindow::show(&mut app, &ctx);
+    let windows = saved.lock().unwrap().get("detached_windows").cloned();
+    assert!(out(&app) && windows.is_some());
+
+    open(&mut app, off()).unwrap();
+    frame(&mut app);
+    assert!(!app.session.extensions().is_on("assistant"));
+    assert_eq!(saved.lock().unwrap().get("detached_windows").cloned(), windows);
+    app.run("ui.setup", json!({"leave": true})).unwrap();
+    assert!(out(&app) && app.session.extensions().is_on("assistant"));
+
+    // Kept as the user's own, or turned on and off by them, it closes as ever.
+    for own in [json!(["ui.setup", {"keep": true}]), json!(["extension.enable", {"id": "assistant", "enabled": true}])] {
+        let mut app = started(&prefs(&[]));
+        app.run("ui.pane.window", json!({"pane": "Assistant", "detached": true})).unwrap();
+        crate::panewindow::show(&mut app, &ctx);
+        open(&mut app, off()).unwrap();
+        frame(&mut app);
+        assert!(out(&app));
+        app.run(own[0].as_str().unwrap(), own[1].clone()).unwrap();
+        crate::extensionsui::persist(&mut app);
+        app.run("extension.enable", json!({"id": "assistant", "enabled": false})).unwrap();
+        frame(&mut app);
+        assert!(!out(&app), "{own}");
     }
 }
 

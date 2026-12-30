@@ -248,6 +248,9 @@ fn open_text(app: &mut RustGisApp, file: &str, text: &str) -> Result<(), String>
     if let Some(on) = read.prefs.get(crate::extensionsui::SETTING) {
         *app.setup.extensions.borrow_mut() = std::mem::take(&mut read.extensions);
         app.setup.overlay.borrow_mut().insert(crate::extensionsui::SETTING.into(), on.clone());
+        let assistant = extensions::ASSISTANT.id;
+        app.extensions.off_by_setup =
+            app.session.extensions().is_on(assistant) && setup["settings"]["extensions"][assistant] == Value::Bool(false);
         crate::extensionsui::reload(app);
     }
     read_map(&mut read, &setup);
@@ -295,7 +298,7 @@ fn read_rest(read: &mut Read, setup: &Value) {
         }
     }
     if let Some(name) = setup.get("name").filter(|n| !n.is_string()) {
-        read.skip(&format!("name {name}"));
+        read.skip(&named("name", name));
     }
 }
 
@@ -677,6 +680,8 @@ fn keep(app: &mut RustGisApp) -> Result<(), String> {
         extensions::State::from_setting(own_pref(app, crate::extensionsui::SETTING).as_deref()).0.to_setting().is_none();
     let name = app.setup.active.take().map(|a| a.name).unwrap_or_default();
     let mut left_out = false;
+    // Off is the user's own choice now.
+    app.extensions.off_by_setup = false;
     let hidden_before = own_pref(app, "hidden_tabs").unwrap_or_default();
     for (key, mut value) in std::mem::take(&mut *app.setup.overlay.borrow_mut()) {
         if key == "hidden_tabs" {
@@ -711,6 +716,8 @@ fn keep(app: &mut RustGisApp) -> Result<(), String> {
 /// Goes back to the user's own settings.
 fn leave(app: &mut RustGisApp) -> Result<(), String> {
     let active = app.setup.active.take().ok_or_else(none_in_use)?;
+    // Off after this, it is by the user's own setting.
+    app.extensions.off_by_setup = false;
     let keys: Vec<String> = std::mem::take(&mut *app.setup.overlay.borrow_mut()).into_keys().collect();
     app.reload_prefs(&keys);
     if keys.iter().any(|k| k == "language") && app.ui.language != active.language {
