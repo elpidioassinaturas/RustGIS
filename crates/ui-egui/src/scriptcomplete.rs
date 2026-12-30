@@ -2849,6 +2849,15 @@ mod tests {
         assert!(keys(r#"map.goToXY={"la"#).contains(&"lat".to_string()));
     }
 
+    /// `layer.blend` takes its two blends together, so each is offered with the other given (#2521).
+    #[test]
+    fn both_blends_of_a_layer_are_offered() {
+        let app = crate::RustGisApp::with_sample();
+        let keys = |s: &str| unasked(s, s.chars().count(), &[], &app.session).map(|o| o.items).unwrap_or_default();
+        assert_eq!(keys(r#"layer.blend {"mode": "multiply", "fea"#), ["features"]);
+        assert_eq!(keys(r#"layer.blend {"features": "add", "mo"#), ["mode"]);
+    }
+
     /// The key under the cursor, closed or not, doesn't count as given; the same key given
     /// elsewhere on the line does.
     #[test]
