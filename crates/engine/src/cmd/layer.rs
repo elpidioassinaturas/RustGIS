@@ -1361,9 +1361,10 @@ fn symbol_by(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// What each stroke of `after` was `before`, one for one, as strokes are added, moved and removed: the
-/// same one, at its place or another, else, where there are as many, the one left at its place, or the
-/// first left. None for an added one, a copy too. Then the same with those paired with one left as well,
-/// however many there are.
+/// same one, at its place or another, else, where there are as many, the one at its place that is none
+/// of the others, or, when only one changed, the one left, wherever the others moved. None for an
+/// added one, a copy too. Also returns the unmatched strokes of `before` at
+/// their original positions.
 fn earlier_strokes(before: &[LineStroke], after: &[LineStroke]) -> (Vec<Option<LineStroke>>, Vec<Option<LineStroke>>) {
     let mut left: Vec<Option<LineStroke>> = before.iter().copied().map(Some).collect();
     let mut was = vec![None; after.len()];
@@ -1373,18 +1374,13 @@ fn earlier_strokes(before: &[LineStroke], after: &[LineStroke]) -> (Vec<Option<L
             *was = same.and_then(|(_, l)| l.take());
         }
     }
-    let mut paired = was.clone();
-    for (was, left) in paired.iter_mut().zip(&mut left).filter(|(was, _)| was.is_none()) {
-        *was = left.take();
-    }
-    let mut left = left.into_iter().flatten();
-    for was in paired.iter_mut().filter(|was| was.is_none()) {
-        *was = left.next();
-    }
     if before.len() == after.len() {
-        was.clone_from(&paired);
+        let one = was.iter().filter(|was| was.is_none()).count() == 1;
+        for (i, was) in was.iter_mut().enumerate().filter(|(_, was)| was.is_none()) {
+            *was = if one { left.iter_mut().find_map(Option::take) } else { left.get_mut(i).and_then(Option::take) };
+        }
     }
-    (was, paired)
+    (was, left)
 }
 
 /// `layer.lineStrokes`: sets a line layer's stacked strokes, or one class's own.
@@ -1530,13 +1526,13 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     // Gradients that markers or an arrow now leave undrawn, and colours a gradient now does. And
     // strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
     // (given, or the default for one left out), which they keep but don't draw with: comparing an
-    // unmatched edit against an unmatched stroke, so resets combined with adding, removing or moving
-    // another stroke still notify, without notifying for unchanged moves or added defaults.
+    // unmatched edit against the unmatched stroke at its place so resets combined with adding or
+    // removing another stroke still notify, without notifying for unchanged moves or added defaults.
     let (mut undrawn_gradients, mut undrawn_colors, mut undrawn_line_keys) = (0, 0, 0);
     let line_keys = |st: &LineStroke| (st.cap, st.join, st.dash);
-    let (was, paired) = earlier_strokes(&before, &strokes);
-    for ((st, was), line_was) in strokes.iter().zip(was).zip(paired) {
-        let line_was = line_was.unwrap_or_default();
+    let (was, left) = earlier_strokes(&before, &strokes);
+    for (i, (st, was)) in strokes.iter().zip(was).enumerate() {
+        let line_was = was.or_else(|| left.get(i).copied().flatten()).unwrap_or_default();
         let drawn_as_marks = st.markers.is_some() || st.arrow.is_some();
         undrawn_line_keys += usize::from(drawn_as_marks && line_keys(st) != line_keys(&line_was));
         let was = was.unwrap_or_default();
