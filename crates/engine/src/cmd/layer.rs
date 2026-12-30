@@ -1355,8 +1355,9 @@ fn symbol_by(s: &mut Session, p: &Value) -> CmdResult {
 
 /// What each stroke of `after` was `before`, one for one, as strokes are added, moved and removed: the
 /// same one, at its place or another, else, where there are as many, the one at its place that is none
-/// of the others. None for an added one, a copy too.
-fn earlier_strokes(before: &[LineStroke], after: &[LineStroke]) -> Vec<Option<LineStroke>> {
+/// of the others. None for an added one, a copy too. Also returns the unmatched strokes of `before` at
+/// their original positions.
+fn earlier_strokes(before: &[LineStroke], after: &[LineStroke]) -> (Vec<Option<LineStroke>>, Vec<Option<LineStroke>>) {
     let mut left: Vec<Option<LineStroke>> = before.iter().copied().map(Some).collect();
     let mut was = vec![None; after.len()];
     for same_place in [true, false] {
@@ -1366,11 +1367,13 @@ fn earlier_strokes(before: &[LineStroke], after: &[LineStroke]) -> Vec<Option<Li
         }
     }
     if before.len() == after.len() {
-        for (was, left) in was.iter_mut().zip(left) {
-            *was = was.or(left);
+        for (was, left) in was.iter_mut().zip(&mut left) {
+            if was.is_none() {
+                *was = left.take();
+            }
         }
     }
-    was
+    (was, left)
 }
 
 /// `layer.lineStrokes`: sets a line layer's stacked strokes, or one class's own.
@@ -1515,14 +1518,17 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
     }
     // Gradients that markers or an arrow now leave undrawn, and colours a gradient now does. And
     // strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
-    // (given, or the default for one left out), which they keep but don't draw with: not one that the
-    // stroke at its place had, as a script may change one stroke and add another in one call.
+    // (given, or the default for one left out), which they keep but don't draw with: comparing an
+    // unmatched edit against the unmatched stroke at its place so resets combined with adding or
+    // removing another stroke still notify, without notifying for unchanged moves or added defaults.
     let (mut undrawn_gradients, mut undrawn_colors, mut undrawn_line_keys) = (0, 0, 0);
     let line_keys = |st: &LineStroke| (st.cap, st.join, st.dash);
-    for (i, (st, was)) in strokes.iter().zip(earlier_strokes(&before, &strokes)).enumerate() {
-        let (was, placed) = (was.unwrap_or_default(), before.get(i).copied().unwrap_or_default());
+    let (was, left) = earlier_strokes(&before, &strokes);
+    for (i, (st, was)) in strokes.iter().zip(was).enumerate() {
+        let line_was = was.or_else(|| left.get(i).copied().flatten()).unwrap_or_default();
         let drawn_as_marks = st.markers.is_some() || st.arrow.is_some();
-        undrawn_line_keys += usize::from(drawn_as_marks && ![line_keys(&was), line_keys(&placed)].contains(&line_keys(st)));
+        undrawn_line_keys += usize::from(drawn_as_marks && line_keys(st) != line_keys(&line_was));
+        let was = was.unwrap_or_default();
         if st.fade().is_some() {
             undrawn_colors += usize::from(st.color.is_some() && st.color != was.color);
         } else if st.gradient.is_some() {

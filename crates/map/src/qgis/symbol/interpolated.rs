@@ -3,6 +3,7 @@
 //! colours at its ends ([`LineGradient`]); what two colours and one width don't hold is noted.
 
 use super::*;
+use crate::qgis::in_points;
 use crate::symbology::LineGradient;
 
 /// The data-defined settings the values at a line's ends come from.
@@ -15,13 +16,22 @@ pub(super) fn is_end(node: Node, name: &str) -> bool {
     node.attribute("class") == Some("InterpolatedLine") && (COLOR_ENDS.contains(&name) || WIDTH_ENDS.contains(&name))
 }
 
-/// The values the settings `names` give a line's two ends, where both are numbers: not a field's or
-/// an expression's, which differ by feature.
+/// The values the settings `names` give a line's two ends, where both are plain numbers: not a
+/// field's, an expression's or a transformer's, which differ by feature or transform the value.
 fn ends(l: Node, names: [&str; 2]) -> Option<(f64, f64)> {
     let set = active_properties(l);
     let number = |name: &str| {
         let property = set.iter().find(|(n, _)| *n == name)?.1;
-        expression(property).or_else(|| option(property, "val"))?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+        if transformer(property).is_some() {
+            return None;
+        }
+        let text = match option(property, "type").map(str::trim) {
+            Some("1") => option(property, "val")?,
+            Some("2") => return None,
+            Some("3") => expression(property)?,
+            _ => expression(property).or_else(|| option(property, "val"))?,
+        };
+        text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
     };
     Some((number(names[0])?, number(names[1])?))
 }
@@ -46,7 +56,7 @@ fn ramp(l: Node, layer: &str, report: &mut Report) -> Vec<(f64, Rgba)> {
     let unread = items.count().saturating_sub(stops.len());
     if unread > 0 {
         let text = format!("{unread} of an interpolated line's colour ramp colours, which don't read");
-        report.lost(layer, NoteKind::Skipped, LossCode::ApproximatedQgisImport, text);
+        report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, text);
     }
     stops
 }
@@ -130,11 +140,20 @@ fn colours(l: Node, p: &Props, layer: &str, report: &mut Report) -> Option<LineG
     Some(fade)
 }
 
+/// Converts a finite width `v` in `unit` to points, keeping positive overflow above
+/// [`MAX_STROKE_WIDTH`] so [`interpolated_line`] clamps and reports it instead of turning it to 0.
+fn width_points(v: f64, unit: Option<&str>, reference: Option<f64>, layer: &str, report: &mut Report) -> f32 {
+    let pt = in_points(v, unit, reference, layer, report);
+    if pt.is_nan() { 0.0 } else { pt.clamp(0.0, 1000.0) as f32 }
+}
+
 /// The width of an interpolated line (its settings `p`), in points: one that changes along it, the
 /// one halfway. `None` where its widths are all left undrawn.
 fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut Report) -> Option<f32> {
+    let unit = prop(p, "line_width_unit").or(prop(p, SYMBOL_UNIT));
     if prop(p, "width_varying_is_variable_width") != Some("1") {
-        return Some(size(p, "line_width", reference, layer, report).unwrap_or(0.26 * 96.0 / 25.4));
+        let v = prop(p, "line_width").and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+        return Some(v.map_or(0.26 * 96.0 / 25.4, |v| width_points(v, unit, reference, layer, report)));
     }
     let number = |k: &str, new: f64| prop(p, k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(new);
     let (low, high) = (number("width_varying_minimum_value", 0.0), number("width_varying_maximum_value", 10.0));
@@ -144,8 +163,13 @@ fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut R
     // The width at a value, none where it isn't drawn.
     let at = |v: f64| {
         let v = if absolute { v.abs() } else { v };
-        let t = if high > low { ((v - low) / (high - low)).clamp(0.0, 1.0) } else { 0.0 };
-        (!ignored || (v >= low && v <= high)).then_some(least + (most - least) * t)
+        let t = if high > low {
+            let half_span = high / 2.0 - low / 2.0;
+            ((v / 2.0 - low / 2.0) / half_span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (!ignored || (v >= low && v <= high)).then_some(least * (1.0 - t) + most * t)
     };
     let known = ends(l, WIDTH_ENDS);
     let (start, end) = known.unwrap_or((low, high));
@@ -165,9 +189,8 @@ fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut R
             "interpolated lines whose width changes along them, drawn in one width, the one halfway",
         );
     }
-    let unit = prop(p, "line_width_unit").or(prop(p, SYMBOL_UNIT));
-    let halfway = start + (end - start) / 2.0;
-    Some(points(at(halfway).or(at(start)).or(at(end)).unwrap_or(least), unit, reference, layer, report))
+    let halfway = start / 2.0 + end / 2.0;
+    Some(width_points(at(halfway).or(at(start)).or(at(end)).unwrap_or(least), unit, reference, layer, report))
 }
 
 /// An interpolated line (its settings `p`) as a stroke, drawn from its first vertex to its last;

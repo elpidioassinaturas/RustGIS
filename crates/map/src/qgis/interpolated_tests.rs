@@ -175,7 +175,7 @@ fn what_an_interpolated_line_loses_is_said() {
     let unread = [RED_TO_BLUE[0], ("five", "0,255,0,255"), RED_TO_BLUE[1]];
     let (s, report) = read(&style("line", "1", &interpolated(&unread, &[], &from_to("0", "10"))));
     assert_eq!(texts(&report), ["1 of an interpolated line's colour ramp colours, which don't read"]);
-    assert_eq!(report.notes[0].loss, Some(LossCode::ApproximatedQgisImport));
+    assert_eq!((report.notes[0].kind, report.notes[0].loss), (NoteKind::Approximated, Some(LossCode::ApproximatedQgisImport)));
     assert_eq!(s.line_strokes.unwrap()[0].gradient, ends);
 }
 
@@ -251,12 +251,79 @@ fn an_interpolated_lines_width_is_the_one_halfway() {
     }
 }
 
-/// A line wider than a stroke can be is drawn as wide as it can, and said.
+/// A line wider than a stroke can be is drawn as wide as it can, and said, including when unit
+/// conversion overflows `f64`, while an explicit 0 width stays 0 without a notice.
 #[test]
 fn an_interpolated_line_too_wide_is_said() {
-    let (s, report) = read(&style("line", "1", &interpolated(&RED_TO_BLUE, &[("line_width", "20")], &from_to("0", "10"))));
-    assert_eq!(texts(&report), ["interpolated lines wider than 50 points, drawn 50 wide"]);
-    assert_eq!(s.line_strokes.unwrap()[0].width, Some(50.0));
+    let too_wide = "interpolated lines wider than 50 points, drawn 50 wide";
+    for width in ["20", "1e308"] {
+        let (s, report) = read(&style("line", "1", &interpolated(&RED_TO_BLUE, &[("line_width", width)], &from_to("0", "10"))));
+        assert_eq!(texts(&report), [too_wide], "width={width}");
+        assert_eq!(s.line_strokes.unwrap()[0].width, Some(50.0), "width={width}");
+    }
+    let var_overflow = [
+        ("coloring_method", "0"),
+        ("width_varying_is_variable_width", "1"),
+        ("width_varying_minimum_width", "1e308"),
+        ("width_varying_maximum_width", "1e308"),
+    ];
+    let (s, report) =
+        read(&style("line", "1", &interpolated(&[], &var_overflow, &[("lineStartWidthValue", "0"), ("lineEndWidthValue", "10")])));
+    assert_eq!(texts(&report), [too_wide]);
+    let Some(Renderer::Single(symbol)) = s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!(symbol.stroke_width, 50.0);
+
+    let (s, report) = read(&style("line", "1", &interpolated(&RED_TO_BLUE, &[("line_width", "0")], &from_to("0", "10"))));
+    assert_eq!(texts(&report), Vec::<&str>::new());
+    assert_eq!(s.line_strokes.unwrap()[0].width, Some(0.0));
+}
+
+/// Transformers on interpolated-line endpoint properties are not silently ignored as plain numbers.
+#[test]
+fn a_transformer_on_interpolated_line_ends_is_said() {
+    let tx = r#"<Option name="transformer" type="Map"><Option name="d" type="Map"><Option name="minValue" type="double" value="0"/><Option name="maxValue" type="double" value="10"/><Option name="minOutput" type="double" value="10"/><Option name="maxOutput" type="double" value="0"/><Option name="nullOutput" type="double" value="0"/></Option><Option name="t" type="int" value="0"/></Option>"#;
+    let color_layer = interpolated(&RED_TO_BLUE, &[], &from_to("0", "10"))
+        .replace(r#"<Option name="lineStartColorValue" type="Map">"#, &format!(r#"<Option name="lineStartColorValue" type="Map">{tx}"#));
+    let (s, report) = read(&style("line", "1", &color_layer));
+    assert_eq!(
+        texts(&report),
+        [
+            "interpolated lines whose values at their ends aren't two numbers (a field, an expression or none), drawn in one colour, the middle of their ramp"
+        ]
+    );
+    assert_eq!(report.notes[0].loss, Some(LossCode::ApproximatedQgisImport));
+    assert_eq!(s.line_strokes, Some(Vec::new()));
+
+    let varies = [("coloring_method", "0"), ("width_varying_is_variable_width", "1")];
+    let width_layer = interpolated(&[], &varies, &[("lineStartWidthValue", "5"), ("lineEndWidthValue", "5")])
+        .replace(r#"<Option name="lineStartWidthValue" type="Map">"#, &format!(r#"<Option name="lineStartWidthValue" type="Map">{tx}"#));
+    let (_, report) = read(&style("line", "1", &width_layer));
+    assert_eq!(texts(&report), ["interpolated lines whose width changes along them, drawn in one width, the one halfway"]);
+}
+
+/// A single-colour interpolated line at a symbol level above 0 keeps its stroke when symbol levels
+/// are on so it draws above lower-level fading classes, and stays unstacked when levels are off.
+#[test]
+fn a_single_color_interpolated_line_keeps_its_symbol_level() {
+    let fading = interpolated(&RED_TO_BLUE, &[], &from_to("0", "10"));
+    let plain = interpolated(&RED_TO_BLUE, &[("coloring_method", "0")], &from_to("0", "10")).replace(r#"pass="0""#, r#"pass="7""#);
+    for levels in [1, 0] {
+        let qml = format!(
+            r#"<qgis version="3.40.5"><renderer-v2 type="categorizedSymbol" attr="kind" symbollevels="{levels}">
+            <categories><category symbol="0" value="fade" label="fade"/><category symbol="1" value="plain" label="plain"/></categories>
+            <symbols><symbol type="line" name="0" alpha="1">{fading}</symbol><symbol type="line" name="1" alpha="1">{plain}</symbol></symbols>
+            </renderer-v2></qgis>"#
+        );
+        let (s, report) = read(&qml);
+        assert_eq!(texts(&report), Vec::<&str>::new());
+        let Some(Renderer::Unique { class_strokes, .. }) = s.renderer else { panic!("{:?}", s.renderer) };
+        if levels == 1 {
+            assert_eq!(class_strokes["plain"].len(), 1);
+            assert_eq!(class_strokes["plain"][0].level, Some(7));
+        } else {
+            assert!(!class_strokes.contains_key("plain"));
+        }
+    }
 }
 
 /// Where a line has one colour only, a fading one takes the colour halfway, and that is said: the

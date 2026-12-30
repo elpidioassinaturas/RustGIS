@@ -1239,6 +1239,7 @@ fn switched_off() -> Converted {
         fills: Vec::new(),
         outline_level: None,
         effects: Vec::new(),
+        levels: false,
     }
 }
 

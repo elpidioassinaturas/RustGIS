@@ -42,6 +42,8 @@ pub struct Written {
 #[derive(Default)]
 struct Said {
     notes: Notes,
+    /// Whether any symbol layer in the current renderer was written as an `InterpolatedLine`.
+    wrote_interpolated: bool,
 }
 
 impl Said {
@@ -1031,6 +1033,7 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
 /// A stroke that fades along its line (`g`) as QGIS's interpolated line: a value from 0 at its first
 /// vertex to 1 at its last, coloured by a ramp between the two colours.
 fn interpolated_line(st: &LineStroke, g: LineGradient, s: &Symbol, pass: u8, said: &mut Said) -> SymbolLayer {
+    said.wrote_interpolated = true;
     if st.cap != LineCap::Round || st.join != LineJoin::Round {
         said.approximated("the caps and joins of its lines that fade, which QGIS's interpolated line has no setting for");
     }

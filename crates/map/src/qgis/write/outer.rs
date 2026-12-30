@@ -77,9 +77,9 @@ pub(super) fn renderers(out: &mut String, layer: &Layer, g: GeometryType, said: 
         return wrapped(out, layer, g, "invertedPolygonRenderer", &attrs, "", &effect, said, most);
     }
     if layer.merges() && layer.merged_apart_on(false).is_none() {
-        let start = out.len();
+        said.wrote_interpolated = false;
         let whole = wrapped(out, layer, g, "mergedFeatureRenderer", "", "", &effect, said, most);
-        if out.get(start..).is_some_and(|written| written.contains("class=\"InterpolatedLine\"")) {
+        if said.wrote_interpolated {
             said.approximated("the gradients along its merged lines: RustGIS fades each merged line on its own, which QGIS may not do");
         }
         return whole;

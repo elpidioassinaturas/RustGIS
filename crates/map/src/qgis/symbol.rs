@@ -46,6 +46,8 @@ pub(super) struct Converted {
     pub outline_level: Option<Outline>,
     /// The shadows and glows its layers' draw effects give, each layer's that has any.
     pub effects: Vec<super::effects::Effects>,
+    /// Whether the renderer draws in symbol levels, so a lone stroke's level above 0 matters.
+    pub levels: bool,
 }
 
 /// A fill symbol's outline in levels: the pass it is drawn at, and its top fill's (level 0 with no
@@ -58,13 +60,18 @@ pub struct Outline {
 
 impl Converted {
     /// Whether the strokes say more than the symbol's single line does: more than one, or one
-    /// shifted sideways, dashed, of markers or an arrow.
+    /// shifted sideways, dashed, of markers, an arrow, a gradient, or at a symbol level above 0
+    /// when symbol levels are on.
     pub fn stacked(&self) -> bool {
         self.strokes.len() > 1
-            || self
-                .strokes
-                .iter()
-                .any(|s| s.offset != 0.0 || s.dash.is_some() || s.markers.is_some() || s.arrow.is_some() || s.gradient.is_some())
+            || self.strokes.iter().any(|s| {
+                s.offset != 0.0
+                    || s.dash.is_some()
+                    || s.markers.is_some()
+                    || s.arrow.is_some()
+                    || s.gradient.is_some()
+                    || (self.levels && s.level.unwrap_or(0) > 0)
+            })
     }
 }
 
@@ -189,6 +196,7 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
             fills: Vec::new(),
             outline_level: None,
             effects: Vec::new(),
+            levels: false,
         };
     }
     // Noted once for the symbol, whichever of its opacities (its own, an image layer's, a marker
@@ -839,6 +847,7 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
         fills: stack,
         outline_level,
         effects: Vec::new(),
+        levels: false,
     }
 }
 
@@ -1110,6 +1119,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
         fills: Vec::new(),
         outline_level: None,
         effects: Vec::new(),
+        levels,
     }
 }
 
@@ -1695,6 +1705,7 @@ fn marker(
         fills: Vec::new(),
         outline_level: None,
         effects: Vec::new(),
+        levels: false,
     }
 }
 

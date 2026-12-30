@@ -222,6 +222,7 @@ fn moved_strokes_dont_say_it_again_and_copies_do() {
     // A cap too, which markers don't draw with.
     let capped = json!({"cap": "flat", "markers": {"mark": "circle"}});
     let wider = json!({"cap": "flat", "width": 4, "markers": {"mark": "circle"}});
+    let reset = json!({"markers": {"mark": "circle"}});
     let calls = [
         (json!({"strokes": [capped]}), true),
         (json!({"strokes": [plain, capped]}), false),
@@ -230,6 +231,14 @@ fn moved_strokes_dont_say_it_again_and_copies_do() {
         (json!({"strokes": [plain, capped]}), false),
         // Changed at its place, and a stroke added.
         (json!({"strokes": [plain, wider, plain]}), false),
+        // Resetting cap to round while appending or removing another stroke still notifies.
+        (json!({"strokes": [capped]}), true),
+        (json!({"strokes": [reset, plain]}), true),
+        (json!({"strokes": [capped, plain]}), true),
+        (json!({"strokes": [reset]}), true),
+        // Inserting a default marker stroke before a moved capped stroke does not notify.
+        (json!({"strokes": [capped]}), true),
+        (json!({"strokes": [reset, capped]}), false),
         (json!({"index": 0, "strokes": [capped]}), true),
     ];
     for (mut call, want) in calls {
