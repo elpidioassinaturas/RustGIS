@@ -425,10 +425,14 @@ pub fn commands() -> Vec<C> {
                 note_unbound(s, unbound, &format!("the offline map '{}'", m.name));
                 // Reading a project checks only maps' layers, not offline snapshots', so their
                 // selections are put right here.
+                let mut read_as = Vec::new();
                 for l in &mut m.layers {
+                    read_as.push((l.name.clone(), l.instance_id(), l.id));
                     l.renew_instance_id();
                     l.normalize_selection();
                 }
+                // Each join reads the copy of the layer it read (#4161), whatever else has that name.
+                super::join::follow_copies(&mut m, &read_as);
                 // As a project's maps say when opened (#1596).
                 for (_, text) in crate::project::label_losses::hidden(m.layers.iter()) {
                     s.notify(text, false);
@@ -1348,6 +1352,12 @@ fn snapshot(m: &mut rustgis_map::Map, e: &Extent) -> Result<rustgis_map::Map, St
         // the id of one left out, or deleted since a package of the area was made.
         c.dataset.features.keep_ids_above(l.dataset.features.highest_id());
         c.selection.clear();
+        // Nor what its joins last matched: the home layer's whole key and joined columns, which
+        // would be kept as long as the area (#4161).
+        for join in &mut c.joins {
+            join.applied.seen = Default::default();
+            join.applied.text = 0;
+        }
         // Only part of the rows read: no longer the layer its file's record describes.
         c.synced = None;
         // Nor the rows a GeoPackage or PostGIS table was loaded with: saved to the table, the rows
@@ -2025,9 +2035,12 @@ pub(crate) fn renew_area(
         m.offline_area_id = (!id.is_empty()).then(|| id.clone());
         // A copy of the source map: a map, and layers, of its own.
         m.renew_instance_id();
+        let mut read_as = Vec::new();
         for l in &mut m.layers {
+            read_as.push((l.name.clone(), l.instance_id(), l.id));
             l.renew_instance_id();
         }
+        super::join::follow_copies(m, &read_as);
     }
     if let Some(a) = s.project.offline_areas.get_mut(ai) {
         a.data = fresh;

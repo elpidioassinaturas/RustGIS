@@ -85,15 +85,21 @@ impl<'a> Source<'a> {
     }
 }
 
+/// The runtime identity of what `join` last read, or for a join not found yet of what its saved id
+/// named. 0: neither.
+fn last_read(join: &Join) -> u64 {
+    match join.applied.from_instance {
+        0 => join.applied.bound,
+        read => read,
+    }
+}
+
 /// The table or layer `join` of the layer `target` names: the one it last read, renamed or not, or
 /// for a join not found yet the one its saved id named, else the only one of its name.
 fn find<'a>(layers: &'a [Layer], tables: &'a [Table], target: &Layer, join: &Join) -> Result<Source<'a>, String> {
     let all = || tables.iter().map(Source::table).chain(layers.iter().filter(|l| l.id != target.id).map(Source::layer));
     let kind = |s: &Source| join.from_table.is_none_or(|table| s.is_table == table);
-    let read = match join.applied.from_instance {
-        0 => join.applied.bound,
-        read => read,
-    };
+    let read = last_read(join);
     let known = all().find(|s| s.instance == read && kind(s));
     if let Some(known) = known {
         return Ok(known);
@@ -126,9 +132,15 @@ pub(crate) fn bind_saved_sources(project: &mut Project) {
         for layer in map.layers.iter_mut().filter(|l| !l.joins.is_empty()) {
             for join in layer.joins.iter_mut().take(MAX_JOINS) {
                 // A kind that isn't said leaves two ids to choose from, and 0 is no id.
-                let (Some(id @ 1..), Some(table)) = (join.from_id, join.from_table) else { continue };
-                let found = if table { &tables } else { &layers };
-                join.applied.bound = found.get(&id).copied().unwrap_or(0);
+                join.applied.bound = match (join.from_id, join.from_table) {
+                    (Some(id @ 1..), Some(table)) => if table { &tables } else { &layers }.get(&id).copied().unwrap_or(0),
+                    _ => 0,
+                };
+                // An id that names nothing is not kept: an offline area is never worked out to put
+                // it right, and a repeated number goes to another table as the file is opened.
+                if join.applied.bound == 0 {
+                    join.from_id = None;
+                }
             }
         }
     }
@@ -152,7 +164,7 @@ pub(crate) fn follow_copies(map: &mut Map, copies: &[(String, u64, u32)]) {
                 if join.from_table == Some(true) {
                     return None;
                 }
-                let read = join.applied.from_instance;
+                let read = last_read(join);
                 // By identity when it was found before, else (from a file) by a name one copy has.
                 let mut found = copies.iter().filter(|(name, instance, copy)| {
                     copy != id && if read == 0 { name.eq_ignore_ascii_case(&join.from) } else { *instance == read }
@@ -1585,6 +1597,114 @@ mod tests {
         assert_eq!(imported.dataset.value(0, imported.dataset.fields.len() - 1).to_string(), "120");
     }
 
+    fn download_everything(s: &mut Session) {
+        s.run("offline.download", &json!({"name": "Crew", "extent": [-180.0, -90.0, 180.0, 90.0]})).unwrap();
+    }
+
+    fn open_offline(s: &mut Session) {
+        s.run("offline.open", &json!({"name": "Crew"})).unwrap();
+    }
+
+    /// Joined to the layer "census", with another layer given that name since.
+    fn shared_name_session() -> Session {
+        let mut s = layer_joined_session(120);
+        census_points(&mut s, "other", -1);
+        s.run("layer.rename", &json!({"layer": "other", "name": "census"})).unwrap();
+        s
+    }
+
+    /// An offline map is a copy of the layers: each of its joins reads the copy of the layer it
+    /// read, whatever else has that name, opened in this session or from the saved project.
+    #[test]
+    fn an_offline_map_reads_the_copies_that_came_with_it() {
+        let out = Folder::new("offline-names");
+        let path = out.file("p.rgis");
+        let mut s = shared_name_session();
+        download_everything(&mut s);
+        s.run("project.saveAs", &json!({"path": path})).unwrap();
+        let mut reopened = Session::new(Project::default());
+        reopened.run("project.open", &json!({"path": path})).unwrap();
+        for s in [&mut s, &mut reopened] {
+            open_offline(s);
+            assert_eq!(people(s).unwrap(), ["120", "240", ""]);
+        }
+    }
+
+    /// A sync renews the offline map, which keeps reading its own copy.
+    #[test]
+    fn a_synced_offline_map_keeps_its_joined_values() {
+        let mut s = layer_joined_session(120);
+        census_points(&mut s, "other", -1);
+        download_everything(&mut s);
+        open_offline(&mut s);
+        s.project.active_map = 0;
+        s.run("layer.rename", &json!({"layer": "other", "name": "census"})).unwrap();
+        s.run("offline.sync", &json!({"name": "Crew"})).unwrap();
+        s.project.active_map = 1;
+        s.refresh_joins();
+        assert_eq!(people(&s).unwrap(), ["120", "240", ""]);
+    }
+
+    /// A map imported from a project brings the layer its join reads, found by the saved id; a saved
+    /// map's join goes by name, which two have here.
+    #[test]
+    fn an_imported_projects_map_reads_the_joined_layer_by_its_id() {
+        let out = Folder::new("import-names");
+        let (project, map) = (out.file("p.rgis"), out.file("m.rgismap"));
+        let mut s = shared_name_session();
+        s.run("project.saveAs", &json!({"path": project})).unwrap();
+        s.run("map.save", &json!({"path": map})).unwrap();
+        for (path, read) in [(project, Some(["120", "240", ""])), (map, None)] {
+            let mut other = Session::new(Project::default());
+            other.run("map.import", &json!({"path": path})).unwrap();
+            other.project.active_map = 1;
+            other.refresh_joins();
+            assert_eq!(people(&other), read.map(|r| r.map(String::from).to_vec()), "{path}");
+        }
+    }
+
+    /// An area is a subset of the rows: it keeps none of the home layer's columns, and its offline
+    /// map is joined all the same.
+    #[test]
+    fn an_area_keeps_none_of_the_home_layers_columns() {
+        let mut s = joined_session();
+        download_everything(&mut s);
+        assert_eq!(s.project.offline_areas[0].data.layers[0].joins[0].applied.seen.len(), 0);
+        open_offline(&mut s);
+        assert_eq!(people(&s).unwrap(), ["120", "45", ""]);
+    }
+
+    /// An area is never worked out, so an id two tables have is not kept in its join: the repair
+    /// gives one of them another number, and the join would read the other from then on.
+    #[test]
+    fn a_repeated_table_id_leaves_an_areas_join_to_its_name() {
+        let out = Folder::new("repeated");
+        let (path, again) = (out.file("p.rgis"), out.file("again.rgis"));
+        let mut s = session();
+        s.run("layer.addDataText", &json!({"fileName": "b.csv", "text": "code,people\n1,-1\n2,-2\n", "name": "B"})).unwrap();
+        add(&mut s, "areas", "census").unwrap();
+        download_everything(&mut s);
+        s.run("project.saveAs", &json!({"path": path})).unwrap();
+        let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // The other table first, and both numbered as it is.
+        saved["tables"].as_array_mut().unwrap().reverse();
+        let id = saved["tables"][0]["id"].clone();
+        saved["tables"][1]["id"] = id.clone();
+        for data in ["/maps/0", "/offline_areas/0/data"] {
+            saved.pointer_mut(data).unwrap()["layers"][0]["joins"][0]["from_id"] = id.clone();
+        }
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let mut opened = Session::new(Project::default());
+        opened.run("project.open", &json!({"path": path})).unwrap();
+        opened.run("project.saveAs", &json!({"path": again})).unwrap();
+        let mut reopened = Session::new(Project::default());
+        reopened.run("project.open", &json!({"path": again})).unwrap();
+        for s in [&mut opened, &mut reopened] {
+            open_offline(s);
+            assert_eq!(people(s).unwrap(), ["120", "45", ""]);
+        }
+    }
+
     const READ_ONLY: &str =
         "'census.people' comes from the join 'census' and is read-only: edit the joined table or layer, or remove the join";
 
@@ -2032,6 +2152,20 @@ mod tests {
         let matched = super::MATCHED.get() - before;
         super::ROOM.set(None);
         assert_eq!(matched, 1);
+    }
+
+    /// However long the keys of the joined side are, the index holds them: counted by their text.
+    #[test]
+    fn a_join_counts_the_text_of_the_joined_keys() {
+        let mut s = session();
+        let long = "k".repeat(400);
+        let csv = (0..5).fold(String::from("kind,n\n"), |csv, i| csv + &format!("{long}{i},{i}\n"));
+        s.run("layer.addDataText", &json!({"fileName": "long.csv", "text": csv, "name": "long"})).unwrap();
+        super::ROOM.set(Some(2000));
+        let refused = s.run("layer.addJoin", &json!({"layer": "areas", "field": "kind", "joinTable": "long"}));
+        super::ROOM.set(None);
+        assert!(refused.as_ref().is_err_and(|why| why.contains("joining needs about")), "{refused:?}");
+        assert_eq!(column(&s, "long.n"), None);
     }
 
     /// New rows get their joined values from the join: a copied one that differs is said.
