@@ -835,17 +835,23 @@ fn blank_paper(ui: &mut Ui, app: &mut RustGisApp) {
 /// to undo. Drawn in the menu or gallery itself, as a colour button's picker is a popup of its own
 /// and opening it would close them.
 fn opaque_picker(ui: &mut Ui, app: &mut RustGisApp, current: rustgis_engine::map::Rgba) -> Option<rustgis_engine::map::Rgba> {
+    let (response, picked) = opaque_choice(ui, current);
+    if picked.is_some() {
+        crate::widgets::one_step_per_press(app, &response);
+    }
+    picked
+}
+
+/// [`opaque_picker`] for a colour that isn't an edit to undo: the picker, and the colour picked.
+fn opaque_choice(ui: &mut Ui, current: rustgis_engine::map::Rgba) -> (egui::Response, Option<rustgis_engine::map::Rgba>) {
     let mut c = crate::theme::c32(current);
     let picked = ui.scope(|ui| egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque));
     let [r, g, b, _] = c.to_srgba_unmultiplied();
     let colour = rustgis_engine::map::Rgba::rgb(r, g, b);
     // egui's round trip through its own colour model can report a change that isn't one: only a
     // colour that differs is picked, and only then is an undo step begun.
-    if !picked.inner || colour == current.with_alpha(255) {
-        return None;
-    }
-    crate::widgets::one_step_per_press(app, &picked.response);
-    Some(colour)
+    let changed = picked.inner && colour != current.with_alpha(255);
+    (picked.response, changed.then_some(colour))
 }
 
 /// [`opaque_picker`] keeping the colour's transparency: a translucent colour stays so, its red,
@@ -4927,6 +4933,53 @@ fn start_project_menu(app: &mut RustGisApp, ui: &mut Ui) {
     });
     start_projection_menu(app, ui);
     start_extent_menu(app, ui);
+    start_basemap_menu(app, ui);
+}
+
+/// Settings › Start-up › Basemap: what new maps are drawn on, and the blank one's paper colour.
+fn start_basemap_menu(app: &mut RustGisApp, ui: &mut Ui) {
+    let chosen = app.ui.start_basemap;
+    let current = chosen.map_or(tl!("Follow Theme"), |(b, _)| tl!(b.label()));
+    let label = format!("{}\n{current}", tl!("Basemap"));
+    let tip = "The basemap of new maps, and of the sample at start: the theme's, or one you choose. Open projects keep theirs.";
+    big_form_menu(ui, app, "basemap", &label, tip, move |ui, app| {
+        if choice_row(ui, chosen.is_none(), tl!("Follow Theme")).clicked() {
+            let _ = app.run("ui.startup", json!({"basemap": "theme"}));
+            ui.close();
+        }
+        for b in Basemap::ALL {
+            if choice_row(ui, chosen.is_some_and(|(c, _)| c == b), tl!(b.label())).clicked() {
+                let _ = app.run("ui.startup", json!({"basemap": b.code()}));
+                // Blank has a colour to choose, so the menu stays.
+                if b != Basemap::Blank {
+                    ui.close();
+                }
+            }
+        }
+        if let Some((Basemap::Blank, paper)) = chosen {
+            ui.separator();
+            egui::CollapsingHeader::new(tl!("Paper color")).id_salt("start_paper").show(ui, |ui| start_paper(ui, app, paper));
+        }
+    });
+}
+
+/// The paper colour of new blank maps: saved when the pointer lets go, not at each step of a drag.
+fn start_paper(ui: &mut Ui, app: &mut RustGisApp, saved: Option<rustgis_engine::map::Rgba>) {
+    let id = ui.scope_id().with("dragged_paper");
+    let dragged = ui.data(|d| d.get_temp::<rustgis_engine::map::Rgba>(id));
+    let current = dragged.or(saved).unwrap_or_else(|| crate::theme::rgba(Tokens::get(ui.ctx()).canvas));
+    let picked = opaque_choice(ui, current).1.or(dragged);
+    if let Some(c) = picked {
+        if ui.input(|i| i.pointer.any_down()) {
+            ui.data_mut(|d| d.insert_temp(id, c));
+        } else {
+            ui.data_mut(|d| d.remove::<rustgis_engine::map::Rgba>(id));
+            let _ = app.run("ui.startup", json!({"color": c.hex()}));
+        }
+    }
+    if ui.add_enabled(saved.is_some(), egui::Button::new(tl!("Use theme color"))).clicked() {
+        let _ = app.run("ui.startup", json!({"color": null}));
+    }
 }
 
 /// Settings › Start-up › Extent: the full extent or a saved view.
@@ -4996,7 +5049,7 @@ fn start_projection_menu(app: &mut RustGisApp, ui: &mut Ui) {
     let current = if app.ui.start_projection.is_empty() { "mercator".to_string() } else { app.ui.start_projection.clone() };
     let shown = rustgis_engine::map::Projection::from_code(&current).map(|p| p.label()).unwrap_or_else(|_| current.clone());
     let label = format!("{}\n{}", tl!("Projection"), tl!(shown.as_str()));
-    big_form_menu(ui, app, "basemap", &label, "The projection the map opens in.", move |ui, app| {
+    big_form_menu(ui, app, "graticule", &label, "The projection the map opens in.", move |ui, app| {
         let mut items: Vec<(String, String)> = vec![("mercator".into(), "Web Mercator".into()), ("globe".into(), "Globe".into())];
         items.extend(rustgis_engine::map::projection::PRESETS.iter().map(|(id, label, _)| (id.to_string(), label.to_string())));
         // While a search is typed its list offers the matching ones of these, and the menu stays

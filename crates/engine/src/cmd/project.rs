@@ -1150,7 +1150,7 @@ pub(crate) fn database_needs_open(layer: &rustgis_map::Layer) -> bool {
 fn new(s: &mut Session, p: &Value) -> CmdResult {
     let mut project = Project::new(super::ps(p, "name").unwrap_or("Untitled"));
     if let Some(basemap) = s.new_map_basemap {
-        project.map_mut().basemap = basemap;
+        super::navigate::set_new_look(project.map_mut(), basemap, s.new_map_paper);
     }
     reset(s, project)?;
     s.path = None;

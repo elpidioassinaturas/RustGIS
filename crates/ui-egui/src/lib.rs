@@ -1038,6 +1038,25 @@ impl StartWith {
     }
 }
 
+/// The Start-up basemap as it is saved: its code, then the blank one's paper colour if it has one
+/// (`blank #663344`); empty to follow the theme.
+fn start_basemap_pref(chosen: Option<(rustgis_engine::map::Basemap, Option<rustgis_engine::map::Rgba>)>) -> String {
+    match chosen {
+        None => String::new(),
+        Some((basemap, None)) => basemap.code().to_string(),
+        Some((basemap, Some(paper))) => format!("{} {}", basemap.code(), paper.hex()),
+    }
+}
+
+/// Reads what [`start_basemap_pref`] saves; a basemap this version doesn't have follows the theme,
+/// and a colour that can't be read is the theme's.
+fn parse_start_basemap(text: &str) -> Option<(rustgis_engine::map::Basemap, Option<rustgis_engine::map::Rgba>)> {
+    let (name, color) = text.trim().split_once(' ').unwrap_or((text, ""));
+    let basemap = rustgis_engine::map::Basemap::from_code(name)?;
+    let paper = rustgis_engine::cmd::opaque_color(&serde_json::json!({"color": color}), "color").ok().flatten().flatten();
+    Some((basemap, paper.filter(|_| basemap == rustgis_engine::map::Basemap::Blank)))
+}
+
 /// Reads `minLon,minLat,maxLon,maxLat` (commas or spaces) into a valid longitude/latitude extent.
 pub fn parse_extent(text: &str) -> Option<[f64; 4]> {
     let n: Vec<f64> = text.split([',', ' ']).filter(|x| !x.is_empty()).map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
@@ -1660,6 +1679,9 @@ pub struct UiState {
     /// Start-up preference: the extent the map opens on, `[minLon, minLat, maxLon, maxLat]`;
     /// `None` for the full extent.
     pub start_extent: Option<[f64; 4]>,
+    /// Start-up preference: the basemap new maps get, and the blank one's paper colour (none is
+    /// the theme's); `None` for the basemap of the theme.
+    pub start_basemap: Option<(rustgis_engine::map::Basemap, Option<rustgis_engine::map::Rgba>)>,
     /// The start extent, fitted again once the map view has its real size.
     pub start_view: Option<[f64; 4]>,
     /// The ribbon shows only its tabs; clicking a tab opens it until the next click elsewhere.
@@ -2067,6 +2089,7 @@ impl Default for UiState {
             recent_crs: Vec::new(),
             favorite_crs: Vec::new(),
             start_extent: None,
+            start_basemap: None,
             start_view: None,
             ribbon_minimized: false,
             ribbon_peek: false,
@@ -3037,6 +3060,8 @@ impl RustGisApp {
             self.ui.start_projection = p.code();
         }
         self.ui.start_extent = self.services.load_pref.as_ref().and_then(|load| load("start_extent")).and_then(|v| parse_extent(&v));
+        self.ui.start_basemap =
+            self.services.load_pref.as_ref().and_then(|load| load("start_basemap")).and_then(|v| parse_start_basemap(&v));
         self.ui.recent_crs = self
             .services
             .load_pref
@@ -4857,6 +4882,7 @@ impl RustGisApp {
                         .map_or_else(String::new, |projection| projection.code());
                 }
                 "start_extent" => self.ui.start_extent = load(self, key).and_then(|v| parse_extent(&v)),
+                "start_basemap" => self.ui.start_basemap = load(self, key).and_then(|v| parse_start_basemap(&v)),
                 _ => {}
             }
         }
@@ -4983,6 +5009,13 @@ impl RustGisApp {
         if self.ui.dark { Basemap::Midnight } else { Basemap::Paper }
     }
 
+    /// Tells the session what new maps are drawn on: the Settings › Start-up basemap, else the
+    /// theme's.
+    fn set_new_map_look(&mut self) {
+        let (basemap, paper) = self.ui.start_basemap.unwrap_or_else(|| (self.theme_basemap(), None));
+        (self.session.new_map_basemap, self.session.new_map_paper) = (Some(basemap), paper);
+    }
+
     /// Sets up the project the app opens with, from the Settings › Start-up preferences; a shell
     /// passes its own overrides (the web app's `?blank`, `?projection=` and `?extent=`). Call it
     /// once, after [`Self::with_services`] and before opening files. The start is not an edit to
@@ -4995,7 +5028,7 @@ impl RustGisApp {
         let opened = match (overrides.blank, self.ui.start_with.clone()) {
             (Some(true), _) | (None, StartWith::Blank) => {
                 self.run("project.new", Value::Null)?;
-                if self.ui.dark_follows_system && self.applied_theme.is_none() {
+                if self.ui.start_basemap.is_none() && self.ui.dark_follows_system && self.applied_theme.is_none() {
                     self.startup_theme_project = Some((self.session.opened, self.session.basemap_choices()));
                 }
                 false
@@ -5051,6 +5084,11 @@ impl RustGisApp {
     /// for a project still being read (`queued`) is given back to be set once it lands.
     fn start_view(&mut self, overrides: &Start, opened: bool, queued: bool) -> (Result<(), String>, Vec<(&'static str, Value)>) {
         let mut deferred: Vec<(&'static str, Value)> = Vec::new();
+        // The sample opens on the Start-up basemap, as it does in its projection; a blank map has it.
+        if !opened && let Some((basemap, paper)) = self.ui.start_basemap {
+            let map = self.session.map_mut();
+            (map.basemap, map.paper) = (basemap, paper);
+        }
         // A project opened at start keeps its own projection and view: the Start-up projection and
         // extent are for the sample and a blank map. A shell's own still apply.
         let code = overrides.projection.clone().unwrap_or_else(|| if opened { String::new() } else { self.ui.start_projection.clone() });
@@ -6201,7 +6239,7 @@ impl RustGisApp {
         if id == "gpkg.discardEdits" {
             diskwatch::reading(self, id, &params);
         }
-        self.session.new_map_basemap = Some(self.theme_basemap());
+        self.set_new_map_look();
         let before_url_keys: Option<(Option<Vec<u64>>, std::collections::HashSet<u64>)> =
             self.ws.recording.is_some().then(|| (self.session.track_url_requests(), self.session.queued_url_keys().into_iter().collect()));
         // Work started in the background lands as the command asked for (a download as the
@@ -6251,7 +6289,7 @@ impl RustGisApp {
             AppDispatch::Direct if id.starts_with("ui.") => {
                 let result = self.run_ui(id, &params);
                 // A relay can create a map directly in the session before the next frame.
-                self.session.new_map_basemap = Some(self.theme_basemap());
+                self.set_new_map_look();
                 if let Err(error) = &result {
                     self.keep_window_failure(id, &params, error, notice_mark);
                 }
@@ -7543,6 +7581,30 @@ impl RustGisApp {
                             .ok_or("extent is [minLon, minLat, maxLon, maxLat], \"view\" or null")?,
                     )),
                 };
+                // `"basemap": "theme"` (or null) follows the theme; `color` is the blank one's paper.
+                let basemap = match (p.get("basemap"), rustgis_engine::cmd::opaque_color(p, "color")?) {
+                    (None, None) => None,
+                    (chosen, color) => {
+                        let (was, kept) = self.ui.start_basemap.unzip();
+                        let basemap = match chosen {
+                            None => was,
+                            Some(Value::Null) => None,
+                            Some(Value::String(name)) if name.trim().eq_ignore_ascii_case("theme") => None,
+                            Some(Value::String(name)) => Some(rustgis_engine::cmd::navigate::basemap_named(&theme::clip(name))?),
+                            Some(_) => return Err(tl!("basemap is a basemap's name, \"theme\" or null").into()),
+                        };
+                        let blank = basemap == Some(rustgis_engine::map::Basemap::Blank);
+                        if !blank && color.is_some_and(|c| c.is_some()) {
+                            return Err(tl!("color is for the blank basemap only: give \"basemap\": \"blank\" with it").into());
+                        }
+                        Some(basemap.map(|b| (b, color.unwrap_or(kept.flatten()).filter(|_| blank))))
+                    }
+                };
+                if let Some(b) = basemap {
+                    self.ui.start_basemap = b;
+                    self.save_pref("start_basemap", &start_basemap_pref(b));
+                    self.set_new_map_look();
+                }
                 if let Some(e) = extent {
                     self.ui.start_extent = e.map(|e| [e.min_x, e.min_y, e.max_x, e.max_y]);
                     if let Some(save) = &self.services.save_pref {
@@ -7569,6 +7631,8 @@ impl RustGisApp {
                     "lastProject": self.ui.last_project,
                     "projection": if self.ui.start_projection.is_empty() { "mercator" } else { self.ui.start_projection.as_str() },
                     "extent": self.ui.start_extent,
+                    "basemap": self.ui.start_basemap.map_or("theme", |(b, _)| b.code()),
+                    "color": self.ui.start_basemap.and_then(|(_, paper)| paper).map(|c| c.hex()),
                 }));
             }
             "ui.ribbon" => {
@@ -11288,7 +11352,7 @@ impl RustGisApp {
             self.ui.dark = system == egui::Theme::Dark;
         }
         let basemap = self.theme_basemap();
-        self.session.new_map_basemap = Some(basemap);
+        self.set_new_map_look();
         if (!self.ui.dark_follows_system || system_theme.is_some())
             && self.startup_theme_project.take() == Some((self.session.opened, self.session.basemap_choices()))
             && let Some(map) = self.session.project.maps.first_mut()
@@ -17626,6 +17690,27 @@ mod look_tests {
             assert_eq!(app.session.map().basemap, expected);
             assert_eq!(app.session.revision, revision.wrapping_add(u64::from(basemap_changed)));
         }
+    }
+
+    #[test]
+    fn an_overtaken_start_up_basemap_is_read_again() {
+        use rustgis_engine::map::{Basemap, Rgba};
+        let mut app = app_with(&[("start_basemap", "blank #663344")]);
+        app.ui.start_basemap = Some((Basemap::Ocean, None));
+        app.reload_prefs(&["start_basemap".to_string()]);
+        assert_eq!(app.ui.start_basemap, Some((Basemap::Blank, Some(Rgba::rgb(0x66, 0x33, 0x44)))));
+        assert!(rustgis_engine::prefs::DROPPED_WHEN_OVERTAKEN.contains(&"start_basemap"));
+    }
+
+    #[test]
+    fn first_system_theme_leaves_the_start_up_basemap() {
+        let mut app = app_with(&[]);
+        app.run("ui.startup", serde_json::json!({"blank": true, "basemap": "paper"})).unwrap();
+        app.start(&super::Start::default()).unwrap();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        egui::Context::default().run_ui(input, |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ui.dark);
+        assert_eq!(app.session.map().basemap, rustgis_engine::map::Basemap::Paper);
     }
 
     #[test]

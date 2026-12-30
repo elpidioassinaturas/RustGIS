@@ -10328,7 +10328,8 @@ pub(crate) fn settle_added(s: &mut Session, ids: &[u32]) -> Result<(), String> {
         let map = m.name.clone();
         let n = super::navigate::ready_map(s.map_mut(), engineering);
         if !engineering {
-            s.map_mut().basemap = s.new_map_basemap.unwrap_or(rustgis_map::Basemap::Paper);
+            let (basemap, paper) = (s.new_map_basemap.unwrap_or(rustgis_map::Basemap::Paper), s.new_map_paper);
+            super::navigate::set_new_look(s.map_mut(), basemap, paper);
         }
         super::navigate::say_tiles_removed(s, &map, n);
         s.notify(

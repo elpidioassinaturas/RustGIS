@@ -301,7 +301,7 @@ pub(crate) fn saved_zm_note(n: usize, (z, m): (bool, bool), target: &str) -> Opt
 /// An opaque colour under `k`: absent `None`, null `Some(None)`, `"#RRGGBB"` `Some(Some(colour))`;
 /// anything else, a translucent `#RRGGBBAA` included, refused. Six hex digits exactly: `from_hex`
 /// alone would take a sign in a pair ("#+F0000").
-pub(crate) fn opaque_color(p: &Value, k: &str) -> Result<Option<Option<rustgis_map::Rgba>>, String> {
+pub fn opaque_color(p: &Value, k: &str) -> Result<Option<Option<rustgis_map::Rgba>>, String> {
     match p.get(k) {
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),

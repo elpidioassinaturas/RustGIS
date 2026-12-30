@@ -345,6 +345,8 @@ struct Record<P> {
     merge: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     new_map_basemap: Option<rustgis_map::Basemap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_map_paper: Option<rustgis_map::Rgba>,
 }
 
 /// Before-state captured only for outermost commands while the desktop opted in.
@@ -356,6 +358,7 @@ pub(crate) struct Before {
     context: Option<Context>,
     merge: Option<u64>,
     new_map_basemap: Option<rustgis_map::Basemap>,
+    new_map_paper: Option<rustgis_map::Rgba>,
     map_uses_view: bool,
     restores: u64,
 }
@@ -374,6 +377,7 @@ impl Before {
             context: Context::of(s),
             merge,
             new_map_basemap: (id == "map.new").then_some(s.new_map_basemap).flatten(),
+            new_map_paper: (id == "map.new").then_some(s.new_map_paper).flatten(),
             map_uses_view: id == "map.new" && s.project.coordinate_system.is_some(),
             restores: s.restores,
         })
@@ -415,6 +419,7 @@ impl Before {
             shape: None,
             merge: self.merge,
             new_map_basemap: self.new_map_basemap,
+            new_map_paper: self.new_map_paper,
         };
         // Check size before applying the log's document-aware redactors, which inspect full text.
         record.inputs = rustgis_data::provenance::current();
@@ -695,9 +700,9 @@ impl Replay {
             return Err(refuse("it went back to a checkpoint, which isn't kept after RustGIS closes"));
         }
         let previous_context = context.apply(s).map_err(refuse)?;
-        let previous_basemap = s.new_map_basemap;
+        let previous_look = (s.new_map_basemap, s.new_map_paper);
         if id == "map.new" {
-            s.new_map_basemap = record.new_map_basemap;
+            (s.new_map_basemap, s.new_map_paper) = (record.new_map_basemap, record.new_map_paper);
         }
         let previous_merge = s.merge.take();
         if let Some(group) = record.merge {
@@ -706,7 +711,7 @@ impl Replay {
         s.journal_replay = Some(Check { shape, inputs: local_read.then_some(record.inputs) });
         let result = s.run(id, &params);
         s.journal_replay = None;
-        s.new_map_basemap = previous_basemap;
+        (s.new_map_basemap, s.new_map_paper) = previous_look;
         s.merge = previous_merge;
         if let Err(reason) = result {
             previous_context.restore(s);
@@ -856,6 +861,15 @@ mod tests {
         assert!(!checkpoint);
         replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
         assert_eq!(restored.map().basemap, Basemap::Midnight);
+
+        // The blank basemap's paper goes with it, and what the replaying session has comes back.
+        let paper = rustgis_map::Rgba::rgb(0x66, 0x33, 0x44);
+        (live.new_map_basemap, live.new_map_paper) = (Some(Basemap::Blank), Some(paper));
+        live.run("map.new", &Value::Null).unwrap();
+        let Recorded::Entry { bytes, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!((restored.map().basemap, restored.map().paper), (Basemap::Blank, Some(paper)));
+        assert_eq!((restored.new_map_basemap, restored.new_map_paper), (None, None));
 
         live.run("layout.new", &Value::Null).unwrap();
         let Recorded::Entry { bytes, checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };

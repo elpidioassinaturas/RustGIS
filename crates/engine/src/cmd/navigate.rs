@@ -1442,9 +1442,7 @@ fn graticule(s: &mut Session, p: &Value) -> CmdResult {
 
 fn basemap(s: &mut Session, p: &Value) -> CmdResult {
     let n = s_name(p)?;
-    // "none" is the word people reach for when they mean the basemap that draws only paper.
-    let basemap = if n.trim().eq_ignore_ascii_case("none") { Some(Basemap::Blank) } else { Basemap::from_code(n) };
-    let basemap = basemap.ok_or_else(|| unknown_basemap(n))?;
+    let basemap = basemap_named(n)?;
     // Omit paper colour to keep it. Null restores the theme's canvas on screen and white in exports.
     let paper = super::opaque_color(p, "color")?;
     s.basemap_choices = s.basemap_choices.wrapping_add(1);
@@ -1469,6 +1467,19 @@ fn basemap(s: &mut Session, p: &Value) -> CmdResult {
         m.paper = paper;
     }
     Ok(Value::Null)
+}
+
+/// The built-in basemap called `n`, by its code or label.
+pub fn basemap_named(n: &str) -> Result<Basemap, String> {
+    // "none" is the word people reach for when they mean the basemap that draws only paper.
+    let basemap = if n.trim().eq_ignore_ascii_case("none") { Some(Basemap::Blank) } else { Basemap::from_code(n) };
+    basemap.ok_or_else(|| unknown_basemap(n))
+}
+
+/// Puts `m` on the basemap new maps get, with its paper colour: only the blank one keeps one.
+pub(crate) fn set_new_look(m: &mut Map, basemap: Basemap, paper: Option<rustgis_map::Rgba>) {
+    m.basemap = basemap;
+    m.paper = paper.filter(|_| basemap == Basemap::Blank);
 }
 
 /// The refusal of an unknown basemap, naming the ones there are (#3742).
@@ -1754,7 +1765,7 @@ pub(crate) fn add_map(s: &mut Session, base: &str) -> String {
     }
     let mut m = Map::new(name.clone());
     if let Some(basemap) = s.new_map_basemap {
-        m.basemap = basemap;
+        set_new_look(&mut m, basemap, s.new_map_paper);
     } else {
         (m.basemap, m.paper) = (s.map().basemap, s.map().paper);
     }
@@ -1987,7 +1998,8 @@ fn map_for_kind(s: &mut Session, engineering: bool, name: &str) -> bool {
     // drawing's blank one.
     let basemap = |s: &mut Session| {
         if !engineering {
-            s.map_mut().basemap = s.new_map_basemap.unwrap_or(Basemap::Paper);
+            let (basemap, paper) = (s.new_map_basemap.unwrap_or(Basemap::Paper), s.new_map_paper);
+            set_new_look(s.map_mut(), basemap, paper);
         }
     };
     if super::map_is_empty(s) {
