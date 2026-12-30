@@ -5087,7 +5087,10 @@ impl RustGisApp {
     fn start_view(&mut self, overrides: &Start, opened: bool, queued: bool) -> (Result<(), String>, Vec<(&'static str, Value)>) {
         let mut deferred: Vec<(&'static str, Value)> = Vec::new();
         // The sample opens on the Start-up basemap, as it does in its projection; a blank map has it.
-        if !opened && let Some((basemap, paper)) = self.ui.start_basemap {
+        // Set too before a project still to be read, which leaves the sample if it doesn't open.
+        if (!opened || queued)
+            && let Some((basemap, paper)) = self.ui.start_basemap
+        {
             let map = self.session.map_mut();
             (map.basemap, map.paper) = (basemap, paper);
         }
