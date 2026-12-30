@@ -231,6 +231,7 @@ fn an_interpolated_lines_width_is_the_one_halfway() {
     let varies = [("coloring_method", "0"), ("width_varying_is_variable_width", "1")];
     let absolute = [varies[0], varies[1], ("width_varying_use_absolute_value", "1")];
     let undrawn = [varies[0], varies[1], ("width_varying_ignore_out_of_range", "1")];
+    let equal_bounds = [varies[0], varies[1], ("width_varying_minimum_value", "5"), ("width_varying_maximum_value", "5")];
     for (settings, from, to, want, said) in [
         (&varies[..], "0", "10", 2.0, true),
         (&varies, "5", "5", 2.0, false),
@@ -241,6 +242,8 @@ fn an_interpolated_lines_width_is_the_one_halfway() {
         (&varies, "-10", "-10", 1.0, false),
         (&absolute, "-10", "-10", 3.0, false),
         (&varies, "0", "&quot;speed&quot;", 2.0, true),
+        (&equal_bounds, "10", "10", 3.0, false),
+        (&equal_bounds, "2", "2", 1.0, false),
     ] {
         let by = [("lineStartWidthValue", from), ("lineEndWidthValue", to)];
         let (s, report) = read(&style("line", "1", &interpolated(&[], settings, &by)));
@@ -324,6 +327,21 @@ fn a_single_color_interpolated_line_keeps_its_symbol_level() {
             assert!(!class_strokes.contains_key("plain"));
         }
     }
+    // A lone plain line at pass > 0 with a data-defined colour keeps its expression at level 0
+    // with an ApproximatedLevels notice instead of dropping the expression as "several strokes".
+    let expr_line = r#"<qgis version="3.40.5"><renderer-v2 type="singleSymbol" symbollevels="1"><symbols><symbol type="line" name="0" alpha="1">
+        <layer class="SimpleLine" enabled="1" pass="7"><Option type="Map"><Option name="line_color" value="0,0,255,255"/><Option name="line_width" value="1"/></Option>
+        <data_defined_properties><Option type="Map"><Option name="properties" type="Map">
+        <Option name="outlineColor" type="Map"><Option name="active" value="true"/><Option name="expression" value="'red'"/><Option name="type" value="3"/></Option>
+        </Option></Option></data_defined_properties></layer></symbol></symbols></renderer-v2></qgis>"#;
+    let (s, report) = read(expr_line);
+    assert!(s.line_strokes.unwrap_or_default().is_empty());
+    assert_eq!(s.symbol_by.as_ref().and_then(|b| b.stroke.as_deref()), Some("'red'"));
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("drawn as the plain line, at level 0") && n.loss == Some(LossCode::ApproximatedLevels)),
+        "{:?}",
+        report.notes
+    );
 }
 
 /// Where a line has one colour only, a fading one takes the colour halfway, and that is said: the

@@ -412,6 +412,27 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
             "SVG markers whose colours the style sets, with colours or outline widths from a field or an expression, drawn as circles",
         );
     }
+    // A lone plain line kept only for its symbol level, whose colour or width an expression sets:
+    // the plain line at level 0 (said), which takes the expression and field-range sizing.
+    if sym.attribute("type") == Some("line")
+        && (by.stroke.is_some() || by.stroke_width.is_some())
+        && out.levels
+        && let [only] = out.strokes.as_slice()
+        && only.level.unwrap_or(0) > 0
+        && only.offset == 0.0
+        && only.dash.is_none()
+        && only.markers.is_none()
+        && only.arrow.is_none()
+        && only.gradient.is_none()
+    {
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            rustgis_data::loss::LossCode::ApproximatedLevels,
+            "a line's symbol level above 0, where an expression sets its colour or width: drawn as the plain line, at level 0",
+        );
+        out.strokes.clear();
+    }
     // A line of stacked strokes draws each with its own colour and width.
     if sym.attribute("type") == Some("line") && out.stacked() && (by.stroke.is_some() || by.stroke_width.is_some()) {
         // (A lone arrow is stacked too, and its colour and outline are its fill symbol's: with an

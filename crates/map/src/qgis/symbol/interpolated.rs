@@ -166,6 +166,8 @@ fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut R
         let t = if high > low {
             let half_span = high / 2.0 - low / 2.0;
             ((v / 2.0 - low / 2.0) / half_span).clamp(0.0, 1.0)
+        } else if v > high {
+            1.0
         } else {
             0.0
         };
