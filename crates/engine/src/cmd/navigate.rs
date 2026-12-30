@@ -115,7 +115,7 @@ pub fn commands() -> Vec<C> {
             }
             // Made a local engineering drawing's map: its web basemap's tiles are places on the
             // globe (#1971; tiles that are data refuse it, `projection_refused`).
-            let tiles = if next == Projection::Engineering && m.projection != Projection::Engineering { ready_map(m, true) } else { 0 };
+            let tiles = if next == Projection::Engineering && m.projection != Projection::Engineering { ready_drawing_map(m) } else { 0 };
             m.set_projection(next);
             let out = json!({"projection": m.projection.code(), "label": m.projection.label()});
             let map = m.name.clone();
@@ -1475,6 +1475,11 @@ pub fn basemap_named(n: &str) -> Option<Basemap> {
     if n.trim().eq_ignore_ascii_case("none") { Some(Basemap::Blank) } else { Basemap::from_code(n) }
 }
 
+/// The basemap new maps get and its paper colour: the paper basemap without one chosen.
+pub(crate) fn new_look(s: &Session) -> (Basemap, Option<rustgis_map::Rgba>) {
+    (s.new_map_basemap.unwrap_or(Basemap::Paper), s.new_map_paper)
+}
+
 /// Puts `m` on the basemap new maps get, with its paper colour: only the blank one keeps one.
 pub(crate) fn set_new_look(m: &mut Map, basemap: Basemap, paper: Option<rustgis_map::Rgba>) {
     m.basemap = basemap;
@@ -1888,21 +1893,27 @@ pub(crate) fn kind_refused(map: &Map, engineering: bool, name: &str) -> Option<S
     })
 }
 
-/// Readies `map` for layers of one kind (#1971): a local engineering drawing's map (`engineering`)
-/// on blank paper without its web basemap's tiles, which are places on the globe (a map holding
-/// tiles that are data is never readied for a drawing: [`kind_refused`]); else Web Mercator's on
-/// the paper basemap. How many tile layers it removed, for [`say_tiles_removed`].
-pub(crate) fn ready_map(m: &mut Map, engineering: bool) -> usize {
+/// Readies `map` for a local engineering drawing (#1971): on blank paper without its web basemap's
+/// tiles, which are places on the globe (a map holding tiles that are data is never readied for a
+/// drawing: [`kind_refused`]). How many tile layers it removed, for [`say_tiles_removed`].
+pub(crate) fn ready_drawing_map(m: &mut Map) -> usize {
+    m.body = "earth".into();
+    m.set_projection(Projection::Engineering);
+    m.basemap = Basemap::Blank;
+    // Latitudes and longitudes it has none of; turning them on is refused (`graticule`).
+    m.graticule = false;
+    std::mem::take(&mut m.tiles).len()
+}
+
+/// Readies `map` for layers of one kind (#1971): a drawing's (`engineering`,
+/// [`ready_drawing_map`]), else Web Mercator's on `look`, what new maps are drawn on
+/// ([`new_look`]). How many tile layers it removed.
+pub(crate) fn ready_map(m: &mut Map, engineering: bool, look: (Basemap, Option<rustgis_map::Rgba>)) -> usize {
     if engineering {
-        m.body = "earth".into();
-        m.set_projection(Projection::Engineering);
-        m.basemap = Basemap::Blank;
-        // Latitudes and longitudes it has none of; turning them on is refused (`graticule`).
-        m.graticule = false;
-        std::mem::take(&mut m.tiles).len()
+        ready_drawing_map(m)
     } else {
         m.set_projection(Projection::WebMercator);
-        m.basemap = Basemap::Paper;
+        set_new_look(m, look.0, look.1);
         0
     }
 }
@@ -1993,17 +2004,9 @@ impl Landing {
 /// Makes the map in view ready for a layer of the other kind than it shows, or adds a map for it
 /// ([`map_for_system`]).
 fn map_for_kind(s: &mut Session, engineering: bool, name: &str) -> bool {
-    // A map leaving a drawing behind takes the basemap new maps get (paper without one), not the
-    // drawing's blank one.
-    let basemap = |s: &mut Session| {
-        if !engineering {
-            let (basemap, paper) = (s.new_map_basemap.unwrap_or(Basemap::Paper), s.new_map_paper);
-            set_new_look(s.map_mut(), basemap, paper);
-        }
-    };
+    let look = new_look(s);
     if super::map_is_empty(s) {
-        let n = ready_map(s.map_mut(), engineering);
-        basemap(s);
+        let n = ready_map(s.map_mut(), engineering, look);
         let map = s.map().name.clone();
         say_tiles_removed(s, &map, n);
         if engineering {
@@ -2016,9 +2019,11 @@ fn map_for_kind(s: &mut Session, engineering: bool, name: &str) -> bool {
     // A map made for it, as New Map makes one (the project's system, the new-map basemap), made
     // the drawing's, or Web Mercator's where that would have been a drawing's.
     if engineering || s.map().projection == Projection::Engineering {
-        ready_map(s.map_mut(), engineering);
+        ready_map(s.map_mut(), engineering, look);
+    } else {
+        // Not the blank one a headless session's new map copies from the drawing's.
+        set_new_look(s.map_mut(), look.0, look.1);
     }
-    basemap(s);
     s.notify(
         if engineering {
             format!("{name} is a local engineering drawing, with no place on the globe, so it was added to a new map, '{map}'")

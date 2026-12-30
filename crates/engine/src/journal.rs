@@ -850,7 +850,7 @@ mod tests {
     fn a_layer_that_ends_a_drawings_map_is_replayed_on_the_same_basemap() {
         use rustgis_map::{Basemap, Projection, Rgba};
         let mut live = Session::new(Project::default());
-        crate::cmd::navigate::ready_map(live.map_mut(), true);
+        live.run("map.projection", &json!({"type": "engineering"})).unwrap();
         let mut restored = Session::new(live.project.clone());
         let mut replay = Replay::new(live.state(), &restored);
         let captured = Arc::new(Mutex::new(None));

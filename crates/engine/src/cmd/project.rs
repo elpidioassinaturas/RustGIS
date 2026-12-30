@@ -1895,7 +1895,7 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
                             continue;
                         }
                         if projection == rustgis_map::Projection::Engineering {
-                            let tiles = super::navigate::ready_map(m, true);
+                            let tiles = super::navigate::ready_drawing_map(m);
                             if tiles > 0 {
                                 removed_tiles.push((m.name.clone(), tiles));
                             }
