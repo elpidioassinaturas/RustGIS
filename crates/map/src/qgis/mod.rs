@@ -13,6 +13,8 @@ mod annotation;
 mod diagram;
 mod effects;
 mod expr;
+#[cfg(test)]
+mod interpolated_tests;
 mod labels;
 mod layout;
 #[cfg(test)]
@@ -1202,6 +1204,21 @@ impl Style {
                 NoteKind::Approximated,
                 LossCode::ApproximatedQgisImport,
                 format!("its {what} renderer, which groups only points: its features drawn ungrouped"),
+            );
+        }
+    }
+
+    /// Says a style's lines that fade along them, on a layer they were applied to that isn't one of
+    /// lines: its symbols take the colour halfway, and its strokes aren't drawn.
+    pub fn check_line_gradients(&self, layer: &crate::Layer, name: &str, report: &mut Report) {
+        let fades = |strokes: &[LineStroke]| strokes.iter().any(|s| s.fade().is_some());
+        let any = self.line_strokes.as_deref().is_some_and(fades) || self.renderer.as_ref().is_some_and(|r| r.any_class_strokes(fades));
+        if any && (layer.graphics || layer.geometry_type() != rustgis_data::GeometryType::Polyline) {
+            report.lost(
+                name,
+                NoteKind::Approximated,
+                LossCode::ApproximatedQgisImport,
+                "its interpolated lines, which fade only on a line layer: drawn in the colour halfway along them",
             );
         }
     }

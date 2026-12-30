@@ -10,11 +10,13 @@ use crate::Rgba;
 use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Spread, Stop, Stops};
 use crate::symbol_by::{MAX_SIZE, SizeBy, SizeScaling, SymbolBy};
 use crate::symbology::{
-    ArrowHalf, ArrowHeads, Dash, Glyph, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_ARROW_SIZE, MAX_DASH_STEPS,
-    MAX_MARKER_INTERVAL, MAX_PICTURES, MAX_PICTURES_BYTES, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, Marker, MarkerRotation,
-    Picture, Placements, Symbol,
+    ArrowHalf, ArrowHeads, Dash, Glyph, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers, LineStroke, MAX_ARROW_SIZE,
+    MAX_DASH_STEPS, MAX_MARKER_INTERVAL, MAX_PICTURES, MAX_PICTURES_BYTES, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, Marker,
+    MarkerRotation, Picture, Placements, Symbol,
 };
 use rustgis_data::loss::LossCode;
+
+mod interpolated;
 
 /// A symbol layer's settings by name.
 type Props = Vec<(String, String)>;
@@ -59,7 +61,10 @@ impl Converted {
     /// shifted sideways, dashed, of markers or an arrow.
     pub fn stacked(&self) -> bool {
         self.strokes.len() > 1
-            || self.strokes.iter().any(|s| s.offset != 0.0 || s.dash.is_some() || s.markers.is_some() || s.arrow.is_some())
+            || self
+                .strokes
+                .iter()
+                .any(|s| s.offset != 0.0 || s.dash.is_some() || s.markers.is_some() || s.arrow.is_some() || s.gradient.is_some())
     }
 }
 
@@ -258,8 +263,9 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
             shifted_apart |= offset_pair(p, layer, &mut Report::default()) != (0.0, 0.0);
         }
         for (name, property) in active {
-            // A mark's offset scaled with its size, as RustGIS scales it.
-            if name == "offset" && with_size {
+            // A mark's offset scaled with its size, as RustGIS scales it. An interpolated line's ends
+            // are read with the line.
+            if (name == "offset" && with_size) || interpolated::is_end(node, name) {
                 continue;
             }
             // The share of the symbol's size this layer's is.
@@ -456,6 +462,7 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
     out.symbol.stroke = fade(out.symbol.stroke);
     for s in &mut out.strokes {
         s.color = s.color.map(fade);
+        s.gradient = s.gradient.map(|g| LineGradient { from: fade(g.from), to: fade(g.to) });
         if let Some(m) = &mut s.markers {
             m.outline = m.outline.map(fade);
         }
@@ -718,8 +725,16 @@ fn fill(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
                                 ),
                             );
                         }
+                        if strokes.iter().any(|st| st.fade().is_some()) {
+                            report.lost(
+                                layer,
+                                NoteKind::Approximated,
+                                LossCode::ApproximatedQgisImport,
+                                "interpolated lines in line pattern fills, drawn in the colour halfway along them",
+                            );
+                        }
                         // An arrow's hatch: its body, filled in its colour (its stroke's width is its outline's).
-                        strokes.iter().map(|st| (st.color, st.arrow.map(|a| a.start_width.max(a.end_width)).or(st.width))).collect()
+                        strokes.iter().map(|st| (st.one_color(), st.arrow.map(|a| a.start_width.max(a.end_width)).or(st.width))).collect()
                     }
                     _ => vec![(None, None)],
                 };
@@ -1061,6 +1076,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
             }
             class @ ("MarkerLine" | "HashLine") => strokes.extend(along(*l, p, class == "HashLine", reference, levels, layer, report)),
             "ArrowLine" => strokes.extend(arrow_line(*l, p, reference, levels, layer, report)),
+            "InterpolatedLine" => strokes.extend(interpolated::interpolated_line(*l, p, reference, levels, layer, report)),
             other => report.skipped(layer, format!("{other} line symbol layers")),
         }
     }
@@ -1077,7 +1093,7 @@ fn line(layers: &[(Node, Props)], reference: Option<f64>, levels: bool, layer: &
     let top = strokes.last();
     let symbol = match top {
         Some(s) => {
-            let c = s.color.unwrap_or(Rgba::new(0, 0, 0, 0));
+            let c = s.one_color().unwrap_or(Rgba::new(0, 0, 0, 0));
             // An arrow's line is its body, filled in its colour (its stroke's width is its outline's).
             // (A body past a line's widest is cut where the symbol is drawn as a line, and said.)
             let width = s.arrow.map_or_else(|| s.width.unwrap_or(1.0), |a| a.start_width.max(a.end_width));
