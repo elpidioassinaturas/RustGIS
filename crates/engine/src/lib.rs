@@ -1296,6 +1296,9 @@ pub struct Session {
     pub new_map_basemap: Option<rustgis_map::Basemap>,
     /// The paper colour new maps get when `new_map_basemap` is the blank one; none is the theme's.
     pub new_map_paper: Option<rustgis_map::Rgba>,
+    /// The projection and longitude/latitude extent New Map and New Project give a map, when a setup
+    /// file names them; a project's coordinate system comes before both.
+    pub new_map_view: (Option<rustgis_map::Projection>, Option<rustgis_geom::Extent>),
     pub path: Option<PathBuf>,
     /// What was run in this session (#797), whatever project was open: kept in memory only, so
     /// a saved or shared project carries none of it.
@@ -2441,6 +2444,7 @@ impl Session {
             project,
             new_map_basemap: None,
             new_map_paper: None,
+            new_map_view: (None, None),
             basemap_choices: 0,
             path: None,
             log: project_log::SessionLog::default(),

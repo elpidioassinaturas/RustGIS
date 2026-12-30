@@ -187,6 +187,9 @@ pub fn add_file(app: &mut RustGisApp, path: &str) -> Result<Value, String> {
         let name = std::path::Path::new(path.trim()).file_stem().map(|s| s.to_string_lossy().into_owned());
         return app.run_by_user("project.fromTemplate", json!({"path": path, "name": name}));
     }
+    if crate::setup::is_setup(path) {
+        return app.run("ui.setup", json!({"open": path}));
+    }
     let command = rustgis_engine::project::open_command(path);
     if command != "layer.addData" {
         return app.run_by_user(command, json!({"path": path}));

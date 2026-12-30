@@ -1152,6 +1152,7 @@ fn new(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(basemap) = s.new_map_basemap {
         super::navigate::set_new_look(project.map_mut(), basemap, s.new_map_paper);
     }
+    super::navigate::set_new_view(project.map_mut(), &s.new_map_view, s.view_size);
     reset(s, project)?;
     s.path = None;
     Ok(Value::Null)

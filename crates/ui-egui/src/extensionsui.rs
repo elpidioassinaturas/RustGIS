@@ -22,6 +22,9 @@ pub struct ExtensionsState {
     pub message: Option<(bool, String)>,
     /// The choices last written to the setting (or read from it at start).
     saved: Option<extensions::State>,
+    /// The setting on disk can't be read, so it isn't written over, though the choices in use came
+    /// from elsewhere (a setup kept over it).
+    pub(crate) unreadable: bool,
 }
 
 /// Takes the saved choices (at start).
@@ -29,6 +32,17 @@ pub fn load(app: &mut RustGisApp) {
     let text = app.services.load_pref.as_ref().and_then(|load| load(SETTING));
     app.session.load_extensions(text.as_deref());
     app.extensions.saved = Some(app.session.extensions().clone());
+    app.extensions.unreadable = false;
+}
+
+/// Reads the choices again, as a setup is opened or left: an extension that goes off stops its work.
+pub(crate) fn reload(app: &mut RustGisApp) {
+    let was = app.session.extensions().is_on(extensions::ASSISTANT.id);
+    load(app);
+    if was && !app.session.extensions().is_on(extensions::ASSISTANT.id) {
+        crate::assistant::turned_off(app);
+    }
+    close_panes(app);
 }
 
 /// Whether command `id` belongs to an extension that is off: no button, menu item or search
@@ -61,7 +75,9 @@ pub fn persist(app: &mut RustGisApp) {
         crate::assistant::turned_off(app);
     }
     // A setting that couldn't be read is never written over (said when it was read).
-    if let (Some(save), Some(text)) = (&app.services.save_pref, now.to_setting()) {
+    if let (Some(save), Some(text)) = (&app.services.save_pref, now.to_setting())
+        && !app.extensions.unreadable
+    {
         save(SETTING, &text);
     }
     app.extensions.saved = Some(now);

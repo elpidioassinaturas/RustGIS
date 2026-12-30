@@ -739,3 +739,66 @@ fn an_arrow_as_an_input_method_starts_composing_stays_in_the_filter_box() {
         assert!(!h.ctx.text_edit_focused(), "{arrow:?}: once composing ends, it goes to the rows");
     }
 }
+
+/// The setup in use has its name on the tab row, with the way back from it.
+#[test]
+fn the_setup_in_use_is_left_from_the_tab_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lesson.rgissetup");
+    let file = json!({"format": "rustgis-setup", "version": 1, "name": "Lesson 1", "interface": {"tabs": ["Home", "Style"], "groups": {"Style": ["Drawing"]}}});
+    std::fs::write(&path, file.to_string()).unwrap();
+    let mut app = empty_app().with_services(Default::default());
+    app.ui.tab = "Settings".into();
+    let mut h = harness(app);
+    let tab = |h: &Harness, name: &str| h.query_by_role_and_label(egui::accesskit::Role::Button, name).is_some();
+    assert!(tab(&h, "Publish"));
+    h.state_mut().run("ui.setup", json!({"open": path})).unwrap();
+    h.run_steps(4);
+    assert!(tab(&h, "Style") && !tab(&h, "Publish"));
+
+    let menu = |h: &mut Harness| {
+        h.get_by_label("Setup Lesson 1").click();
+        h.run_steps(4);
+    };
+    for shown in [true, false] {
+        menu(&mut h);
+        h.get_by_label("Show Everything").click();
+        h.run_steps(4);
+        assert_eq!(tab(&h, "Publish"), shown);
+    }
+    menu(&mut h);
+    h.get_by_label("Leave This Setup").click();
+    h.run_steps(4);
+    assert!(tab(&h, "Publish") && h.query_by_label("Setup Lesson 1").is_none());
+}
+
+/// Save Setup lists the parts and writes the ticked ones.
+#[test]
+fn save_setup_writes_the_ticked_parts() {
+    use std::sync::{Arc, Mutex};
+    let offered: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Default::default();
+    let log = offered.clone();
+    let mut app = empty_app().with_services(rustgis_ui_egui::Services {
+        download: Some(Box::new(move |name, bytes| {
+            log.lock().unwrap().push((name.to_string(), bytes.to_vec()));
+            Ok(())
+        })),
+        ..Default::default()
+    });
+    app.ui.tab = "Settings".into();
+    let mut h = harness(app);
+    h.state_mut().run("ui.setup", json!({"save": true})).unwrap();
+    h.run_steps(4);
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Language").click();
+    h.run_steps(2);
+    h.get_by_label("Save…").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Save…").is_none(), "the window closed");
+    let offered = offered.lock().unwrap();
+    let (name, bytes) = &offered[0];
+    assert_eq!(name, "Setup.rgissetup");
+    let file: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert!(file["settings"]["language"].is_null() && file["settings"]["scale"].is_null());
+    assert_eq!(file["settings"]["units"], "metric");
+    assert!(file["interface"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t == "Publish")));
+}
