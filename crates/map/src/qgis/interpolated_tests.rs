@@ -113,10 +113,10 @@ fn an_interpolated_line_of_one_colour_is_a_plain_line() {
 
 /// What a fade between two colours doesn't hold is drawn as near as it can, and said once with the
 /// import's code: other colours between, colours in steps, parts left undrawn past the ramp, ends
-/// by a field, a width that changes. A ramp of no colours draws nothing, said too.
+/// by a field. A ramp of no colours, or one that shows only between the ends, draws nothing, said too.
 #[test]
 fn what_an_interpolated_line_loses_is_said() {
-    let uneven = "interpolated lines whose colours aren't one even fade, drawn fading between the colours at their ends";
+    let uneven = "interpolated lines whose colours aren't one even fade, drawn with the colours at their ends alone";
     let by_data = "interpolated lines coloured by a field or an expression, drawn in one colour, the middle of their ramp";
     let three = [("0", "255,0,0,255"), ("5", "0,255,0,255"), ("10", "0,0,255,255")];
     let ends = Some(LineGradient { from: RED, to: BLUE });
@@ -136,14 +136,61 @@ fn what_an_interpolated_line_loses_is_said() {
         let Some(Renderer::Single(symbol)) = s.renderer else { panic!("{:?}", s.renderer) };
         assert_eq!(symbol.stroke, HALFWAY);
     }
-    let (s, report) = read(&style("line", "1", &interpolated(&[], &[], &from_to("0", "10"))));
-    assert_eq!(texts(&report), ["interpolated lines whose colour ramp has no colours"]);
-    let Some(Renderer::Single(symbol)) = s.renderer else { panic!("{:?}", s.renderer) };
-    assert_eq!(symbol.stroke.a(), 0);
+    let middle = [("0", "255,0,0,0"), ("5", "255,0,0,255"), ("10", "255,0,0,0")];
+    for (stops, said) in [
+        (&[][..], "interpolated lines whose colour ramp has no colours"),
+        (&middle, "interpolated lines clear at both ends, which show only between them"),
+    ] {
+        let (s, report) = read(&style("line", "1", &interpolated(stops, &[], &from_to("0", "10"))));
+        assert_eq!(texts(&report), [said]);
+        assert_eq!(report.notes[0].kind, NoteKind::Skipped);
+        let Some(Renderer::Single(symbol)) = s.renderer else { panic!("{:?}", s.renderer) };
+        assert_eq!(symbol.stroke.a(), 0);
+    }
+}
+
+/// A ramp in steps gives an end the colour of the first step its value isn't past, the last one
+/// without a bound; two ends in one step are one colour, whole. A ramp that jumps at an end's value
+/// starts there with the colour on the line's side.
+#[test]
+fn an_interpolated_lines_ends_take_their_own_step() {
+    let green = Rgba::rgb(0, 255, 0);
+    let steps = [("5", "255,0,0,255"), ("10", "0,255,0,255"), ("inf", "0,0,255,255")];
+    let jump = [("0", "255,0,0,255"), ("5", "0,255,0,255"), ("5", "0,0,255,255"), ("10", "255,0,0,255")];
+    let discrete = [("color_ramp_shader_type", "1")];
+    for (stops, settings, from, to, want, said) in [
+        (&steps[..], &discrete[..], "0", "12", (RED, BLUE), true),
+        (&steps, &discrete, "7", "12", (green, BLUE), true),
+        (&steps, &discrete, "6", "9", (green, green), false),
+        (&steps[2..], &discrete, "0", "1", (BLUE, BLUE), false),
+        (&jump, &[], "5", "10", (BLUE, RED), false),
+        (&jump, &[], "10", "5", (RED, BLUE), false),
+        (&jump, &[], "5", "0", (green, RED), false),
+    ] {
+        let (s, report) = read(&style("line", "1", &interpolated(stops, settings, &from_to(from, to))));
+        assert_eq!(!report.notes.is_empty(), said, "{from} to {to}: {:?}", texts(&report));
+        let gradient = s.line_strokes.unwrap().first().and_then(|st| st.gradient);
+        let Some(Renderer::Single(symbol)) = s.renderer else { panic!("{:?}", s.renderer) };
+        let got = gradient.map_or((symbol.stroke, symbol.stroke), |g| (g.from, g.to));
+        assert_eq!(got, want, "{from} to {to}");
+    }
+}
+
+/// Graduated classes by an expression, drawn with their first class's symbol, keep its fade.
+#[test]
+fn graduated_classes_by_an_expression_keep_the_first_ones_fade() {
+    let fading = interpolated(&RED_TO_BLUE, &[], &from_to("0", "10"));
+    let qml = format!(
+        r#"<qgis version="3.40.5"><renderer-v2 type="graduatedSymbol" attr="&quot;speed&quot; * 2"><ranges><range symbol="0" lower="0" upper="1" label=""/></ranges>
+        <symbols><symbol type="line" name="0" alpha="1">{fading}</symbol></symbols></renderer-v2></qgis>"#
+    );
+    let (s, _) = read(&qml);
+    assert!(matches!(s.renderer, Some(Renderer::Single(_))), "{:?}", s.renderer);
+    assert_eq!(s.line_strokes.unwrap()[0].gradient, Some(LineGradient { from: RED, to: BLUE }));
 }
 
 /// A width between two values, from 1 mm at 0 to 3 mm at 10: the one halfway along, said where it
-/// changes along the line.
+/// changes along the line, at its ends or only between them.
 #[test]
 fn an_interpolated_lines_width_is_the_one_halfway() {
     let varies = [("coloring_method", "0"), ("width_varying_is_variable_width", "1")];
@@ -154,6 +201,8 @@ fn an_interpolated_lines_width_is_the_one_halfway() {
         (&varies, "5", "5", 2.0, false),
         (&varies, "10", "99", 3.0, false),
         (&undrawn, "10", "99", 3.0, true),
+        (&varies, "0", "100", 3.0, true),
+        (&absolute, "-10", "10", 1.0, true),
         (&varies, "-10", "-10", 1.0, false),
         (&absolute, "-10", "-10", 3.0, false),
         (&varies, "0", "&quot;speed&quot;", 2.0, true),
@@ -168,8 +217,8 @@ fn an_interpolated_lines_width_is_the_one_halfway() {
 }
 
 /// Where a line has one colour only, a fading one takes the colour halfway, and that is said: the
-/// lines of a pattern fill, an annotation, a layout's line; and a style put on a layer of points
-/// or polygons.
+/// lines of a pattern fill, an annotation, a layout's line (also one with another over the fade); and
+/// a style put on a layer of points or polygons, or of graphics.
 #[test]
 fn a_fading_line_where_only_one_colour_draws_is_said() {
     let fading = interpolated(&RED_TO_BLUE, &[], &from_to("0", "10"));
@@ -178,25 +227,34 @@ fn a_fading_line_where_only_one_colour_draws_is_said() {
     assert_eq!(texts(&report), ["interpolated lines in line pattern fills, drawn in the colour halfway along them"]);
     assert_eq!(s.fill_layers.unwrap()[0].color, Some(HALFWAY));
 
-    let line = format!(r#"<symbol type="line" name="" alpha="1">{fading}</symbol>"#);
-    let qgs = format!(
-        r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65645" position="1,1,mm" size="10,1,mm"><nodes><node x="0" y="0"/><node x="10" y="0"/></nodes>{line}</LayoutItem></Layout></Layouts></qgis>"#
-    );
-    let mut report = Report::default();
-    let p = super::read_project(&qgs, "/p", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
-    let said = "its print layouts' interpolated lines, drawn in the colour halfway along them (1)";
-    assert!(texts(&report).contains(&said), "{:?}", texts(&report));
-    let color =
-        p.layouts[0].layout.elements.iter().find_map(|e| if let ElementKind::Line { color, .. } = &e.kind { Some(*color) } else { None });
-    assert_eq!(color, Some(HALFWAY));
+    let over =
+        r#"<layer class="SimpleLine" enabled="1"><Option type="Map"><Option name="line_color" value="255,0,0,255"/></Option></layer>"#;
+    for (over, want) in [("", HALFWAY), (over, RED)] {
+        let line = format!(r#"<symbol type="line" name="" alpha="1">{fading}{over}</symbol>"#);
+        let qgs = format!(
+            r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65645" position="1,1,mm" size="10,1,mm"><nodes><node x="0" y="0"/><node x="10" y="0"/></nodes>{line}</LayoutItem></Layout></Layouts></qgis>"#
+        );
+        let mut report = Report::default();
+        let p = super::read_project(&qgs, "/p", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
+        let said = "its print layouts' lines with an interpolated line, drawn as one line in their top layer's colour, an interpolated one's halfway along it (1)";
+        assert!(texts(&report).contains(&said), "{:?}", texts(&report));
+        let color = p.layouts[0]
+            .layout
+            .elements
+            .iter()
+            .find_map(|e| if let ElementKind::Line { color, .. } = &e.kind { Some(*color) } else { None });
+        assert_eq!(color, Some(want));
+    }
 
     let (s, _) = read(&style("line", "1", &fading));
-    for (kind, said) in [(GeometryType::Polyline, false), (GeometryType::Polygon, true), (GeometryType::Point, true)] {
+    let (line, polygon, point) = (GeometryType::Polyline, GeometryType::Polygon, GeometryType::Point);
+    for (kind, graphics, said) in [(line, false, false), (polygon, false, true), (point, false, true), (line, true, true)] {
         let mut l = crate::Layer::new(1, rustgis_data::Dataset::new("l", kind, vec![]));
+        l.graphics = graphics;
         s.apply(&mut l);
         let mut report = Report::default();
         s.check_line_gradients(&l, "l", &mut report);
-        let note = "its interpolated lines, which fade only on a line layer: drawn in the colour halfway along them";
+        let note = "its interpolated lines, which draw only on a line layer (a polygon's outline takes the colour halfway along them)";
         assert_eq!(texts(&report), if said { vec![note] } else { vec![] }, "{kind:?}");
     }
 }

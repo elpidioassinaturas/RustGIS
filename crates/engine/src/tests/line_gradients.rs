@@ -251,7 +251,7 @@ fn a_qgis_interpolated_line_fades() {
     );
     let want = Some(LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::rgb(0, 0, 255) });
     let needs = |s: &Session| s.project.required_capabilities().contains(&crate::project::LINE_GRADIENTS);
-    let note = "which fade only on a line layer";
+    let note = "which draw only on a line layer";
 
     let mut s = Session::new(crate::sample::world_project());
     let qml = format!("<qgis>{renderer}</qgis>");

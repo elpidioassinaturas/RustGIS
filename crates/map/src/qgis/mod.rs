@@ -1209,7 +1209,7 @@ impl Style {
     }
 
     /// Says a style's lines that fade along them, on a layer they were applied to that isn't one of
-    /// lines: its symbols take the colour halfway, and its strokes aren't drawn.
+    /// lines, which doesn't draw them.
     pub fn check_line_gradients(&self, layer: &crate::Layer, name: &str, report: &mut Report) {
         let fades = |strokes: &[LineStroke]| strokes.iter().any(|s| s.fade().is_some());
         let any = self.line_strokes.as_deref().is_some_and(fades) || self.renderer.as_ref().is_some_and(|r| r.any_class_strokes(fades));
@@ -1218,7 +1218,7 @@ impl Style {
                 name,
                 NoteKind::Approximated,
                 LossCode::ApproximatedQgisImport,
-                "its interpolated lines, which fade only on a line layer: drawn in the colour halfway along them",
+                "its interpolated lines, which draw only on a line layer (a polygon's outline takes the colour halfway along them)",
             );
         }
     }

@@ -31,26 +31,29 @@ fn nested<'a, 'i>(l: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     l.children().filter(|c| c.has_tag_name("Option")).flat_map(|c| c.descendants()).find(|o| o.attribute("name") == Some(name))
 }
 
-/// The colours of the line's ramp by their value, lowest first.
+/// The colours of the line's ramp by their value, lowest first. In steps, the last may have no
+/// bound (infinity).
 fn ramp(l: Node) -> Vec<(f64, Rgba)> {
     let Some(items) = nested(l, "color_ramp_shader_items_list") else { return Vec::new() };
     let mut stops: Vec<(f64, Rgba)> = items
         .children()
         .filter_map(|i| {
-            Some((option(i, "value")?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?, option(i, "color").and_then(color)?))
+            Some((option(i, "value")?.trim().parse::<f64>().ok().filter(|v| !v.is_nan())?, option(i, "color").and_then(color)?))
         })
         .collect();
     stops.sort_by(|a, b| a.0.total_cmp(&b.0));
     stops
 }
 
-/// A ramp's colour at `v`: its first or last past its ends.
-fn color_at(stops: &[(f64, Rgba)], v: f64) -> Option<Rgba> {
-    let after = stops.partition_point(|s| s.0 < v);
+/// A ramp's colour at `v`, its first or last past its ends: in steps (`stepped`), the first whose
+/// value `v` isn't past; else between the two around it. Where the ramp jumps at `v`, the colour just
+/// above it (`above`) or just below.
+fn color_at(stops: &[(f64, Rgba)], v: f64, stepped: bool, above: bool) -> Option<Rgba> {
+    let after = stops.partition_point(|s| s.0 < v || (s.0 == v && above && !stepped));
     let next = stops.get(after).or(stops.last())?;
     let last = after.checked_sub(1).and_then(|i| stops.get(i)).unwrap_or(next);
     let span = next.0 - last.0;
-    Some(if span > 0.0 { last.1.lerp(next.1, (v - last.0) / span) } else { next.1 })
+    Some(if !stepped && span > 0.0 { last.1.lerp(next.1, (v - last.0) / span) } else { next.1 })
 }
 
 /// Whether two colours are the same but for rounding.
@@ -65,7 +68,12 @@ fn colours(l: Node, p: &Props, layer: &str, report: &mut Report) -> Option<LineG
     if prop(p, "coloring_method") != Some("1") {
         return prop(p, "single_color").and_then(color).map(same);
     }
-    let stops = ramp(l);
+    let setting = |name: &str| nested(l, name).and_then(|o| o.attribute("value")).unwrap_or("0");
+    let stepped = setting("color_ramp_shader_type") != "0";
+    let mut stops = ramp(l);
+    if !stepped {
+        stops.retain(|s| s.0.is_finite());
+    }
     let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
         report.lost(layer, NoteKind::Skipped, LossCode::DroppedSymbolLayers, "interpolated lines whose colour ramp has no colours");
         return None;
@@ -73,16 +81,22 @@ fn colours(l: Node, p: &Props, layer: &str, report: &mut Report) -> Option<LineG
     let mut near = |text: &str| report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, text);
     let Some((start, end)) = ends(l, COLOR_ENDS) else {
         near("interpolated lines coloured by a field or an expression, drawn in one colour, the middle of their ramp");
-        return color_at(&stops, first.0 + (last.0 - first.0) / 2.0).map(same);
+        let middle = if stepped { stops.get(stops.len() / 2).map(|s| s.1) } else { None };
+        return middle.or_else(|| color_at(&stops, first.0 + (last.0 - first.0) / 2.0, false, true)).map(same);
     };
-    let fade = LineGradient { from: color_at(&stops, start)?, to: color_at(&stops, end)? };
-    let setting = |name: &str| nested(l, name).and_then(|o| o.attribute("value")).unwrap_or("0");
+    let at = |v: f64, above: bool| color_at(&stops, v, stepped, above);
+    let fade = LineGradient { from: at(start, end > start)?, to: at(end, start > end)? };
     let (low, high) = (start.min(end), start.max(end));
-    let stepped = setting("color_ramp_shader_type") != "0";
     let undrawn = setting("color_ramp_shader_value_out_of_range") == "1" && (low < first.0 || high > last.0);
     let mut between = stops.iter().filter(|s| s.0 > low && s.0 < high);
-    if stepped || undrawn || between.any(|(v, c)| !alike(*c, fade.from.lerp(fade.to, (v - start) / (end - start)))) {
-        near("interpolated lines whose colours aren't one even fade, drawn fading between the colours at their ends");
+    let uneven = (stepped && fade.from != fade.to) || undrawn;
+    if uneven || between.any(|(v, c)| !alike(*c, fade.from.lerp(fade.to, (v - start) / (end - start)))) {
+        if fade.from.a() == 0 && fade.to.a() == 0 {
+            let text = "interpolated lines clear at both ends, which show only between them";
+            report.lost(layer, NoteKind::Skipped, LossCode::DroppedSymbolLayers, text);
+            return None;
+        }
+        near("interpolated lines whose colours aren't one even fade, drawn with the colours at their ends alone");
     }
     Some(fade)
 }
@@ -97,14 +111,18 @@ fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut R
     let (low, high) = (number("width_varying_minimum_value", 0.0), number("width_varying_maximum_value", 10.0));
     let (least, most) = (number("width_varying_minimum_width", 0.26), number("width_varying_maximum_width", 3.0));
     let absolute = prop(p, "width_varying_use_absolute_value") == Some("1");
+    let ignored = prop(p, "width_varying_ignore_out_of_range") == Some("1");
+    // The width at a value, none where it isn't drawn.
     let at = |v: f64| {
         let v = if absolute { v.abs() } else { v };
         let t = if high > low { ((v - low) / (high - low)).clamp(0.0, 1.0) } else { 0.0 };
-        (least + (most - least) * t, v < low || v > high)
+        (!ignored || (v >= low && v <= high)).then_some(least + (most - least) * t)
     };
-    let (start, end) = ends(l, WIDTH_ENDS).map_or(((least, false), (most, false)), |(a, b)| (at(a), at(b)));
-    let undrawn = prop(p, "width_varying_ignore_out_of_range") == Some("1") && (start.1 || end.1);
-    if start.0 != end.0 || undrawn {
+    let known = ends(l, WIDTH_ENDS);
+    let (start, end) = known.unwrap_or((low, high));
+    // It runs evenly from one of these values to the next: the ends, and where it turns between them.
+    let turns = [low, high, 0.0, -low, -high].into_iter().filter(|v| *v > start.min(end) && *v < start.max(end));
+    if known.is_none() || turns.chain([end]).any(|v| at(v) != at(start)) || at(start).is_none() {
         report.lost(
             layer,
             NoteKind::Approximated,
@@ -113,7 +131,8 @@ fn width(l: Node, p: &Props, reference: Option<f64>, layer: &str, report: &mut R
         );
     }
     let unit = prop(p, "line_width_unit").or(prop(p, SYMBOL_UNIT));
-    points(start.0 + (end.0 - start.0) / 2.0, unit, reference, layer, report)
+    let halfway = start + (end - start) / 2.0;
+    points(at(halfway).or(at(start)).or(at(end)).unwrap_or(least), unit, reference, layer, report)
 }
 
 /// An interpolated line (its settings `p`) as a stroke, drawn from its first vertex to its last;
