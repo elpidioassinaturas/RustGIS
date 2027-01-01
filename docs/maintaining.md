@@ -154,6 +154,8 @@ older reader shows the same text and would save it without the list, which can't
 saved style, or brought by a saved step's inline text as `unique-keep-order` is; or a saved
 `layer.symbology` step of type `unique` with `"heading"`, `null` included: given alone it leaves the
 classes as they are, where an older reader ignores it and makes them anew),
+`line-tapers` (a width that changes along a line, stored as `taper` on a stroke of a layer, a class
+or a saved style, or set by a saved `layer.lineStrokes` step),
 `shaded-relief-effects` (cast shadows, sky visibility, fill light or rock colour),
 `shaded-relief-rock-hachures` (a Shaded Relief's rock hachures, stored as `rock_hachures`, left out
 when none, or set by a saved step's `"rockHachures"` object on a Shaded Relief or in a recorded

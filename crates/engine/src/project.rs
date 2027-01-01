@@ -247,6 +247,7 @@ pub const CAPABILITIES: &[&str] = &[
     FILL_LEVELS,
     LINE_ARROWS,
     LINE_GRADIENTS,
+    LINE_TAPERS,
     LINE_GRADIENT_EXPRESSIONS,
     "tile-resampling",
     "tile-source-style",
@@ -396,6 +397,9 @@ pub(crate) const LINE_ARROWS: &str = "line-arrows";
 /// A line stroke that keeps a gradient along its line (`LineStroke::gradient`, #2524): an older
 /// reader would draw the stroke in one colour and save the project without the gradient.
 pub(crate) const LINE_GRADIENTS: &str = "line-gradients";
+/// A line stroke that keeps a taper along its line (`LineStroke::taper`, #5199): an older reader
+/// would draw the stroke in one width and save the project without the taper.
+pub(crate) const LINE_TAPERS: &str = "line-tapers";
 /// A line layer whose gradients take a colour from an expression (`SymbolBy::gradient_from`,
 /// `gradient_to`, #2524): an older reader would draw every feature in the stroke's own two colours
 /// and save the project without the expressions.

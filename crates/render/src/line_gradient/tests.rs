@@ -265,7 +265,7 @@ fn a_closed_line_joins_its_first_corner() {
     for line_join in [tiny_skia::LineJoin::Miter, tiny_skia::LineJoin::Round, tiny_skia::LineJoin::Bevel] {
         let stroke = tiny_skia::Stroke { width: 12.0, line_join, line_cap: tiny_skia::LineCap::Butt, ..Default::default() };
         let [mut fades, mut plain] = [(); 2].map(|()| crate::Canvas::new(170, 110).unwrap());
-        super::draw(&mut fades, &super::Along::of_path(&path), FADE, &stroke, None, 0.0);
+        super::draw(&mut fades, &super::Along::of_path(&path), FADE, &stroke, None, None, 0.0);
         plain.stroke_path(&path, &crate::paint(RED, 1.0), &stroke, tiny_skia::Transform::identity(), None);
         let apart = fades
             .into_pixmap()
@@ -496,7 +496,7 @@ fn several_threads_record_the_same_as_one() {
             path.line_to(1000.0, y);
             let path = path.finish().unwrap();
             let stroke = tiny_skia::Stroke { width: 30.0, ..Default::default() };
-            super::draw(&mut pm, &super::Along::of_path(&path), FADE, &stroke, None, 0.0);
+            super::draw(&mut pm, &super::Along::of_path(&path), FADE, &stroke, None, None, 0.0);
             pm.pixels().fill_rect(
                 tiny_skia::Rect::from_xywh(400.0, 250.0, 60.0, 400.0).unwrap(),
                 &crate::paint(Rgba::rgb(0, 0, 0), 1.0),
