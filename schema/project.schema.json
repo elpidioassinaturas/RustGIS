@@ -1562,7 +1562,6 @@
           "fill-levels",
           "line-arrows",
           "line-gradients",
-          "line-tapers",
           "line-gradient-expressions",
           "tile-resampling",
           "tile-source-style",
@@ -1625,7 +1624,8 @@
           "blend-tones",
           "select-table",
           "delete-table-rows",
-          "raster-color-stops"
+          "raster-color-stops",
+          "line-tapers"
         ],
         "type": "string"
       },
@@ -1858,7 +1858,6 @@
     "fill-levels",
     "line-arrows",
     "line-gradients",
-    "line-tapers",
     "line-gradient-expressions",
     "tile-resampling",
     "tile-source-style",
@@ -1921,7 +1920,8 @@
     "blend-tones",
     "select-table",
     "delete-table-rows",
-    "raster-color-stops"
+    "raster-color-stops",
+    "line-tapers"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
