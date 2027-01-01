@@ -1745,6 +1745,8 @@ pub struct UiState {
     pub hidden_groups: Vec<(String, String)>,
     /// The saved hidden groups couldn't be read, so they are kept and changes aren't saved over them.
     pub hidden_groups_unreadable: bool,
+    /// The groups hidden while that list can't be read: kept here alone, until the app closes.
+    pub(crate) hidden_groups_unsaved: Vec<(String, String)>,
     /// Extra Quick Access Toolbar commands.
     pub quick_access: Vec<String>,
     pub(crate) history_jump: Option<chrome::HistoryJump>,
@@ -2231,6 +2233,7 @@ impl Default for UiState {
             hidden_tabs: Vec::new(),
             hidden_groups: Vec::new(),
             hidden_groups_unreadable: false,
+            hidden_groups_unsaved: Vec::new(),
             quick_access: Vec::new(),
             history_jump: None,
             pdf_georeference: true,
@@ -2690,6 +2693,18 @@ fn label_report_said(app: &mut RustGisApp, landed: Landed) {
             &[("placed", &placed.to_string()), ("unplaced", &unplaced.to_string())],
         )
     };
+    app.session.notify(text, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn color_check_said(app: &mut RustGisApp, landed: Landed) {
+    let Landed::Ran(Ok(v)) = landed else { return };
+    let problems = v.get("problemCount").and_then(Value::as_u64).unwrap_or(0).to_string();
+    let not_checked = v.get("notChecked").and_then(Value::as_array).map_or(0, Vec::len).to_string();
+    let text = i18n::fmt(
+        "Check Map Colors: {problems} pairs of classes look alike, {notes} things not fully checked",
+        &[("problems", &problems), ("notes", &not_checked)],
+    );
     app.session.notify(text, false);
 }
 
@@ -3295,6 +3310,7 @@ impl RustGisApp {
                 Ok(groups) => self.ui.hidden_groups = ribbon::groups::current_hidden_groups(groups),
                 Err(_) => {
                     self.ui.hidden_groups_unreadable = true;
+                    self.ui.hidden_groups = self.ui.hidden_groups_unsaved.clone();
                     if !say {
                         return;
                     }
@@ -6166,6 +6182,11 @@ impl RustGisApp {
                 return self.dispatch_background_start(command, params, |app, command, params| {
                     analysispane::start_from_dispatch(app, command, name, params)
                 });
+            }
+            // It compares every pair of classes and looks for those that touch (#6286).
+            if id == "map.checkColors" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run_then(self, "map.checkColors", params, Some(color_check_said));
             }
             // Placing labels and building annotations can hold the window even when all
             // features are already in memory (#4601).
@@ -9190,6 +9211,7 @@ impl RustGisApp {
                         self.ui.hidden_groups.push(entry);
                     }
                     if self.ui.hidden_groups_unreadable {
+                        self.ui.hidden_groups_unsaved = self.ui.hidden_groups.clone();
                         self.session.notify(
                             tl!("The saved list of hidden ribbon groups couldn't be read when the app started, so this change isn't kept with the preferences: it lasts until the app closes.").to_string(),
                             false,
