@@ -14964,7 +14964,7 @@ pub fn take_approximations(relays: &[&ApproximationRelay]) -> Vec<(String, rustg
     approximations::take_keyed(relays)
 }
 
-pub use approximations::{Relay as ApproximationRelay, missing_glyphs_note};
+pub use approximations::{Relay as ApproximationRelay, is_frame_shape_unmet, missing_glyphs_note};
 
 /// What to say of the elevation tiles that drew nothing of live tile layer `index`, named `layer`
 /// ([`Live::elevation`]), as (kind, notice) like [`take_approximations`]; the kinds are those a
@@ -20747,6 +20747,7 @@ mod tests {
                 z_adjust: None,
                 tones: None,
                 rock_hachures: None,
+                stops: None,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -20796,6 +20797,7 @@ mod tests {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -20856,6 +20858,7 @@ mod tests {
                 z_adjust: None,
                 tones: None,
                 rock_hachures: None,
+                stops: None,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -23074,6 +23077,7 @@ mod tests {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         let dem = map.layer_by_name("dem").unwrap().id;
         map.layer_mut(dem).unwrap().visible = false;
