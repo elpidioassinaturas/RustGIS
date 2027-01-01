@@ -72,6 +72,18 @@ pub fn read_ramps(
     name: Option<&str>,
     kind: Option<RampKind>,
 ) -> Result<Vec<CustomRamp>, String> {
+    read_ramps_and_loss(text, file, format, name, kind).map(|(ramps, _)| ramps)
+}
+
+/// [`read_ramps`], and whether the file had values in the data's units that its ramp couldn't keep
+/// (#4002), for the caller to say.
+pub fn read_ramps_and_loss(
+    text: &str,
+    file: Option<&str>,
+    format: Option<RampFormat>,
+    name: Option<&str>,
+    kind: Option<RampKind>,
+) -> Result<(Vec<CustomRamp>, bool), String> {
     let text = text.trim_start_matches('\u{feff}');
     let stem = file
         .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f))
@@ -79,11 +91,15 @@ pub fn read_ramps(
         .filter(|s| !s.trim().is_empty());
     let fallback = name.filter(|n| !n.trim().is_empty()).or(stem).unwrap_or("Imported ramp");
     let format = format.unwrap_or_else(|| RampFormat::detect(file, text));
-    let mut ramps = match format {
-        RampFormat::Json => read_json(text)?,
-        RampFormat::Qgis => read_qgis(text, fallback)?,
-        RampFormat::Gdal => vec![valued_ramp(fallback, read_gdal(text)?)?],
-        RampFormat::Cpt => vec![valued_ramp(fallback, read_cpt(text)?)?],
+    let valued = |v: Valued| {
+        let data = v.numbers != Numbers::Relative;
+        valued_ramp(fallback, v).map(|r| (data && r.values().is_empty(), vec![r]))
+    };
+    let (lost, mut ramps) = match format {
+        RampFormat::Json => (false, read_json(text)?),
+        RampFormat::Qgis => (false, read_qgis(text, fallback)?),
+        RampFormat::Gdal => valued(read_gdal(text)?)?,
+        RampFormat::Cpt => valued(read_cpt(text)?)?,
     };
     if ramps.is_empty() {
         return Err("the file has no colour ramps".into());
@@ -108,7 +124,7 @@ pub fn read_ramps(
             .map(|r| CustomRamp::new(r.name(), k, r.stops().iter().map(|&(p, c)| (Some(p), c)).collect())?.with_values(r.values().to_vec()))
             .collect::<Result<_, _>>()?;
     }
-    Ok(ramps)
+    Ok((ramps, lost))
 }
 
 fn read_json(text: &str) -> Result<Vec<CustomRamp>, String> {
@@ -153,19 +169,29 @@ fn ramp(name: &str, kind: RampKind, mut stops: Vec<(f64, Rgba)>) -> Result<Custo
     CustomRamp::new(name, kind, stops.into_iter().map(|(p, c)| (Some(p), c)).collect())
 }
 
-/// The colours of a file that ties them to values: `own` when those are in the data's units, not
-/// percentages or positions, and each is where its colour stands.
+/// The colours of a file that ties them to numbers.
 struct Valued {
     stops: Vec<(f64, Rgba)>,
-    own: bool,
+    numbers: Numbers,
+}
+
+/// What a file's numbers are.
+#[derive(Clone, Copy, PartialEq)]
+enum Numbers {
+    /// Values in the data's units, each where its colour stands.
+    Own,
+    /// Values in the data's units that bound classes, or that a colour is only drawn at.
+    Classes,
+    /// Percentages, or numbers to spread over the data.
+    Relative,
 }
 
 /// The ramp of a GDAL or GMT file, which keeps its values beside the positions [`ramp`] gives them
 /// (#4002), when they are its own and every one still has its stop.
-fn valued_ramp(name: &str, Valued { stops, own }: Valued) -> Result<CustomRamp, String> {
+fn valued_ramp(name: &str, Valued { stops, numbers }: Valued) -> Result<CustomRamp, String> {
     let ramp = ramp(name, RampKind::Sequential, stops.clone())?;
     // One that is no number (a QGIS class up to `inf`) has no place among a raster's stops.
-    let own = own && stops.iter().all(|s| s.0.is_finite());
+    let own = numbers == Numbers::Own && stops.iter().all(|s| s.0.is_finite());
     let mut stops = stops;
     sort(&mut stops);
     let values: Vec<f64> = stops.iter().map(|s| s.0).collect();
@@ -397,7 +423,12 @@ fn read_gdal(text: &str) -> Result<Valued, String> {
         stops.push((0.0, stops.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(Rgba::TRANSPARENT, |s| s.1)));
         stops.push((1.0, stops.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map_or(Rgba::TRANSPARENT, |s| s.1)));
     }
-    Ok(Valued { stops, own: blended && percent != Some(true) })
+    let numbers = match (percent, blended) {
+        (Some(true), _) => Numbers::Relative,
+        (_, true) => Numbers::Own,
+        (_, false) => Numbers::Classes,
+    };
+    Ok(Valued { stops, numbers })
 }
 
 /// The colour names GDAL knows (its whole list), and the X11 grey levels GMT palettes use
@@ -460,7 +491,7 @@ fn looks_like_cpt(text: &str) -> bool {
 /// that range, or the data's, on each side of the hinge.
 fn read_cpt(text: &str) -> Result<Valued, String> {
     let mut hsv = false;
-    let mut own = true;
+    let mut numbers = Numbers::Own;
     let mut stops = Vec::new();
     for (n, line) in text.lines().take(MAX_LINES).enumerate() {
         let l = line.trim();
@@ -468,7 +499,7 @@ fn read_cpt(text: &str) -> Result<Valued, String> {
             let c = c.to_ascii_uppercase();
             let key = c.trim_start_matches('#').split('=').next().unwrap_or("").trim();
             if matches!(key, "RANGE" | "HINGE" | "SOFT_HINGE" | "HARD_HINGE") {
-                own = false;
+                numbers = Numbers::Relative;
             }
             if let Some((_, m)) = c.split_once("COLOR_MODEL") {
                 hsv = m.contains("HSV");
@@ -485,7 +516,7 @@ fn read_cpt(text: &str) -> Result<Valued, String> {
         stops.push((z0, c0));
         stops.push((z1, c1));
     }
-    Ok(Valued { stops, own })
+    Ok(Valued { stops, numbers })
 }
 
 fn cpt_line(line: &str, hsv: bool) -> Option<[(f64, Rgba); 2]> {
@@ -726,18 +757,23 @@ mod tests {
         assert_eq!(gmt.values(), [0.0, 200.0, 200.0, 1500.0]);
 
         let many: String = (0..300).map(|i| format!("{i} {} 0 0\n", i % 256)).collect();
-        for (none, file) in [
-            ("0% 0 0 0\n100% 255 255 255\n", "percent.txt"),
-            ("5 1 2 3\n", "one.txt"),
-            ("5 1 1 1\n5 2 2 2\n", "one-value.txt"),
-            (&many, "resampled.txt"),
-            ("#\tRANGE = -8000/8000\n-1 0/0/0 1 9/9/9\n", "range.cpt"),
-            ("INTERPOLATION:DISCRETE\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "discrete.txt"),
-            ("INTERPOLATION:EXACT\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "exact.txt"),
-            ("100 1 1 1\n200 2 2 2\ninf 3 3 3\n", "endless.txt"),
-            ("# HARD_HINGE\n-1 0/0/0 1 9/9/9\n", "hinge.cpt"),
+        // Values of the data that it can't keep are a loss to say; numbers of another kind aren't.
+        for (none, file, loss) in [
+            ("0% 0 0 0\n100% 255 255 255\n", "percent.txt", false),
+            ("5 1 2 3\n", "one.txt", true),
+            ("5 1 1 1\n5 2 2 2\n", "one-value.txt", true),
+            (&many, "resampled.txt", true),
+            ("#\tRANGE = -8000/8000\n-1 0/0/0 1 9/9/9\n", "range.cpt", false),
+            ("INTERPOLATION:DISCRETE\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "discrete.txt", true),
+            ("INTERPOLATION:EXACT\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "exact.txt", true),
+            ("100 1 1 1\n200 2 2 2\ninf 3 3 3\n", "endless.txt", true),
+            ("# HARD_HINGE\n-1 0/0/0 1 9/9/9\n", "hinge.cpt", false),
         ] {
-            assert_eq!(read(none, Some(file)).unwrap()[0].values(), [0.0; 0], "{file}");
+            let (ramps, lost) = read_ramps_and_loss(none, Some(file), None, None, None).unwrap();
+            assert_eq!((ramps[0].values(), lost), (&[0.0; 0][..], loss), "{file}");
+        }
+        for (clean, file) in [("0 1 1 1\n9 2 2 2\n", "a.txt"), ("0 0/0/0 9 9/9/9\n", "a.cpt"), (&text, "relief.rgisramp")] {
+            assert!(!read_ramps_and_loss(clean, Some(file), None, None, None).unwrap().1, "{file}");
         }
         let qgis = "# QGIS Generated Color Map Export File\nINTERPOLATION:INTERPOLATED\n100,255,0,0,255,a\n200,0,255,0,255,b\n";
         assert_eq!(read(qgis, Some("qgis.txt")).unwrap()[0].values(), [100.0, 200.0]);
@@ -769,6 +805,8 @@ mod tests {
             ("0 1 1 1\n0 2 2 2\n900 2 2 2\n", "first value"),
             (&many, "not 65"),
             ("0 1 1 1 0\n9 2 2 2 255\n", "opaque"),
+            // One that is never drawn, between two others at its value.
+            ("0 1 1 1\n5 1 1 1\n5 3 3 3 0\n5 2 2 2\n9 2 2 2\n", "opaque"),
             ("0% 1 1 1\n100% 2 2 2\n", "no values of its own"),
         ] {
             let refused = stops(bad, "mine.txt").unwrap_err();

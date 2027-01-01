@@ -34,6 +34,14 @@ A map service offered legend pictures that RustGIS does not show, so they were l
 
 **What to do:** Use a service with short HTTP or HTTPS addresses for its legend pictures.
 
+### `dropped.ramp-values` { #dropped.ramp-values }
+
+A palette file's colours were added as a colour ramp without the values it ties them to. The ramp is drawn as any other, spread over the layer's stretch.
+
+**Where you see it:** adding a GDAL color-relief or GMT palette file (`ramp.add`) that is a QGIS export of discrete or exact colours, has an endless value (`inf`) or a single one, or has more than 256 colours.
+
+**What to do:** To draw a raster at the file's values, write it with up to 256 colours, each at its own finite value (from QGIS, export the colour map with linear interpolation), or type the values as "stops".
+
 ### `dropped.ring` { #dropped.ring }
 
 A polygon ring was left out. Rings that could not be read, or that have no area, are skipped, and a format with no holes keeps only the outer edge of each polygon.

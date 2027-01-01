@@ -831,7 +831,9 @@ the Browser, where right-click deletes one. **Publish › Save As › Color Ramp
 project's custom ramps to a file.
 
 A color ramp file (`.rgisramp`) is JSON: a list of ramps (or one ramp on its own), each with a
-`name`, a `kind` (`sequential`, the default, `diverging` or `qualitative`) and its `stops`:
+`name`, a `kind` (`sequential`, the default, `diverging` or `qualitative`) and its `stops`. One
+saved with a ramp that keeps a file's values (below) is an object instead, with the list under
+`ramps` beside its `format` and what it `requires`:
 
 ```json
 [{
@@ -874,10 +876,11 @@ colored at them instead of over its stretch: `raster.symbology` with `"stopsFrom
 [Rasters](data.md#rasters)). The values aren't kept when they aren't the data's own or can't all
 be: percentages, a GMT palette with a `RANGE` or a hinge in its comments (its numbers are spread
 over the data), a QGIS color map export that is discrete or exact, a file with an endless value
-(`inf`) or a single one, or a file of more than 256 colors. A project or a
-`.rgisramp` file with such a ramp needs `ramp-values`: an older RustGIS refuses it rather than lose
-the values. Deleting the ramp from the project takes that away; layers already colored at its
-values keep them.
+(`inf`) or a single one, or a file of more than 256 colors. A notice says when values in the data's
+units were left out. A project or a `.rgisramp` file with a ramp that keeps values needs
+`ramp-values`: an older RustGIS refuses it rather than lose them. Deleting the ramp takes that away,
+unless another such ramp or a saved step with `"stopsFromRamp": true` still needs it; layers already
+colored at its values keep them.
 
 Sequential and diverging ramps blend between their stops; when there are as many classes as
 stops, each class takes a stop's color exactly, so a stepped palette keeps its colors. A

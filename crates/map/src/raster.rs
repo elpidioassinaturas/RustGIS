@@ -4188,6 +4188,8 @@ impl TryFrom<StopsFile> for RasterStops {
     }
 }
 
+const NOT_OPAQUE: &str = "a stop's colour must be opaque";
+
 impl RasterStops {
     pub const COUNT: std::ops::RangeInclusive<usize> = 2..=64;
 
@@ -4202,7 +4204,7 @@ impl RasterStops {
             return Err(format!("stops must be in ascending order of value: {a} comes before {b}"));
         }
         if at.iter().any(|(_, c)| c.a() != 255) {
-            return Err("a stop's colour must be opaque".into());
+            return Err(NOT_OPAQUE.into());
         }
         Ok(RasterStops { at, stepped })
     }
@@ -4214,6 +4216,10 @@ impl RasterStops {
         let name = ramp.name();
         if ramp.values().is_empty() {
             return Err(Self::ramp_without_values(name));
+        }
+        // Every colour, as the next step drops one between two others at the same value.
+        if ramp.stops().iter().any(|(_, c)| c.a() != 255) {
+            return Err(format!("the color ramp '{name}': {NOT_OPAQUE}"));
         }
         // Each value once, with the colour that ends at it and the one that starts at it.
         let mut at: Vec<(f64, Rgba, Rgba)> = Vec::with_capacity(ramp.values().len());

@@ -10,7 +10,7 @@ use rustgis_data::loss::Note;
 use rustgis_data::raster::grads;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType};
 use rustgis_map::color::RampKind;
-use rustgis_map::palette::{RampFormat, read_ramps};
+use rustgis_map::palette::{RampFormat, read_ramps_and_loss};
 use rustgis_map::{Layer, Map, Ramp};
 use serde_json::{Value, json};
 
@@ -205,7 +205,7 @@ pub fn commands() -> Vec<C> {
             if format.unwrap_or_else(|| RampFormat::detect(file, &text)) == RampFormat::Json {
                 crate::project::check_format(text.trim_start_matches('\u{feff}'), "colour ramp file")?;
             }
-            let ramps = read_ramps(&text, file, format, ps(p, "name"), kind)?;
+            let (ramps, values_lost) = read_ramps_and_loss(&text, file, format, ps(p, "name"), kind)?;
             if let Some(r) = ramps.iter().find(|r| Ramp::from_name(r.name()).is_some()) {
                 return Err(format!("'{}' is the name of a built-in colour scheme; rename the ramp", r.name()));
             }
@@ -218,6 +218,16 @@ pub fn commands() -> Vec<C> {
                 // A ramp with the same name is replaced.
                 s.project.ramps.retain(|t| !t.name().eq_ignore_ascii_case(r.name()));
                 s.project.ramps.push(r);
+            }
+            if values_lost {
+                // From a GDAL or GMT file, which holds one ramp.
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedRampValues,
+                    crate::notice_text::NoticeText::format(
+                        "{name}: the file's colors were added, without the values it ties them to: they can't be kept, so \"stopsFromRamp\" can't draw a raster at them",
+                        [("name", names.join(", ").into())],
+                    ),
+                );
             }
             Ok(json!({"added": names}))
         }).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))

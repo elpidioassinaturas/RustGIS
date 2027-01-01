@@ -357,6 +357,27 @@ fn stops_from_a_ramp_without_values_are_refused() {
     assert!(replaced.contains("isn't the one the layer has"), "{replaced}");
     s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "relief", "stopsFromRamp": true})).unwrap();
     assert_eq!(stops(&s, id), Some((vec![0.0, 9.0], false)));
+    // One with the same colours and spacing is taken, at the values it has now.
+    s.run("ramp.add", &json!({"text": "100 0 0 0\n109 255 255 255\n", "file": "relief.txt"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stopsFromRamp": true})).unwrap();
+    assert_eq!(stops(&s, id), Some((vec![100.0, 109.0], false)));
+    // Gone from the project, it isn't said never to have had values.
+    s.run("ramp.remove", &json!({"name": "relief"})).unwrap();
+    let gone = s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stopsFromRamp": true})).unwrap_err();
+    assert!(gone.contains("'relief' isn't in the project any more"), "{gone}");
+}
+
+/// A palette file's values that a ramp can't keep are said when it is added, not only when they are
+/// asked for.
+#[test]
+fn a_palette_added_without_its_values_says_so() {
+    let (mut s, _) = with_relief();
+    let said = |s: &Session| s.notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedRampValues)).count();
+    s.run("ramp.add", &json!({"text": "0% 0 0 0\n100% 255 255 255", "file": "percent.txt"})).unwrap();
+    assert_eq!(said(&s), 0, "nothing lost");
+    s.run("ramp.add", &json!({"text": "INTERPOLATION:DISCRETE\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "file": "classes.txt"})).unwrap();
+    assert_eq!(said(&s), 1);
+    assert!(s.notices.last().unwrap().text.starts_with("classes: the file's colors were added, without the values"));
 }
 
 /// A project requires `ramp-values` while a ramp of its list keeps a file's values, and no longer

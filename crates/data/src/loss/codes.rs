@@ -16,6 +16,14 @@ loss_codes! {
         "Use a service with short HTTP or HTTPS addresses for its legend pictures.",
         "adding a map service layer (WMS or similar) that offers legends.",
     ),
+    DroppedRampValues => (
+        "dropped.ramp-values",
+        Dropped,
+        "A palette file's colours were added as a colour ramp without the values it ties them to. The ramp is drawn as any other, spread over the layer's stretch.",
+        "To draw a raster at the file's values, write it with up to 256 colours, each at its own finite value (from QGIS, export the colour map with linear interpolation), or type the values as \"stops\".",
+        "adding a GDAL color-relief or GMT palette file (`ramp.add`) that is a QGIS export of discrete or exact colours, has an endless value (`inf`) or a single one, or has more than 256 colours.",
+        code: ["\"stops\""],
+    ),
     DroppedRing => (
         "dropped.ring",
         Dropped,
