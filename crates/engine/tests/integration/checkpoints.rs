@@ -99,6 +99,8 @@ fn a_logged_script_that_deletes_an_earlier_checkpoint_runs_again() {
     run(&mut s, "project.clearLog", json!({}));
     let script = "project.deleteCheckpoint {\"name\": \"a\"}\nlayer.remove {\"layer\": \"Lakes\"}";
     run(&mut s, "script.run", json!({"script": script}));
+    let script = run(&mut s, "project.sessionScript", json!({"format": "command"}))["text"].clone();
+    assert_eq!(script.as_str().unwrap().lines().filter(|l| l.starts_with("project.deleteCheckpoint")).count(), 1, "{script}");
     let mut again = world();
     run(&mut again, "script.run", json!({"script": script}));
     assert_eq!(layers(&again), layers(&s));
