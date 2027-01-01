@@ -1559,8 +1559,7 @@ fn line_strokes(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     // Gradients and tapers that markers or an arrow now leave undrawn, and colours and widths they
-    // now do. And
-    // strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
+    // now do. And strokes drawn as markers or an arrow that now hold a cap, join or dash other than they had
     // (given, or the default for one left out), which they keep but don't draw with: comparing an
     // unmatched edit against the unmatched stroke at its place so resets combined with adding or
     // removing another stroke still notify, without notifying for unchanged moves or added defaults.

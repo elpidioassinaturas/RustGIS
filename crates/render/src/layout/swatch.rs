@@ -257,8 +257,8 @@ fn widened(s: &rustgis_map::Symbol, strokes: &[LineStroke], width: f32, fits: im
             if !takes(&st) {
                 return st;
             }
-            // A taper's two widths by the same factor.
-            let by = own(&st) / stroke_width(&st, s).max(f32::MIN_POSITIVE);
+            // A taper's two widths by the same factor; nothing widens one of no width at all.
+            let by = if widest > 0.0 { width / widest } else { 0.0 };
             let taper = st.tapered().map(|t| rustgis_map::LineTaper { from: t.from * by, to: t.to * by }).or(st.taper);
             LineStroke { width: Some(own(&st)), dash: st.dash.map(dashes), taper, ..st }
         };
