@@ -1625,6 +1625,7 @@
           "select-table",
           "delete-table-rows",
           "raster-color-stops",
+          "size-legend-values",
           "ramp-values"
         ],
         "type": "string"
@@ -1921,6 +1922,7 @@
     "select-table",
     "delete-table-rows",
     "raster-color-stops",
+    "size-legend-values",
     "ramp-values"
   ],
   "x-rustgis-reads-format": 2,
