@@ -205,6 +205,103 @@ fn a_replaced_checkpoint_is_said_though_its_script_fails() {
     assert!(said.iter().any(|t| t == "Checkpoint \"a\" was replaced."), "{said:?}");
 }
 
+fn said_since(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().map(|n| n.text.clone()).collect()
+}
+
+#[test]
+fn a_deleted_checkpoint_leaves_the_project_and_the_others() {
+    let mut s = world();
+    take(&mut s, "a");
+    take(&mut s, "b");
+    add_city(&mut s);
+    let (cities, undo) = (rows(&s, "Cities"), s.undo.len());
+    let mark = s.notice_mark();
+    assert_eq!(run(&mut s, "project.deleteCheckpoint", json!({"name": " a "})), json!({"name": "a", "deleted": true, "count": 1}));
+    assert_eq!(said_since(&s, mark), ["Checkpoint \"a\" was deleted."]);
+    assert_eq!(names(&mut s), ["b"]);
+    assert_eq!((rows(&s, "Cities"), s.undo.len()), (cities, undo));
+    let gone = "no checkpoint named \"a\" (project.checkpoints lists them; they last until the project closes)";
+    assert_eq!(s.run("project.restore", &json!({"name": "a"})).unwrap_err(), gone);
+    let mark = s.notice_mark();
+    assert_eq!(run(&mut s, "project.deleteCheckpoint", json!({"name": "a"})), json!({"name": "a", "deleted": false, "count": 1}));
+    assert_eq!(said_since(&s, mark), ["No checkpoint is named \"a\": nothing was deleted."]);
+    for params in [json!({}), json!({"name": null}), json!({"name": "  "})] {
+        assert_eq!(s.run("project.deleteCheckpoint", &params).unwrap_err(), "name is required", "{params}");
+    }
+    assert_eq!(names(&mut s), ["b"]);
+    restore(&mut s, "b");
+    assert_eq!(rows(&s, "Cities"), cities - 1);
+}
+
+#[test]
+fn a_deleted_checkpoint_is_said_though_its_script_fails() {
+    let mut s = world();
+    take(&mut s, "a");
+    let mark = s.notice_mark();
+    let script = "project.deleteCheckpoint {\"name\": \"a\"}\nlayer.remove {\"layer\": \"no such\"}";
+    assert!(s.run("script.run", &json!({"script": script})).is_err());
+    assert!(names(&mut s).is_empty());
+    let said = said_since(&s, mark);
+    assert!(said.iter().any(|t| t == "Checkpoint \"a\" was deleted."), "{said:?}");
+}
+
+#[test]
+fn an_agent_deletes_its_own_checkpoints_not_the_users() {
+    let mut s = world();
+    take(&mut s, "mine");
+    s.actor = Some("agent".into());
+    take(&mut s, "its");
+    let err = s.run("project.deleteCheckpoint", &json!({"name": "mine"})).unwrap_err();
+    assert_eq!(err, "an agent cannot delete \"mine\": the user took it");
+    run(&mut s, "project.deleteCheckpoint", json!({"name": "its"}));
+    assert_eq!(names(&mut s), ["mine"]);
+    // Taking one under the user's name doesn't make it the agent's to delete.
+    take(&mut s, "mine");
+    assert_eq!(s.run("project.deleteCheckpoint", &json!({"name": "mine"})).unwrap_err(), err);
+    take(&mut s, "its");
+    s.actor = None;
+    run(&mut s, "project.deleteCheckpoint", json!({"name": "its"}));
+    run(&mut s, "project.deleteCheckpoint", json!({"name": "mine"}));
+    assert!(names(&mut s).is_empty());
+}
+
+/// The session's script deletes what the session deleted: past ten, the oldest checkpoint would go
+/// instead, and here it is the one restored (#6077).
+#[test]
+fn the_session_script_deletes_the_checkpoints_the_session_did() {
+    let mut s = world();
+    take(&mut s, "a");
+    let cities = rows(&s, "Cities");
+    for n in 1..crate::checkpoints::MAX_CHECKPOINTS {
+        take(&mut s, &format!("c{n}"));
+    }
+    run(&mut s, "project.deleteCheckpoint", json!({"name": "c1"}));
+    take(&mut s, "last");
+    add_city(&mut s);
+    restore(&mut s, "a");
+    assert_eq!(lines_running(&mut s, "python", "project.deleteCheckpoint").len(), 1);
+    let script = run(&mut s, "project.sessionScript", json!({"format": "command"}))["text"].clone();
+    let mut again = world();
+    run(&mut again, "script.run", json!({"script": script}));
+    assert_eq!(names(&mut again), names(&mut s));
+    assert_eq!(rows(&again, "Cities"), cities);
+}
+
+/// A script that deletes a checkpoint taken before the log began still does its other steps.
+#[test]
+fn a_logged_script_that_deletes_an_earlier_checkpoint_runs_again() {
+    let mut s = world();
+    take(&mut s, "a");
+    run(&mut s, "project.clearLog", json!({}));
+    let script = "project.deleteCheckpoint {\"name\": \"a\"}\nlayer.remove {\"layer\": \"Lakes\"}";
+    run(&mut s, "script.run", json!({"script": script}));
+    let mut again = world();
+    run(&mut again, "script.run", json!({"script": script}));
+    assert_eq!(layers(&again), layers(&s));
+    assert!(!layers(&again).contains(&"Lakes".to_string()));
+}
+
 #[test]
 fn a_checkpoint_taken_before_save_as_keeps_the_new_name() {
     let dir = std::env::temp_dir().join(format!("rustgis-checkpoint-{}", std::process::id()));
