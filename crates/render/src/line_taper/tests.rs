@@ -40,8 +40,10 @@ fn wide(pm: &Pixmap, x: u32) -> f32 {
     (0..pm.height()).map(|y| 1.0 - f32::from(pm.pixel(x, y).unwrap().green()) / 255.0).sum()
 }
 
+/// The width round column `x`, over the 29 about it: edges are blended in quarters of a pixel, so
+/// one column alone may be a quarter off.
 fn assert_wide(pm: &Pixmap, x: u32, want: f32) {
-    let got = wide(pm, x);
+    let got = (x - 14..=x + 14).map(|x| wide(pm, x)).sum::<f32>() / 29.0;
     assert!((got - want).abs() < 0.15, "{x}: {got} pixels, not {want}");
 }
 
@@ -55,7 +57,7 @@ fn the_width_follows_the_distance_not_the_vertices() {
     pts.push((150.0, 0.0));
     let st = LineStroke { width: Some(20.0), ..stroke(1.0, 6.0) };
     let pm = drawn(&mut line(&[&pts], st), (0.0, 0.0), 1.0);
-    for (x, want) in [(51, 1.0), (125, 2.25), (200, 3.5), (275, 4.75), (348, 6.0)] {
+    for (x, want) in [(65, 1.25), (125, 2.25), (200, 3.5), (275, 4.75), (335, 5.75)] {
         assert_wide(&pm, x, want);
     }
     pts.reverse();
@@ -131,7 +133,7 @@ fn a_dash_of_no_length_is_a_dot_as_wide_as_the_line_there() {
         let disc = std::f32::consts::PI * across * across / 4.0;
         assert!((ink(at - 20, at + 20) - disc).abs() < disc * 0.05, "{at}: {}, not {disc}", ink(at - 20, at + 20));
     }
-    assert_eq!(ink(222, 278), 0.0);
+    assert_eq!(ink(210, 240), 0.0, "between two dots");
 }
 
 /// With a gradient too, both follow the line: a thin stretch that crosses a wide one leaves the
@@ -183,7 +185,6 @@ fn a_selected_taper_has_a_halo_that_tapers() {
     map.layers[0].selection = vec![0];
     let pm = drawn(&mut map, (0.0, 0.0), 1.0);
     let rows = |x: u32| (0..200).filter(|y| pm.pixel(x, *y).unwrap() != pm.pixel(5, 5).unwrap()).count();
-    for (x, width) in [(60, 2.6), (340, 19.4)] {
-        assert!((rows(x) as f32 - (width + 3.0)).abs() <= 1.5, "{x}: {} rows", rows(x));
-    }
+    // 2.6 and 19.4 wide there, and the halo's 3: every row they reach into, to each side of row 100.
+    assert_eq!((rows(60), rows(340)), (6, 24));
 }

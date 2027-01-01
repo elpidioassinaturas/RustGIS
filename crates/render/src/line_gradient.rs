@@ -233,7 +233,6 @@ const WHOLE_EDGE: u32 = 128;
 /// Draws `along` in `g`'s colours with `stroke`, `shift` pixels to the right of its direction,
 /// dashed in `dash` pixels; from `taper`'s first width to its second, in pixels, where it has one,
 /// `stroke` then as wide as the wider.
-#[expect(clippy::too_many_arguments, reason = "a line, its colours and how it is stroked")]
 pub(crate) fn draw(
     pm: &mut Canvas,
     along: &Along,

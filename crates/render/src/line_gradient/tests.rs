@@ -446,7 +446,7 @@ fn many(pm: &mut crate::Canvas, every: bool) {
             continue;
         }
         let g = LineGradient { from: Rgba::new(255, 0, 0, 200), to: BLUE };
-        super::draw(pm, &super::Along::of_path(&path), g, &stroke, (i % 5 == 0).then_some(&[14.0, 6.0][..]), (i % 2) as f32 * 5.0);
+        super::draw(pm, &super::Along::of_path(&path), g, &stroke, None, (i % 5 == 0).then_some(&[14.0, 6.0][..]), (i % 2) as f32 * 5.0);
     }
 }
 
@@ -536,7 +536,7 @@ fn blended_features_hold_their_gradients_whole() {
             if n == 1 {
                 pm.stroke_path(&path, &crate::paint(Rgba::rgb(0, 120, 0), 1.0), &wide(24.0), tiny_skia::Transform::identity(), None);
             }
-            super::draw(pm, &super::Along::of_path(&path), FADE, &wide(12.0), None, 0.0);
+            super::draw(pm, &super::Along::of_path(&path), FADE, &wide(12.0), None, None, 0.0);
         };
         together.next_feature(blend);
         feature(&mut together);
@@ -583,6 +583,7 @@ fn a_picture_past_memory_fails_the_canvas() {
         let look = super::Look {
             shades: [tiny_skia::PremultipliedColorU8::TRANSPARENT; 256],
             stroke: tiny_skia::Stroke::default(),
+            taper: None,
             edge: tiny_skia::Paint::default(),
             near: 1.0,
             past: 1.0,
