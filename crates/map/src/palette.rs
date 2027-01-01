@@ -154,7 +154,7 @@ fn ramp(name: &str, kind: RampKind, mut stops: Vec<(f64, Rgba)>) -> Result<Custo
 }
 
 /// The colours of a file that ties them to values: `own` when those are in the data's units, not
-/// percentages or positions.
+/// percentages or positions, and each is where its colour stands.
 struct Valued {
     stops: Vec<(f64, Rgba)>,
     own: bool,
@@ -164,6 +164,8 @@ struct Valued {
 /// (#4002), when they are its own and every one still has its stop.
 fn valued_ramp(name: &str, Valued { stops, own }: Valued) -> Result<CustomRamp, String> {
     let ramp = ramp(name, RampKind::Sequential, stops.clone())?;
+    // One that is no number (a QGIS class up to `inf`) has no place among a raster's stops.
+    let own = own && stops.iter().all(|s| s.0.is_finite());
     let mut stops = stops;
     sort(&mut stops);
     let values: Vec<f64> = stops.iter().map(|s| s.0).collect();
@@ -353,13 +355,19 @@ fn stepped_values(mut stops: Vec<(f64, Rgba)>) -> Vec<(f64, Rgba)> {
 
 /// `value R G B [A]` lines (or a colour name instead of numbers), separated by spaces, tabs,
 /// commas or colons; values may be percentages; `nv` (no data) lines are skipped. QGIS colour
-/// map exports (`value,R,G,B,A,label`) read the same way.
+/// map exports (`value,R,G,B,A,label`) read the same way, though in a discrete or exact one a value
+/// isn't where its colour starts, so it isn't the ramp's own to keep.
 fn read_gdal(text: &str) -> Result<Valued, String> {
     let mut stops = Vec::new();
     let mut percent = None;
+    let mut blended = true;
     for (n, line) in text.lines().take(MAX_LINES).enumerate() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.to_ascii_uppercase().starts_with("INTERPOLATION") {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(how) = line.to_ascii_uppercase().strip_prefix("INTERPOLATION") {
+            blended &= how.trim_start_matches([':', ' ']) == "INTERPOLATED";
             continue;
         }
         let t: Vec<&str> = line.split([' ', '\t', ',', ':']).filter(|t| !t.is_empty()).collect();
@@ -389,7 +397,7 @@ fn read_gdal(text: &str) -> Result<Valued, String> {
         stops.push((0.0, stops.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(Rgba::TRANSPARENT, |s| s.1)));
         stops.push((1.0, stops.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map_or(Rgba::TRANSPARENT, |s| s.1)));
     }
-    Ok(Valued { stops, own: percent != Some(true) })
+    Ok(Valued { stops, own: blended && percent != Some(true) })
 }
 
 /// The colour names GDAL knows (its whole list), and the X11 grey levels GMT palettes use
@@ -721,12 +729,18 @@ mod tests {
         for (none, file) in [
             ("0% 0 0 0\n100% 255 255 255\n", "percent.txt"),
             ("5 1 2 3\n", "one.txt"),
+            ("5 1 1 1\n5 2 2 2\n", "one-value.txt"),
             (&many, "resampled.txt"),
             ("#\tRANGE = -8000/8000\n-1 0/0/0 1 9/9/9\n", "range.cpt"),
+            ("INTERPOLATION:DISCRETE\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "discrete.txt"),
+            ("INTERPOLATION:EXACT\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "exact.txt"),
+            ("100 1 1 1\n200 2 2 2\ninf 3 3 3\n", "endless.txt"),
             ("# HARD_HINGE\n-1 0/0/0 1 9/9/9\n", "hinge.cpt"),
         ] {
             assert_eq!(read(none, Some(file)).unwrap()[0].values(), [0.0; 0], "{file}");
         }
+        let qgis = "# QGIS Generated Color Map Export File\nINTERPOLATION:INTERPOLATED\n100,255,0,0,255,a\n200,0,255,0,255,b\n";
+        assert_eq!(read(qgis, Some("qgis.txt")).unwrap()[0].values(), [100.0, 200.0]);
         // Words in a comment that aren't GMT's own keys change nothing.
         assert_eq!(read("# Range of hills = high\n0 0/0/0 9 9/9/9\n", Some("a.cpt")).unwrap()[0].values(), [0.0, 9.0]);
         for bad in [
@@ -752,7 +766,7 @@ mod tests {
         let many: String = (0..65).map(|i| format!("{i} {i} 0 0\n")).collect();
         for (bad, why) in [
             ("0 1 1 1\n200 2 2 2\n200 3 3 3\n900 3 3 3\n", "blends"),
-            ("0 1 1 1\n0 2 2 2\n900 2 2 2\n", "blends"),
+            ("0 1 1 1\n0 2 2 2\n900 2 2 2\n", "first value"),
             (&many, "not 65"),
             ("0 1 1 1 0\n9 2 2 2 255\n", "opaque"),
             ("0% 1 1 1\n100% 2 2 2\n", "no values of its own"),

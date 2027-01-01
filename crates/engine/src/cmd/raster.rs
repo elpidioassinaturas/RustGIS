@@ -4012,21 +4012,24 @@ fn with_ramp_stops<'a>(s: &Session, p: &'a Value) -> Result<std::borrow::Cow<'a,
     if !takes_stops(p) {
         return Err("\"stopsFromRamp\" colors a Stretch or a Shaded Relief: give one of them as \"type\"".into());
     }
-    let own = || {
-        let layer = s.map().layer(s.layer_id(p).ok()?)?;
-        Some(layer.raster.as_ref()?.style.renderer.ramp()?.name().to_string())
+    let layer = s.layer_id(p)?;
+    // A name given that is no ramp at all is refused as it is without the key.
+    let ramp = match ps(p, "ramp") {
+        Some(name) => s.ramp(name)?,
+        None => s
+            .map()
+            .layer(layer)
+            .and_then(|l| l.raster.as_ref()?.style.renderer.ramp())
+            .ok_or("\"stopsFromRamp\" needs a \"ramp\": the layer has none")?,
     };
-    let name = ps(p, "ramp").map(str::to_string).or_else(own).ok_or("\"stopsFromRamp\" needs a \"ramp\": the layer has none")?;
-    let Some(ramp) = s.project.ramps.iter().find(|r| r.name().eq_ignore_ascii_case(name.trim())) else {
-        // A name given that is no ramp at all is refused as it is without the key.
-        if ps(p, "ramp").is_some() {
-            s.ramp(&name)?;
-        }
-        return Err(format!(
-            "the color ramp '{name}' has no values of its own: only one added from a GDAL or GMT file in the data's units has"
-        ));
-    };
-    let stops = RasterStops::from_ramp(ramp)?;
+    let name = ramp.name();
+    let listed = s.project.ramps.iter().find(|r| r.name().eq_ignore_ascii_case(name));
+    let listed = listed.ok_or_else(|| RasterStops::ramp_without_values(name))?;
+    // The layer's copy may be of a ramp since replaced in the project by another of its name.
+    if rustgis_map::Ramp::custom(listed) != ramp {
+        return Err(format!("the project's color ramp '{name}' isn't the one the layer has any more: give it as \"ramp\" to use it"));
+    }
+    let stops = RasterStops::from_ramp(listed)?;
     let mut p = p.clone();
     if let Some(given) = p.as_object_mut() {
         given.remove("stopsFromRamp");

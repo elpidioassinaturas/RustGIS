@@ -849,7 +849,8 @@ A ramp from a GDAL or GMT file also keeps the file's own values in the project, 
 colored at them instead of over its stretch: `raster.symbology` with `"stopsFromRamp": true` (see
 [Rasters](data.md#rasters)). The values aren't kept when they aren't the data's own or can't all
 be: percentages, a GMT palette with a `RANGE` or a hinge in its comments (its numbers are spread
-over the data), a file of a single value, or one of more than 256 colors. A project or a
+over the data), a QGIS color map export that is discrete or exact, a file with an endless value
+(`inf`) or a single one, or a file of more than 256 colors. A project or a
 `.rgisramp` file with such a ramp needs `ramp-values`: an older RustGIS refuses it rather than lose
 the values. Deleting the ramp from the project takes that away; layers already colored at its
 values keep them.

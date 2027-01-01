@@ -358,6 +358,15 @@ fn stops_from_a_ramp_without_values_are_refused() {
         assert!(refused.contains(why), "{p}: {refused}");
         assert_eq!(style(&s, id), &was, "{p}");
     }
+    let unknown = s.run("raster.symbology", &json!({"layer": "nowhere", "stopsFromRamp": true})).unwrap_err();
+    assert!(unknown.contains("nowhere"), "{unknown}");
+    // The layer's own ramp, replaced in the project by another of its name, isn't taken for it.
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "relief"})).unwrap();
+    s.run("ramp.add", &json!({"text": "0 0 0 0\n9 255 255 255\n", "file": "relief.txt"})).unwrap();
+    let replaced = s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stopsFromRamp": true})).unwrap_err();
+    assert!(replaced.contains("isn't the one the layer has"), "{replaced}");
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "relief", "stopsFromRamp": true})).unwrap();
+    assert_eq!(stops(&s, id), Some((vec![0.0, 9.0], false)));
 }
 
 /// A project requires `ramp-values` while a ramp of its list keeps a file's values, and no longer
