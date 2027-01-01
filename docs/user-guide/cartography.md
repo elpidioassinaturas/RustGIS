@@ -655,9 +655,9 @@ A project with one requires the `line-gradient-expressions` capability as well.
 
 A stroke can change width along the line too, as a flow that grows: **Taper** › **Start to end** gives
 it two widths, where the line starts and where it ends. It starts at a quarter of the stroke's own
-**Width**, which is kept, greyed out, until the taper is turned off. The width changes evenly with
-the distance along the line, through all its bends and parts as a gradient does, and the two can be
-used together. In a PDF or an SVG a tapered stroke is a vector, unless it has a gradient. Markers and
+**Width**, which is kept, greyed out, until the taper is turned off; widths the layer takes from a
+field aren't drawn on that stroke either. The width changes evenly with the distance along the line,
+through all its bends and parts as a gradient does, and the two can be used together. In a PDF or an SVG a tapered stroke is a vector, unless it has a gradient. Markers and
 arrows don't take a taper; for a flow that ends in a head, put a stroke of a marker **At the
 end** over it. Export QGIS Style writes the width halfway along, and says so. By command, `"taper"`
 on a stroke, in points:

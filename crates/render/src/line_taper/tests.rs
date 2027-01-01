@@ -65,6 +65,30 @@ fn the_width_follows_the_distance_not_the_vertices() {
     assert_wide(&pm, 125, 4.75);
 }
 
+/// A line past the view's edge, farther than the symbol's own width reaches, still shows the part
+/// of its taper that is inside.
+#[test]
+fn a_wide_taper_off_the_view_shows_its_inner_edge() {
+    let pm = drawn(&mut line(&[&[(-150.0, 124.0), (150.0, 124.0)]], stroke(64.0, 54.0)), (0.0, 0.0), 1.0);
+    // 24 pixels above the top edge, and 32 to 27 wide to each side.
+    for (x, want) in [(65, 7.75), (200, 5.5), (335, 3.25)] {
+        assert_wide(&pm, x, want);
+    }
+}
+
+/// Merged, lines that meet head to head stay two, each widening the way it runs.
+#[test]
+fn merged_lines_each_taper_on_their_own() {
+    let mut map = line(&[&[(-150.0, 0.0), (0.0, 0.0)]], stroke(1.0, 6.0));
+    let other = [(150.0, 0.0), (0.0, 0.0)].map(|(x, y)| merc_to_lonlat(Coord::new(x, y))).to_vec();
+    map.layers[0].dataset.push(Some(Geometry::Line(vec![other])), Vec::new());
+    map.layers[0].merged = true;
+    let pm = drawn(&mut map, (0.0, 0.0), 1.0);
+    for (x, want) in [(80, 2.0), (125, 3.5), (275, 3.5), (320, 2.0)] {
+        assert_wide(&pm, x, want);
+    }
+}
+
 /// Zoomed in until both ends are far off the view, and out until the line would draw from its
 /// thinned copy, a place on the line keeps its width; a layer past memory says it may not.
 #[test]
