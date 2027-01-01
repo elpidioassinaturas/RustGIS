@@ -3,7 +3,7 @@
 //! palettes, all read into [`CustomRamp`]s.
 //!
 //! The other formats tie colours to data values; a ramp keeps their relative spacing, from the
-//! lowest value (0) to the highest (1).
+//! lowest value (0) to the highest (1), and, from a GDAL or GMT file, the values beside it (#4002).
 
 use roxmltree::{Node, ParsingOptions};
 use serde_json::Value;
@@ -82,8 +82,8 @@ pub fn read_ramps(
     let mut ramps = match format {
         RampFormat::Json => read_json(text)?,
         RampFormat::Qgis => read_qgis(text, fallback)?,
-        RampFormat::Gdal => vec![ramp(fallback, RampKind::Sequential, read_gdal(text)?)?],
-        RampFormat::Cpt => vec![ramp(fallback, RampKind::Sequential, read_cpt(text)?)?],
+        RampFormat::Gdal => vec![valued_ramp(fallback, read_gdal(text)?)?],
+        RampFormat::Cpt => vec![valued_ramp(fallback, read_cpt(text)?)?],
     };
     if ramps.is_empty() {
         return Err("the file has no colour ramps".into());
@@ -105,7 +105,7 @@ pub fn read_ramps(
     if let Some(k) = kind {
         ramps = ramps
             .into_iter()
-            .map(|r| CustomRamp::new(r.name(), k, r.stops().iter().map(|&(p, c)| (Some(p), c)).collect()))
+            .map(|r| CustomRamp::new(r.name(), k, r.stops().iter().map(|&(p, c)| (Some(p), c)).collect())?.with_values(r.values().to_vec()))
             .collect::<Result<_, _>>()?;
     }
     Ok(ramps)
@@ -116,16 +116,18 @@ fn read_json(text: &str) -> Result<Vec<CustomRamp>, String> {
     match serde_json::from_str::<Value>(text).map_err(bad)? {
         Value::Array(a) if a.len() > MAX_RAMPS => Err(format!("a colour ramp file holds at most {MAX_RAMPS} ramps")),
         v @ Value::Array(_) => serde_json::from_value(v).map_err(bad),
+        // With a header, the list is under `ramps` (#4002).
+        Value::Object(mut file) if file.contains_key("ramps") => match file.remove("ramps") {
+            Some(Value::Array(a)) if a.len() > MAX_RAMPS => Err(format!("a colour ramp file holds at most {MAX_RAMPS} ramps")),
+            ramps => serde_json::from_value(ramps.unwrap_or_default()).map_err(bad),
+        },
         v => serde_json::from_value(v).map(|r| vec![r]).map_err(bad),
     }
 }
 
-/// A ramp from stops at any positions: they are scaled to 0..=1 (a stable sort keeps hard
-/// edges in order) and, past [`MAX_RAMP_STOPS`], resampled evenly.
+/// A ramp from stops at any positions: they are [`sort`]ed, scaled to 0..=1 and, past [`MAX_RAMP_STOPS`], resampled evenly.
 fn ramp(name: &str, kind: RampKind, mut stops: Vec<(f64, Rgba)>) -> Result<CustomRamp, String> {
-    stops.retain(|s| s.0.is_finite());
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-    stops.dedup();
+    sort(&mut stops);
     let (Some(lo), Some(hi)) = (stops.first().map(|s| s.0), stops.last().map(|s| s.0)) else {
         return Err(format!("{name}: the file has no colours"));
     };
@@ -149,6 +151,31 @@ fn ramp(name: &str, kind: RampKind, mut stops: Vec<(f64, Rgba)>) -> Result<Custo
             .collect();
     }
     CustomRamp::new(name, kind, stops.into_iter().map(|(p, c)| (Some(p), c)).collect())
+}
+
+/// The colours of a file that ties them to values: `own` when those are in the data's units, not
+/// percentages or positions.
+struct Valued {
+    stops: Vec<(f64, Rgba)>,
+    own: bool,
+}
+
+/// The ramp of a GDAL or GMT file, which keeps its values beside the positions [`ramp`] gives them
+/// (#4002), when they are its own and every one still has its stop.
+fn valued_ramp(name: &str, Valued { stops, own }: Valued) -> Result<CustomRamp, String> {
+    let ramp = ramp(name, RampKind::Sequential, stops.clone())?;
+    let mut stops = stops;
+    sort(&mut stops);
+    let values: Vec<f64> = stops.iter().map(|s| s.0).collect();
+    let spread = values.first() < values.last();
+    if own && spread && values.len() == ramp.stops().len() { ramp.with_values(values) } else { Ok(ramp) }
+}
+
+/// Stops by value, without repeated ones: a stable sort keeps hard edges in order.
+fn sort(stops: &mut Vec<(f64, Rgba)>) {
+    stops.retain(|s| s.0.is_finite());
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stops.dedup();
 }
 
 /// The colour at `t` of stops sorted by position.
@@ -327,7 +354,7 @@ fn stepped_values(mut stops: Vec<(f64, Rgba)>) -> Vec<(f64, Rgba)> {
 /// `value R G B [A]` lines (or a colour name instead of numbers), separated by spaces, tabs,
 /// commas or colons; values may be percentages; `nv` (no data) lines are skipped. QGIS colour
 /// map exports (`value,R,G,B,A,label`) read the same way.
-fn read_gdal(text: &str) -> Result<Vec<(f64, Rgba)>, String> {
+fn read_gdal(text: &str) -> Result<Valued, String> {
     let mut stops = Vec::new();
     let mut percent = None;
     for (n, line) in text.lines().take(MAX_LINES).enumerate() {
@@ -362,7 +389,7 @@ fn read_gdal(text: &str) -> Result<Vec<(f64, Rgba)>, String> {
         stops.push((0.0, stops.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(Rgba::TRANSPARENT, |s| s.1)));
         stops.push((1.0, stops.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map_or(Rgba::TRANSPARENT, |s| s.1)));
     }
-    Ok(stops)
+    Ok(Valued { stops, own: percent != Some(true) })
 }
 
 /// The colour names GDAL knows (its whole list), and the X11 grey levels GMT palettes use
@@ -420,14 +447,21 @@ fn looks_like_cpt(text: &str) -> bool {
 }
 
 /// `z0 color0 z1 color1` lines: a colour is `r/g/b`, `r g b`, `#RRGGBB`, a grey level, a name,
-/// `h-s-v`, or `c/m/y/k`. Background, foreground and no-data (`B`, `F`, `N`) lines are skipped.
-fn read_cpt(text: &str) -> Result<Vec<(f64, Rgba)>, String> {
+/// `h-s-v`, or `c/m/y/k`. Background, foreground and no-data (`B`, `F`, `N`) lines are skipped. In
+/// a file with a `RANGE` or a hinge in its comments the numbers are relative: GMT spreads them over
+/// that range, or the data's, on each side of the hinge.
+fn read_cpt(text: &str) -> Result<Valued, String> {
     let mut hsv = false;
+    let mut own = true;
     let mut stops = Vec::new();
     for (n, line) in text.lines().take(MAX_LINES).enumerate() {
         let l = line.trim();
         if let Some(c) = l.strip_prefix('#') {
             let c = c.to_ascii_uppercase();
+            let key = c.trim_start_matches('#').split('=').next().unwrap_or("").trim();
+            if matches!(key, "RANGE" | "HINGE" | "SOFT_HINGE" | "HARD_HINGE") {
+                own = false;
+            }
             if let Some((_, m)) = c.split_once("COLOR_MODEL") {
                 hsv = m.contains("HSV");
                 if m.contains("CMYK") {
@@ -443,7 +477,7 @@ fn read_cpt(text: &str) -> Result<Vec<(f64, Rgba)>, String> {
         stops.push((z0, c0));
         stops.push((z1, c1));
     }
-    Ok(stops)
+    Ok(Valued { stops, own })
 }
 
 fn cpt_line(line: &str, hsv: bool) -> Option<[(f64, Rgba); 2]> {
@@ -663,6 +697,69 @@ mod tests {
         // Many segments are resampled down to the most stops a ramp keeps.
         let many: String = (0..400).map(|i| format!("{i} {} {} {}/0/0\n", i % 256, i + 1, (i + 1) % 256)).collect();
         assert_eq!(read(&many, Some("m.cpt")).unwrap()[0].stops().len(), MAX_RAMP_STOPS);
+    }
+
+    /// A GDAL or GMT file's values stay beside the positions, in its own units, through the ramp
+    /// file and a change of kind (#4002); numbers that aren't the data's are not kept.
+    #[test]
+    fn gdal_and_gmt_ramps_keep_their_values() {
+        let gdal = &read("756 201 199 160\n0 78 122 82\n2700 250 248 242\n", Some("relief.txt")).unwrap()[0];
+        assert_eq!(gdal.values(), [0.0, 756.0, 2700.0]);
+        assert_eq!(gdal.stops()[1], (0.28, Rgba::rgb(201, 199, 160)));
+        let text = serde_json::to_string(gdal).unwrap();
+        assert!(text.contains(r##"{"pos":0.28,"color":"#C9C7A0","value":756.0}"##), "{text}");
+        assert_eq!(&read(&text, Some("relief.rgisramp")).unwrap()[0], gdal);
+        assert_eq!(&read(&format!(r#"{{"format": 2, "requires": ["ramp-values"], "ramps": [{text}]}}"#), None).unwrap()[0], gdal);
+        let kind = read_ramps("0 red\n9 blue", Some("a.txt"), None, None, Some(RampKind::Diverging)).unwrap();
+        assert_eq!((kind[0].kind(), kind[0].values()), (RampKind::Diverging, &[0.0, 9.0][..]));
+        // Evenly spaced, the stops are still written with their values.
+        assert_eq!(serde_json::from_str::<CustomRamp>(&serde_json::to_string(&kind[0]).unwrap()).unwrap(), kind[0]);
+        let gmt = &read("0 10/20/30 200 10/20/30\n200 40/50/60 1500 40/50/60\n", Some("steps.cpt")).unwrap()[0];
+        assert_eq!(gmt.values(), [0.0, 200.0, 200.0, 1500.0]);
+
+        let many: String = (0..300).map(|i| format!("{i} {} 0 0\n", i % 256)).collect();
+        for (none, file) in [
+            ("0% 0 0 0\n100% 255 255 255\n", "percent.txt"),
+            ("5 1 2 3\n", "one.txt"),
+            (&many, "resampled.txt"),
+            ("#\tRANGE = -8000/8000\n-1 0/0/0 1 9/9/9\n", "range.cpt"),
+            ("# HARD_HINGE\n-1 0/0/0 1 9/9/9\n", "hinge.cpt"),
+        ] {
+            assert_eq!(read(none, Some(file)).unwrap()[0].values(), [0.0; 0], "{file}");
+        }
+        // Words in a comment that aren't GMT's own keys change nothing.
+        assert_eq!(read("# Range of hills = high\n0 0/0/0 9 9/9/9\n", Some("a.cpt")).unwrap()[0].values(), [0.0, 9.0]);
+        for bad in [
+            r##"{"name": "some", "stops": [{"pos": 0, "color": "#000000", "value": 1}, "#ffffff"]}"##,
+            r##"{"name": "down", "stops": [{"pos": 0, "color": "#000000", "value": 2}, {"pos": 1, "color": "#ffffff", "value": 1}]}"##,
+        ] {
+            assert!(read(bad, None).is_err(), "{bad}");
+        }
+    }
+
+    /// A raster's stops at a ramp's own values: blended, or stepped where the colours change at
+    /// once; what stops can't hold is refused, never approximated.
+    #[test]
+    fn stops_from_a_ramps_values() {
+        use crate::raster::RasterStops;
+        let stops = |text: &str, file: &str| RasterStops::from_ramp(&read(text, Some(file)).unwrap()[0]);
+        let (a, b, c) = (Rgba::rgb(1, 1, 1), Rgba::rgb(2, 2, 2), Rgba::rgb(3, 3, 3));
+        assert_eq!(stops("0 1 1 1\n756 2 2 2\n", "a.txt"), RasterStops::new(vec![(0.0, a), (756.0, b)], false));
+        let steps = "0 1/1/1 200 1/1/1\n200 2/2/2 500 2/2/2\n500 3/3/3 900 3/3/3\n";
+        assert_eq!(stops(steps, "a.cpt"), RasterStops::new(vec![(0.0, a), (200.0, b), (500.0, c)], true));
+        // A colour that only starts at the last value is kept.
+        assert_eq!(stops("0 1 1 1\n200 1 1 1\n200 2 2 2\n", "a.txt"), RasterStops::new(vec![(0.0, a), (200.0, b)], true));
+        let many: String = (0..65).map(|i| format!("{i} {i} 0 0\n")).collect();
+        for (bad, why) in [
+            ("0 1 1 1\n200 2 2 2\n200 3 3 3\n900 3 3 3\n", "blends"),
+            ("0 1 1 1\n0 2 2 2\n900 2 2 2\n", "blends"),
+            (&many, "not 65"),
+            ("0 1 1 1 0\n9 2 2 2 255\n", "opaque"),
+            ("0% 1 1 1\n100% 2 2 2\n", "no values of its own"),
+        ] {
+            let refused = stops(bad, "mine.txt").unwrap_err();
+            assert!(refused.contains(why) && refused.contains("'mine'"), "{refused}");
+        }
     }
 
     #[test]

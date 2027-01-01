@@ -222,7 +222,7 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"added": names}))
         }).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .params(
-            r#"{"path"?: "*.rgisramp|*.xml|*.qml|*.txt|*.cpt", "text"?: file contents, "data"?: base64 file, "file"?: file name for "text" or "data", "format"?: "rgisramp"|"qgis"|"gdal"|"cpt", "name"?: name for a single ramp, "kind"?: "sequential"|"diverging"|"qualitative"}"#,
+            r#"{"path"?: "*.rgisramp|*.xml|*.qml|*.txt|*.cpt" (a GDAL .txt's or GMT .cpt's ramp keeps the file's values, for raster.symbology's stopsFromRamp), "text"?: file contents, "data"?: base64 file, "file"?: file name for "text" or "data", "format"?: "rgisramp"|"qgis"|"gdal"|"cpt", "name"?: name for a single ramp, "kind"?: "sequential"|"diverging"|"qualitative"}"#,
         ),
         C::new("ramp.remove", "Delete Color Ramp", "Browser", |s, p| {
             let name = ps(p, "name").ok_or("name is required")?;
@@ -2900,7 +2900,7 @@ fn item_output_within(
             if s.project.ramps.is_empty() {
                 return Err("the project has no custom colour ramps; add some with Add Color Ramp File".into());
             }
-            ("ramps".to_string(), out.json(&s.project.ramps)?)
+            ("ramps".to_string(), crate::project::ramp_file_within(&s.project.ramps, out)?)
         }
         "template" => {
             s.project.ensure_imports_complete()?;

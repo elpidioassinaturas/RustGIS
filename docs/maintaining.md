@@ -84,10 +84,10 @@ same files. New and changed code follows these rules; not every existing reader 
   binding's `params` need a capability (using an object envelope `{"requires", "bindings"}` in
   preferences so older builds expecting a plain array refuse instead of misinterpreting them), and
   refuse unknown capabilities on load (#2642). A presentation (`.rgispres`) or notebook
-  (`.rgisnb`) saved on its own has the header only when it needs a capability. Reports, bookmarks,
-  colour ramps and locators hold nothing that needs one yet, so they are written without a header,
-  but their readers refuse one they don't know. A deep learning package has its version in
-  `package.json`. A release reads
+  (`.rgisnb`) saved on its own has the header only when it needs a capability, and so does a colour
+  ramp file, its list then under `ramps`. Reports, bookmarks and locators hold nothing that needs
+  one yet, so they are written without a header, but their readers refuse one they don't know. A deep
+  learning package has its version in `package.json`. A release reads
   `.rgis` format 2 before any writes it (`READ_FORMAT` and `CAPABILITIES` in
   `crates/engine/src/project.rs`), so what is added to format 2 after that comes with a capability
   name, added to `CAPABILITIES` where it is read.
@@ -158,6 +158,9 @@ classes as they are, where an older reader ignores it and makes them anew),
 `shaded-relief-rock-hachures` (a Shaded Relief's rock hachures, stored as `rock_hachures`, left out
 when none, or set by a saved step's `"rockHachures"` object on a Shaded Relief or in a recorded
 relief preset's settings, where `false` and `null` are none),
+`ramp-values` (a color ramp of the project's list that keeps the values of the GDAL or GMT file it
+was read from, stored as `value` beside each stop's `pos`, left out when none; or a saved step's
+`"stopsFromRamp": true`; the copy of a ramp a layer draws has none),
 `raster-color-stops` (a Stretch's or a Shaded Relief's colours at fixed values, stored as `stops`,
 left out when none, or set by a saved step's `"stops"` or `"stepped": true`, or in a recorded relief
 preset's settings),

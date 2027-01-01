@@ -4206,6 +4206,39 @@ impl RasterStops {
         Ok(RasterStops { at, stepped })
     }
 
+    /// The stops at the values a ramp kept from its file ([`crate::color::CustomRamp::values`]).
+    /// Where two colours share a value, a hard edge, stops can only hold each colour up to the next:
+    /// `stepped`, and a ramp that also blends between two values is refused.
+    pub fn from_ramp(ramp: &crate::color::CustomRamp) -> Result<RasterStops, String> {
+        let name = ramp.name();
+        if ramp.values().is_empty() {
+            return Err(format!(
+                "the color ramp '{name}' has no values of its own: only one added from a GDAL or GMT file in the data's units has"
+            ));
+        }
+        // Each value once, with the colour that ends at it and the one that starts at it.
+        let mut at: Vec<(f64, Rgba, Rgba)> = Vec::with_capacity(ramp.values().len());
+        for (v, (_, c)) in ramp.values().iter().zip(ramp.stops()) {
+            match at.last_mut() {
+                Some((last, _, starts)) if *last == *v => *starts = *c,
+                _ => at.push((*v, *c, *c)),
+            }
+        }
+        let stepped = at.iter().any(|(_, ends, starts)| ends != starts);
+        let blends = at.array_windows().any(|[(_, _, a), (_, b, _)]| a != b);
+        if stepped && (blends || at.first().is_some_and(|(_, ends, starts)| ends != starts)) {
+            return Err(format!(
+                "the color ramp '{name}' both blends between values and changes color at once at some: a raster's stops do one or the other"
+            ));
+        }
+        // The last colour of a stepped ramp starts at the value before the last.
+        if stepped && at.last().is_some_and(|(_, ends, starts)| ends == starts) {
+            at.pop();
+        }
+        let at = at.into_iter().map(|(v, _, starts)| (v, starts)).collect();
+        RasterStops::new(at, stepped).map_err(|e| format!("the color ramp '{name}': {e}"))
+    }
+
     /// Refuses a list of `n` stops that is too short or too long ([`Self::COUNT`]).
     pub fn check_count(n: usize) -> Result<(), String> {
         if Self::COUNT.contains(&n) {

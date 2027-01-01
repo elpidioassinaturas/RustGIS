@@ -845,6 +845,15 @@ file is named after the file and is sequential; the `ramp.add` command takes a `
 (`rgisramp`, `qgis`, `gdal` or `cpt`) for text without a file name. A file with more than 256
 colors is resampled to 256 evenly spaced stops.
 
+A ramp from a GDAL or GMT file also keeps the file's own values in the project, so a raster can be
+colored at them instead of over its stretch: `raster.symbology` with `"stopsFromRamp": true` (see
+[Rasters](data.md#rasters)). The values aren't kept when they aren't the data's own or can't all
+be: percentages, a GMT palette with a `RANGE` or a hinge in its comments (its numbers are spread
+over the data), a file of a single value, or one of more than 256 colors. A project or a
+`.rgisramp` file with such a ramp needs `ramp-values`: an older RustGIS refuses it rather than lose
+the values. Deleting the ramp from the project takes that away; layers already colored at its
+values keep them.
+
 Sequential and diverging ramps blend between their stops; when there are as many classes as
 stops, each class takes a stop's color exactly, so a stepped palette keeps its colors. A
 qualitative ramp gives each class the next stop, starting again after the last. A layer keeps

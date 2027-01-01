@@ -100,6 +100,10 @@ impl Project {
         if self.shared.iter().any(|item| item.kind == crate::cmd::geolens::MAP_KIND && item.remote.is_some()) {
             required.push(super::SHARED_ITEM_MAP);
         }
+        // Only the list's ramps keep their file's values: a layer's copy has none (#4002).
+        if keep_values(&self.ramps) && !required.contains(&super::RAMP_VALUES) {
+            required.push(super::RAMP_VALUES);
+        }
         for name in style_capabilities(&self.styles) {
             if !required.contains(&name) {
                 required.push(name);
@@ -316,6 +320,8 @@ enum Opened {
     Notebook,
     /// The style file `style.add` takes.
     Styles,
+    /// The color ramp file `ramp.add` takes: RustGIS's own, as another tool's lists nothing.
+    Ramps,
     /// The layer file, one layer or a group, that `layer.addLayerFile` takes.
     LayerFile,
     /// The map file or project that `map.import` takes.
@@ -357,6 +363,7 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
             .map(|notebook| notebook_requires(&notebook, depth, reads))
             .unwrap_or_default(),
         Opened::Styles => style_file_items(text).map(|styles| style_capabilities(&styles)).unwrap_or_default(),
+        Opened::Ramps => ramp_file_items(text).map(|ramps| ramp_file_requires(&ramps)).unwrap_or_default(),
         Opened::LayerFile => {
             crate::project::check_format(text, "layer file").ok().and_then(|()| layer_text_requires(text)).unwrap_or_default()
         }
@@ -832,6 +839,7 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         "task.import" => (Opened::Task, data_else_text()),
         "notebook.open" => (Opened::Notebook, data_else_text()),
         "style.add" => (Opened::Styles, data_else_text()),
+        "ramp.add" => (Opened::Ramps, data_else_text()),
         "style.import" => (Opened::StyleSource, data_else_text()),
         "layer.addLayerFile" => (Opened::LayerFile, data_else_text()),
         "map.import" => (Opened::MapFile, data_else_text()),
@@ -1086,6 +1094,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-texture", command_sets_texture),
     ("shaded-relief-rock-hachures", command_sets_rock_hachures),
     (super::RASTER_COLOR_STOPS, command_sets_color_stops),
+    (super::RAMP_VALUES, command_takes_ramp_values),
     ("layout-publication-crs", command_gives_publication_crs),
     ("layout-element-anchor", command_anchors_element),
     ("raster-classify-manual", command_classes_raster_by_hand),
@@ -1441,13 +1450,28 @@ fn command_sets_color_stops(id: &str, params: &Value) -> bool {
     let sets = |p: &Value| matches!(crate::cmd::raster::color_stops(p, None), Ok(Some(_)));
     match id {
         "raster.symbology" => {
-            let takes = crate::cmd::raster::symbology_is_relief(params) || crate::cmd::raster::symbology_kind(params) == "stretch";
-            takes && (sets(params) || (params.get("stops").is_none() && params.get("stepped") == Some(&Value::Bool(true))))
+            crate::cmd::raster::takes_stops(params)
+                && (sets(params) || (params.get("stops").is_none() && params.get("stepped") == Some(&Value::Bool(true))))
         }
         "raster.reliefPreset" => params.get("settings").is_some_and(sets),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_color_stops)),
         _ => false,
     }
+}
+
+/// A saved `raster.symbology` that colours a raster at the values its ramp kept (#4002): an older
+/// reader runs it without the key, saying nothing, and would spread the ramp over the stretch.
+fn command_takes_ramp_values(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.symbology" => crate::cmd::raster::takes_stops(params) && params.get("stopsFromRamp") == Some(&Value::Bool(true)),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_takes_ramp_values)),
+        _ => false,
+    }
+}
+
+/// Whether any of a project's color ramps keeps its file's values.
+fn keep_values(ramps: &[rustgis_map::color::CustomRamp]) -> bool {
+    ramps.iter().any(|r| !r.values().is_empty())
 }
 
 /// A saved `raster.symbology` that sets a Shaded Relief's rock hachures (#5195): an older reader
@@ -5690,6 +5714,36 @@ pub(crate) fn style_file_items(text: &str) -> Result<Vec<super::StyleItem>, Stri
     serde_json::from_str::<StyleFile>(text).map(|file| file.styles).map_err(not_one)
 }
 
+/// A color ramp file: the bare list of ramps, as ramp files have always been written, or, when a
+/// ramp keeps its file's values, that list under `ramps` with a header, as a style file has one
+/// ([`style_file_within`]).
+pub(crate) fn ramp_file_within(ramps: &[rustgis_map::color::CustomRamp], out: Output<'_>) -> Result<Vec<u8>, String> {
+    let requires = ramp_file_requires(ramps);
+    if requires.is_empty() {
+        return out.json(&ramps);
+    }
+    #[derive(Serialize)]
+    struct RampFile<'a> {
+        format: u32,
+        requires: Vec<&'static str>,
+        ramps: &'a [rustgis_map::color::CustomRamp],
+    }
+    out.json(&RampFile { format: FORMAT, requires, ramps })
+}
+
+fn ramp_file_requires(ramps: &[rustgis_map::color::CustomRamp]) -> Vec<&'static str> {
+    if keep_values(ramps) { vec![super::RAMP_VALUES] } else { Vec::new() }
+}
+
+/// The ramps of a RustGIS color ramp file's `text`, as `ramp.add` reads it, once its header is
+/// checked.
+fn ramp_file_items(text: &str) -> Result<Vec<rustgis_map::color::CustomRamp>, String> {
+    use rustgis_map::palette::{RampFormat, read_ramps};
+    let text = text.trim_start_matches('\u{feff}');
+    crate::project::check_format(text, "color ramp file")?;
+    read_ramps(text, None, Some(RampFormat::Json), None, None)
+}
+
 /// What a layer file's header requires for `layer`.
 fn layer_file_requires(layer: &Layer) -> Vec<&'static str> {
     let mut requires = layer_capabilities(layer);
@@ -7742,6 +7796,18 @@ mod tests {
             (&["raster-color-stops"], "raster.symbology", json!({"stops": [[0, "#000000"], [9, "#FFFFFF"]]})),
             (&["raster-color-stops"], "raster.symbology", json!({"type": "stretch", "stepped": true})),
             (&[], "raster.symbology", json!({"type": "stretch", "stops": null})),
+            // At the values its ramp kept (#4002).
+            (&[crate::project::RAMP_VALUES], "raster.symbology", json!({"type": "shadedRelief", "stopsFromRamp": true})),
+            (&[crate::project::RAMP_VALUES], "raster.symbology", json!({"ramp": "relief", "stopsFromRamp": true})),
+            (&[], "raster.symbology", json!({"ramp": "relief", "stopsFromRamp": false})),
+            (&[], "raster.symbology", json!({"type": "classify", "stopsFromRamp": true})),
+            (
+                &[crate::project::RAMP_VALUES],
+                "ramp.add",
+                json!({"text": r##"{"name": "a", "stops": [{"pos": 0, "color": "#000000", "value": 1}, {"pos": 1, "color": "#FFFFFF", "value": 9}]}"##}),
+            ),
+            (&[], "ramp.add", json!({"text": r##"{"name": "a", "stops": ["#000000", "#FFFFFF"]}"##})),
+            (&[], "ramp.add", json!({"text": "0 0 0 0\n9 255 255 255\n", "format": "gdal"})),
             (&[], "raster.symbology", json!({"type": "stretch", "stops": [[9, "#000000"], [0, "#FFFFFF"]]})),
             (&[], "raster.symbology", json!({"type": "classify", "stops": [[0, "#000000"], [9, "#FFFFFF"]]})),
             (
