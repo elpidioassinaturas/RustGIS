@@ -216,11 +216,10 @@ pub(in crate::cmd::layout) fn auto_grid_kind(s: &Session, kind: &ElementKind, p:
 
 /// A new grid as `default`, of the type its options `p` don't name: `auto`, unless they give what
 /// only a graticule reads or a step, which is in degrees where no type says otherwise (#4530). One
-/// too wide for degrees is refused where the map would have had a measured grid: it was meant for it.
+/// too wide for degrees is refused, not cut to them without a word.
 pub(in crate::cmd::layout) fn new_grid(p: &Value, default: Grid, auto: GridKind) -> Result<Grid, String> {
     const WIDEST: f64 = rustgis_map::layout::MAX_GRATICULE_STEP;
-    if auto == GridKind::Measured
-        && !gives(p, "type")
+    if !gives(p, "type")
         && let Some((k, v)) = ["step", "stepY"].into_iter().find_map(|k| f(p, k).filter(|v| *v > WIDEST).map(|v| (k, v)))
     {
         return Err(format!(

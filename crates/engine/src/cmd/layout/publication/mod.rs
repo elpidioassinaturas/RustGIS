@@ -178,7 +178,7 @@ fn push_credit_warnings(warnings: &mut Vec<String>, info: &crate::render::MapCre
 /// layout math); only if legend placement shifts scale across a layer's scale threshold (or a
 /// cold local archive finishes reading during layout) does a second full render pass run (at most
 /// two source retries; tile credit lookups themselves are non-blocking). A measured grid that the
-/// fitted frame draws with another step or system than estimated takes up to two more passes, for
+/// fitted frame draws with another step or system than estimated takes up to two more passes,
 /// and one that comes out past the scale its kind was picked for, one more, for at most six passes
 /// total (#4530).
 pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResult {

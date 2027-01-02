@@ -93,11 +93,14 @@ fn a_new_grid_given_what_only_a_graticule_reads_is_one() {
         assert_eq!(g.step, options["step"].as_f64().unwrap_or(0.0), "{options}");
     }
     // Metres, by the look of it: not cut to 90 degrees without a word.
-    for (key, kind) in [("step", "a step in metres"), ("stepY", "a step across")] {
-        let (mut s, id) = framed(SIRGAS_23S, 25_000.0);
-        let err = s.run("layout.addElement", &json!({"kind": "grid", "frame": id, key: 1000})).expect_err(kind);
+    for (projection, key) in [(SIRGAS_23S, "step"), (SIRGAS_23S, "stepY"), ("mercator", "step"), ("equirectangular", "stepY")] {
+        let (mut s, id) = framed(projection, 25_000.0);
+        let err = s.run("layout.addElement", &json!({"kind": "grid", "frame": id, key: 1000})).unwrap_err();
         assert!(err.contains("1000 is too wide for degrees"), "{err}");
         assert!(grids(&s).is_empty());
+        // The widest one is taken as it is.
+        s.run("layout.addElement", &json!({"kind": "grid", "frame": id, key: 90})).unwrap();
+        assert_eq!(grids(&s)[0].kind, GridKind::Graticule);
     }
     // A step of 0 picks one, so it says nothing of the unit.
     let (mut s, id) = framed(SIRGAS_23S, 25_000.0);

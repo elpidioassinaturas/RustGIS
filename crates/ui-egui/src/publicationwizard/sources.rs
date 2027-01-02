@@ -22,9 +22,9 @@ pub(super) fn reference_step(ui: &mut egui::Ui, d: &mut Draft, map: &Map) {
 /// The reference's box and the tick that leaves it out, as two rows of a step's grid.
 fn reference_rows(ui: &mut egui::Ui, d: &mut Draft, map: &Map) {
     let language = sheet_language();
-    // The sheet's scale isn't known yet: where it may bring a measured grid, a name for either kind.
+    // The sheet's scale isn't known yet: where it may bring a measured grid, it is named as either.
     let hint = if d.elements.frame_grid && GridKind::auto(map, 0.0) == GridKind::Measured {
-        format!("{}\n{} · {}: {{grid}}", language.projection, language.datum, language.grid)
+        language.reference_with_a_grid().join("\n")
     } else {
         language.reference(d.elements.frame_grid).join("\n")
     };

@@ -111,6 +111,12 @@ impl SheetLanguage {
         [self.projection, if graticule { self.datum_graticule } else { self.datum }]
     }
 
+    /// The same lines where the sheet's grid may be a graticule or a measured one, as its scale will
+    /// say: a name for either.
+    pub fn reference_with_a_grid(self) -> [String; 2] {
+        [self.projection.to_string(), format!("{} · {}: {{grid}}", self.datum, self.grid)]
+    }
+
     /// A projection's name with a UTM zone's called as this language calls it.
     pub fn projection_name(self, name: &str) -> String {
         match name.strip_prefix("UTM zone ") {

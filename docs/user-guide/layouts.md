@@ -250,7 +250,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     answer's `grid` lists them. `"grid"` also takes a frame grid's options (`{"step": 5}`,
     `{"type": "measured"}`, `{"edges": ["bottom"]}`; a graticule takes no `crs`, `short` or `mgrs`,
     and a measured grid no `format` or `hemisphere`; given a `step`, a `format` or a `hemisphere`
-    and no `type`, it is a graticule, as a step is in degrees unless the type says otherwise); the strips inside the frame follow its
+    and no `type`, it is a graticule, as a step is in degrees, up to 90, unless the type says
+    otherwise); the strips inside the frame follow its
     labels, edges and `labelSize`. A measured grid given no `step` keeps the round one the frame
     draws (one past the widest a grid stores, 10,000,000 units, is picked again when drawn). The
     reference text names the step drawn ("UTM grid: 1 km", or "Grid: 1 km" in another system),

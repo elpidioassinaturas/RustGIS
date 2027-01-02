@@ -190,8 +190,9 @@ fn around_the_world([w, s, e, n]: [f64; 4]) -> bool {
     wide > 180.0 && n - s > 90.0
 }
 
-/// The smallest scale (its denominator) at which [`GridKind::auto`] takes a measured grid: that of
-/// the smallest topographic series, past which a zone's lines lean and bend across the map.
+/// The scale denominator up to which (1:1,000,000 and larger scales) [`GridKind::auto`] takes a
+/// measured grid: that of the smallest topographic series, past which a zone's lines lean and bend
+/// across the map.
 pub const MEASURED_GRID_SCALE: f64 = 1_000_000.0;
 /// The widest step of a measured grid, in its units.
 pub const MAX_MEASURED_STEP: f64 = 10_000_000.0;
