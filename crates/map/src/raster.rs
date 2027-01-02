@@ -2853,7 +2853,8 @@ fn is_kept_slice(name: &str, subdataset: Option<&str>) -> bool {
 
 /// A raster the project holds, `bytes` of a file named `name`, decoded as [`RasterLayer::reload`]
 /// decodes it: waited for, or off the window as its project opens ([`read_whole_off_frame`]). A
-/// scan goes back where it was laid, or in the pixel order its `exif` gives.
+/// scan goes back where it was laid, or in the pixel order its `exif` gives. One that had
+/// coordinates when added and has none in `bytes` says so, as [`read_placed`] does for a file.
 fn read_held(
     name: &str,
     bytes: Arc<Vec<u8>>,
@@ -2863,6 +2864,7 @@ fn read_held(
     exif: Option<rustgis_data::raster::ScanExif>,
 ) -> rustgis_data::Result<Raster> {
     use rustgis_data::raster::Crs;
+    let laid = placement.is_some();
     let read =
         |crs: Option<&str>| rustgis_data::raster::read_shared_page_with_crs(name, bytes.clone(), subdataset, placement.is_none(), crs);
     // A kept slice names its own system: given the store's too, it would be said set aside. One
@@ -2878,10 +2880,20 @@ fn read_held(
         }
         Some(r)
     });
-    slice.map_or_else(|| read(crs), Ok).and_then(|r| match (placement, exif) {
+    let mut r = slice.map_or_else(|| read(crs), Ok).and_then(|r| match (placement, exif) {
         (None, Some(mapping)) => r.with_scan_mapping(mapping),
         (placement, _) => placed(r, placement),
-    })
+    })?;
+    // A scan with no coordinates has a placement, so this one was placed by a file beside it, in a
+    // zip or on disk before the raster was packaged, which isn't held with it (#6402).
+    if !laid && !r.georeferenced {
+        r.lost.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedArchivedSidecar,
+            "the copy of its file held here has no coordinates: the world file or .aux.xml that placed it isn't kept with it, so it \
+             is drawn at a stand-in place; to place it, add the file again on the desktop from a folder that holds both",
+        ));
+    }
+    Ok(r)
 }
 
 /// Keeps in `sink` what the in-place reader's thread observed, for a read that gave its pixels.

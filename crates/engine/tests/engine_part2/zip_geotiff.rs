@@ -192,6 +192,72 @@ fn a_class_raster_in_a_projected_system_reopens_as_the_file_the_zip_held() {
     assert_eq!(look(&held(&t, reopened)), look(&original));
 }
 
+/// A TIFF of 4 by 3 bytes with no tags that place it.
+fn untagged() -> Vec<u8> {
+    let tags: [(u16, u16, u32); 9] =
+        [(256, 4, 4), (257, 4, 3), (258, 3, 8), (259, 3, 1), (262, 3, 1), (273, 4, 8), (277, 3, 1), (278, 4, 3), (279, 4, 12)];
+    let mut out = b"II\x2a\x00\x14\x00\x00\x00".to_vec();
+    out.extend([9u8; 12]);
+    out.extend((tags.len() as u16).to_le_bytes());
+    for (tag, kind, value) in tags {
+        out.extend(tag.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(value.to_le_bytes());
+    }
+    out.extend([0; 4]);
+    out
+}
+
+/// A project holds a zip's member, and a package a file from disk, without the world file or
+/// `.aux.xml` beside it. One that only such a file placed says so when it is opened again, and one
+/// whose own tags place it says nothing (#6402).
+#[test]
+fn a_held_raster_placed_by_a_file_beside_it_says_on_reopening_that_its_place_is_gone() {
+    const PRJ: &[u8] = br#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+    let dir = Dir::new("world");
+    let world = || vec![("m.tfw", b"0.01\n0\n0\n-0.01\n10.005\n45.035\n".to_vec()), ("m.prj", PRJ.to_vec())];
+    let aux = br#"<PAMDataset><SRS>EPSG:4326</SRS><GeoTransform>10, 0.01, 0, 45.04, 0, -0.01</GeoTransform></PAMDataset>"#;
+    let reopened = |add: &str, source: Value, save: &str, name: &str| {
+        let mut s = new_session(Project::default());
+        let added = s.run(add, &source).unwrap();
+        let place =
+            |s: &Session, id: u32| s.map().layer(id).unwrap().raster.as_ref().unwrap().preview_ok("test fixture").unwrap().transform;
+        let before = place(&s, added["layer"].as_u64().unwrap() as u32);
+        assert_eq!((before.origin_x, before.origin_y), (10.0, 45.04));
+        let path = dir.0.join(name).display().to_string();
+        s.run(save, &json!({"path": path})).unwrap();
+        let mut t = new_session(Project::default());
+        let mark = t.notice_mark();
+        t.run("project.open", &json!({"path": path})).unwrap();
+        let id = t.map().layers.iter().find(|l| l.name == "m").unwrap().id;
+        let losses: Vec<_> = t.notices_since(mark).iter().filter_map(|n| n.loss().map(|loss| (n.text.clone(), loss))).collect();
+        (place(&t, id) == before, losses)
+    };
+    let from_zip = |tif: Vec<u8>, beside: Vec<(&str, Vec<u8>)>, name: &str| {
+        let entries: Vec<(String, Vec<u8>)> = std::iter::once(("m.tif", tif)).chain(beside).map(|(n, b)| (n.to_string(), b)).collect();
+        let data = base64::engine::general_purpose::STANDARD.encode(rustgis_data::zip::write(&entries).unwrap());
+        reopened("layer.addDataBytes", json!({"fileName": "t.zip", "data": data, "layer": "m.tif"}), "project.saveAs", name)
+    };
+    let gone = (
+        "m: the copy of its file held here has no coordinates: the world file or .aux.xml that placed it isn't kept with it, so it \
+         is drawn at a stand-in place; to place it, add the file again on the desktop from a folder that holds both"
+            .to_string(),
+        rustgis_data::loss::LossCode::DroppedArchivedSidecar,
+    );
+    let said = (false, vec![gone]);
+    assert_eq!(from_zip(untagged(), world(), "world.rgis"), said);
+    assert_eq!(from_zip(untagged(), vec![("m.tif.aux.xml", aux.to_vec())], "aux.rgis"), said);
+    assert_eq!(from_zip(tiff(1.0), world(), "tagged.rgis"), (true, vec![]));
+    // On disk the project reads the file where it is, world file and all; a package holds only the file.
+    for (name, bytes) in std::iter::once(("m.tif", untagged())).chain(world()) {
+        std::fs::write(dir.0.join(name), bytes).unwrap();
+    }
+    let disk = json!({"path": dir.0.join("m.tif").display().to_string()});
+    assert_eq!(reopened("layer.addData", disk.clone(), "project.saveAs", "disk.rgis"), (true, vec![]));
+    assert_eq!(reopened("layer.addData", disk, "project.package", "disk.rgispkg"), said);
+}
+
 /// A zip holding a GeoTIFF with a sidecar giving it a scale of 0.1 (stored 28 is 2.8).
 fn zip_with_scale() -> Vec<u8> {
     let dir = Dir::new("scale");

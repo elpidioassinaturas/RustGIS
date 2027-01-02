@@ -273,9 +273,9 @@ A Shapefile had several spellings of a companion file and was read with just one
 
 ### `dropped.archived-sidecar` { #dropped.archived-sidecar }
 
-A file beside a GeoTIFF in a zip archive was not kept with the layer: its `.aux.xml` or world file applies to this session only, or its world file, `.prj` or external overviews were not used.
+A file beside a raster was not kept with the layer: the `.aux.xml` or world file beside a GeoTIFF in a zip archive applies to this session only, its world file, `.prj` or external overviews were not used, or a raster held in a project or package was placed only by such a file and is drawn at a stand-in place.
 
-**Where you see it:** adding a GeoTIFF member of a zip archive (`layer` naming the member) that has an `.aux.xml`, a world file or an `.ovr` beside it in the archive.
+**Where you see it:** adding a GeoTIFF member of a zip archive (`layer` naming the member) that has an `.aux.xml`, a world file or an `.ovr` beside it in the archive; opening a project, package, map or layer file that holds a copy of a raster only its `.aux.xml` or world file placed.
 
 **What to do:** Unzip the archive and add the GeoTIFF by itself, with a readable world file and .prj or .aux.xml beside it (external .ovr overviews aren't read for any GeoTIFF).
 

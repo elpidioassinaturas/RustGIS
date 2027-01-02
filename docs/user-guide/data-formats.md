@@ -194,7 +194,8 @@ address whose server answers byte ranges, only the member and the files beside i
 (`x.tif.aux.xml`, else `x.aux.xml`: the first that reads is used, and a skipped one is named) applies as one beside a file does, its no-data
 value, band names and classes, or the coordinate system or place it gives, for this session only, and a notice says so: they aren't kept when the project is saved and opened again. A scale and
 offset apply as for a GeoTIFF by itself, and `"scaled": false` keeps the stored values. A world file in the zip (`x.tfw`, `x.tifw` (`x.tiffw` for a `.tiff`) or `x.wld`, in any case) places a GeoTIFF without coordinates of its own
-in the system of the `x.prj` beside it, as one beside a file does, for this session only, and a notice says so; a GeoTIFF with
+in the system of the `x.prj` beside it, as one beside a file does, for this session only, and a notice says so; one without
+GeoTIFF tags, placed only by its world file or `.aux.xml`, is drawn at a stand-in place when the project is opened again, and a notice says that too. A GeoTIFF with
 its own coordinates keeps them, and a notice says when the world file places it differently. A `.ovr` in the zip is named in a
 notice and not read: an external `.tif.ovr` isn't read for a GeoTIFF by itself either. On the desktop, `layer.addData` of a zip's path reads the member in the background;
 `layer.addUrl`, `layer.addDownload` and uploads read it as the command runs. Add Data's file list and dropping a zip can't pick a member yet: they add the zip's layers and name its GeoTIFFs.
