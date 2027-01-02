@@ -15,22 +15,22 @@ use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 pub fn commands() -> Vec<C> {
     vec![
-        C::new("map.theme.add", "New Map Theme", "Layers", add).inputs(map_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("map.theme.add", "New Map Theme", "Home › Navigate › Themes", add).inputs(map_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"name": string (at most 120 characters; a number is added when another theme of the map has it), "map"?: name (default: the active map)} — records which of the map's layers, web tile layers and groups are visible now"#),
-        C::new("map.theme.apply", "Apply Map Theme", "Layers", apply).inputs(theme_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("map.theme.apply", "Apply Map Theme", "Home › Navigate › Themes", apply).inputs(theme_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"name": string, "map"?: name (default: the active map)} — shows and hides layers, web tile layers and groups as the theme records them, one undo step; what it doesn't record keeps its visibility, as does a web tile layer whose name doesn't say which record is its own"#),
-        C::new("map.theme.update", "Update Map Theme", "Layers", update).inputs(theme_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("map.theme.update", "Update Map Theme", "Home › Navigate › Themes", update).inputs(theme_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"name": string, "map"?: name (default: the active map)} — records the map's visibility now in place of the theme's"#),
-        C::new("map.theme.rename", "Rename Map Theme", "Layers", rename).inputs(theme_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("map.theme.rename", "Rename Map Theme", "Home › Navigate › Themes", rename).inputs(theme_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"name": string, "newName": string (at most 120 characters; a number is added when another theme of the map has it), "map"?: name}"#),
-        C::new("map.theme.remove", "Remove Map Theme", "Layers", remove).inputs(theme_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("map.theme.remove", "Remove Map Theme", "Home › Navigate › Themes", remove).inputs(theme_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .params(r#"{"name": string, "map"?: name} — a layout's map frame that follows it shows the map's layers again, and a notice names the frame"#),
-        C::new("map.themes", "Map Themes", "Layers", list).inputs(map_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("map.themes", "Map Themes", "Home › Navigate › Themes", list).inputs(map_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"map"?: name (default: the active map)} → [{name, visible: [names it shows], hidden: [names it hides], uncovered: how many of the map's it doesn't record, shared: how many web tile layers its records can't tell apart by name, missing: how many it records that the map no longer has}], counting layers, web tile layers and groups"#),
     ]
@@ -40,6 +40,16 @@ pub fn commands() -> Vec<C> {
 fn given_name(p: &Value, key: &str) -> Result<String, String> {
     let name = ps(p, key).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| format!("{key} is required"))?;
     super::within(key, "a map theme's name", name, MAX_THEME_NAME)
+}
+
+/// A name for a new theme of `map`: "Theme" and the first number none of them has, from one past
+/// how many there are.
+pub fn new_theme_name(map: &Map) -> String {
+    let count = map.themes.len();
+    let taken: std::collections::HashSet<String> = map.themes.iter().map(|t| t.name.to_lowercase()).collect();
+    // Of count + 1 numbers, the count themes can't hold them all.
+    let n = (count + 1..=2 * count + 1).find(|n| !taken.contains(&format!("theme {n}"))).unwrap_or(count + 1);
+    format!("Theme {n}")
 }
 
 /// The map and theme `p` names; the theme by its name, ignoring case.

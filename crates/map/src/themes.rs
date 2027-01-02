@@ -174,6 +174,29 @@ impl Map {
         Some(done)
     }
 
+    /// For each theme, whether the map shows what it records now: it covers every layer, group and
+    /// web tile layer the map has, and applying it would change none.
+    pub fn themes_shown(&self) -> Vec<bool> {
+        // Most themes differ from the map at some layer, which this finds without reading a whole
+        // theme into tables of its own, as a menu asks this on every frame.
+        let layers: HashMap<u32, bool> = self.layers.iter().map(|l| (l.id, l.visible)).collect();
+        let groups: HashMap<u32, bool> = self.groups.iter().map(|g| (g.id, g.visible)).collect();
+        let agree = |items: &[ThemeItem], now: &HashMap<u32, bool>| {
+            items.len() >= now.len() && items.iter().all(|e| now.get(&e.id).is_none_or(|v| *v == e.visible))
+        };
+        (self.themes.iter().enumerate())
+            .map(|(i, t)| {
+                agree(&t.layers, &layers)
+                    && agree(&t.groups, &groups)
+                    && self.theme_state(i).is_some_and(|s| {
+                        self.layers.iter().map(|l| l.visible).zip(s.layers).all(|(now, want)| want == Some(now))
+                            && self.groups.iter().map(|g| g.visible).zip(s.groups).all(|(now, want)| want == Some(now))
+                            && self.tiles.iter().map(|t| t.visible).zip(s.tiles).all(|(now, want)| want == Some(now))
+                    })
+            })
+            .collect()
+    }
+
     /// A copy to draw a page on, sharing this map's rows and pixels. Its streamed layers keep the
     /// window they hold and read for themselves from then on ([`Map::detach_reads`]); what they
     /// had still to say stays with this map.
@@ -611,6 +634,35 @@ mod tests {
         let page = layout.with_themes(&mut maps).unwrap();
         let shows = [1, 2].map(|id| page.frame_shows(&maps, id).unwrap().layers[0].name.clone());
         assert_eq!(shows, ["a", "b"]);
+    }
+
+    /// A theme is the one shown while the map's visibility is what it records, whatever the order
+    /// of the layers, and not once the map has something it doesn't record.
+    #[test]
+    fn the_themes_the_map_shows_are_told() {
+        let mut m = Map::new("Map");
+        let (a, b) = (layer(&mut m, "a"), layer(&mut m, "b"));
+        let group = m.add_group(LayerGroup::new("g"));
+        let push = |m: &mut Map, name: &str| {
+            let theme = m.record_theme(name.into()).unwrap();
+            m.themes.push(theme);
+        };
+        push(&mut m, "all");
+        m.layers.iter_mut().filter(|l| l.id == b).for_each(|l| l.visible = false);
+        push(&mut m, "a alone");
+        assert_eq!(m.themes_shown(), [false, true]);
+        m.layers.reverse();
+        assert_eq!(m.themes_shown(), [false, true], "in another order");
+        m.apply_theme(0).unwrap();
+        assert_eq!(m.themes_shown(), [true, false]);
+        m.groups[0].visible = false;
+        assert_eq!(m.themes_shown(), [false, false], "a group hidden");
+        m.groups[0].visible = true;
+        m.remove_layers(&[b]);
+        assert_eq!(m.themes_shown(), [true, true], "without the layer they differ by");
+        layer(&mut m, "c");
+        assert_eq!(m.themes_shown(), [false, false], "a layer neither records");
+        assert!(m.layers.iter().any(|l| l.id == a) && m.group(group).is_some());
     }
 
     #[test]

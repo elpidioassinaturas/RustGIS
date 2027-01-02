@@ -2049,6 +2049,7 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "map.extractTiles" => Dialog("extractTiles"),
         "map.repairTiles" => Dialog("repairTiles"),
         "bookmark.add" => Dialog("bookmark"),
+        "map.theme.add" => Dialog("theme"),
         "bookmark.import" => OpenItem("bookmarks"),
         "bookmark.save" => SaveItem("bookmarks"),
         "layer.addData" | "layer.addPhotos" => Command("ui.addData"),

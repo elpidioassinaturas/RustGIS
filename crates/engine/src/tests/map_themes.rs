@@ -598,3 +598,15 @@ fn a_frame_s_theme_shows_its_web_tiles_and_their_reach_is_reviewed() {
     s.run("layout.addFrame", &json!({})).unwrap();
     assert!(matches!(s.review(&scope, &export), Outcome::Refused(_)), "one frame draws the map's tiles");
 }
+
+/// The name New Map Theme offers is one no theme has, ignoring case.
+#[test]
+fn a_new_theme_is_offered_a_free_name() {
+    let mut s = stacked();
+    let offered = |s: &Session| crate::cmd::themes::new_theme_name(s.map());
+    assert_eq!(offered(&s), "Theme 1");
+    for (name, next) in [("THEME 2", "Theme 3"), ("Other", "Theme 3"), ("Theme 4", "Theme 5")] {
+        s.run("map.theme.add", &json!({"name": name})).unwrap();
+        assert_eq!(offered(&s), next, "after {name}");
+    }
+}

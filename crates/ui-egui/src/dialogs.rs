@@ -450,6 +450,21 @@ impl Dialogs {
         self.group_in_view(s, is_service).ok_or_else(gone)
     }
 
+    /// The map theme Rename Theme acts on; refused once its map or the theme is gone, or when opened
+    /// without one. A theme is known by its name, as its commands and the frames that follow it know it.
+    fn on_theme(&self, s: &Session) -> Result<String, String> {
+        if self.layer.is_empty() {
+            return Err(tl!("No map theme was chosen; reopen the dialog from Home › Navigate › Themes.").into());
+        }
+        if !self.field_map.as_ref().is_some_and(|owner| owner.in_view(s)) {
+            return Err(tl!("The active project or map changed; reopen the dialog for the intended map theme.").into());
+        }
+        if s.map().theme_index(&self.layer).is_none() {
+            return Err(tl!("The map theme was renamed or removed; reopen the dialog for the intended map theme.").into());
+        }
+        Ok(self.layer.clone())
+    }
+
     /// Opens a dialog on the current selection, capturing the target of CRS changes.
     pub fn open(&mut self, which: &str, s: &Session) -> Result<(), String> {
         self.open_for(which, s, None)
@@ -474,6 +489,8 @@ impl Dialogs {
             "goToXY" => "goToXY",
             "createPointXY" => "createPointXY",
             "bookmark" => "bookmark",
+            "theme" => "theme",
+            "renameTheme" => "renameTheme",
             "addField" => "addField",
             "calculateField" => "calculateField",
             "renameLayer" => "renameLayer",
@@ -587,6 +604,7 @@ impl Dialogs {
                 self.xy_named = xy_key(s.map(), "");
             }
             "bookmark" => self.text = rustgis_engine::cmd::navigate::new_bookmark_name(s.map()),
+            "theme" => self.text = rustgis_engine::cmd::themes::new_theme_name(s.map()),
             "camera" => {
                 let c = s.map().center_lonlat();
                 self.a = format!("{:.5}", c.x);
@@ -600,6 +618,11 @@ impl Dialogs {
                 self.a = active.and_then(|l| calculation_fields(&l.dataset).last()).map(|f| f.name.clone()).unwrap_or_default()
             }
             "renameLayer" => self.text = active.map(|l| l.name.clone()).unwrap_or_default(),
+            // Not the active layer's name: [`rename_theme`] puts the theme's in `layer` next.
+            "renameTheme" => {
+                self.layer.clear();
+                self.field_map = Some(MapOwner::of(s));
+            }
             // Not the active layer's name: the Layers pane puts the group's id in `layer` next.
             "renameGroup" | "renameServiceGroup" => {
                 self.layer.clear();
@@ -786,6 +809,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         "goToXY" => "By Coordinates",
         "createPointXY" => "Create Point by Coordinates",
         "bookmark" => "New Bookmark",
+        "theme" => "New Map Theme",
         "addField" => "Add Field",
         "calculateField" => "Calculate Field",
         "projectProperties" => "Project Properties",
@@ -825,6 +849,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         "renameLayout" => "Rename Layout",
         "renameServiceGroup" => "Rename Service Group",
         "renameGroup" => "Rename Group",
+        "renameTheme" => "Rename Map Theme",
         _ => "Rename Layer",
     };
 
@@ -1255,6 +1280,11 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                     app.run("bookmark.add", json!({"name": app.dialogs.text, "description": app.dialogs.a})).map(|_| ())
                 });
             }
+            "theme" => {
+                name_box(app, ui, tl!("Name"));
+                ui.label(tl!("Records which layers, groups and web tile layers the map shows now."));
+                close = buttons(app, ui, "Create", |app| app.run("map.theme.add", json!({"name": app.dialogs.text})).map(|_| ()));
+            }
             "addField" => {
                 field_target_label(app, ui);
                 egui::Grid::new("af").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
@@ -1414,6 +1444,17 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                         app.run("layout.rename", json!({"layout": at, "newName": new}))
                     };
                     r.map(|_| ())
+                });
+            }
+            "renameTheme" => {
+                name_box(app, ui, tl!("Name"));
+                close = buttons(app, ui, "Rename", |app| {
+                    let theme = app.dialogs.on_theme(&app.session)?;
+                    // As for a map: an empty name just closes.
+                    if app.dialogs.text.trim().is_empty() {
+                        return Ok(());
+                    }
+                    app.run("map.theme.rename", json!({"name": theme, "newName": app.dialogs.text})).map(|_| ())
                 });
             }
             "renameServiceGroup" | "renameGroup" => {
@@ -1584,6 +1625,14 @@ fn save_project(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     })
 }
 
+/// Opens Rename Theme on the active map's theme `name`.
+pub(crate) fn rename_theme(app: &mut RustGisApp, name: &str) -> Result<(), String> {
+    app.run("ui.dialog", json!({"name": "renameTheme"}))?;
+    app.dialogs.layer = name.to_string();
+    app.dialogs.text = name.to_string();
+    Ok(())
+}
+
 /// Whether Escape cancels the dialog `which` as its Cancel does (`chrome::shortcuts`). The ones
 /// drawn by their own modules in [`show`] handle their own keys, or none.
 pub(crate) fn escape_cancels(which: &str) -> bool {
@@ -1592,7 +1641,7 @@ pub(crate) fn escape_cancels(which: &str) -> bool {
 
 /// The dialogs that rename something.
 #[cfg(test)]
-pub(crate) const RENAMES: [&str; 5] = ["renameLayer", "renameMap", "renameLayout", "renameGroup", "renameServiceGroup"];
+pub(crate) const RENAMES: [&str; 6] = ["renameLayer", "renameMap", "renameLayout", "renameGroup", "renameServiceGroup", "renameTheme"];
 
 /// Opens the Rename dialog `which` as the app does, making what it renames where the sample has
 /// none; gives the name it offers. For tests.
@@ -1621,6 +1670,11 @@ pub(crate) fn open_rename_for_tests(app: &mut RustGisApp, which: &str) -> String
             });
             Some((id, "Service".to_string()))
         }
+        "renameTheme" => {
+            app.run("map.theme.add", json!({"name": "Roads"})).unwrap();
+            rename_theme(app, "Roads").unwrap();
+            return app.dialogs.text.clone();
+        }
         _ => None,
     };
     app.run("ui.dialog", json!({"name": which})).unwrap();
@@ -1641,6 +1695,7 @@ pub(crate) fn renamed_for_tests(app: &RustGisApp, which: &str) -> String {
         "renameLayout" => s.project.layouts[s.active_layout.unwrap()].name.clone(),
         "renameGroup" => m.groups.last().unwrap().name.clone(),
         "renameServiceGroup" => m.service_groups.last().unwrap().name.clone(),
+        "renameTheme" => m.themes.last().unwrap().name.clone(),
         _ => m.layer(s.active_layer.unwrap()).unwrap().name.clone(),
     }
 }
@@ -5573,7 +5628,7 @@ mod tests {
     fn rename_layer_and_group_outlast_a_map_rename() {
         use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable;
-        for which in ["renameLayer", "renameGroup", "renameServiceGroup"] {
+        for which in ["renameLayer", "renameGroup", "renameServiceGroup", "renameTheme"] {
             let mut app = RustGisApp::with_sample();
             app.run("layer.select", json!({"layer": "Cities"})).unwrap();
             let old = open_rename_for_tests(&mut app, which);
@@ -5599,6 +5654,7 @@ mod tests {
             names.extend(m.layers.iter().map(|l| l.name.clone()));
             names.extend(m.groups.iter().map(|g| g.name.clone()));
             names.extend(m.service_groups.iter().map(|g| g.name.clone()));
+            names.extend(m.themes.iter().map(|t| t.name.clone()));
         }
         names
     }
@@ -5613,7 +5669,7 @@ mod tests {
         let duplicate_map: Meanwhile = |h| {
             h.state_mut().run("map.duplicate", json!({})).unwrap();
         };
-        let cases: [(&str, &str, Meanwhile); 7] = [
+        let cases: [(&str, &str, Meanwhile); 9] = [
             ("renameLayer", "no longer in the map", |h| {
                 h.state_mut().run("layer.remove", json!({"layer": "Cities"})).unwrap();
             }),
@@ -5631,6 +5687,11 @@ mod tests {
             // A map's copy has the same group ids.
             ("renameGroup", "active project or map changed", duplicate_map),
             ("renameServiceGroup", "active project or map changed", duplicate_map),
+            // A map's copy has the same themes.
+            ("renameTheme", "active project or map changed", duplicate_map),
+            ("renameTheme", "renamed or removed", |h| {
+                h.state_mut().run("map.theme.remove", json!({"name": "Roads"})).unwrap();
+            }),
             // Undo gives the group's id to the next group made.
             ("renameGroup", "removed from the map", |h| {
                 let id = h.state().session.map().groups.last().unwrap().id;
@@ -5748,7 +5809,7 @@ mod tests {
     /// map stays (#5838).
     #[test]
     fn the_dialogs_with_a_text_box_take_what_is_typed_and_delete_from_the_map() {
-        for which in ["bookmark", "goToXY", "camera", "addUrl", "addTiles", "extractTiles"] {
+        for which in ["bookmark", "theme", "goToXY", "camera", "addUrl", "addTiles", "extractTiles"] {
             let mut app = RustGisApp::with_sample();
             if which == "extractTiles" {
                 app.run("map.addTiles", json!({"id":"atlas","url":"https://tiles.invalid/world.pmtiles","visible":false})).unwrap();
@@ -5823,10 +5884,11 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         for which in RENAMES.into_iter().chain(["saveProject"]) {
             // Save Project As takes a long name, but no folder.
-            let bad = if which == "saveProject" { "a/b".to_string() } else { "é".repeat(201) };
+            let most = if which == "renameTheme" { rustgis_engine::map::themes::MAX_THEME_NAME } else { 200 };
+            let bad = if which == "saveProject" { "a/b".to_string() } else { "é".repeat(most + 1) };
             for (typed, button) in [("", false), ("", true), (bad.as_str(), false), (bad.as_str(), true)] {
-                // A map or a layout closes on an empty name.
-                if typed.is_empty() && matches!(which, "renameMap" | "renameLayout") {
+                // A map, a layout or a map theme closes on an empty name.
+                if typed.is_empty() && matches!(which, "renameMap" | "renameLayout" | "renameTheme") {
                     continue;
                 }
                 let case = format!("{which}, {} characters, button {button}", typed.chars().count());
@@ -5858,7 +5920,7 @@ mod tests {
                     continue;
                 }
                 assert_eq!(renamed_for_tests(h.state(), which), old, "{case}");
-                // Cut back to 200 characters, or the one letter left.
+                // Cut back to the most characters, or the one letter left.
                 for _ in 0..if typed.is_empty() { 1 } else { 3 } {
                     h.key_press(egui::Key::Backspace);
                     h.run_steps(2);
@@ -5866,7 +5928,7 @@ mod tests {
                 h.key_press(egui::Key::Enter);
                 h.run_steps(2);
                 assert_eq!(h.state().dialogs.open, None, "{case}: Enter renames");
-                let new = if typed.is_empty() { "a".to_string() } else { "é".repeat(200) };
+                let new = if typed.is_empty() { "a".to_string() } else { "é".repeat(most) };
                 assert_eq!(renamed_for_tests(h.state(), which), new, "{case}");
             }
         }

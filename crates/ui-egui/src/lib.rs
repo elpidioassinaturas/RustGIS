@@ -178,6 +178,7 @@ mod stacui;
 mod table;
 mod textform;
 pub mod theme;
+mod themesmenu;
 mod threadsui;
 mod tileformat;
 mod tilelayer;

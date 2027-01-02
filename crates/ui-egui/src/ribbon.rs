@@ -481,39 +481,44 @@ fn home_tab(app: &mut RustGisApp, ui: &mut Ui) {
             "Pan with the mouse, zoom with the wheel and click features to see their attributes.",
             Tool::Explore,
         );
-        big_menu(ui, app, "bookmark", "Bookmarks", "Go to a saved extent or save the current one.", |ui, app| {
-            let names: Vec<String> = app.session.map().bookmarks.iter().map(|b| b.name.clone()).collect();
-            if names.is_empty() {
-                ui.label(egui::RichText::new(tl!("No bookmarks yet")).weak());
-            }
-            for n in names {
-                // The name goes to the bookmark; the button at the right removes it.
-                let (go, remove) = egui::Sides::new().show(
-                    ui,
-                    |ui| ui.add(egui::Button::new(n.as_str()).frame(false).min_size(vec2(0.0, 26.0))).clicked(),
-                    |ui| {
-                        let tip = crate::i18n::fmt("Remove {name}", &[("name", &n)]);
-                        let r = crate::widgets::icon_button(ui, "delete", &tip);
-                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
-                        r.clicked()
-                    },
-                );
-                if go {
-                    let _ = app.run("bookmark.go", json!({"name": n}));
-                    ui.close();
+        // One over the other: the tab fills a 1366 px window, with no room for two large buttons (#4887).
+        col(ui, |ui| {
+            small_menu(ui, app, "bookmark", "Bookmarks", "Go to a saved extent or save the current one.", |ui, app| {
+                let names: Vec<String> = app.session.map().bookmarks.iter().map(|b| b.name.clone()).collect();
+                if names.is_empty() {
+                    ui.label(egui::RichText::new(tl!("No bookmarks yet")).weak());
                 }
-                if remove {
-                    let _ = app.run("bookmark.remove", json!({"name": n}));
+                for n in names {
+                    // The name goes to the bookmark; the button at the right removes it.
+                    let (go, remove) = egui::Sides::new().show(
+                        ui,
+                        |ui| ui.add(egui::Button::new(n.as_str()).frame(false).min_size(vec2(0.0, 26.0))).clicked(),
+                        |ui| {
+                            let tip = crate::i18n::fmt("Remove {name}", &[("name", &n)]);
+                            let r = crate::widgets::icon_button(ui, "delete", &tip);
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
+                            r.clicked()
+                        },
+                    );
+                    if go {
+                        let _ = app.run("bookmark.go", json!({"name": n}));
+                        ui.close();
+                    }
+                    if remove {
+                        let _ = app.run("bookmark.remove", json!({"name": n}));
+                    }
                 }
-            }
-            ui.separator();
-            menu_item(ui, app, "bookmark_new", "New Bookmark…", "ui.dialog", json!({"name": "bookmark"}));
-            // Every map's bookmarks, renamed, described, updated and ordered in place (#351).
-            menu_item(ui, app, "pane_right", "Manage Bookmarks", "ui.pane.bookmarks", Value::Null);
-            // The files apart from the bookmarks themselves.
-            ui.separator();
-            menu_item(ui, app, "bookmark_import", "Import Bookmarks…", "ui.openItem", json!({"kind": "bookmarks"}));
-            menu_item(ui, app, "bookmark_export", "Export Bookmarks…", "ui.saveItem", json!({"kind": "bookmarks"}));
+                ui.separator();
+                menu_item(ui, app, "bookmark_new", "New Bookmark…", "ui.dialog", json!({"name": "bookmark"}));
+                // Every map's bookmarks, renamed, described, updated and ordered in place (#351).
+                menu_item(ui, app, "pane_right", "Manage Bookmarks", "ui.pane.bookmarks", Value::Null);
+                // The files apart from the bookmarks themselves.
+                ui.separator();
+                menu_item(ui, app, "bookmark_import", "Import Bookmarks…", "ui.openItem", json!({"kind": "bookmarks"}));
+                menu_item(ui, app, "bookmark_export", "Export Bookmarks…", "ui.saveItem", json!({"kind": "bookmarks"}));
+            });
+            let desc = "Show the layers a saved map theme records, or save which layers are visible now.";
+            small_menu(ui, app, "map_theme", "Themes", desc, crate::themesmenu::menu);
         });
         col(ui, |ui| {
             small(ui, app, "zoom_full", "Full Extent", "Zoom to the extent of all layers.", "map.zoomFull", Value::Null, false);

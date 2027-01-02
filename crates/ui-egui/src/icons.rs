@@ -355,6 +355,27 @@ pub fn paint(painter: &Painter, r: Rect, name: &str, ink: Color32, accent: Color
                 p.fill(&[(ex + tx * 2.1, ey + ty * 2.1), (ex + nx * 1.8, ey + ny * 1.8), (ex - nx * 1.8, ey - ny * 1.8)], white);
             }
         }
+        // The Themes menu and New Map Theme (#4887): the map's layers with an eye, or a plus, on their corner.
+        "map_theme" | "map_theme_new" => {
+            p.layers(2.0, 3.0, 0.95);
+            if name == "map_theme_new" {
+                let (cx, cy, white) = (18.0, 18.0, Color32::WHITE);
+                p.circle(cx, cy, 5.0, Some(green), None);
+                p.line(&[(cx - 2.8, cy), (cx + 2.8, cy)], 1.9, white);
+                p.line(&[(cx, cy - 2.8), (cx, cy + 2.8)], 1.9, white);
+            } else {
+                // A halo of paper keeps the eye off the layers' outline.
+                let (cx, cy) = (16.5, 17.5);
+                let lids = |grow: f32| {
+                    let (w, h) = (6.5 + grow, 4.0 + grow);
+                    [(-1.0, 0.0), (-0.55, -0.75), (0.0, -1.0), (0.55, -0.75), (1.0, 0.0), (0.55, 0.75), (0.0, 1.0), (-0.55, 0.75)]
+                        .map(|(x, y)| (cx + x * w, cy + y * h))
+                };
+                p.fill(&lids(1.6), p.paper());
+                p.closed(&lids(0.0), 1.4, ink);
+                p.circle(cx, cy, 2.2, Some(accent), None);
+            }
+        }
         "goto_xy" | "locate" => {
             p.circle(12.0, 9.0, 6.0, Some(if name == "locate" { red } else { accent }), Some((1.4, ink)));
             p.fill(&[(7.0, 11.5), (17.0, 11.5), (12.0, 21.0)], if name == "locate" { red } else { accent });
@@ -1491,6 +1512,8 @@ pub const ALL: &[&str] = &[
     "bookmark_export",
     "bookmark_import",
     "bookmark_update",
+    "map_theme",
+    "map_theme_new",
     "goto_xy",
     "locate",
     "basemap",

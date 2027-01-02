@@ -84,6 +84,8 @@ const DIALOGS: &[&str] = &[
     "goToXY",
     "createPointXY",
     "bookmark",
+    "theme",
+    "renameTheme",
     "addField",
     "calculateField",
     "calculateGeometry",

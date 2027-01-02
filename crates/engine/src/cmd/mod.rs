@@ -93,7 +93,7 @@ pub mod surface;
 pub mod symbology_copy;
 pub mod table_stats;
 pub(crate) mod terrain_blocks;
-pub(crate) mod themes;
+pub mod themes;
 pub mod tile_export;
 pub mod tiles;
 pub mod time;
