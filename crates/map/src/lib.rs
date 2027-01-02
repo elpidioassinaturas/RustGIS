@@ -65,6 +65,7 @@ use serde::{Deserialize, Serialize};
 
 /// The backdrop drawn under every layer. Each is drawn from the built-in world outline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Basemap {
     #[default]
     Paper,
@@ -187,12 +188,15 @@ fn reader_noted_zm(note: &str) -> bool {
 
 /// A layer: a dataset drawn with a renderer and labels.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Layer {
     pub id: u32,
     pub name: String,
     pub visible: bool,
     pub dataset: Dataset,
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Open"))]
     pub renderer: Renderer,
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Open"))]
     pub labels: Labeling,
     /// 0 = opaque, 100 = invisible.
     pub transparency: f32,
@@ -207,6 +211,7 @@ pub struct Layer {
     pub definition_query: Option<String>,
     /// Bound to the map's time slider: only features whose date is in its window draw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<rustgis_data::schema::Open>"))]
     pub time: Option<time::TimeBinding>,
     /// Selected rows (indices into `dataset.features`).
     #[serde(default)]
@@ -227,30 +232,37 @@ pub struct Layer {
     pub mask: Option<String>,
     /// Scale-dependent feature filters.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<rustgis_data::schema::Open>"))]
     pub display_filters: Vec<effects::DisplayFilter>,
     /// Points drawn as counted bins.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<rustgis_data::schema::Open>"))]
     pub aggregation: Option<effects::Aggregation>,
     /// Polygons drawn extruded.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<rustgis_data::schema::Open>"))]
     pub extrusion: Option<effects::Extrusion>,
     /// A line layer's stacked strokes, drawn bottom first in place of its single stroke (none:
     /// the renderer's stroke alone). A point layer's are its marks: each stroke of markers draws
     /// its marker at the point, bottom first, in place of the symbol's (see
     /// [`LineStroke`]); a stroke without markers draws nothing there.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "symbology::de_strokes")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<rustgis_data::schema::Open>"))]
     pub line_strokes: Vec<symbology::LineStroke>,
     /// A polygon layer's stacked fills, drawn bottom first inside each polygon in place of its
     /// symbol's fill (none: that fill alone); the outline is drawn over them (see
     /// [`fills::FillLayer`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "fills::de_fills")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Lenient"))]
     pub fill_layers: Vec<fills::FillLayer>,
     /// How No Fill hides the polygon fills, while it is on: a new symbology, a fill colour or a
     /// fill in the symbol's colour shows them again. A fill colour chosen transparent isn't this.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_no_fill")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Lenient"))]
     pub no_fill: Option<NoFill>,
     /// What No Fill hid, while it is on: Restore Fill puts back what wasn't changed since.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_hidden_fills")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Lenient"))]
     pub hidden_fills: Option<HiddenFills>,
     /// Draws the stacked strokes in levels (symbol levels): every feature's strokes of one
     /// [`LineStroke::level`] before any of the next, so road casings join under the cores
@@ -260,19 +272,23 @@ pub struct Layer {
     /// Turns each point's marker (and its marks, their offsets with them) by the angle in a
     /// field, as QGIS's data-defined symbol angle does.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "symbology::de_marker_rotation")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Lenient"))]
     pub marker_rotation: Option<symbology::MarkerRotation>,
     /// A small chart drawn on each feature from several numeric fields (pie or bars), as ArcGIS
     /// Pro's Chart symbology and QGIS's Diagrams draw, over the renderer's own symbol.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "diagram::de_diagram")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Lenient"))]
     pub diagram: Option<diagram::DiagramSettings>,
     /// Its symbol's size, colours, outline width and marker angle per feature, each by an
     /// expression (none set: the renderer's symbol alone); drawn through [`Layer::styler`].
     #[serde(default, skip_serializing_if = "symbol_by::SymbolBy::is_empty", deserialize_with = "symbol_by::de_symbol_by")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Lenient"))]
     pub symbol_by: symbol_by::SymbolBy,
     /// A point layer's marker size from a numeric field, beside the colours of its Unique Values
     /// or Graduated Colors classes; drawn through [`Layer::styler`], before [`Layer::symbol_by`]'s
     /// size expression (which wins where it gives a size). Kept, unused, under another renderer.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "symbol_by::de_size_by")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<rustgis_data::schema::Open>"))]
     pub size_by: Option<symbol_by::SizeBy>,
     /// The scale (1:N) its symbol and label sizes are set for: drawn at another scale they grow
     /// and shrink with the map, as on paper (QGIS's reference scale). `None`: they keep their
@@ -285,6 +301,7 @@ pub struct Layer {
     pub priority: i32,
     /// Domains, subtypes, attribute rules, contingent values, archive and templates.
     #[serde(default, skip_serializing_if = "design::Design::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Open"))]
     pub design: design::Design,
     /// Set for raster layers (whose `dataset` is empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1469,6 +1486,7 @@ impl Layer {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Bookmark {
     pub name: String,
     pub camera: Camera,
@@ -1493,6 +1511,7 @@ pub struct LayerMark {
 /// Feature collections imported together from one OGC service. Children remain ordinary
 /// layers, sharing rendering, legends, tables and editing with file imports.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceGroup {
     pub id: u32,
     pub name: String,
@@ -1507,6 +1526,7 @@ pub struct ServiceGroup {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceChild {
     pub layer: u32,
     /// The collection identifier, independent of its display name.
@@ -1526,6 +1546,7 @@ pub const MAX_GROUP_DEPTH: usize = 8;
 /// A group may sit in another (#836, `parent`): its layers, and its subgroups' at any depth,
 /// stay together in the drawing order, and every group above it applies too.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LayerGroup {
     pub id: u32,
     pub name: String,
@@ -1595,6 +1616,7 @@ pub enum Drawn {
 
 /// A map: an ordered list of layers (index 0 draws on top), a basemap and a camera.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Map {
     pub name: String,
     pub layers: Vec<Layer>,
@@ -1638,21 +1660,25 @@ pub struct Map {
     pub label_lock_line_anchors: std::collections::HashMap<LabelKey, Coord>,
     /// Relationships, snapping, topology rules and edit settings.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Open"))]
     pub editing: design::MapEditing,
     /// A layer shown only left of a divider (0–1 across the view): the swipe comparison.
     #[serde(default)]
     pub swipe: Option<(u32, f64)>,
     /// Effects, colour vision, drawing mode, clipping and navigation aids.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Open"))]
     pub view: view::ViewSettings,
     /// The map's thumbnail (base64 PNG).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
     /// Animation keyframes: views the animation moves through.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<rustgis_data::schema::Open>"))]
     pub animation: Vec<view::Keyframe>,
     /// The time slider, when it is on: bound layers show only what falls in its window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<rustgis_data::schema::Open>"))]
     pub time: Option<time::TimeSlider>,
     /// The celestial body the map is on (a [`rustgis_geom::Body`] id): its size sets the ground
     /// distances, areas and scale (#223).
@@ -1677,6 +1703,7 @@ fn is_earth(id: &str) -> bool {
 
 /// Which layers a click in the map identifies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum PopupMode {
     /// The topmost feature under the pointer.
     #[default]
@@ -1719,6 +1746,7 @@ impl PopupMode {
 
 /// Map-wide label switches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LabelDisplay {
     /// No labels are drawn (faster navigation).
     #[serde(default)]

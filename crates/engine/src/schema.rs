@@ -6,28 +6,13 @@
 //! required. Parts not described yet ([`Open`]) are any JSON object; they are described in later
 //! pull requests, crate by crate.
 
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+/// Shared with the crates below the engine, whose saved types describe their own parts.
+pub use rustgis_data::schema::Open;
 
 use crate::project::{CAPABILITIES, FORMAT, MAX_REQUIRES, Project, READ_FORMAT};
 
 /// Where the schema is kept, from the repository's root.
 pub const PATH: &str = "schema/project.schema.json";
-
-/// A part of the project file this schema doesn't describe: any JSON object (described in later
-/// pull requests of #1853 piece 2, crate by crate).
-pub struct Open;
-
-impl JsonSchema for Open {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "Open".into()
-    }
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({
-            "type": "object",
-            "description": "Any object: this schema doesn't describe its fields."
-        })
-    }
-}
 
 /// The schema as [`PATH`] holds it: JSON Schema 2020-12, with the formats it covers (the one this
 /// RustGIS writes and the newest it reads) and the capabilities it knows, so changing any of them

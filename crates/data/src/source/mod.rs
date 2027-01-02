@@ -48,6 +48,7 @@ use std::path::Path;
 
 /// One kind of geometry, for a layer that mixes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Family {
     Points,
     Lines,

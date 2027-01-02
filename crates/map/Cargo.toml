@@ -17,3 +17,8 @@ web-time = { workspace = true }
 terrio-crs = { workspace = true }
 roxmltree = { workspace = true }
 serde_json = { workspace = true }
+schemars = { workspace = true, optional = true }
+
+[features]
+# The JSON Schema of the saved types (`cargo xtask schema`).
+schema = ["dep:schemars", "rustgis-data/schema", "rustgis-geom/schema"]

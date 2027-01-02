@@ -35,7 +35,7 @@ pdf = ["rustgis-data/pdf"]
 # Existing in-tree Wasm fixtures for adapter tests; no guest or production interface change.
 testing = ["rustgis-plugins/testing"]
 # The JSON Schema of the project file (`cargo xtask schema`).
-schema = ["dep:schemars", "rustgis-data/schema", "rustgis-geom/schema"]
+schema = ["dep:schemars", "rustgis-data/schema", "rustgis-geom/schema", "rustgis-map/schema"]
 
 [dev-dependencies]
 # Reading back the PDFs layouts export (#2336).

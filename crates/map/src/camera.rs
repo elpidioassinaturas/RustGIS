@@ -33,6 +33,7 @@ pub const FAR: f64 = 16.0;
 pub const NEAR: f64 = 0.05;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Camera {
     pub center: Coord,
     pub res: f64,

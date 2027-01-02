@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// How a layer's pixels combine with what's beneath.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Blend {
     #[default]
     Normal,

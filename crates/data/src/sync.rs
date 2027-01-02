@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// (the ones its reader opens); a GeoJSON file is itself. Only the contents count: a file
 /// copied, touched or moved to another disk with the same bytes is the same file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FileSync {
     /// Each file by its name beside the source (`parcels.dbf`), with its stamp, or `None` for
     /// one that wasn't there, so a `.prj` added since counts as a change too.
@@ -17,6 +18,7 @@ pub struct FileSync {
 
 /// One file as it was.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FileStamp {
     pub len: u64,
     /// The SHA-256 of its bytes, in hexadecimal.
@@ -27,6 +29,7 @@ pub struct FileStamp {
 /// Shapefile or GeoJSON file), as it and the file were at their last sync, when it was read: so
 /// it can tell whether it has edits the file lacks and whether the file changed since.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Synced {
     /// The files, as they were.
     pub files: FileSync,

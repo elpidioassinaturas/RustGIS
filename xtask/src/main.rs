@@ -183,6 +183,8 @@ fn schema(check: bool) -> Result<(), String> {
             "-p",
             "rustgis-data",
             "-p",
+            "rustgis-map",
+            "-p",
             "rustgis-engine",
             "--features",
             "rustgis-engine/schema",

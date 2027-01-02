@@ -380,7 +380,6 @@ pub struct Project {
     /// The home and area this field copy belongs to, retained through ordinary saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_origin: Option<FieldOrigin>,
-    #[cfg_attr(feature = "schema", schemars(with = "Vec<crate::schema::Open>"))]
     pub maps: Vec<Map>,
     pub active_map: usize,
     #[serde(default)]
@@ -637,7 +636,6 @@ pub struct OfflineArea {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub generation: String,
     /// The snapshot: the map's feature layers holding the features meeting the extent.
-    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Open"))]
     pub data: Map,
 }
 

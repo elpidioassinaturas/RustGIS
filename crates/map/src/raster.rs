@@ -17,6 +17,7 @@ use crate::symbology::{ClassMethod, class_breaks, fmt_num};
 
 /// A raster layer's data source and style.
 #[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RasterLayer {
     /// The file it was read from; reopened when the project loads.
     #[serde(default)]
@@ -31,6 +32,7 @@ pub struct RasterLayer {
     pub file_name: Option<String>,
     /// The original file, kept in the project when there is no path (a browser upload).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "b64")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub embedded: Option<Arc<Vec<u8>>>,
     /// For a raster GDAL reads: the subdataset added (a NetCDF variable), so it is read again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,11 +45,13 @@ pub struct RasterLayer {
     /// A Zarr variable that follows the time slider: its slice is the step the slider shows,
     /// read by the engine as the slider moves (opengeos/RustGIS#554).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<rustgis_data::schema::Open>"))]
     pub time_zarr: Option<ZarrTime>,
     /// For a scan with no coordinates: the longitude/latitude box (west, south, east, north) it
     /// was laid over when added, so it is laid there again when the project opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<[f64; 4]>,
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Open"))]
     pub style: RasterStyle,
     /// The pixels; `None` when the source couldn't be read.
     #[serde(skip)]
@@ -78,6 +82,7 @@ pub struct RasterLayer {
     /// The look its address gave a layer read in place, applied when its pixels land (saved, as
     /// `restyle` is, until they have).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<rustgis_data::schema::Open>"))]
     look: Option<AddressLook>,
     /// What reading its pixels lost has been said (see [`RasterLayer::pixels_unsaid`]).
     #[serde(skip)]

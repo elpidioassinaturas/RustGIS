@@ -5258,6 +5258,7 @@ dependencies = [
  "roxmltree",
  "rustgis-data",
  "rustgis-geom",
+ "schemars",
  "serde",
  "serde_json",
  "terrio-crs",

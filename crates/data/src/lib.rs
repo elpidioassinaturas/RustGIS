@@ -46,6 +46,8 @@ pub mod query;
 pub mod raster;
 pub mod rows;
 pub mod s3_address;
+#[cfg(feature = "schema")]
+pub mod schema;
 pub mod secrets;
 pub mod sheets;
 pub mod source;
@@ -399,6 +401,7 @@ impl<'de> Deserialize<'de> for Features {
 /// Geometry coordinates are always WGS 84 longitude/latitude, including datasets created by
 /// tools and plugins. Projected source coordinates must be normalized before insertion.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Dataset {
     pub name: String,
     pub geometry_type: GeometryType,

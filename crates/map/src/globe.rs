@@ -20,6 +20,7 @@ pub const GLOBE_DISTANCE: f64 = 6.0;
 
 /// How a map is drawn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Projection {
     /// The flat Web Mercator map.
     #[default]

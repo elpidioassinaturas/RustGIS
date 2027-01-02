@@ -13,6 +13,7 @@ pub const MAX_TILE_LAYERS: usize = 32;
 
 /// What a tile layer's address points at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum TileKind {
     /// Raster tiles from a URL template (`{z}/{x}/{y}`, `{-y}`, `{s}`, `{q}`, `{bbox-epsg-3857}`).
@@ -91,6 +92,7 @@ impl TileKind {
 
 /// A tile layer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TileLayer {
     pub name: String,
@@ -100,6 +102,7 @@ pub struct TileLayer {
     /// Advertised longitude/latitude coverage (west, south, east, north), kept from service
     /// capabilities so Zoom To Layer works without fetching the service again.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_bounds")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Lenient"))]
     pub bounds: Option<[f64; 4]>,
     /// Subdomains that `{s}` takes in turn (`a`, `b`, `c` when empty and the URL has `{s}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -148,6 +151,7 @@ pub struct TileLayer {
     /// Vector tiles' source layers switched off in the Layers pane (`roads`, `pois`): the style
     /// layers drawing them are left out, so they neither draw nor answer identify.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_source_layers")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Lenient"))]
     pub hidden_layers: Vec<String>,
     /// A URL with date placeholders (`{date:YYYY-MM-DD}`), filled from the time slider into
     /// `url` at each step.
@@ -175,6 +179,7 @@ pub struct TileLayer {
     /// `map.addTiles`): the Layers pane shows the one for the map's scale under it, as ArcGIS
     /// Pro's Contents pane does. Web addresses only, at most [`MAX_LEGENDS`](rustgis_data::ogc::MAX_LEGENDS).
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_legends")]
+    #[cfg_attr(feature = "schema", schemars(with = "rustgis_data::schema::Lenient"))]
     pub legends: Vec<rustgis_data::ogc::Legend>,
     /// Expanded in the Layers pane, its legend and source layers showing.
     #[serde(default, skip_serializing_if = "is_false")]

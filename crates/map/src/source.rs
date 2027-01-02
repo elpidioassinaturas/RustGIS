@@ -68,6 +68,7 @@ impl AmbiguousAreas {
 
 /// A streamed layer's source.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SourceLayer {
     /// The file it reads; reopened when the project loads.
     #[serde(default)]
@@ -83,6 +84,7 @@ pub struct SourceLayer {
     pub shapefile_crs: Option<rustgis_data::raster::Crs>,
     /// The original file, kept in the project when there is no path (a browser upload).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::raster::b64")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub embedded: Option<Arc<Vec<u8>>>,
     #[serde(skip)]
     handle: Option<Arc<dyn FeatureSource>>,
@@ -196,6 +198,7 @@ pub struct SourceLayer {
 
 /// A PostGIS table a layer reads live.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PostgisOrigin {
     /// The connection (`postgres:host=… dbname=…` or a `postgresql://` address), never with its
     /// password.
@@ -213,6 +216,7 @@ pub struct PostgisOrigin {
 /// A PostGIS table a layer was loaded from whole to be edited: what saving its edits writes to
 /// (desktop only). The layer's feature ids are the table's key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PostgisEdit {
     /// The connection (never with its password), the table and the family loaded.
     pub origin: PostgisOrigin,
@@ -238,6 +242,7 @@ pub struct PostgisEdit {
 
 /// A GeoPackage feature table loaded whole for desktop editing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GpkgEdit {
     /// Absolute when loaded; relative to a project saved beside it.
     pub path: String,
@@ -377,6 +382,17 @@ impl<'de> Deserialize<'de> for Versions {
     }
 }
 
+/// Versions are saved as `[[key, version, hash], …]`.
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Versions {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Versions".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <Vec<(u64, i64, u64)>>::json_schema(generator)
+    }
+}
+
 /// What changed in a source layer since it was loaded (or last saved), by
 /// comparing its features with the rows as read.
 #[derive(Debug, Default)]
@@ -435,6 +451,7 @@ pub fn versions_of(features: &[rustgis_data::Feature], old: &Versions, saved: &s
 
 /// A MySQL or MariaDB table a layer reads live.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MysqlOrigin {
     /// The connection (a `mysql://` or `mariadb://` address), never with its password.
     pub database: String,
@@ -450,6 +467,7 @@ pub struct MysqlOrigin {
 
 /// A SQL Server table a layer reads live.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SqlServerOrigin {
     /// The connection (an `mssql://` address), never with its password.
     pub database: String,
@@ -465,6 +483,7 @@ pub struct SqlServerOrigin {
 
 /// Where a layer from DuckDB came from: a query, or a table of a database.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DuckdbOrigin {
     /// The query (for a table, none).
     #[serde(default)]
@@ -484,6 +503,7 @@ pub struct DuckdbOrigin {
 
 /// Where a layer read through GDAL came from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GdalOrigin {
     pub path: String,
     pub layer: String,
