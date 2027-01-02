@@ -8646,7 +8646,7 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<Simplifi
         let Some(f) = ds.features.row(r) else { continue };
         let (Some(g), Some(SimplifiedRow { geometry, zm, said, .. })) = (f.geometry(), m.as_mut()) else { continue };
         let Some(shape) = shapes[n].as_ref() else { continue };
-        let cut = arcs.cut[n];
+        let cut = arcs.cut.get(n).copied().flatten();
         if cut == Some(true) {
             said.capped = 1;
         }

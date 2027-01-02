@@ -550,8 +550,8 @@ fn loops(ring: &Ring, places: &Places) -> Result<Vec<Vec<usize>>, Halt> {
     Ok(found)
 }
 
-/// Puts back vertices of the rings cut in arcs ([`simplify_arcs`]), for each of a ring's [`loops`]
-/// left with fewer than three corners not in one line: the vertex farthest from the line its others
+/// Puts back vertices of the shapes with a ring cut in arcs ([`simplify_arcs`]), for each of a ring's
+/// [`loops`] left with fewer than three corners not in one line: the vertex farthest from the line its others
 /// are on, as Simplify keeps three of any ring. One all in one line gets all of its vertices.
 pub(crate) fn keep_corners(
     shapes: &mut [Option<Shape>],
