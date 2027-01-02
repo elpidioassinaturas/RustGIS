@@ -23,8 +23,10 @@ pub(crate) mod vector_read;
 use vector_read::Mode;
 pub use vector_read::{ReadInput, ReadOptions, ReadSource, read};
 
+mod dxf_write;
 pub(crate) mod vector_write;
 mod xlsx_write;
+pub use dxf_write::{DxfLook, dxf_within, write_dxf};
 use vector_write::{ByteWriter, Losses, PathInput, PathWriter, TextInput, TextWriter};
 
 mod shapefile_encode;
@@ -461,15 +463,19 @@ fn export_loss_kind(ext: &str) -> Losses {
     if ext == "wkt" { Losses::Wkt } else { write_spec(ext).map_or(Losses::None, |write| write.losses) }
 }
 
-/// What is said of a CSV export of a point layer written in `crs` other than longitude/latitude:
-/// the file can't say its system, so adding it back needs it given. `None` otherwise.
+/// What is said of a CSV export of a point layer written in `crs` other than longitude/latitude,
+/// and of any drawing (`.dxf`): the file can't say its system, so adding it back needs it given.
+/// `None` otherwise.
 pub fn csv_system_note(path: &str, geometry_type: GeometryType, crs: Crs) -> Option<crate::loss::Note> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    (export_loss_kind(&ext) == Losses::Csv && geometry_type == GeometryType::Point && crs != Crs::LonLat)
-        .then(|| {
-            format!("{path}: its coordinates are in {}, which a CSV file can't say; give that system when adding it back", crs.label())
-        })
-        .map(|t| crate::loss::Note::loss(crate::loss::LossCode::DroppedCrsName, t))
+    let file = match export_loss_kind(&ext) {
+        Losses::Csv if geometry_type == GeometryType::Point && crs != Crs::LonLat => "CSV",
+        Losses::Dxf => "DXF",
+        _ => return None,
+    };
+    let text =
+        format!("{path}: its coordinates are in {}, which a {file} file can't say; give that system when adding it back", crs.label());
+    Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedCrsName, text))
 }
 
 /// The coordinate system an export to extension `ext` is written in when none is asked for: the
@@ -487,6 +493,10 @@ pub fn default_export_crs(ds: &Dataset, ext: &str) -> Crs {
     // An Excel file holds no geometry, so nothing is converted for it.
     if export_loss_kind(&ext) == Losses::Xlsx {
         return ds.coord_crs();
+    }
+    // A drawing keeps the layer's own system, whichever it is: it is refused in one in degrees.
+    if export_loss_kind(&ext) == Losses::Dxf {
+        return ds.crs.unwrap_or(ds.coord_crs());
     }
     ds.crs.filter(|&c| PROJECTED_FORMATS.contains(&ext.as_str()) && check_projected(&ext, c).is_ok()).unwrap_or(Crs::LonLat)
 }

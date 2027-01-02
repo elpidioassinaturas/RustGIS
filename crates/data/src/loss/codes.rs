@@ -56,9 +56,9 @@ loss_codes! {
     DroppedColumn => (
         "dropped.column",
         Dropped,
-        "A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.",
+        "A column was left out because its type cannot be held, its name repeats an earlier column's, only one geometry column is read, or the file written has no attribute table.",
         "Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them.",
-        "reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table.",
+        "reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table; exporting a layer as a drawing (`.dxf`).",
     ),
     DroppedShapeMeasure => (
         "dropped.shape-measure",
@@ -841,6 +841,20 @@ loss_codes! {
         "A valid polygon feature became invalid after simplifying (for example, rings that cross or parts that overlap), because Douglas-Peucker simplification does not preserve topology.",
         "Run Repair Geometry on the output (its default Shells Minus Holes rule joins overlapping parts; Even-Odd excludes the overlap), or simplify again with a smaller tolerance.",
         "Simplify (`simplify`), Mobile Map Package (`map.package` with `\"mobile\": true`), and Publication Layout (`layout.publication` when building a globe locator), when simplifying turns a valid polygon feature into an invalid one. The notice counts the affected features by Check Geometry problem code.",
+    ),
+    ChangedCadLayer => (
+        "changed.cad-layer",
+        Changed,
+        "A DXF drawing's layers can't have the names asked for: characters DXF doesn't allow were replaced, a long name was cut, or two values share a layer because DXF doesn't tell capital letters from small ones.",
+        "Give `layerField` a field whose values are valid, distinct layer names, or rename the layer.",
+        "exporting a layer as a drawing (`.dxf`).",
+    ),
+    ChangedCadEntities => (
+        "changed.cad-entities",
+        Changed,
+        "Features were written to a DXF drawing as its entities: a polygon as the closed outlines of its rings, and a feature of several parts as one entity for each part, with nothing in the file to tie them together.",
+        "Export to GeoPackage, or keep the layer, to have the features whole.",
+        "exporting a layer as a drawing (`.dxf`).",
     ),
     ChangedPosition => (
         "changed.position",

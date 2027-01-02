@@ -686,6 +686,11 @@ fn plain_text(s: &str) -> String {
                     _ => {}
                 }
             }
+            // A `^` is written with a space after it, as the two with a letter are a control character.
+            '^' if it.peek() == Some(&' ') => {
+                it.next();
+                out.push('^');
+            }
             c => out.push(c),
         }
     }

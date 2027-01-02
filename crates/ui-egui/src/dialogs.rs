@@ -1681,9 +1681,11 @@ pub(crate) fn export_formats(web: bool) -> impl Iterator<Item = (&'static str, &
 
 /// The formats Export Table offers: [`export_formats`], less, for a table without geometry,
 /// Shapefile and FlatGeobuf (which refuse it) and KML, KMZ and GPX (whose file would hold none
-/// of its rows).
+/// of its rows). No table is written as a drawing (DXF).
 pub(crate) fn table_formats(web: bool, geometry: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
-    export_formats(web).filter(move |(_, e)| geometry || !matches!(*e, "shp" | "fgb" | "kml" | "kmz" | "gpx"))
+    export_formats(web)
+        .filter(move |(_, e)| *e != "dxf")
+        .filter(move |(_, e)| geometry || !matches!(*e, "shp" | "fgb" | "kml" | "kmz" | "gpx"))
 }
 
 /// Export Table's first row: the standalone table written, picked from the project's. One whose
@@ -7317,7 +7319,7 @@ mod tests {
             assert_eq!(offered("GeoPackage"), !web, "web {web}");
         }
         let web: Vec<&str> = export_formats(true).map(|(_, e)| e).collect();
-        assert_eq!(web, ["geojson", "parquet", "shp", "fgb", "csv", "kml", "kmz", "gpx", "xlsx"]);
+        assert_eq!(web, ["geojson", "parquet", "shp", "fgb", "csv", "kml", "kmz", "gpx", "xlsx", "dxf"]);
     }
 
     /// Export Features writes a PostGIS table on the desktop (#4886): what the dialog asks for, and

@@ -615,7 +615,7 @@ pub const TOOL_FILE_PICK: &str = "\u{1}toolfile:";
 pub const WORKER_PICK: &str = "\u{1}workerfile:";
 
 // The options of a GeoParquet export (`share.exportLayer`) that Export Features passes on.
-use rustgis_engine::cmd::share::PARQUET_KEYS;
+use rustgis_engine::cmd::share::{DXF_KEYS, PARQUET_KEYS};
 
 /// The preference the default raster style (`raster.setDefaultStyle`) is kept under.
 const RASTER_DEFAULTS_PREF: &str = "raster_default_style";
@@ -9521,11 +9521,12 @@ impl RustGisApp {
                 }
                 if !table && let Some(l) = self.session.map().layer(id) {
                     rustgis_engine::cmd::share::selected_only(p, l)?;
+                    rustgis_engine::cmd::share::dxf_fields(p, &ext, l)?;
                 }
                 let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
                 let (command, target) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
                 let mut args = json!({target: id});
-                for key in std::iter::once("selectedOnly").chain(PARQUET_KEYS) {
+                for key in std::iter::once("selectedOnly").chain(PARQUET_KEYS).chain(DXF_KEYS) {
                     if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
                         args[key] = v.clone();
                     }
@@ -9673,6 +9674,7 @@ impl RustGisApp {
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
                 if !table && let Some(l) = self.session.map().layer(id) {
                     rustgis_engine::cmd::share::selected_only(p, l)?;
+                    rustgis_engine::cmd::share::dxf_fields(p, &ext, l)?;
                 }
                 let name = self.export_file_name(id, &ext, table, annotation_export)?;
                 let opened = self.session.opened;
@@ -9699,16 +9701,15 @@ impl RustGisApp {
                     self.dialogs.export_request = Some(request);
                     (self.dialogs.opened, name, request)
                 });
-                let base = json!({
-                    "mode": p.get("mode").cloned(),
-                    "tableName": p.get("tableName").cloned(),
-                    "selectedOnly": p.get("selectedOnly").cloned(),
-                    "geoparquet": p.get("geoparquet").cloned(),
-                    "covering": p.get("covering").cloned(),
-                    "spatialOrder": p.get("spatialOrder").cloned(),
-                });
+                // What the command is given besides the file and the layer, from the one list.
+                let given: serde_json::Map<String, Value> = ["mode", "tableName", "selectedOnly"]
+                    .into_iter()
+                    .chain(PARQUET_KEYS)
+                    .chain(DXF_KEYS)
+                    .filter_map(|key| Some((key.to_string(), p.get(key).filter(|v| !v.is_null())?.clone())))
+                    .collect();
                 if gpkg.mode != rustgis_engine::data::io::GpkgMode::NewFile {
-                    let base = base.clone();
+                    let given = given.clone();
                     let owner = owner.clone();
                     return self.ask_open_file(None, &["gpkg"], Some(label), move |app, picked| {
                         let dialog_ok = export_dialog_answered(app, dialog);
@@ -9721,13 +9722,9 @@ impl RustGisApp {
                             stale_pick(app, if table { tl!("the project or table") } else { tl!("the project, map or layer") });
                             return Ok(Value::Null);
                         }
-                        let mut args = json!({"path": path});
+                        let mut args = Value::Object(given);
+                        args["path"] = json!(path);
                         args[target_key] = json!(id);
-                        for key in ["mode", "tableName", "selectedOnly"].into_iter().chain(PARQUET_KEYS) {
-                            if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
-                                args[key] = v.clone();
-                            }
-                        }
                         export_pick_started(app, command, args, dialog.is_some())
                     });
                 }
@@ -9747,13 +9744,9 @@ impl RustGisApp {
                     // in the name, as in "U.S. Cities", isn't taken for one).
                     let typed = std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case(&ext_for_path));
                     let path = if typed { path } else { format!("{path}.{ext_for_path}") };
-                    let mut args = json!({"path": path});
+                    let mut args = Value::Object(given);
+                    args["path"] = json!(path);
                     args[target_key] = json!(id);
-                    for key in ["mode", "tableName", "selectedOnly"].into_iter().chain(PARQUET_KEYS) {
-                        if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
-                            args[key] = v.clone();
-                        }
-                    }
                     // Written on a thread of its own, with progress and Cancel in the status bar.
                     export_pick_started(app, command, args, dialog.is_some())
                 });
@@ -17376,6 +17369,39 @@ mod download_service_tests {
         );
     }
 
+    /// Waits for an export, written on a thread of its own, to land.
+    fn export_lands(app: &mut RustGisApp) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while crate::exportjob::land(app) {
+            assert!(std::time::Instant::now() < end, "the export never landed");
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: legacy polling for an export's completion
+        }
+    }
+
+    /// The desktop's export passes on the options given with the format, once a file is picked.
+    #[test]
+    fn export_features_to_a_drawing_keeps_the_fields_asked_for() {
+        use rustgis_engine::data::raster::Crs;
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        use rustgis_engine::geom::Coord;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wells.dxf");
+        let mut app = RustGisApp::with_sample();
+        let mut ds = Dataset::new("Wells", GeometryType::Point, vec![Field::new("zone", FieldType::Text)]);
+        ds.crs = Crs::from_epsg(32632);
+        ds.held_in = Crs::from_epsg(32632).unwrap();
+        ds.push(Some(Geometry::Point(Coord::new(500_000.0, 5_200_000.0))), vec![Value::Text("north".into())]);
+        let id = app.session.map_mut().add_dataset(ds);
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.display().to_string()));
+        app.run("ui.exportLayer", json!({"layer": id, "format": "dxf", "layerField": "zone", "textField": "zone"})).unwrap();
+        export_lands(&mut app);
+        let drawing = std::fs::read(&path).unwrap();
+        let layers = rustgis_engine::data::dxf::read("wells.dxf", &drawing, &Default::default()).unwrap();
+        let of = |field: &str| layers[0].0.field_index(field).map(|f| layers[0].0.value(0, f).to_string());
+        assert_eq!(of("layer").as_deref(), Some("north"));
+        assert!(layers[0].0.features.len() == 2, "the point and its text");
+    }
+
     /// Export Features into an existing GeoPackage: the file is picked to open, not to save over,
     /// and the layer goes in as the table named in the dialog, beside the file's others.
     #[test]
@@ -17392,12 +17418,7 @@ mod download_service_tests {
         crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.display().to_string()));
         let p = json!({"format": "gpkg", "mode": "addTable", "tableName": "borders", "layer": id, "instance": instance});
         app.run("ui.exportLayer", p).unwrap();
-        // Written on a thread of its own: waits for it to land.
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while crate::exportjob::land(&mut app) {
-            assert!(std::time::Instant::now() < end, "the export never landed");
-            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: legacy polling for GeoPackage export completion
-        }
+        export_lands(&mut app);
         assert_eq!(rustgis_engine::data::source::layers(&path).unwrap(), ["Cities", "borders"]);
         let countries = app.session.map().layer_by_name("Countries").map(|l| l.dataset.features.len() as u64);
         assert_eq!(rustgis_engine::data::source::open_path(&path, Some("borders")).unwrap().info().count, countries);

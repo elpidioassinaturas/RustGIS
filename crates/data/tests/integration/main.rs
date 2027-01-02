@@ -2,6 +2,7 @@
 
 mod ambiguous_shapefile_zip;
 mod date_properties;
+mod dxf_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod extent_query_properties;
 #[cfg(not(target_arch = "wasm32"))]

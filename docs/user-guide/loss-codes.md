@@ -76,9 +76,9 @@ An exported frame shows only the middle of the map view, because fitting the who
 
 ### `dropped.column` { #dropped.column }
 
-A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.
+A column was left out because its type cannot be held, its name repeats an earlier column's, only one geometry column is read, or the file written has no attribute table.
 
-**Where you see it:** reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table.
+**Where you see it:** reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table; exporting a layer as a drawing (`.dxf`).
 
 **What to do:** Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them.
 
@@ -1129,6 +1129,22 @@ A valid polygon feature became invalid after simplifying (for example, rings tha
 **Where you see it:** Simplify (`simplify`), Mobile Map Package (`map.package` with `"mobile": true`), and Publication Layout (`layout.publication` when building a globe locator), when simplifying turns a valid polygon feature into an invalid one. The notice counts the affected features by Check Geometry problem code.
 
 **What to do:** Run Repair Geometry on the output (its default Shells Minus Holes rule joins overlapping parts; Even-Odd excludes the overlap), or simplify again with a smaller tolerance.
+
+### `changed.cad-layer` { #changed.cad-layer }
+
+A DXF drawing's layers can't have the names asked for: characters DXF doesn't allow were replaced, a long name was cut, or two values share a layer because DXF doesn't tell capital letters from small ones.
+
+**Where you see it:** exporting a layer as a drawing (`.dxf`).
+
+**What to do:** Give `layerField` a field whose values are valid, distinct layer names, or rename the layer.
+
+### `changed.cad-entities` { #changed.cad-entities }
+
+Features were written to a DXF drawing as its entities: a polygon as the closed outlines of its rings, and a feature of several parts as one entity for each part, with nothing in the file to tie them together.
+
+**Where you see it:** exporting a layer as a drawing (`.dxf`).
+
+**What to do:** Export to GeoPackage, or keep the layer, to have the features whole.
 
 ### `changed.position` { #changed.position }
 

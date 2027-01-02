@@ -153,6 +153,9 @@ pub(in crate::cmd) fn table_work(s: &Session, p: &Value) -> Result<Work, String>
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let gpkg = super::gpkg_table(p, &ext)?;
     super::refuse_layer_keys_for_table(p)?;
+    if ext == "dxf" {
+        return Err(format!("{path}: a drawing holds the shapes of a layer, not a table's rows; Export Features writes one"));
+    }
     let table = s.project.tables.get(s.table_index(p)?).ok_or("no such table")?;
     let ds = table.dataset.clone();
     let query = table.definition_query.clone();

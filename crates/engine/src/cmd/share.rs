@@ -72,7 +72,7 @@ pub fn commands() -> Vec<C> {
             .export("Export Features", layer_work)
             .view()
             .when(need_layer)
-            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx|*.xlsx", "selectedOnly"?: "true to write only the selected features the definition query keeps, refused when there are none (default: false, every feature it keeps)", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the layer's system; only for a layer without one, the project's, omitting its vertical part if the layer's heights aren't known to match; EPSG:4326 if no usable system), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326); refused for .xlsx, which holds no geometry", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
+            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx|*.xlsx|*.dxf", "selectedOnly"?: "true to write only the selected features the definition query keeps, refused when there are none (default: false, every feature it keeps)", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the layer's system; only for a layer without one, the project's, omitting its vertical part if the layer's heights aren't known to match; EPSG:4326 if no usable system), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326), or for a .dxf, a projected one (default: the layer's system, refused when it isn't projected); refused for .xlsx, which holds no geometry", "layerField"?: "for a .dxf, the field whose values name the drawing's layers (default: one layer, named after this one)", "textField"?: "for a .dxf, the field also written as text at each feature's label point", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; kept, with a notice, for a layer written from its source a chunk at a time or a definition query that reads @row_number)"} Applies the layer's definition query and reports how many features it leaves out."#),
         C::new("share.exportTable", "Export Table", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportTable")).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Table", table_work)
         .params(
@@ -171,6 +171,36 @@ pub(crate) fn ids_to_export(l: &rustgis_map::Layer) -> Result<std::collections::
 /// The GeoParquet options of a layer's export (`share.exportLayer`).
 pub const PARQUET_KEYS: [&str; 3] = ["geoparquet", "covering", "spatialOrder"];
 
+/// The drawing options of a layer's export (`share.exportLayer`).
+pub const DXF_KEYS: [&str; 2] = ["layerField", "textField"];
+
+/// The fields of a layer a drawing (`.dxf`) takes its layers and its texts from, by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DxfFields {
+    layer: Option<String>,
+    text: Option<String>,
+}
+
+/// The fields of layer `l` that `layerField` and `textField` name, which only a drawing (extension
+/// `ext`) takes; the front end checks a request with it before asking for a file.
+pub fn dxf_fields(p: &Value, ext: &str, l: &rustgis_map::Layer) -> Result<DxfFields, String> {
+    let [layer, text] = DXF_KEYS.map(|key| {
+        let name = match p.get(key) {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::String(name)) => name,
+            Some(_) => return Err(format!("{key} must be a field's name")),
+        };
+        if ext != "dxf" {
+            return Err(format!("{key} is for a drawing (.dxf): the other formats write every field as an attribute"));
+        }
+        match l.dataset.find_field(name)?.and_then(|at| l.dataset.fields.get(at)) {
+            Some(field) => Ok(Some(field.name.clone())),
+            None => Err(format!("{key}: {} has no field '{name}'", l.name)),
+        }
+    });
+    Ok(DxfFields { layer: layer?, text: text? })
+}
+
 /// Whether `p` gives any of the GeoParquet options.
 pub fn parquet_keys_given(p: &Value) -> bool {
     PARQUET_KEYS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
@@ -181,6 +211,9 @@ pub fn parquet_keys_given(p: &Value) -> bool {
 pub fn refuse_layer_keys_for_table(p: &Value) -> Result<(), String> {
     if parquet_keys_given(p) {
         return Err("geoparquet, covering and spatialOrder are for a layer's GeoParquet export: a table is written as plain Parquet".into());
+    }
+    if let Some(key) = DXF_KEYS.iter().find(|key| p.get(**key).is_some_and(|v| !v.is_null())) {
+        return Err(format!("{key} is for a layer's drawing (.dxf): a table isn't written as one"));
     }
     if p.get("selectedOnly").is_some_and(|v| !v.is_null()) {
         return Err("selectedOnly is for a layer's export: a table's writes every row its definition query keeps".into());
@@ -1185,6 +1218,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let gpkg = gpkg_table(p, &ext)?;
     let layout = parquet_layout(p, &ext)?;
     let parquet_given = parquet_keys_given(p);
+    let drawing = dxf_fields(p, &ext, &l)?;
     let compatibility = ps(p, "crs").and_then(|text| asked.and_then(|crs| rustgis_data::raster::wkt::typed_crs_note(text, crs)));
     let (boxes, map) = (s.constructions.clone(), s.map().instance_id());
     let project = s.project.coordinate_system;
@@ -1208,7 +1242,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
             Some(ids) => boxes.export_notes_of(map, &l, ids)?,
             None => boxes.export_notes(map, &l)?,
         };
-        let mut wrote = write_layer((&l, only.as_ref()), &path, &path, asked, project, (gpkg, layout, parquet_given), download)?;
+        let mut wrote = write_layer((&l, only.as_ref()), &path, &path, asked, project, (gpkg, layout, parquet_given, drawing), download)?;
         if unused > 0 {
             wrote.notes.push(unused_selection_note(&path, &l.name, unused));
         }
@@ -1301,7 +1335,8 @@ pub fn export_numbers_notes(ds: &rustgis_data::Dataset, ext: &str, path: &str) -
 /// layer with no system of its own). When `ids` is `Some`, only features with those ids that pass
 /// the definition query are written (`None` writes every feature the query keeps; see
 /// [`rustgis_data::export::Keep`]). A GeoPackage table goes where `gpkg` says. With `download`,
-/// the file is built in memory within that room and returned instead ([`Wrote::download`]).
+/// the file is built in memory within that room and returned instead ([`Wrote::download`]). A
+/// drawing takes its layers and texts from the fields of `drawing`, and its colours from `l`'s.
 /// Notices name the output `shown` (either `path`, or the temporary file's upload name).
 pub(crate) fn write_layer(
     (l, ids): (&rustgis_map::Layer, Option<&std::collections::HashSet<u64>>),
@@ -1309,7 +1344,7 @@ pub(crate) fn write_layer(
     shown: &str,
     asked: Option<Crs>,
     project: Option<Crs>,
-    (gpkg, layout, parquet_given): (GpkgTable, ParquetLayout, bool),
+    (gpkg, layout, parquet_given, drawing): (GpkgTable, ParquetLayout, bool, DxfFields),
     download: Option<Room>,
 ) -> Result<Wrote, String> {
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -1354,7 +1389,8 @@ pub(crate) fn write_layer(
     };
     let unread = unreadable.rows;
     let ds = chunks.as_ref().map_or(whole.as_ref(), |(_, layer)| layer);
-    // GeoJSON, KML, GPX and CSV are longitude/latitude (CSV takes another when asked); the others
+    // GeoJSON, KML, GPX and CSV are longitude/latitude (CSV takes another when asked); a drawing is
+    // in the layer's own, refused when that isn't projected; the others
     // keep the layer's own system unless told another, or take the project's when it has none.
     let (crs, default_note) = match asked {
         Some(c) => (c, None),
@@ -1456,13 +1492,32 @@ pub(crate) fn write_layer(
         let mut format_notes =
             rustgis_data::io::export_losses_notes_in(ds, &ext, rustgis_data::io::name_field(ds), path, crs).map_err(|e| e.to_string())?;
         let numbers = export_numbers_notes(ds, &ext, path)?;
+        // A drawing is written in the colours the map draws the features in: those of the rows
+        // written, which are shared and not copied.
+        let shown = (ext == "dxf").then(|| {
+            let mut shown = l.clone();
+            shown.dataset = ds.clone();
+            shown
+        });
+        let styler = shown.as_ref().map(|shown| shown.styler(None));
+        let colour = |row: usize| {
+            let kind = ds.features.row(row).and_then(rustgis_data::RowRef::kind).unwrap_or(ds.geometry_type);
+            styler.as_ref()?.symbol(row).shown_colour(kind).map(|c| [c.r(), c.g(), c.b()])
+        };
+        let field = |name: &Option<String>| name.as_deref().and_then(|name| ds.field_index(name));
+        let look =
+            rustgis_data::io::DxfLook { layer_field: field(&drawing.layer), text_field: field(&drawing.text), colour: Some(&colour) };
         // The layer's box in longitude/latitude comes back with the write, taken from the places
         // converted for the file when it is written there, so each is converted once.
         let (written, lonlat) = if let Some(room) = download {
-            let (bytes, left_out, notes, lonlat) =
-                room.encode(path, |limit| rustgis_data::io::write_bytes_noted_within(ds, &ext, crs, path, layout, limit))?;
+            let (bytes, left_out, notes, lonlat) = room.encode(path, |limit| match &styler {
+                Some(_) => rustgis_data::io::dxf_within(ds, path, crs, &look, limit),
+                None => rustgis_data::io::write_bytes_noted_within(ds, &ext, crs, path, layout, limit),
+            })?;
             held = Some(std::sync::Arc::new(bytes));
             (PathWritten { left_out, table: None, notes, declaration_changes: DeclarationChanges::Unchanged }, lonlat)
+        } else if styler.is_some() {
+            rustgis_data::io::write_dxf(ds, Path::new(&path), crs, &look).map_err(|e| super::exports::data_error(&e, path))?
         } else {
             rustgis_data::io::write_path_placed(ds, Path::new(&path), crs, &gpkg, layout)
                 .map_err(|e| super::exports::data_error(&e, path))?

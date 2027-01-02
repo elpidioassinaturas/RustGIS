@@ -44,6 +44,7 @@ pub(crate) enum Losses {
     Kml,
     Gpx,
     Xlsx,
+    Dxf,
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +108,7 @@ fn wkt(input: TextInput<'_>, mut out: &mut dyn std::io::Write) -> Result<usize> 
     Ok(0)
 }
 
+pub(crate) use super::dxf_write::dxf;
 pub(crate) use super::xlsx_write::xlsx;
 
 pub(crate) fn flatgeobuf(

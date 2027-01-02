@@ -273,7 +273,10 @@ fn read(program: Program, path: &Path, crs: Crs) -> (Vec<String>, Vec<(Json, Jso
                 return (names(&read["features"][0]["properties"]), rows(&read["features"]));
             }
             // A sheet's first row names its columns; GDAL takes a row of text for a record otherwise.
-            let read = run(gdal("ogrinfo").args(["--config", "OGR_XLSX_HEADERS", "FORCE", "-json", "-features", "-ro", &path]));
+            // It reads a drawing's text in the code page the header names, though one of AutoCAD 2007
+            // on is UTF-8 whatever that is.
+            let options = ["--config", "OGR_XLSX_HEADERS", "FORCE", "--config", "DXF_ENCODING", "UTF-8"];
+            let read = run(gdal("ogrinfo").args(options).args(["-json", "-features", "-ro", &path]));
             // A GPX has a layer for each of its kinds, and all but one are empty or that one's points.
             let layer = read["layers"].as_array().unwrap().iter().find(|l| l["featureCount"] != 0).unwrap();
             let columns = layer["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
@@ -429,7 +432,8 @@ fn differences(program: Program) -> Vec<String> {
 
 #[test]
 fn every_format_written_is_read_by_another_program() {
-    let written = crate::formats::FORMATS.iter().filter(|f| f.write.is_some()).flat_map(|f| f.extensions);
+    // A drawing has no attributes to compare: `gdal_reads_our_drawings`.
+    let written = crate::formats::FORMATS.iter().filter(|f| f.write.is_some() && f.name != "DXF").flat_map(|f| f.extensions);
     let unread: Vec<_> = written.filter(|ext| !READ_BY.iter().any(|(e, _)| e == *ext)).collect();
     assert!(unread.is_empty(), "add {unread:?} to READ_BY, with what the format can't hold in `held`");
 }
@@ -441,6 +445,33 @@ fn gdal_reads_every_column_and_value_of_our_exports() {
     }
     let wrong = differences(Gdal);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The layers, entities, texts and places of a drawing, as GDAL reads them: a polygon with a hole as
+/// two closed lines.
+#[test]
+fn gdal_reads_our_drawings() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lots.dxf");
+    let crs = Crs::Epsg(32632);
+    let [_, _, (kind, [holed, _])] = shapes([462_164.0, 5_233_067.0]);
+    let mut ds = Dataset::new("lots", kind, vec![Field::new("use", FieldType::Text)]);
+    ds.crs = Some(crs);
+    ds.held_in = crs;
+    ds.push_next(Some(holed.clone()), vec![Value::Text("Água".into())]);
+    let look = crate::io::DxfLook { layer_field: Some(0), text_field: Some(0), ..Default::default() };
+    crate::io::write_dxf(&ds, &path, crs, &look).unwrap();
+    let (_, rows) = read(Gdal, &path, Crs::LonLat);
+    assert!(rows.iter().all(|(values, _)| values["Layer"] == "Água"), "{rows:?}");
+    let Geometry::Polygon(polygons) = &holed else { panic!() };
+    let lines: Vec<Json> = rows.iter().filter(|(_, g)| g["type"] == "LineString").map(|(_, g)| g["coordinates"].clone()).collect();
+    let rings: Vec<Json> = polygons.iter().flatten().map(|ring| ring.iter().map(|c| json!([c.x, c.y])).collect()).collect();
+    assert_eq!(lines, rings);
+    let texts: Vec<&Json> = rows.iter().filter(|(_, g)| g["type"] == "Point").map(|(values, _)| &values["Text"]).collect();
+    assert_eq!(texts, [&json!("Água")]);
 }
 
 #[test]

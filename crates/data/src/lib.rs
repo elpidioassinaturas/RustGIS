@@ -2095,6 +2095,9 @@ pub enum ZmHeld {
     Gpx,
     /// Heights alone, NaN at a vertex without one: GeoParquet 1.1's.
     HeightsOrNan,
+    /// A drawing's (DXF): heights alone, a vertex without one being written without it, and no
+    /// place for the system they are in.
+    Drawing,
     /// Both, so nothing is left out; or what is left out is counted elsewhere.
     Both,
     /// Both, with no place for the vertical system of the heights beside the horizontal one: a
@@ -2111,6 +2114,7 @@ impl ZmHeld {
             "geojson" | "json" => ZmHeld::Heights,
             "kml" | "kmz" => ZmHeld::Kml,
             "gpx" => ZmHeld::Gpx,
+            "dxf" => ZmHeld::Drawing,
             "gpkg" | "fgb" => ZmHeld::Both,
             "shp" | "zip" | "wkt" => ZmHeld::BothInOneSystem,
             _ => ZmHeld::Neither,
@@ -2136,7 +2140,7 @@ impl ZmHeld {
         let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
         match self {
             ZmHeld::Neither => any(z) || any(m),
-            ZmHeld::Heights | ZmHeld::Kml | ZmHeld::Gpx | ZmHeld::HeightsOrNan => any(m),
+            ZmHeld::Heights | ZmHeld::Kml | ZmHeld::Gpx | ZmHeld::HeightsOrNan | ZmHeld::Drawing => any(m),
             ZmHeld::Both | ZmHeld::BothInOneSystem => false,
         }
     }
@@ -2145,12 +2149,12 @@ impl ZmHeld {
     /// three-number tuples together.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_height_in_part(self, zm: &Zm) -> bool {
-        matches!(self, ZmHeld::Heights | ZmHeld::Kml) && mixed_heights(zm.z())
+        matches!(self, ZmHeld::Heights | ZmHeld::Kml | ZmHeld::Drawing) && mixed_heights(zm.z())
     }
 
     /// How many of `rows` use both two- and three-number tuples.
     pub(crate) fn heights_in_part<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
-        if !matches!(self, ZmHeld::Heights | ZmHeld::Kml) {
+        if !matches!(self, ZmHeld::Heights | ZmHeld::Kml | ZmHeld::Drawing) {
             return 0;
         }
         rows.into_iter().filter(|row| mixed_heights(row.zm_lists().0)).count()
@@ -2272,7 +2276,7 @@ pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster
         ZmHeld::Kml | ZmHeld::Gpx => xml_vertical_lost(layer, n, target, held),
         ZmHeld::Heights => vertical_lost(layer, n, target, crs, VerticalPlace::Wgs84),
         ZmHeld::HeightsOrNan | ZmHeld::Both => vertical_lost(layer, n, target, crs, VerticalPlace::Beside),
-        ZmHeld::BothInOneSystem => vertical_lost(layer, n, target, crs, VerticalPlace::Code),
+        ZmHeld::BothInOneSystem | ZmHeld::Drawing => vertical_lost(layer, n, target, crs, VerticalPlace::Code),
     }
 }
 
@@ -2351,7 +2355,7 @@ fn vertical_lost(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, plac
     Some(loss::Note::loss(loss::LossCode::DroppedVerticalCrs, text))
 }
 
-/// What writing `n` features of `whose` to GeoJSON or KML `target` with heights at some of their vertices
+/// What writing `n` features of `whose` to GeoJSON, KML or DXF `target` with heights at some of their vertices
 /// only says ([`ZmHeld::heights_in_part`]): the file is right, so it is no loss, but a program that
 /// gives a geometry one number of dimensions (GDAL) reads a height of 0 where there is none.
 pub(crate) fn heights_in_part_of(whose: &str, n: usize, target: &str) -> Option<loss::Note> {
@@ -2389,7 +2393,9 @@ pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Opti
         return None;
     }
     let (what, holds) = match held {
-        ZmHeld::Heights | ZmHeld::HeightsOrNan | ZmHeld::Kml | ZmHeld::Gpx => ("M values (measures)", "x, y and heights only"),
+        ZmHeld::Heights | ZmHeld::HeightsOrNan | ZmHeld::Kml | ZmHeld::Gpx | ZmHeld::Drawing => {
+            ("M values (measures)", "x, y and heights only")
+        }
         ZmHeld::Neither | ZmHeld::Both | ZmHeld::BothInOneSystem => ("Z or M values (heights or measures)", "x and y only"),
     };
     let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");

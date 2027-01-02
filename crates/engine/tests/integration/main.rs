@@ -28,6 +28,7 @@ mod command_params;
 mod credit_passed_on;
 mod cut_reshape_trace;
 mod define_projection;
+mod drawing_export;
 mod field_time_zone;
 mod geojson_crs;
 mod geometry_calculator;

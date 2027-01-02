@@ -329,6 +329,14 @@ pub const FORMATS: &[Format] = &[
         name: "DXF",
         extensions: &["dxf"],
         read: Some(ReadBackend::Native(Reader::new(vector_read::dxf, FirstLayer::Bytes))),
+        // Written in a projected system only, which it can't name.
+        write: Some(Write {
+            dialog_order: Some(10),
+            streamed: false,
+            crs: CrsSupport::Coordinates,
+            losses: Losses::Dxf,
+            ..Write::binary(ByteWriter::Fed(vector_write::dxf))
+        }),
         ..LAYERS
     },
     Format {
