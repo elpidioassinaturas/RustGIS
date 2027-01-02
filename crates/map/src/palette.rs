@@ -966,10 +966,16 @@ mod tests {
         assert_eq!(stops(steps, "a.cpt"), RasterStops::new(vec![(0.0, a), (200.0, b), (500.0, c)], true));
         // A colour that only starts at the last value is kept.
         assert_eq!(stops("0 1 1 1\n200 1 1 1\n200 2 2 2\n", "a.txt"), RasterStops::new(vec![(0.0, a), (200.0, b)], true));
+        // A colour given again at a value where another ends or starts loses nothing.
+        let again = "0 1 1 1\n200 1 1 1\n200 1 1 1\n200 2 2 2\n200 2 2 2\n900 2 2 2\n";
+        assert_eq!(stops(again, "a.txt"), RasterStops::new(vec![(0.0, a), (200.0, b)], true));
         let many: String = (0..65).map(|i| format!("{i} {i} 0 0\n")).collect();
         for (bad, why) in [
             ("0 1 1 1\n200 2 2 2\n200 3 3 3\n900 3 3 3\n", "blends"),
             ("0 1 1 1\n0 2 2 2\n900 2 2 2\n", "first value"),
+            // GDAL draws a cell at exactly 200 in the middle colour.
+            ("0 1 1 1\n200 1 1 1\n200 2 2 2\n200 3 3 3\n400 3 3 3\n", "more than two colors at the value 200"),
+            ("0 1 1 1\n200 1 1 1\n200 2 2 2\n200 1 1 1\n400 1 1 1\n", "more than two colors at the value 200"),
             (&many, "not 65"),
             ("0 1 1 1 0\n9 2 2 2 255\n", "opaque"),
             // One that is never drawn, between two others at its value.

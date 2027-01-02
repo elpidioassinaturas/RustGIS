@@ -4211,13 +4211,14 @@ impl RasterStops {
 
     /// The stops at the values a ramp kept from its file ([`crate::color::CustomRamp::values`]).
     /// Where two colours share a value, a hard edge, stops can only hold each colour up to the next:
-    /// `stepped`, and a ramp that also blends between two values is refused.
+    /// `stepped`, and a ramp that also blends between two values is refused. So is one with a colour
+    /// that is only at a value, between the two: GDAL can draw a cell of exactly that value with it.
     pub fn from_ramp(ramp: &crate::color::CustomRamp) -> Result<RasterStops, String> {
         let name = ramp.name();
         if ramp.values().is_empty() {
             return Err(Self::ramp_without_values(name));
         }
-        // Every colour, as the next step drops one between two others at the same value.
+        // Every colour, also one between two others at the same value, which the next step refuses.
         if ramp.stops().iter().any(|(_, c)| c.a() != 255) {
             return Err(format!("the color ramp '{name}': {NOT_OPAQUE}"));
         }
@@ -4225,7 +4226,14 @@ impl RasterStops {
         let mut at: Vec<(f64, Rgba, Rgba)> = Vec::with_capacity(ramp.values().len());
         for (v, (_, c)) in ramp.values().iter().zip(ramp.stops()) {
             match at.last_mut() {
-                Some((last, _, starts)) if *last == *v => *starts = *c,
+                Some((last, ends, starts)) if *last == *v => {
+                    if *starts != *ends && *starts != *c {
+                        return Err(format!(
+                            "the color ramp '{name}' has more than two colors at the value {v}: a raster's stops have the one that ends there and the one that starts there"
+                        ));
+                    }
+                    *starts = *c;
+                }
                 _ => at.push((*v, *c, *c)),
             }
         }
