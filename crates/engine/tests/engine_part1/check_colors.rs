@@ -261,13 +261,24 @@ fn what_differs_in_more_than_colour_is_told_apart() {
     assert_eq!(strokes(&[beside(BLUE, 2.0), wide(3.0)], &[beside(RED, 2.0), wide(3.0)]), 0);
     let clear = LineStroke { color: Some(RED.with_alpha(60)), ..wide(1.5) };
     assert_eq!(strokes(&[casing(BLUE), clear], &[casing(Rgba::rgb(255, 255, 255)), clear]), 0);
-    // A taper's widths are the ones drawn, not the width kept under it: it covers a stroke only where
-    // it is at its thinnest as wide as that one.
+    // A taper's widths are the ones drawn, not the width kept under it: it covers a stroke that is no
+    // wider at either end.
     let taper = |from: f32, to: f32| LineStroke { taper: Some(LineTaper { from, to }), ..wide(1.5) };
     assert_eq!(strokes(&[taper(1.0, 6.0)], &[wide(1.5)]), 0);
     assert_eq!(strokes(&[taper(1.0, 6.0)], &[taper(6.0, 1.0)]), 1);
     assert_eq!(strokes(&[under(BLUE), taper(6.0, 0.5)], &[under(RED), taper(6.0, 0.5)]), 0);
     assert_eq!(strokes(&[under(BLUE), taper(2.0, 6.0)], &[under(RED), taper(2.0, 6.0)]), 1);
+    let tinted = |color: Rgba, from: f32, to: f32| LineStroke { color: Some(color), ..taper(from, to) };
+    for (over, alike) in [(taper(2.0, 6.0), 1), (taper(6.0, 2.0), 0)] {
+        assert_eq!(strokes(&[tinted(BLUE, 1.0, 5.0), over], &[tinted(RED, 1.0, 5.0), over]), alike, "{over:?}");
+    }
+    // A see-through one is drawn on the taper that covers it, not on the paper.
+    let veil = tinted(Rgba::rgb(255, 255, 255).with_alpha(128), 1.0, 5.0);
+    let (black, grey) = (Rgba::rgb(0, 0, 0), Rgba::rgb(128, 128, 128));
+    for (from, to, alike) in [(2.0, 6.0, 1), (6.0, 2.0, 0)] {
+        let casing = tinted(black, from, to);
+        assert_eq!(strokes(&[casing, veil], &[casing, tinted(grey, 1.0, 5.0)]), alike, "{casing:?}");
+    }
     // A line without strokes of its own, and no width.
     let mut widths = |a: f32, b: f32| {
         if let Renderer::Unique { classes, class_strokes, .. } = &mut s.map_mut().layer_mut(roads).unwrap().renderer {

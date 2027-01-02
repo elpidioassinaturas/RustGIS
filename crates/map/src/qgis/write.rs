@@ -1017,6 +1017,9 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
             if st.tapered().is_some_and(|t| t.from != t.to) {
                 said.approximated("its widths that change along the line, written in the width halfway along");
             }
+            if st.tapered().is_some_and(|t| t.from <= 0.0 && t.to <= 0.0) {
+                said.approximated("lines of no width at either end, which RustGIS doesn't draw and QGIS draws as hairlines");
+            }
             if let Some(g) = st.fade().filter(|g| g.from != g.to) {
                 if st.dash.is_none() && st.offset == 0.0 {
                     out.push(interpolated_line(st, g, s, pass, said));

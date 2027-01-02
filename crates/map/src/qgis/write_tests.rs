@@ -2677,7 +2677,8 @@ fn sizes_of_stacked_marks_read_back_as_written() {
 }
 
 /// A stroke that tapers along its line (#5199) is written in the width halfway along, its colours as
-/// they are, and said; one of two ends alike isn't said, and one kept by an arrow is said left out.
+/// they are, and said; one of two ends alike isn't said, unless they have no width, and one kept by
+/// an arrow is said left out.
 #[test]
 fn a_taper_is_written_in_its_middle_width() {
     let mut l = layer(GeometryType::Polyline);
@@ -2694,6 +2695,10 @@ fn a_taper_is_written_in_its_middle_width() {
         assert!((back.width.unwrap() - 3.5).abs() < 0.01 && back.taper.is_none(), "{back:?}");
         assert_eq!(back.gradient, st.gradient);
     }
+    // Of no width at either end, it isn't drawn here, and is a hairline in QGIS.
+    let hairline = "lines of no width at either end, which RustGIS doesn't draw and QGIS draws as hairlines";
+    l.line_strokes = vec![LineStroke { taper: Some(crate::LineTaper { from: 0.0, to: 0.0 }), ..line }];
+    assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::ApproximatedQgisExport), hairline)]);
     l.line_strokes = vec![LineStroke { arrow: Some(Default::default()), ..line }];
     let kept = "its widths along the line on markers or arrows, kept but not drawn, which a QGIS style can't keep undrawn";
     assert_eq!(codes(&write_style(&l).unwrap()), [(Some(LossCode::DroppedQgisExport), kept)]);

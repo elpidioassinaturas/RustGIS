@@ -460,11 +460,11 @@ fn in_order<T>(l: &Layer, stack: &[T], level: impl Fn(&T) -> Option<u8>) -> Vec<
 fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[LineStroke], paper: Rgba) {
     struct Seen {
         color: Rgba,
-        /// Its widths where it is thinnest and widest: the same but for a taper.
-        thin: f32,
-        width: f32,
-        /// The width of a stroke in the middle of the line that covers it.
-        reach: f32,
+        /// Its widths where the line starts and ends: the same but for a taper.
+        ends: [f32; 2],
+        /// The widths there of a stroke in the middle of the line that covers it: one that is as
+        /// wide at both ends is all along, as a taper changes evenly.
+        reach: [f32; 2],
         /// It is drawn all along the line, and in its middle.
         whole: bool,
         /// Nothing under the line shows through it.
@@ -474,28 +474,29 @@ fn stacked_strokes(made: &mut Class, l: &Layer, symbol: &Symbol, strokes: &[Line
     for s in in_order(l, strokes, |s| s.level).into_iter().filter_map(|i| strokes.get(i)) {
         let color = s.color.unwrap_or(symbol.stroke);
         let fixed = s.width.unwrap_or(symbol.stroke_width);
-        let (thin, width) = s.tapered().map_or((fixed, fixed), |t| (t.from.min(t.to), t.from.max(t.to)));
+        let ends = s.tapered().map_or([fixed; 2], |t| [t.from, t.to]);
+        let width = ends[0].max(ends[1]);
         let by_feature = s.tapered().is_none() && s.width.is_none() && l.symbol_by.stroke_width.is_some();
         if color.a() == 0 || width.is_nan() || (width <= 0.0 && !by_feature) {
             continue;
         }
-        let (whole, reach) = (s.dash.is_none() && s.offset == 0.0, width + 2.0 * s.offset.abs());
-        let under = seen.iter().rev().find(|u| u.whole && u.thin >= reach);
+        let (whole, reach) = (s.dash.is_none() && s.offset == 0.0, ends.map(|w| w + 2.0 * s.offset.abs()));
+        let covers = |wide: [f32; 2], reach: [f32; 2]| wide[0] >= reach[0] && wide[1] >= reach[1];
+        let under = seen.iter().rev().find(|u| u.whole && covers(u.ends, reach));
         let one = Seen {
             color: over(color, under.map_or(paper, |u| u.color)),
-            thin,
-            width,
+            ends,
             reach,
             whole,
             opaque: color.a() == 255 || under.is_some_and(|u| u.opaque),
         };
         if whole && color.a() == 255 {
-            seen.retain(|u| u.reach > thin);
+            seen.retain(|u| !covers(ends, u.reach));
         }
         seen.push(one);
         made.dash = s.dash;
     }
-    made.width = seen.iter().map(|s| s.width).fold(0.0, f32::max);
+    made.width = seen.iter().flat_map(|s| s.ends).fold(0.0, f32::max);
     made.see_through = seen.iter().any(|s| !s.opaque);
     made.colors = seen.into_iter().map(|s| s.color).collect();
 }

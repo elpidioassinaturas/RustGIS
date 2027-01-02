@@ -8069,6 +8069,7 @@ fn taper_row(app: &mut RustGisApp, ui: &mut Ui, st: LineStroke, own: f32, set: &
         let Some(t) = st.taper else { return };
         let mut now = t;
         for (width, tip) in [(&mut now.from, tl!("The width where the line starts")), (&mut now.to, tl!("The width where the line ends"))] {
+            let before = *width;
             let drag = egui::DragValue::new(width)
                 .update_while_editing(false)
                 .range(0.0..=MAX_STROKE_WIDTH)
@@ -8077,6 +8078,8 @@ fn taper_row(app: &mut RustGisApp, ui: &mut Ui, st: LineStroke, own: f32, set: &
             let resp = Unit::SymbolPt.hint_with(ui.add(drag), tip);
             if crate::widgets::changed(&resp) {
                 crate::widgets::one_step_per_press(app, &resp);
+            } else if crate::widgets::escaped(&resp) {
+                *width = before;
             }
         }
         if now != t {
@@ -11950,6 +11953,9 @@ pub(crate) mod tests {
         let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 1600.0)).with_max_steps(64).build_ui_state(
             |ui, app: &mut RustGisApp| {
                 crate::theme::install_fonts(ui.ctx(), &[], None);
+                // As the app does each frame: Escape noted, then the shortcuts, which take it.
+                crate::widgets::note_escape(ui.ctx());
+                crate::chrome::shortcuts(app, &ui.ctx().clone());
                 symbology(app, ui, &Tokens::light());
             },
             app,
@@ -12013,6 +12019,30 @@ pub(crate) mod tests {
             let h = rivers_strokes_pane(json!([drawn]));
             assert!(h.query_by_label("Start to end").is_none(), "{drawn}");
         }
+    }
+
+    /// A width typed in the Taper row is set on Enter, and Escape brings back the one from before.
+    #[test]
+    fn a_taper_width_typed_is_set_on_enter_and_dropped_on_escape() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = rivers_strokes_pane(json!([{"width": 3, "taper": {"from": 1.25, "to": 6.5}}]));
+        let undo = h.state().session.undo_depth();
+        let mut write = |shown: f64, text: &str, key: egui::Key| {
+            let boxes: Vec<_> = h.query_all_by_role(Role::SpinButton).collect();
+            boxes.iter().find(|n| n.accesskit_node().numeric_value() == Some(shown)).expect("the box").focus();
+            h.run_steps(3);
+            h.event(egui::Event::Text(text.into()));
+            h.run_steps(3);
+            h.key_press(key);
+            h.run_steps(4);
+            let taper = h.state().session.map().layer_by_name("Rivers").unwrap().line_strokes[0].taper.unwrap();
+            ((taper.from, taper.to), h.state().session.undo_depth() - undo)
+        };
+        assert_eq!(write(1.25, "4", egui::Key::Escape), ((1.25, 6.5), 0));
+        assert_eq!(write(6.5, "9", egui::Key::Escape), ((1.25, 6.5), 0));
+        assert_eq!(write(1.25, "4.5", egui::Key::Enter), ((4.5, 6.5), 1));
+        assert_eq!(write(6.5, "9", egui::Key::Enter), ((4.5, 9.0), 2));
     }
 
     /// By Expression has a box for each end of a line's gradient while a stroke has one, or while an
