@@ -247,8 +247,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     larger; otherwise it is a graticule. (The room the grid's labels take can move a frame that
     comes out right at that scale just past it: the grid then keeps its type.) `"both"` draws the
     two, as the sheets of a topographic series do: the measured grid's lines labelled at the left
-    and bottom, and the graticule as ticks
-    labelled at the top and right; the reference names both, `{grid}` reads both steps, and the
+    and bottom, and the graticule as ticks labelled at the top and right; the reference names both, `{grid}` reads both steps, and the
     answer's `grid` lists them. `"grid"` also takes a frame grid's options (`{"step": 5}`,
     `{"type": "measured"}`, `{"edges": ["bottom"]}`; a graticule takes no `crs`, `short` or `mgrs`,
     and a measured grid no `format` or `hemisphere`; given a `step`, a `format` or a `hemisphere`
@@ -655,8 +654,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   whole world, at 1:1,000,000 or larger, and a graticule otherwise. The type is picked once: a grid
   keeps it when the map or the scale changes, and grids in saved layouts stay as they are. Given a
   `step`, a `format` or a `hemisphere` and no `type`, a new grid is a graticule, and `"auto"` with a
-  step is refused, as the type says what unit the step is in. A `step` over 90 with no `type` is
-  refused for a graticule, new or not: it isn't in degrees. A script that adds a grid and then
+  step is refused, as the type says what unit the step is in. A graticule's
+  step over 90 is held to 90, which a notice says: one in metres needs the type `"measured"`. A script that adds a grid and then
   changes its `step` or `format` should give the `type` when it adds it.
 - **MGRS labels**: a measured grid's **MGRS labels** name each 100 km square that shows with
   its grid zone designation and square letters (`32T MT`), in the middle of what shows of it, and

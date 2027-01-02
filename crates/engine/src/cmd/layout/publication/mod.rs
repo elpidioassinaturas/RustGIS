@@ -2165,6 +2165,17 @@ fn publication_inner(
             );
         }
     }
+    if let (Some(given), Some(g)) = (p.get("grid"), &grid) {
+        warnings.extend(held_steps(given, g.kind).into_iter().map(|step| format!("grid {step}")));
+    }
+    // A local engineering drawing, or a system without a place for what the frame shows.
+    if grid_drawn.is_none() && grid.as_ref().is_some_and(|g| g.kind == GridKind::Measured) {
+        warnings.push(if s.map().projection == rustgis_map::Projection::Engineering {
+            "the measured grid isn't drawn: a local engineering drawing has no place on the globe, so its frame has no grid".into()
+        } else {
+            "the measured grid isn't drawn: its coordinate system has no place for what the frame shows".into()
+        });
+    }
     if sources_auto {
         // Re-collect unconditionally at the settled frame scales so both legend-driven scale
         // changes and background local archive metadata reads that completed during layout are

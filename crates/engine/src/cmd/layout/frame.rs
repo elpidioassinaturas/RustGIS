@@ -214,27 +214,23 @@ pub(in crate::cmd::layout) fn auto_grid_kind(s: &Session, kind: &ElementKind, p:
     s.project.maps.iter().find(|m| m.is_called(map)).map_or(GridKind::Graticule, |m| GridKind::auto(m, scale))
 }
 
-/// Refuses a step of `p`, where it gives no grid type, too wide for the degrees it is then in.
-pub(in crate::cmd::layout) fn step_in_degrees(p: &Value) -> Result<(), String> {
+/// The steps `p` gives a grid of `kind` past the widest in degrees, said as [`held_to_limits`]
+/// says what it holds: metres, by the look of them (#4530).
+pub(in crate::cmd::layout) fn held_steps(p: &Value, kind: GridKind) -> Vec<String> {
     const WIDEST: f64 = rustgis_map::layout::MAX_GRATICULE_STEP;
-    if !gives(p, "type")
-        && let Some((k, v)) = ["step", "stepY"].into_iter().find_map(|k| f(p, k).filter(|v| *v > WIDEST).map(|v| (k, v)))
-    {
-        return Err(format!(
-            "{k} {v} is too wide for degrees, which a step is in unless the grid's type says otherwise: give \"type\": \"measured\" with it for one in the system's units"
-        ));
-    }
-    Ok(())
+    let held = |k: &str| {
+        let v = f(p, k).filter(|v| kind == GridKind::Graticule && *v > WIDEST)?;
+        Some(format!("{k} {v} held to {WIDEST} (a graticule's is in degrees; \"type\": \"measured\" takes the system's units)"))
+    };
+    ["step", "stepY"].into_iter().filter_map(held).collect()
 }
 
 /// A new grid as `default`, of the type its options `p` don't name: `auto`, unless they give what
-/// only a graticule reads or a step, which is in degrees where no type says otherwise (#4530). One
-/// too wide for degrees is refused, not cut to them without a word.
-pub(in crate::cmd::layout) fn new_grid(p: &Value, default: Grid, auto: GridKind) -> Result<Grid, String> {
-    step_in_degrees(p)?;
+/// only a graticule reads or a step, which is in degrees where no type says otherwise (#4530).
+pub(in crate::cmd::layout) fn new_grid(p: &Value, default: Grid, auto: GridKind) -> Grid {
     let degrees = ["step", "stepY"].iter().any(|k| f(p, k).is_some_and(|v| v > 0.0)) || gives(p, "format") || gives(p, "hemisphere");
     let kind = if degrees { GridKind::Graticule } else { auto };
-    Ok(if kind == default.kind { default } else { Grid { kind, step: 0.0, step_y: None, ..default } })
+    if kind == default.kind { default } else { Grid { kind, step: 0.0, step_y: None, ..default } }
 }
 
 /// A grid with the options in `p` over `base`'s, `auto` the kind its type `"auto"` is; a bad value

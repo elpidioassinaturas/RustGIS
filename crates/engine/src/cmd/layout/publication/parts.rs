@@ -42,14 +42,14 @@ fn part<T>(p: &Value, key: &str, keys: &[&str], default: T, set: impl FnOnce(&Va
 pub(super) fn publication_grids(p: &Value, default: Grid, auto: GridKind) -> Result<Vec<Grid>, String> {
     let step = default.step;
     match p.get("grid").filter(|v| !v.is_null()) {
-        None => return Ok(vec![new_grid(&Value::Null, default, auto)?]),
+        None => return Ok(vec![new_grid(&Value::Null, default, auto)]),
         Some(Value::String(t)) => match t.trim() {
-            "auto" => return Ok(vec![new_grid(&Value::Null, default, auto)?]),
+            "auto" => return Ok(vec![new_grid(&Value::Null, default, auto)]),
             // The sheet of a topographic series: the system's lines, and the degrees at the edges.
             "both" => {
                 let edges = |top, bottom, left, right| GridEdges { top, bottom, left, right };
                 let measured =
-                    Grid { edges: edges(false, true, true, false), ..new_grid(&Value::Null, default.clone(), GridKind::Measured)? };
+                    Grid { edges: edges(false, true, true, false), ..new_grid(&Value::Null, default.clone(), GridKind::Measured) };
                 return Ok(vec![measured, Grid { style: GridStyle::Ticks, edges: edges(true, false, false, true), ..default }]);
             }
             "none" => return Ok(Vec::new()),
@@ -57,7 +57,7 @@ pub(super) fn publication_grids(p: &Value, default: Grid, auto: GridKind) -> Res
         },
         _ => {}
     }
-    let base = new_grid(p.get("grid").unwrap_or(&Value::Null), default, auto)?;
+    let base = new_grid(p.get("grid").unwrap_or(&Value::Null), default, auto);
     let grid = part(p, "grid", GRID_OPTION_KEYS, base, |o, base| {
         let mut grid = grid_params(o, base, auto)?;
         // The keys only the other kind of grid reads: a graticule draws degrees, a measured grid

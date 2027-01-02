@@ -539,17 +539,18 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             (_, Some(_)) => return Err("only map frames have a border".into()),
         };
+        let mut wide_steps = Vec::new();
         let grid = match (kind, p.get("grid").filter(|v| !v.is_null())) {
             (ElementKind::MapFrame { .. }, Some(v)) => Some(match v {
                 Value::Bool(false) => Vec::new(),
                 // The default grid where there is none; the frame's grids as they are otherwise.
                 Value::Bool(true) if kind.grid_list().next().is_none() => {
-                    vec![new_grid(&Value::Null, Grid::default(), auto_grid_kind(s, kind, p))?]
+                    vec![new_grid(&Value::Null, Grid::default(), auto_grid_kind(s, kind, p))]
                 }
                 Value::Bool(true) => kind.grid_list().cloned().collect(),
                 Value::Object(_) => {
-                    let (new, said) = grids_changed(kind, v, false, auto_grid_kind(s, kind, p))?;
-                    cleared = said;
+                    let (new, said, wide) = grids_changed(kind, v, false, auto_grid_kind(s, kind, p))?;
+                    (cleared, wide_steps) = (said, wide);
                     new
                 }
                 _ => return Err("grid is an object of grid options, or false to remove it".into()),
@@ -570,6 +571,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         };
         let mut said = held_to_limits(p, Shape::of_kind(kind));
+        said.extend(wide_steps.into_iter().map(|step| format!("grid {step}")));
         if matches!(kind, ElementKind::Table { .. }) {
             said.extend(held_rows(p));
         }

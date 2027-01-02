@@ -92,22 +92,32 @@ fn a_new_grid_given_what_only_a_graticule_reads_is_one() {
         assert_eq!(g.kind, GridKind::Graticule, "{options}");
         assert_eq!(g.step, options["step"].as_f64().unwrap_or(0.0), "{options}");
     }
-    // Metres, by the look of it: not cut to 90 degrees without a word.
+    // Metres, by the look of it: held to 90 degrees as before, and said, on a new grid and on the
+    // graticule there is then, whether or not the type is given.
     for (projection, key) in [(SIRGAS_23S, "step"), (SIRGAS_23S, "stepY"), ("mercator", "step"), ("equirectangular", "stepY")] {
         let (mut s, id) = framed(projection, 25_000.0);
-        let err = s.run("layout.addElement", &json!({"kind": "grid", "frame": id, key: 1000})).unwrap_err();
-        assert!(err.contains("1000 is too wide for degrees"), "{err}");
-        assert!(grids(&s).is_empty());
-        // The widest one is taken as it is.
-        s.run("layout.addElement", &json!({"kind": "grid", "frame": id, key: 90})).unwrap();
-        assert_eq!(grids(&s)[0].kind, GridKind::Graticule);
-        // Nor on the graticule there is then.
-        let err = s.run("layout.update", &json!({"element": id, "grid": {key: 1000}})).unwrap_err();
-        assert!(err.contains("1000 is too wide for degrees"), "{err}");
-        assert_eq!((grids(&s)[0].step.max(grids(&s)[0].step_y.unwrap_or(0.0)), grids(&s).len()), (90.0, 1));
-        s.run("layout.update", &json!({"element": id, "grid": {"type": "measured", key: 1000}})).unwrap();
-        s.run("layout.update", &json!({"element": id, "grid": {key: 2000}})).unwrap();
-        assert_eq!(grids(&s)[0].kind, GridKind::Measured, "a measured grid's step is in its units");
+        let mut run = |command: &str, p: Value| {
+            let mark = s.notice_mark();
+            s.run(command, &p).unwrap();
+            let said = s.notices_since(mark).iter().map(|n| n.text.to_string()).collect::<Vec<_>>().join("\n");
+            let drawn = grids(&s);
+            let [g] = drawn.as_slice() else { panic!("{} grids", drawn.len()) };
+            (g.kind, if key == "step" { g.step } else { g.step_y.unwrap_or(0.0) }, said.contains("held to 90"))
+        };
+        for (options, held) in [(json!({key: 1000}), true), (json!({"type": "graticule", key: 91}), true), (json!({key: 90}), false)] {
+            let mut add = json!({"kind": "grid", "frame": id, "index": 0});
+            add.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            assert_eq!(run("layout.addElement", add), (GridKind::Graticule, 90.0, held), "{projection} {options}");
+            assert_eq!(run("layout.update", json!({"element": id, "grid": options})), (GridKind::Graticule, 90.0, held), "{options}");
+        }
+        // A measured grid's step is in its units.
+        let measured = json!({"element": id, "grid": {"type": "measured", key: 1000}});
+        assert_eq!(run("layout.update", measured), (GridKind::Measured, 1000.0, false));
+        assert_eq!(run("layout.update", json!({"element": id, "grid": {key: 2000}})), (GridKind::Measured, 2000.0, false));
+    }
+    for (grid, held) in [(json!({"step": 500}), true), (json!({"type": "measured", "step": 500}), false)] {
+        let (_, r) = sheet(SIRGAS_23S, json!({"grid": grid})).unwrap();
+        assert_eq!(r["warnings"].to_string().contains("grid step 500 held to 90"), held, "{r}");
     }
     // A step of 0 picks one, so it says nothing of the unit.
     let (mut s, id) = framed(SIRGAS_23S, 25_000.0);
@@ -220,4 +230,29 @@ fn a_publication_draws_both_grids_each_labelled_on_its_own_edges() {
     let (s, r) = sheet("mercator", json!({"grid": "both"})).unwrap();
     assert_eq!(r["grid"][0]["crs"], "EPSG:32723", "{r}");
     assert!(texts(&s).contains("UTM grid (EPSG:32723): 2 km · Graticule: 1′12″"), "{}", texts(&s));
+}
+
+/// A measured grid asked for and not drawn is said, alone or beside the graticule.
+#[test]
+fn a_publication_says_the_measured_grid_it_cannot_draw() {
+    for grid in [json!("both"), json!({"type": "measured"})] {
+        let mut s = new_session(Project::default());
+        s.run("map.projection", &json!({"type": "ENGINEERING"})).unwrap();
+        let p = json!({"profile": "a4-portrait", "extent": [-44.03, -19.90, -43.97, -19.86], "grid": grid});
+        let r = s.run("layout.publication", &p).unwrap();
+        assert!(!texts(&s).contains("UTM"), "{}", texts(&s));
+        let said: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("grid")).collect();
+        assert!(matches!(said[..], [w] if w.contains("measured grid isn't drawn") && w.contains("engineering")), "{grid}: {r}");
+    }
+    let (_, r) = sheet(SIRGAS_23S, json!({"grid": "both"})).unwrap();
+    assert!(!r["warnings"].to_string().contains("isn't drawn"), "{r}");
+}
+
+/// The sheet's own words are exact: another case is refused, not taken for something else.
+#[test]
+fn a_publications_grid_words_in_another_case_are_refused() {
+    for word in ["Auto", "BOTH", "None"] {
+        let err = sheet(SIRGAS_23S, json!({"grid": word})).err().unwrap();
+        assert!(err.contains(r#"grid is "none", "auto", "both" or an object"#), "{err}");
+    }
 }

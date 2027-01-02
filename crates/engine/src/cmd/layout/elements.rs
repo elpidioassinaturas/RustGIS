@@ -1197,7 +1197,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             unlocked(l, frame)?;
             let kind = &l.element(frame).ok_or("no such map frame")?.kind;
             // A grid of another type over one of the frame's clears its steps (#4067).
-            let (new, cleared) = grids_changed(kind, p, b(p, "off").unwrap_or(false), auto_grid_kind(s, kind, p))?;
+            let (new, cleared, held) = grids_changed(kind, p, b(p, "off").unwrap_or(false), auto_grid_kind(s, kind, p))?;
             let l = active(s, p)?;
             if let Some(e) = l.element_mut(frame) {
                 e.kind.set_grid_list(new);
@@ -1205,6 +1205,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             if let Some(text) = cleared {
                 s.notify_loss(rustgis_data::loss::LossCode::ChangedGridTypeStep, text);
             }
+            say_held(s, "Add Element", held);
             if !b(p, "off").unwrap_or(false)
                 && let Some(text) = ps(p, "crs")
             {
@@ -1762,13 +1763,13 @@ pub(in crate::cmd::layout) fn nested_ignored_keys(name: &str, v: &Value, known: 
 /// `p`'s grid options, added as the next one, or (`off`) removed, the later ones moving up (#4019).
 /// Options not given keep that grid's, or the defaults for a new one, whose type is then `auto`
 /// ([`new_grid`]). With them, the steps a change of that grid's type cleared, for a notice
-/// ([`cleared_steps`], #4067).
+/// ([`cleared_steps`], #4067), and the steps too wide for it ([`held_steps`]).
 pub(in crate::cmd::layout) fn grids_changed(
     kind: &ElementKind,
     p: &Value,
     off: bool,
     auto: GridKind,
-) -> Result<(Vec<Grid>, Option<crate::notice_text::NoticeText>), String> {
+) -> Result<(Vec<Grid>, Option<crate::notice_text::NoticeText>, Vec<String>), String> {
     let mut list: Vec<Grid> = kind.grid_list().cloned().collect();
     let mut cleared = None;
     let index = match p.get("index").filter(|v| !v.is_null()) {
@@ -1785,18 +1786,16 @@ pub(in crate::cmd::layout) fn grids_changed(
             list.remove(index);
         }
     } else if let Some(g) = list.get_mut(index) {
-        if g.kind == GridKind::Graticule {
-            step_in_degrees(p)?;
-        }
         let changed = grid_params(p, g.clone(), auto)?;
         cleared = cleared_steps(p, g, &changed);
         *g = changed;
     } else if index == list.len() {
-        list.push(grid_params(p, new_grid(p, Grid::default(), auto)?, auto)?);
+        list.push(grid_params(p, new_grid(p, Grid::default(), auto), auto)?);
     } else {
         return Err(format!("this frame's next grid is \"index\" {}", list.len()));
     }
-    Ok((list, cleared))
+    let held = list.get(index).filter(|_| !off).map_or_else(Vec::new, |g| held_steps(p, g.kind));
+    Ok((list, cleared, held))
 }
 
 /// Keys read by `layout.addElement` for a grid (#2890).
