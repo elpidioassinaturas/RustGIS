@@ -104,6 +104,9 @@ pub struct CustomRamp {
     values: Vec<f64>,
 }
 
+/// Stop positions closer than this are the same.
+const SAME_POS: f64 = 1e-9;
+
 /// A custom ramp as files hold it: `stops` are colours (`"#RRGGBB"` or `"#RRGGBBAA"`), evenly
 /// spaced, or `{"pos": 0..1, "color": "#…"}` for uneven spacing, with a `"value"` too when the ramp
 /// keeps its file's.
@@ -148,7 +151,8 @@ impl TryFrom<CustomRampFile> for CustomRamp {
 impl From<CustomRamp> for CustomRampFile {
     fn from(r: CustomRamp) -> Self {
         let n = r.stops.len();
-        let even = r.values.is_empty() && r.stops.iter().enumerate().all(|(i, (p, _))| (p - i as f64 / (n - 1).max(1) as f64).abs() < 1e-9);
+        let even =
+            r.values.is_empty() && r.stops.iter().enumerate().all(|(i, (p, _))| (p - i as f64 / (n - 1).max(1) as f64).abs() < SAME_POS);
         let stops = r
             .stops
             .into_iter()
@@ -223,6 +227,15 @@ impl CustomRamp {
         }
         self.values = values;
         Ok(self)
+    }
+
+    /// Whether `other` is this ramp as it is drawn, whatever values they keep. Evenly spaced stops
+    /// are saved without their positions, so those can differ by a rounding once read again.
+    pub fn draws_as(&self, other: &CustomRamp) -> bool {
+        self.name == other.name
+            && self.kind == other.kind
+            && self.stops.len() == other.stops.len()
+            && self.stops.iter().zip(&other.stops).all(|((p, c), (q, d))| (p - q).abs() < SAME_POS && c == d)
     }
 
     /// The value of each stop in the file the ramp was read from, or empty.

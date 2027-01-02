@@ -367,6 +367,20 @@ fn stops_from_a_ramp_without_values_are_refused() {
     assert!(gone.contains("'relief' isn't in the project any more"), "{gone}");
 }
 
+/// The layer's own ramp is known again in a reopened project: its evenly spaced copy is saved without
+/// positions, which come back a rounding away from the ones the project's list has.
+#[test]
+fn a_reopened_layers_own_ramp_still_gives_its_values() {
+    let (mut s, id) = with_dem();
+    s.run("ramp.add", &json!({"text": "0.1 0 0 0\n0.2 9 9 9\n0.3 99 99 99\n", "file": "index.txt"})).unwrap();
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "ramp": "index"})).unwrap();
+    let text = serde_json::to_string(&s.project).unwrap();
+    s.project = rustgis_engine::Project::from_json(&text).unwrap();
+    assert_ne!(style(&s, id).renderer.ramp(), s.ramp("index").ok(), "the positions differ by a rounding");
+    s.run("raster.symbology", &json!({"layer": id, "type": "stretch", "stopsFromRamp": true})).unwrap();
+    assert_eq!(stops(&s, id), Some((vec![0.1, 0.2, 0.3], false)));
+}
+
 /// A palette file's values that a ramp can't keep are said when it is added, not only when they are
 /// asked for.
 #[test]

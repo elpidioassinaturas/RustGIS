@@ -4031,7 +4031,7 @@ fn with_ramp_stops<'a>(s: &Session, p: &'a Value) -> Result<std::borrow::Cow<'a,
         ),
     })?;
     // The layer's copy may be of a ramp since replaced in the project by another of its name.
-    if rustgis_map::Ramp::custom(listed) != ramp {
+    if !matches!(&ramp, rustgis_map::Ramp::Custom(own) if own.draws_as(listed)) {
         return Err(format!("the project's color ramp '{name}' isn't the one the layer has any more: give it as \"ramp\" to use it"));
     }
     let stops = RasterStops::from_ramp(listed)?;

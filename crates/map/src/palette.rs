@@ -488,7 +488,9 @@ fn looks_like_cpt(text: &str) -> bool {
 /// `z0 color0 z1 color1` lines: a colour is `r/g/b`, `r g b`, `#RRGGBB`, a grey level, a name,
 /// `h-s-v`, or `c/m/y/k`. Background, foreground and no-data (`B`, `F`, `N`) lines are skipped. In
 /// a file with a `RANGE` or a hinge in its comments the numbers are relative: GMT spreads them over
-/// that range, or the data's, on each side of the hinge.
+/// that range, or the data's, on each side of the hinge. GMT blends the colours of a file whose
+/// `COLOR_MODEL` is HSV by hue, saturation and value, so such a line has the stops that takes
+/// ([`hsv_between`]).
 fn read_cpt(text: &str) -> Result<Valued, String> {
     let mut hsv = false;
     let mut numbers = Numbers::Own;
@@ -514,16 +516,24 @@ fn read_cpt(text: &str) -> Result<Valued, String> {
         }
         let [(z0, c0), (z1, c1)] = cpt_line(l, hsv).ok_or_else(|| format!("line {}: '{l}' is not a GMT palette line", n + 1))?;
         stops.push((z0, c0));
+        if let Some(ends) = hsv.then(|| cpt_hsv(l)).flatten() {
+            hsv_between(&mut stops, [z0, z1], ends, 0);
+        }
         stops.push((z1, c1));
     }
     Ok(Valued { stops, numbers })
 }
 
-fn cpt_line(line: &str, hsv: bool) -> Option<[(f64, Rgba); 2]> {
+/// A palette line's columns, and how many of them each colour takes.
+fn cpt_columns(line: &str) -> (Vec<&str>, usize) {
     // An annotation (`; label`) and the L/U/B flag after the colours don't matter.
-    let line = line.split(';').next().unwrap_or("");
-    let t: Vec<&str> = line.split_whitespace().collect();
+    let t: Vec<&str> = line.split(';').next().unwrap_or("").split_whitespace().collect();
     let width = if t.len() >= 8 && t.iter().take(8).all(|x| x.parse::<f64>().is_ok()) { 3 } else { 1 };
+    (t, width)
+}
+
+fn cpt_line(line: &str, hsv: bool) -> Option<[(f64, Rgba); 2]> {
+    let (t, width) = cpt_columns(line);
     let z0: f64 = t.first()?.parse().ok()?;
     let c0 = cpt_color(t.get(1..1 + width)?, hsv)?;
     let z1: f64 = t.get(1 + width)?.parse().ok()?;
@@ -560,6 +570,58 @@ fn cpt_color(t: &[&str], hsv: bool) -> Option<Rgba> {
         },
         _ => None,
     }
+}
+
+/// The two colours of an HSV palette's line as hue, saturation and value, when both are written so.
+fn cpt_hsv(line: &str) -> Option<[[f64; 3]; 2]> {
+    let (t, width) = cpt_columns(line);
+    let read = |t: &[&str]| -> Option<[f64; 3]> {
+        let parts: Vec<&str> = match t {
+            [c] if c.contains('/') => c.split('/').collect(),
+            [c] => c.split('-').collect(),
+            _ => t.to_vec(),
+        };
+        let v = parts.iter().map(|p| p.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect::<Option<Vec<f64>>>()?;
+        <[f64; 3]>::try_from(v).ok()
+    };
+    let (mut a, mut b) = (read(t.get(1..1 + width)?)?, read(t.get(2 + width..2 + 2 * width)?)?);
+    // A grey or black has no hue of its own: it takes the other end's, so no other hues come between.
+    let hueless = |[_, s, v]: [f64; 3]| s <= 0.0 || v <= 0.0;
+    if hueless(a) {
+        a[0] = b[0];
+    } else if hueless(b) {
+        b[0] = a[0];
+    }
+    Some([a, b])
+}
+
+/// The most stops [`hsv_between`] adds to, far more than a ramp keeps.
+const MAX_HSV_STOPS: usize = 16 * MAX_RAMP_STOPS;
+
+/// Adds the stops between two HSV colours at `z` that a ramp, which blends red, green and blue, needs
+/// to follow their blend to within 2 of 255: at the hues where it turns (every 60 degrees), then half-way.
+fn hsv_between(stops: &mut Vec<(f64, Rgba)>, z: [f64; 2], ends: [[f64; 3]; 2], depth: u8) {
+    let [[h0, s0, v0], [h1, s1, v1]] = ends;
+    let mix = |t: f64| [h0 + (h1 - h0) * t, s0 + (s1 - s0) * t, v0 + (v1 - v0) * t];
+    let (Some(a), Some(b)) = (from_triplet(&mix(0.0), true), from_triplet(&mix(1.0), true)) else { return };
+    let off = |t: f64| {
+        from_triplet(&mix(t), true).is_some_and(|c| {
+            let line = a.lerp(b, t);
+            [(c.r(), line.r()), (c.g(), line.g()), (c.b(), line.b())].iter().any(|(x, y)| x.abs_diff(*y) > 2)
+        })
+    };
+    if z[0] >= z[1] || depth >= 8 || stops.len() >= MAX_HSV_STOPS || !(1..16).any(|i| off(f64::from(i) / 16.0)) {
+        return;
+    }
+    // The turn nearest the middle, else the middle.
+    let turn = (((h0 + h1) / 2.0 / 60.0).round() * 60.0 - h0) / (h1 - h0);
+    let t = if turn > 1e-6 && turn < 1.0 - 1e-6 { turn } else { 0.5 };
+    let (at, mid) = (z[0] + (z[1] - z[0]) * t, mix(t));
+    hsv_between(stops, [z[0], at], [ends[0], mid], depth + 1);
+    if let Some(c) = from_triplet(&mid, true) {
+        stops.push((at, c));
+    }
+    hsv_between(stops, [at, z[1]], [mid, ends[1]], depth + 1);
 }
 
 /// An `r g b` (0..255) or `h s v` (0..360, 0..1, 0..1) triplet.
@@ -728,7 +790,7 @@ mod tests {
         assert_eq!(r[0].stops()[4].1, Rgba::rgb(204, 204, 204), "GMT's X11 grey levels, as in its globe palette");
         assert!(read("0 gray101 1 white\n", Some("a.cpt")).is_err());
         let r = read("# COLOR_MODEL = HSV\n0 0-1-1 1 120-1-1\n1 240 1 1 2 0 0 1\n", Some("h.cpt")).unwrap();
-        assert_eq!(hexes(&r[0]), ["#FF0000", "#00FF00", "#0000FF", "#FFFFFF"]);
+        assert_eq!(hexes(&r[0]), ["#FF0000", "#FFFF00", "#00FF00", "#0000FF", "#FFFFFF"], "red to green goes through yellow");
         let r = read("0 0/0/0/100 1 0/0/0/0\n", Some("k.cpt")).unwrap();
         assert_eq!(hexes(&r[0]), ["#000000", "#FFFFFF"]);
         assert!(read("# COLOR_MODEL = CMYK\n0 0/0/0/0 1 0/0/0/0\n", Some("k.cpt")).is_err());
@@ -784,6 +846,36 @@ mod tests {
             r##"{"name": "down", "stops": [{"pos": 0, "color": "#000000", "value": 2}, {"pos": 1, "color": "#ffffff", "value": 1}]}"##,
         ] {
             assert!(read(bad, None).is_err(), "{bad}");
+        }
+    }
+
+    /// GMT blends an HSV palette by hue, so a line from magenta to red goes through blue and green:
+    /// the ramp has the stops for it, at their own values. Lines of one colour stay hard-edged.
+    #[test]
+    fn an_hsv_palette_is_blended_by_hue() {
+        let ramp = |text: &str| read(&format!("# COLOR_MODEL = hsv\n{text}"), Some("h.cpt")).unwrap().remove(0);
+        let rainbow = ramp("0 300-1-1 1500 0-1-1\n");
+        assert_eq!(hexes(&rainbow), ["#FF00FF", "#0000FF", "#00FFFF", "#00FF00", "#FFFF00", "#FF0000"]);
+        assert_eq!(rainbow.values(), [0.0, 300.0, 600.0, 900.0, 1200.0, 1500.0]);
+        assert_eq!(hexes(&ramp("0 300/1/1 1500 0/1/1\n")), hexes(&rainbow));
+        // Saturation and value change with the hue: still GMT's colour all along, within a rounding.
+        let (from, to) = ([210.0, 0.2, 0.9], [20.0, 1.0, 0.3]);
+        let mixed = ramp("0 210-0.2-0.9 1 20-1-0.3\n");
+        for i in 0..=200 {
+            let t = f64::from(i) / 200.0;
+            let hsv: Vec<f64> = from.iter().zip(to).map(|(a, b)| a + (b - a) * t).collect();
+            let (want, got) = (from_triplet(&hsv, true).unwrap(), sample(mixed.stops(), t));
+            assert!(
+                want.r().abs_diff(got.r()).max(want.g().abs_diff(got.g())).max(want.b().abs_diff(got.b())) <= 4,
+                "{t}: {want:?} {got:?}"
+            );
+        }
+        assert_eq!(ramp("0 120-1-1 200 120-1-1\n200 240-1-1 500 240-1-1\n").values(), [0.0, 200.0, 200.0, 500.0]);
+        assert_eq!(hexes(&ramp("0 0-1-1 1 0-0-1\n")), ["#FF0000", "#FFFFFF"], "one hue needs no more");
+        // Without the model, RGB blends it, and a hostile hue only ends the splitting.
+        assert_eq!(read("0 300-1-1 1500 0-1-1\n", Some("h.cpt")).unwrap()[0].stops().len(), 2);
+        for hue in ["1e300", "-1e9", "nan", "inf"] {
+            let _ = read(&format!("# COLOR_MODEL = hsv\n{}", format!("0 0/1/1 1 {hue}/1/1\n").repeat(5000)), Some("h.cpt"));
         }
     }
 
