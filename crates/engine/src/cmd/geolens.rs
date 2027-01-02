@@ -692,7 +692,7 @@ mod desktop {
             &name,
             None,
             project_crs,
-            (gpkg, Default::default(), false, Default::default()),
+            (gpkg, Default::default(), false, false, Default::default()),
             None,
         )?;
         if let Some(error) = wrote.answer.get("queryError").and_then(Value::as_str) {

@@ -4424,7 +4424,7 @@ fn a_csv_export_takes_x_and_y_in_a_system_asked_for() {
     assert!(crate::io::holds_a_system("CSV") && !crate::io::holds_a_system("geojson"));
     let lonlat = String::from_utf8(crate::io::write_bytes(&ds, "csv").unwrap().0).unwrap();
     assert!(lonlat.starts_with("longitude,latitude,name\n7.43"), "{lonlat}");
-    assert_eq!(crate::io::csv_system_note("a.csv", ds.geometry_type, Crs::LonLat), None);
+    assert_eq!(crate::io::unnamed_system_note("a.csv", ds.geometry_type, Crs::LonLat), None);
     // Asked for, its own coordinates go in x and y, exactly.
     let p = d.join("pts.csv");
     crate::io::write_path_in(&ds, &p, lv95).unwrap();
@@ -4447,9 +4447,9 @@ fn a_csv_export_takes_x_and_y_in_a_system_asked_for() {
     };
     assert!((pt(&back_lonlat).x - pt(&ds_lonlat).x).abs() < 1e-9 && (pt(&back_lonlat).y - pt(&ds_lonlat).y).abs() < 1e-9);
     // The file can't say its system, so that is said.
-    let note = crate::io::csv_system_note("pts.csv", ds.geometry_type, lv95).unwrap().text;
+    let note = crate::io::unnamed_system_note("pts.csv", ds.geometry_type, lv95).unwrap().text;
     assert!(note.contains("EPSG:2056") && note.contains("can't say"), "{note}");
-    assert_eq!(crate::io::csv_system_note("pts.gpkg", ds.geometry_type, lv95), None);
+    assert_eq!(crate::io::unnamed_system_note("pts.gpkg", ds.geometry_type, lv95), None);
     // Fields named x and y push the columns to easting and northing; every name taken is said.
     let mut xy = Dataset::new("xy", GeometryType::Point, vec![Field::new("X", FieldType::Integer), Field::new("y", FieldType::Integer)]);
     xy.push(Some(Geometry::Point(Coord::new(2_600_000.0, 1_200_000.0))), vec![Value::Int(1), Value::Int(2)]);

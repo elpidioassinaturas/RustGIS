@@ -254,5 +254,5 @@ fn what_cant_be_drawn_is_left_out_and_said() {
     assert!(refused(&DxfLook { layer_field: Some(0), ..Default::default() }, &Limit::none()).contains("more than 10000 different values"));
     let limit = Limit::new(4096);
     refused(&DxfLook::default(), &limit);
-    assert!(limit.passed());
+    assert!(limit.passed(), "refused for its size");
 }

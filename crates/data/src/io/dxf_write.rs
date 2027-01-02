@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Write as _};
 use std::io::Write;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use rustgis_geom::{Coord, Extent};
 
@@ -19,10 +20,11 @@ use crate::{DataError, Dataset, Geometry, GeometryType, Result, ValueRef, ZmHeld
 /// The most layers a drawing is given: past it the field tells features apart rather than grouping
 /// them, and no CAD program's list of layers is of use.
 const MAX_LAYERS: usize = 10_000;
-/// The most characters in a layer's name and in a TEXT.
+/// The most characters in a layer's name.
 const MAX_NAME: usize = 255;
+/// The most bytes of a TEXT as written: a string is at most 2,049 single-byte characters.
 const MAX_TEXT: usize = 2_048;
-/// The characters a layer's name can't have. `^` can be there, written as an escape.
+/// The characters a layer's name isn't given: those it can't have, and `^`, which starts a code.
 const NOT_IN_NAMES: &[char] = &['<', '>', '/', '\\', '"', ':', ';', '?', '*', '|', ',', '=', '`', '^'];
 
 /// How a drawing shows a layer. By default, every feature is on one layer named after it, in the
@@ -202,11 +204,27 @@ fn value_text(value: ValueRef<'_>) -> Option<String> {
 
 /// `text` as a TEXT holds it, in one line, and whether what it shows is less than `text`: a control
 /// character is a space there, `^` and `%%` start a code, so each is written as the code for itself.
+/// It is cut where the next character, or its code, would take it past [`MAX_TEXT`].
 fn text_line(text: &str) -> (String, bool) {
-    let text = text.trim();
-    let changed = text.chars().any(char::is_control) || text.chars().nth(MAX_TEXT).is_some();
-    let line: String = text.chars().take(MAX_TEXT).map(|c| if c.is_control() { ' ' } else { c }).collect();
-    (line.replace("%%", "%%%%%%").replace('^', "^ "), changed)
+    let (mut line, mut changed) = (String::new(), false);
+    let mut chars = text.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut bytes = [0; 4];
+        let written = match c {
+            '^' => "^ ",
+            '%' if chars.next_if_eq(&'%').is_some() => "%%%%%%",
+            c if c.is_control() => {
+                changed = true;
+                " "
+            }
+            c => c.encode_utf8(&mut bytes),
+        };
+        if line.len() + written.len() > MAX_TEXT {
+            return (line, true);
+        }
+        line.push_str(written);
+    }
+    (line, changed)
 }
 
 /// The colour of AutoCAD's index `i`, from 1 to 255 (7, drawn black or white, as white).
@@ -243,6 +261,12 @@ fn index_colour(i: u8) -> [f64; 3] {
     }
 }
 
+/// [`index_colour`] of each index, worked out once: every colour written is compared with them all.
+static INDEX_COLOURS: LazyLock<[[f64; 3]; 256]> = LazyLock::new(|| {
+    let mut next = 0..=u8::MAX;
+    [(); 256].map(|()| next.next().map_or([0.0; 3], index_colour))
+});
+
 /// The index of AutoCAD's colour nearest to `colour`, for a program that doesn't read the colour
 /// itself. A grey is taken among the greys, black being the colour drawn black or white.
 fn nearest_index(colour: [u8; 3]) -> u8 {
@@ -252,8 +276,9 @@ fn nearest_index(colour: [u8; 3]) -> u8 {
         return 7;
     }
     let grey = most - least < 16.0;
+    let colours = &*INDEX_COLOURS;
     let apart = |i: u8| {
-        let [x, y, z] = index_colour(i);
+        let [x, y, z] = colours.get(usize::from(i)).copied().unwrap_or_default();
         (x - r).powi(2) + (y - g).powi(2) + (z - b).powi(2)
     };
     let greys = |i: &u8| matches!(i, 7..=9 | 250..=254);
@@ -404,12 +429,9 @@ impl<W: Write> Groups<W> {
             self.real(30, 0.0)?;
         }
         self.put(0, "ENDSEC")?;
-        for line in ["SECTION", "ENDSEC"] {
-            self.put(0, line)?;
-            if line == "SECTION" {
-                self.put(2, "CLASSES")?;
-            }
-        }
+        self.put(0, "SECTION")?;
+        self.put(2, "CLASSES")?;
+        self.put(0, "ENDSEC")?;
         self.put(0, "SECTION")?;
         self.put(2, "TABLES")?;
         self.view(view)?;
@@ -612,7 +634,7 @@ impl Tally {
         if self.texts > 0 {
             say(
                 LossCode::ChangedCut,
-                format!("{} text(s) are cut to {MAX_TEXT} characters or have their line breaks written as spaces", self.texts),
+                format!("{} text(s) are cut to {MAX_TEXT} bytes or have their line breaks written as spaces", self.texts),
             );
         }
         if self.unplaced_texts > 0 {
@@ -892,5 +914,11 @@ mod tests {
         assert_eq!(layer_name(" a/b:c\n"), ("a_b_c".into(), false));
         assert_eq!(layer_name(&"x".repeat(300)).0.len(), 255);
         assert_eq!(text_line("50%%\r\nx^2"), ("50%%%%%%  x^ 2".into(), true));
+        // Cut by the bytes written, between two characters and never inside a code.
+        for (one, written) in [("a", "a"), ("é", "é"), ("東", "東"), ("^", "^ "), ("%%", "%%%%%%")] {
+            let fits = MAX_TEXT / written.len();
+            assert_eq!(text_line(&one.repeat(fits)), (written.repeat(fits), false));
+            assert_eq!(text_line(&one.repeat(fits + 1)), (written.repeat(fits), true));
+        }
     }
 }

@@ -26,6 +26,7 @@ const READ_BY: &[(&str, Program)] = &[
     ("gpkg", Gdal),
     ("fgb", Gdal),
     ("xlsx", Gdal),
+    ("dxf", Gdal),
     ("parquet", DuckDb),
     ("geoparquet", DuckDb),
 ];
@@ -119,6 +120,8 @@ fn held(ext: &str, name: &str, value: &Json) -> Option<(String, Json)> {
         "kml" | "kmz" if name == "name" => ("Name".into(), text()),
         "kml" | "kmz" => (name.bytes().map(|b| if b.is_ascii_alphanumeric() { b as char } else { '_' }).collect(), text()),
         "gpx" if name != "name" => return None,
+        // A drawing has no attributes: `export` gives it a layer for each name.
+        "dxf" => return (name == "name").then(|| ("Layer".into(), value.clone())),
         // It has no type for a day, only for a moment.
         "fgb" if name == "day" => (name.into(), json!(format!("{}T00:00:00", value.as_str().unwrap()))),
         // Whole numbers over 15 digits are text, and GDAL leaves an empty text cell unset.
@@ -201,6 +204,8 @@ fn held_shape(ext: &str, shape: &Geometry) -> Option<Parts> {
         ("xlsx", _) => return None,
         // A polygon's outlines are a track, without its holes.
         ("gpx", Geometry::Polygon(polygons)) => (Polyline, vec![polygons.iter().map(|rings| rings[0].clone()).collect()]),
+        // Each ring is a closed line.
+        ("dxf", Geometry::Polygon(polygons)) => (Polyline, vec![polygons.concat()]),
         (_, Geometry::Point(c)) => (Point, vec![vec![vec![*c]]]),
         (_, Geometry::MultiPoint(points)) => (Point, vec![vec![points.clone()]]),
         (_, Geometry::Line(lines)) => (Polyline, vec![lines.clone()]),
@@ -272,15 +277,27 @@ fn read(program: Program, path: &Path, crs: Crs) -> (Vec<String>, Vec<(Json, Jso
                 let read = run(gdal("ogr2ogr").args(["-f", "GeoJSON", "-t_srs", "EPSG:4326", "/vsistdout/", &path]));
                 return (names(&read["features"][0]["properties"]), rows(&read["features"]));
             }
-            // A sheet's first row names its columns; GDAL takes a row of text for a record otherwise.
-            // It reads a drawing's text in the code page the header names, though one of AutoCAD 2007
-            // on is UTF-8 whatever that is.
-            let options = ["--config", "OGR_XLSX_HEADERS", "FORCE", "--config", "DXF_ENCODING", "UTF-8"];
+            let options: &[&str] = match Path::new(&path).extension().and_then(|e| e.to_str()) {
+                // A sheet's first row names its columns; GDAL takes a row of text for a record otherwise.
+                Some("xlsx") => &["--config", "OGR_XLSX_HEADERS", "FORCE"],
+                // GDAL reads a drawing's text in the code page the header names, though one of AutoCAD
+                // 2007 on is UTF-8 whatever that is. So it is told, as the guide says to.
+                Some("dxf") => &["--config", "DXF_ENCODING", "UTF-8"],
+                _ => &[],
+            };
             let read = run(gdal("ogrinfo").args(options).args(["-json", "-features", "-ro", &path]));
             // A GPX has a layer for each of its kinds, and all but one are empty or that one's points.
             let layer = read["layers"].as_array().unwrap().iter().find(|l| l["featureCount"] != 0).unwrap();
             let columns = layer["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
-            (columns, rows(&layer["features"]))
+            let mut rows = rows(&layer["features"]);
+            // Every point of a drawing has a height: 0 where the layer has none.
+            if path.ends_with(".dxf") {
+                let places = rows.iter_mut().filter(|(_, shape)| shape["type"] == "Point");
+                for place in places.filter_map(|(_, shape)| shape["coordinates"].as_array_mut()) {
+                    assert_eq!(place.pop(), Some(json!(0.0)));
+                }
+            }
+            (columns, rows)
         }
         DuckDb => {
             let file = path.display().to_string().replace('\'', "''");
@@ -315,7 +332,12 @@ fn read(program: Program, path: &Path, crs: Crs) -> (Vec<String>, Vec<(Json, Jso
 fn export(ds: &Dataset, ext: &str, crs: Crs, dir: &Path) -> Vec<std::path::PathBuf> {
     let dir = tempfile::tempdir_in(dir).unwrap().keep();
     let whole = dir.join(format!("whole.{ext}"));
-    crate::io::write_path_in(ds, &whole, crs).unwrap();
+    if ext == "dxf" {
+        let look = crate::io::DxfLook { layer_field: ds.field_index("name"), ..Default::default() };
+        crate::io::write_dxf(ds, &whole, crs, &look).unwrap();
+    } else {
+        crate::io::write_path_in(ds, &whole, crs).unwrap();
+    }
     let mut files = vec![whole];
     if streams(ext) {
         let chunks = dir.join(format!("chunks.{ext}"));
@@ -330,7 +352,8 @@ fn read_by(program: Program) -> impl Iterator<Item = &'static str> {
 }
 
 /// Exports lines, polygons and multipoints in each format `program` reads, and polygons in each of
-/// [`SYSTEMS`] where the format names one, and gives the shapes that aren't where they were.
+/// [`SYSTEMS`] where the format names one, and gives the shapes that aren't where they were. A
+/// drawing is in the first of those, which it doesn't name.
 fn moved(program: Program) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
@@ -343,20 +366,33 @@ fn moved(program: Program) -> Vec<String> {
     }
     for ext in read_by(program) {
         let names_system = crate::formats::by_extension(ext).and_then(|f| f.write.as_ref()).unwrap().crs.records_system();
-        let lonlat = shapes([8.5, 47.25]).map(|layer| (Crs::LonLat, layer));
+        let (system, at) = if ext == "dxf" { (SYSTEMS[0].0, SYSTEMS[0].2) } else { (Crs::LonLat, [8.5, 47.25]) };
+        let whole = shapes(at).map(|layer| (system, layer));
         let projected = SYSTEMS.into_iter().filter(|_| names_system).map(|(crs, at, _)| {
             let [_, _, polygons] = shapes(at);
             (crs, polygons)
         });
-        for (crs, (kind, shapes)) in lonlat.into_iter().chain(projected) {
+        for (crs, (kind, shapes)) in whole.into_iter().chain(projected) {
             let mut ds = Dataset::new("shapes", kind, vec![Field::new("name", FieldType::Text)]);
+            if ext == "dxf" {
+                (ds.crs, ds.held_in) = (Some(crs), crs);
+            }
             for (shape, name) in shapes.iter().zip(["N1", "N2"]) {
                 ds.push_next(Some(shape.clone()), vec![Value::Text(name.into())]);
             }
             for file in export(&ds, ext, crs, dir.path()) {
-                let (_, rows) = read(program, &file, crs);
-                // Each point of a multipoint is a waypoint of its own in a GPX.
-                let expected = if ext == "gpx" && kind == GeometryType::Point { 3 } else { 2 };
+                let (_, rows) = read(program, &file, if names_system { crs } else { Crs::LonLat });
+                // Each point of a multipoint is a waypoint of its own in a GPX, and each part of any
+                // shape an entity of its own in a drawing.
+                let expected = match ext {
+                    "dxf" => shapes
+                        .iter()
+                        .filter_map(|shape| held_shape(ext, shape))
+                        .map(|(_, all)| all[0].iter().map(|part| if kind == GeometryType::Point { part.len() } else { 1 }).sum::<usize>())
+                        .sum(),
+                    "gpx" if kind == GeometryType::Point => 3,
+                    _ => 2,
+                };
                 if rows.len() != expected {
                     wrong.push(format!("{ext}, {kind:?} in {crs:?}: {} rows", rows.len()));
                 }
@@ -366,7 +402,11 @@ fn moved(program: Program) -> Vec<String> {
                     let got: Vec<_> = rows.iter().filter(|(values, _)| values[&key] == name).map(|(_, shape)| shape).collect();
                     let read = got.iter().map(|shape| read_parts(shape)).reduce(|all, next| {
                         let (mut all, next) = (all?, next?);
-                        all.1[0][0].extend(&next.1[0][0]);
+                        if all.0 == GeometryType::Point {
+                            all.1[0][0].extend(&next.1[0][0]);
+                        } else {
+                            all.1[0].extend(next.1[0].clone());
+                        }
                         (all.0 == next.0).then_some(all)
                     });
                     if read.flatten() != Some(expected) {
@@ -387,7 +427,9 @@ fn differences(program: Program) -> Vec<String> {
     let (ds, columns) = (layer(), columns());
     let mut wrong = Vec::new();
     for ext in read_by(program) {
-        for file in export(&ds, ext, Crs::LonLat, dir.path()) {
+        // A drawing is in a projected system, whose metres are read as they are.
+        let crs = if ext == "dxf" { Crs::WebMercator } else { Crs::LonLat };
+        for file in export(&ds, ext, crs, dir.path()) {
             let said = file.file_name().unwrap().to_string_lossy().into_owned();
             let (found, rows) = read(program, &file, Crs::LonLat);
             if rows.len() != PLACES.len() {
@@ -403,6 +445,8 @@ fn differences(program: Program) -> Vec<String> {
                 // GDAL gives a CSV's place as the two columns it is written in.
                 let column = |name: &str| -> Option<f64> { values[name].as_str()?.parse().ok() };
                 let place = if ext == "csv" { json!([column("longitude"), column("latitude")]) } else { shape["coordinates"].clone() };
+                let Coord { x, y } =
+                    if ext == "dxf" { crs.transformer().unwrap().from_lonlat(Coord::new(x, y)).unwrap() } else { Coord::new(x, y) };
                 if ext != "xlsx" && place != json!([x, y]) && place != json!([[x, y]]) {
                     wrong.push(format!("{said}: {row} is at {place}"));
                 }
@@ -432,8 +476,7 @@ fn differences(program: Program) -> Vec<String> {
 
 #[test]
 fn every_format_written_is_read_by_another_program() {
-    // A drawing has no attributes to compare: `gdal_reads_our_drawings`.
-    let written = crate::formats::FORMATS.iter().filter(|f| f.write.is_some() && f.name != "DXF").flat_map(|f| f.extensions);
+    let written = crate::formats::FORMATS.iter().filter(|f| f.write.is_some()).flat_map(|f| f.extensions);
     let unread: Vec<_> = written.filter(|ext| !READ_BY.iter().any(|(e, _)| e == *ext)).collect();
     assert!(unread.is_empty(), "add {unread:?} to READ_BY, with what the format can't hold in `held`");
 }
@@ -447,8 +490,8 @@ fn gdal_reads_every_column_and_value_of_our_exports() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The layers, entities, texts and places of a drawing, as GDAL reads them: a polygon with a hole as
-/// two closed lines.
+/// The layers and texts of a drawing with letters that aren't ASCII, as GDAL reads them once told
+/// they are UTF-8, and the rings of a polygon in the order they are written.
 #[test]
 fn gdal_reads_our_drawings() {
     if !crate::source::gdal::test_runs().unwrap() {
@@ -472,6 +515,37 @@ fn gdal_reads_our_drawings() {
     assert_eq!(lines, rings);
     let texts: Vec<&Json> = rows.iter().filter(|(_, g)| g["type"] == "Point").map(|(values, _)| &values["Text"]).collect();
     assert_eq!(texts, [&json!("Água")]);
+}
+
+/// The longitude and latitude an Excel file has of a layer's points are where GDAL itself puts them,
+/// from the same points in their projected system.
+#[test]
+fn gdal_places_our_excel_points_where_the_columns_say() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let crs = Crs::Epsg(32632);
+    let mut ds = Dataset::new("wells", GeometryType::Point, vec![Field::new("code", FieldType::Text)]);
+    ds.crs = Some(crs);
+    ds.held_in = crs;
+    for (x, y) in [(462_164.0, 5_233_067.0), (500_000.0, 0.0), (731_250.25, 6_900_125.5)] {
+        ds.push_next(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Text("0123".into())]);
+    }
+    let [sheet, points] = ["wells.xlsx", "wells.gpkg"].map(|name| dir.path().join(name));
+    crate::io::PlacedSheet::of(&ds).unwrap().write(&sheet).unwrap();
+    crate::io::write_path_in(&ds, &points, crs).unwrap();
+    let (columns, rows) = read(Gdal, &sheet, Crs::LonLat);
+    assert_eq!(columns, ["longitude", "latitude", "code"]);
+    let (_, placed) = read(Gdal, &points, crs);
+    assert_eq!((rows.len(), placed.len()), (3, 3));
+    for ((values, _), (_, point)) in rows.iter().zip(&placed) {
+        for (column, axis) in [("longitude", 0), ("latitude", 1)] {
+            let (ours, theirs) = (values[column].as_f64().unwrap(), point["coordinates"][axis].as_f64().unwrap());
+            assert!((ours - theirs).abs() < 1e-7, "{column}: {ours}, GDAL {theirs}");
+        }
+        assert_eq!(values["code"], "0123");
+    }
 }
 
 #[test]

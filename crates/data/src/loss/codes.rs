@@ -137,6 +137,13 @@ loss_codes! {
         "Add the tool to the task as a step by hand. With no task made, record again and stop the recording once the tool has ended.",
         "Stop Recording in the browser, while a GeoLibre tool started in the recording runs. Such a tool can't be cancelled there, so the recording doesn't wait for it.",
     ),
+    DroppedSetting => (
+        "dropped.setting",
+        Dropped,
+        "A setting changed in the app wasn't saved with the preferences.",
+        "Make the change again. For an arrangement or relief preset, pick another name, or remove a saved one first.",
+        "starting or closing the app while its preferences can't be read, as when another program holds the file open: an arrangement of publication layouts or a relief preset saved meanwhile whose name is taken, or past the limit, once they are read; and changes to lists that still can't be read as the app closes.",
+    ),
     DroppedSourceDetails => (
         "dropped.source-details",
         Dropped,
@@ -214,8 +221,8 @@ loss_codes! {
         "changed.stale-sidecar",
         Changed,
         "A companion file was left behind and may no longer match the data written.",
-        "Remove the named companion file before using the data in another program.",
-        "overwriting a file that has companion files.",
+        "When overwriting a file, remove the named companion file before using the data in another program. After `stac.download`, check whether the named `.aux.xml` belongs to the downloaded asset: remove it if it belonged to an earlier file, or keep it if it carries metadata for this download.",
+        "overwriting a file that has companion files, or `stac.download` saving a raster beside an existing `.aux.xml` sidecar.",
     ),
     DroppedShapefileCompanion => (
         "dropped.shapefile-companion",
@@ -683,9 +690,9 @@ loss_codes! {
     DroppedTable => (
         "dropped.table",
         Dropped,
-        "Tables or views of a database file were left out because they have no geometry column.",
-        "Join the table to one with a geometry column in an SQL query (`layer.addSql`), or export it to CSV and add that as a table.",
-        "adding a whole DuckDB database that also has tables or views without a geometry column.",
+        "Tables or views of a database were left out because they have no geometry column.",
+        "Export the table to CSV and add that as a table. In a DuckDB file or a PostGIS database, an SQL query (`layer.addSql`) can also join it to one with a geometry column.",
+        "adding a whole DuckDB file, or a whole PostGIS, MySQL, MariaDB or SQL Server database, that also has tables or views without a geometry column.",
     ),
     DroppedTableLimit => (
         "dropped.table-limit",
@@ -756,7 +763,7 @@ loss_codes! {
         Changed,
         "A number or time was rounded to what the format or the field holds.",
         "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field).",
-        "exporting to Shapefile or GeoPackage; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32; a tool or raster function that reads a raster file read in place again from its file, whose values were rounded to 32-bit floats as they were read; Mosaic Rasters (`raster.mosaic`) with an `operator` other than `first`, of rasters of an integer type.",
+        "exporting to Shapefile or GeoPackage, or to an Excel file with places (`\"xy\"`) nearer to 0° than Excel can tell; reading spreadsheets or File Geodatabases; Calculate Field and table statistics; full-resolution surface elevation samples converted to f32; a tool or raster function that reads a raster file read in place again from its file, whose values were rounded to 32-bit floats as they were read; Mosaic Rasters (`raster.mosaic`) with an `operator` other than `first`, of rasters of an integer type.",
     ),
     ChangedAlphaScale => (
         "changed.alpha-scale",
@@ -987,7 +994,7 @@ loss_codes! {
         Approximated,
         "A raster's overview values were used instead of full-resolution samples, including for a georeference or projection warp.",
         "Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. For a script overview fallback, undo the script when appropriate or remove the affected features before recreating them with the feature-creation command separately in the app. Move that command out of the script before future runs to read original elevation pixels before the edit lands. For a reduced raster that cannot be read in place, load the whole raster before assigning heights when full-resolution values matter. Before georeferencing or projecting, load the full-resolution raster when full-resolution values matter.",
-        "exporting a raster held as an overview whose file isn't read again (a web address's, or a format other than GeoTIFF); georeferencing or projecting a raster from a held overview; reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview; an elevation profile (`profile.*`) of a raster read in place, read in the app's window from the overview the layer holds; a line of sight (`analysis.lineOfSight`) of a raster read in place, where the app couldn't read its file first (a desktop script's line, the Assistant, or an agent attached to the app); either one where the raster's file isn't there now, or where the line crosses 180° or lies at or past a world raster's edge, read from the overview the layer holds, or read from a coarser level of the file when the part under the line is more than a run holds. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.",
+        "exporting a raster held as an overview whose file isn't read again (a web address's, or a format other than GeoTIFF); exporting a block diagram with a `\"cell\"` (`map.exportBlock`) over such a DEM, or one whose file isn't there now; georeferencing or projecting a raster from a held overview; reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview; an elevation profile (`profile.*`) of a raster read in place, read in the app's window from the overview the layer holds; a line of sight (`analysis.lineOfSight`) of a raster read in place, where the app couldn't read its file first (a desktop script's line, the Assistant, or an agent attached to the app); either one where the raster's file isn't there now, or where the line crosses 180° or lies at or past a world raster's edge, read from the overview the layer holds, or read from a coarser level of the file when the part under the line is more than a run holds. Standalone in-place spectral point and zone reads, and feature creation with an in-place elevation surface, use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.",
         extra: " To read the raster's file, run a profile through `rustgis-cli mcp` (not attached to the app) or a script outside the app, and a line of sight there or from the Workflows pane. A profile over a part too large can be read as shorter lines. A line of sight can't be split, which moves its observer or target; a viewshed from the same observer (`analysis.viewshed`) can check a target on the ground, but it can read a coarser level of a large file too, where it can miss ground narrower than a cell of that level, and it doesn't cross the east–west edge of a raster round the whole Earth.",
     ),
     ApproximatedFeatureSample => (
@@ -1070,9 +1077,9 @@ loss_codes! {
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,
-        "A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side.",
-        "Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back.",
-        "exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser), or a map frame on it would (one that fills an A3 page at 600 dpi, or an A1 page at 300 dpi); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `\"fit\": true`. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are. When only a map frame passes them, that frame is drawn at the lower dpi and the rest of the page as asked.",
+        "A page, or a map frame on it, was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser), and a map, on its own or in a frame, at most 8,192 a side; or a block model's ground was laid out at a coarser spacing than asked, because it holds at most 4 million points, fewer where memory is short, or at a finer one than the elevation tiles read give heights for.",
+        "Export a smaller page, or a smaller block, to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back. For a block model finer than its elevation tiles, a smaller block doesn't help: give a `\"cell\"` no smaller than the size the notice says, or use a finer DEM layer as the terrain.",
+        "exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser), or a map frame on it would (one that fills an A3 page at 600 dpi, or an A1 page at 300 dpi); or a PDF of the map (`share.exportMap` to a `.pdf`, Print Map) of a view wider or taller than about 2,620 points at 300 dpi, or a PNG or GeoTIFF of one exported with `\"fit\": true`; or a block diagram with a `\"cell\"` (`map.exportBlock`) finer than 4 million points over the block allow, whose notice gives the spacing used, or finer than the pixels of elevation tiles at zoom 15, the deepest read, whose notice gives their size. A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are. When only a map frame passes them, that frame is drawn at the lower dpi and the rest of the page as asked.",
     ),
     ApproximatedScanTurn => (
         "approximated.scan-turn",
@@ -1095,12 +1102,19 @@ loss_codes! {
         "Crop the file to the part you need, add it, and place the control points on it again; a computer with more free memory keeps more of its resolution.",
         "`raster.georeference` with a `transform` and no `cellSize` (the Georeference section's Apply and Generate Result), and opening a project whose fitted scan was saved with no `cellSize`, when the warped picture would pass the limit for one raster. The limit follows the computer's free memory, counting what a warp still under way holds. The notice gives the grid and how much wider its cells are.",
     ),
+    ApproximatedBlockGround => (
+        "approximated.block-ground",
+        Approximated,
+        "Part of a block model's ground stands at 0 m, or at a coarser tile's height, because no height was read for it.",
+        "Keep the block's box inside the DEM, or fill the DEM's gaps first. Where elevation tiles were still on their way, export again once the map has drawn them. Where tiles couldn't be read, check the terrain's tile address and that its server has tiles there, wait for the tile cache's retry delay (60 seconds, or the delay the server asked for), then export again.",
+        "exporting a block diagram (`map.exportBlock`) whose box reaches past the DEM or over its no-data cells, where the notice gives how many of the ground's points have no height (a point in a lake with a level of its own has one); or over elevation tiles still on their way after the minute the export waits for them, or that couldn't be read, with no coarser one to stand in.",
+    ),
     ApproximatedTerrainTiles => (
         "approximated.terrain-tiles",
         Approximated,
-        "A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.",
+        "A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it. In a block model with a `\"cell\"`, tiles that a coarser one stands in for are counted too.",
         "Check the terrain's tile address and that its server has tiles there, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is not asked for again at once: after fixing the server, wait for the tile cache's retry delay (60 seconds, or the delay the server asked for) before drawing again.",
-        "a tilted view, export or layout map frame with 3D terrain on elevation tiles (`map.terrain` with `\"tiles\"`), when a tile its drawn ground reads heights from fails (a server that errors or has none there). A tile still on its way, or one with a coarser tile read to stand in, isn't counted. The notice gives how many tiles.",
+        "a tilted view, export or layout map frame with 3D terrain on elevation tiles (`map.terrain` with `\"tiles\"`), when a tile its drawn ground reads heights from fails (a server that errors or has none there). A tile still on its way, or one with a coarser tile read to stand in, isn't counted; or a block diagram exported with a `\"cell\"` (`map.exportBlock`) over elevation tiles, when a tile at the zoom its spacing needs fails, a coarser one standing in or not. The notice gives how many tiles.",
     ),
     ApproximatedNoDataGap => (
         "approximated.nodata-gap",

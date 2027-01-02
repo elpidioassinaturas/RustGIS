@@ -28,6 +28,7 @@ pub(crate) mod vector_write;
 mod xlsx_write;
 pub use dxf_write::{DxfLook, dxf_within, write_dxf};
 use vector_write::{ByteWriter, Losses, PathInput, PathWriter, TextInput, TextWriter};
+pub use xlsx_write::PlacedSheet;
 
 mod shapefile_encode;
 #[cfg(not(target_arch = "wasm32"))]
@@ -449,7 +450,7 @@ pub const PROJECTED_FORMATS: [&str; crate::formats::ExtensionList::Projected.cou
 /// Whether a format of extension `ext` can be written in a coordinate system other than WGS 84
 /// longitude/latitude when one is asked for: those of [`PROJECTED_FORMATS`], and CSV, whose x and
 /// y columns are then in it, though the file can't say which system that is
-/// ([`csv_system_note`]); CSV is never written in another by default.
+/// ([`unnamed_system_note`]); CSV is never written in another by default.
 pub fn holds_a_system(ext: &str) -> bool {
     let ext = ext.to_ascii_lowercase();
     write_spec(&ext).is_some_and(|write| !matches!(write.crs, CrsSupport::Wgs84))
@@ -466,7 +467,7 @@ fn export_loss_kind(ext: &str) -> Losses {
 /// What is said of a CSV export of a point layer written in `crs` other than longitude/latitude,
 /// and of any drawing (`.dxf`): the file can't say its system, so adding it back needs it given.
 /// `None` otherwise.
-pub fn csv_system_note(path: &str, geometry_type: GeometryType, crs: Crs) -> Option<crate::loss::Note> {
+pub fn unnamed_system_note(path: &str, geometry_type: GeometryType, crs: Crs) -> Option<crate::loss::Note> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let file = match export_loss_kind(&ext) {
         Losses::Csv if geometry_type == GeometryType::Point && crs != Crs::LonLat => "CSV",
@@ -486,7 +487,7 @@ pub fn csv_system_note(path: &str, geometry_type: GeometryType, crs: Crs) -> Opt
 pub fn default_export_crs(ds: &Dataset, ext: &str) -> Crs {
     let ext = ext.to_ascii_lowercase();
     // A local engineering drawing has nothing else to be written in (#1971): a CSV's x and y
-    // columns keep its metres too ([`csv_system_note`] says the file can't name them).
+    // columns keep its metres too ([`unnamed_system_note`] says the file can't name them).
     if ds.coord_crs() == Crs::Engineering && export_loss_kind(&ext) == Losses::Csv {
         return Crs::Engineering;
     }
@@ -16956,7 +16957,7 @@ mod tests {
         assert_eq!(code(text_in_dates_note(&[date("at")], &[2], "t.gpkg")), Some(DroppedValue));
         assert_eq!(code(left_out_note("t.shp", "shp", 3)), Some(DroppedFeature));
         assert_eq!(code(left_out_note("t.kml", "kml", 3)), Some(DroppedFeature));
-        assert_eq!(code(csv_system_note("t.csv", GeometryType::Point, Crs::WebMercator)), Some(DroppedCrsName));
+        assert_eq!(code(unnamed_system_note("t.csv", GeometryType::Point, Crs::WebMercator)), Some(DroppedCrsName));
         let long = [Field::new("population_2020", FieldType::Integer)];
         assert_eq!(code(shapefile_names_note(&long, "t.shp")), Some(ChangedFieldName));
         let cased = [Field::new("Name", FieldType::Text), Field::new("name", FieldType::Text)];
