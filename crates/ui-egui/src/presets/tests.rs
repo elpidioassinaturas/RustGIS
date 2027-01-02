@@ -895,3 +895,30 @@ fn a_new_map_says_when_the_presets_extent_is_beyond_its_projection() {
         }
     }
 }
+
+/// A setting another copy of RustGIS saved, read again while a preset is in use, leaves what the
+/// preset names as the preset has it, also what is read again together with that setting.
+#[test]
+fn a_setting_read_again_leaves_what_the_preset_names() {
+    let theirs = |keys: &[&str]| crate::OvertakenPrefs {
+        keys: keys.iter().map(|key| key.to_string()).collect(),
+        load: Box::new(|key| match key {
+            "theme" => Some("Light".into()),
+            "dark" => Some("false".into()),
+            "ui_scale" => Some("1.5".into()),
+            "language" => Some("fr".into()),
+            _ => None,
+        }),
+    };
+    let shown = |app: &RustGisApp| (app.ui.theme_name.clone(), app.ui.dark, app.ui.language.clone());
+    let mut app = started(&prefs(&[]));
+    open(&mut app, preset(json!({"settings": {"theme": "Dark", "language": "pt"}}))).unwrap();
+    let before = shown(&app);
+    assert_eq!(before, ("Dark".into(), true, "pt".into()));
+    app.reload_overtaken(theirs(&["ui_scale", "language"]));
+    assert_eq!(app.ui.interface_scale, 1.5, "the preset names no scale, so theirs is read");
+    assert_eq!(shown(&app), before, "the preset's");
+    app.run("ui.preset", json!({"leave": true})).unwrap();
+    app.reload_overtaken(theirs(&["ui_scale", "language"]));
+    assert_eq!(shown(&app), ("Light".into(), false, "fr".into()), "theirs once the preset is left");
+}
