@@ -488,23 +488,25 @@ fn looks_like_cpt(text: &str) -> bool {
 /// `z0 color0 z1 color1` lines: a colour is `r/g/b`, `r g b`, `#RRGGBB`, a grey level, a name,
 /// `h-s-v`, or `c/m/y/k`. Background, foreground and no-data (`B`, `F`, `N`) lines are skipped. In
 /// a file with a `RANGE` or a hinge in its comments the numbers are relative: GMT spreads them over
-/// that range, or the data's, on each side of the hinge. GMT blends the colours of a file whose
-/// `COLOR_MODEL` is HSV by hue, saturation and value, so such a line has the stops that takes
-/// ([`hsv_between`]).
+/// that range, or the data's, on each side of the hinge. A `COLOR_MODEL` of HSV says how the file's
+/// triplets are written; only when it is `hsv` or `+HSV` does GMT also blend by hue, saturation and
+/// value, so the file's lines have the stops that takes ([`hsv_between`]).
 fn read_cpt(text: &str) -> Result<Valued, String> {
-    let mut hsv = false;
+    let (mut hsv, mut by_hue) = (false, false);
     let mut numbers = Numbers::Own;
     let mut stops = Vec::new();
     for (n, line) in text.lines().take(MAX_LINES).enumerate() {
         let l = line.trim();
-        if let Some(c) = l.strip_prefix('#') {
-            let c = c.to_ascii_uppercase();
+        if let Some(written) = l.strip_prefix('#') {
+            let c = written.to_ascii_uppercase();
             let key = c.trim_start_matches('#').split('=').next().unwrap_or("").trim();
             if matches!(key, "RANGE" | "HINGE" | "SOFT_HINGE" | "HARD_HINGE") {
                 numbers = Numbers::Relative;
             }
             if let Some((_, m)) = c.split_once("COLOR_MODEL") {
                 hsv = m.contains("HSV");
+                let model = written.get(c.len() - m.len()..).unwrap_or("");
+                by_hue = model.contains("+HSV") || model.contains("hsv");
                 if m.contains("CMYK") {
                     return Err("RustGIS reads RGB and HSV GMT palettes, not CMYK ones".into());
                 }
@@ -516,7 +518,7 @@ fn read_cpt(text: &str) -> Result<Valued, String> {
         }
         let [(z0, c0), (z1, c1)] = cpt_line(l, hsv).ok_or_else(|| format!("line {}: '{l}' is not a GMT palette line", n + 1))?;
         stops.push((z0, c0));
-        if let Some(ends) = hsv.then(|| cpt_hsv(l)).flatten() {
+        if let Some(ends) = by_hue.then(|| cpt_hsv(l, [c0, c1])).flatten() {
             hsv_between(&mut stops, [z0, z1], ends, 0);
         }
         stops.push((z1, c1));
@@ -572,8 +574,9 @@ fn cpt_color(t: &[&str], hsv: bool) -> Option<Rgba> {
     }
 }
 
-/// The two colours of an HSV palette's line as hue, saturation and value, when both are written so.
-fn cpt_hsv(line: &str) -> Option<[[f64; 3]; 2]> {
+/// The two colours of an HSV palette's line as hue, saturation and value: as written, where a hue may
+/// be past a turn, or worked out from `colors` for a name, a hex colour or a grey level.
+fn cpt_hsv(line: &str, colors: [Rgba; 2]) -> Option<[[f64; 3]; 2]> {
     let (t, width) = cpt_columns(line);
     let read = |t: &[&str]| -> Option<[f64; 3]> {
         let parts: Vec<&str> = match t {
@@ -584,7 +587,9 @@ fn cpt_hsv(line: &str) -> Option<[[f64; 3]; 2]> {
         let v = parts.iter().map(|p| p.trim().parse().ok().filter(|x: &f64| x.is_finite())).collect::<Option<Vec<f64>>>()?;
         <[f64; 3]>::try_from(v).ok()
     };
-    let (mut a, mut b) = (read(t.get(1..1 + width)?)?, read(t.get(2 + width..2 + 2 * width)?)?);
+    let [c0, c1] = colors;
+    let mut a = read(t.get(1..1 + width)?).unwrap_or_else(|| to_hsv(c0));
+    let mut b = read(t.get(2 + width..2 + 2 * width)?).unwrap_or_else(|| to_hsv(c1));
     // A grey or black has no hue of its own: it takes the other end's, so no other hues come between.
     let hueless = |[_, s, v]: [f64; 3]| s <= 0.0 || v <= 0.0;
     if hueless(a) {
@@ -644,6 +649,24 @@ fn from_triplet(v: &[f64], hsv: bool) -> Option<Rgba> {
         _ => (v, m, m + x * (1.0 - f)),
     };
     Some(Rgba::rgb(byte(r), byte(g), byte(b)))
+}
+
+/// A colour's hue (0..360, 0 for a grey), saturation and value (0..1).
+fn to_hsv(c: Rgba) -> [f64; 3] {
+    let [r, g, b] = [c.r(), c.g(), c.b()].map(|x| f64::from(x) / 255.0);
+    let v = r.max(g).max(b);
+    let x = v - r.min(g).min(b);
+    if x <= 0.0 {
+        return [0.0, 0.0, v];
+    }
+    let sixths = if v == r {
+        ((g - b) / x).rem_euclid(6.0)
+    } else if v == g {
+        (b - r) / x + 2.0
+    } else {
+        (r - g) / x + 4.0
+    };
+    [sixths * 60.0, x / v, v]
 }
 
 fn s_clamp(x: f64) -> f64 {
@@ -790,7 +813,7 @@ mod tests {
         assert_eq!(r[0].stops()[4].1, Rgba::rgb(204, 204, 204), "GMT's X11 grey levels, as in its globe palette");
         assert!(read("0 gray101 1 white\n", Some("a.cpt")).is_err());
         let r = read("# COLOR_MODEL = HSV\n0 0-1-1 1 120-1-1\n1 240 1 1 2 0 0 1\n", Some("h.cpt")).unwrap();
-        assert_eq!(hexes(&r[0]), ["#FF0000", "#FFFF00", "#00FF00", "#0000FF", "#FFFFFF"], "red to green goes through yellow");
+        assert_eq!(hexes(&r[0]), ["#FF0000", "#00FF00", "#0000FF", "#FFFFFF"], "written as HSV, blended as RGB");
         let r = read("0 0/0/0/100 1 0/0/0/0\n", Some("k.cpt")).unwrap();
         assert_eq!(hexes(&r[0]), ["#000000", "#FFFFFF"]);
         assert!(read("# COLOR_MODEL = CMYK\n0 0/0/0/0 1 0/0/0/0\n", Some("k.cpt")).is_err());
@@ -849,8 +872,9 @@ mod tests {
         }
     }
 
-    /// GMT blends an HSV palette by hue, so a line from magenta to red goes through blue and green:
-    /// the ramp has the stops for it, at their own values. Lines of one colour stay hard-edged.
+    /// GMT blends a palette of the `hsv` model by hue, so a line from magenta to red goes through blue
+    /// and green: the ramp has the stops for it, at their own values. Lines of one colour stay
+    /// hard-edged.
     #[test]
     fn an_hsv_palette_is_blended_by_hue() {
         let ramp = |text: &str| read(&format!("# COLOR_MODEL = hsv\n{text}"), Some("h.cpt")).unwrap().remove(0);
@@ -876,6 +900,37 @@ mod tests {
         assert_eq!(read("0 300-1-1 1500 0-1-1\n", Some("h.cpt")).unwrap()[0].stops().len(), 2);
         for hue in ["1e300", "-1e9", "nan", "inf"] {
             let _ = read(&format!("# COLOR_MODEL = hsv\n{}", format!("0 0/1/1 1 {hue}/1/1\n").repeat(5000)), Some("h.cpt"));
+        }
+    }
+
+    /// `HSV` alone says how the colours are written, and GMT blends them in RGB; `hsv` and `+HSV` blend
+    /// them by hue as well, however each is written.
+    #[test]
+    fn only_some_hsv_palettes_are_blended_by_hue() {
+        let ramp = |model: &str, line: &str| read(&format!("{model}\n{line}\n"), Some("h.cpt")).unwrap().remove(0);
+        let rainbow = ["#FF00FF", "#0000FF", "#00FFFF", "#00FF00", "#FFFF00", "#FF0000"];
+        for model in ["# COLOR_MODEL = hsv", "#COLOR_MODEL=hsv", "# COLOR_MODEL = +HSV"] {
+            // By name is how GMT's own rainbow.cpt has it.
+            for line in
+                ["0 magenta 1 red", "0 300-1-1 1 0-1-1", "0 #FF00FF 1 #FF0000", "0 magenta 1 0-1-1", "0 300-1-1 1 red", "0 300 1 1 1 0 1 1"]
+            {
+                assert_eq!(hexes(&ramp(model, line)), rainbow, "{model} {line}");
+            }
+        }
+        for model in ["# COLOR_MODEL = HSV", "# COLOR_MODEL = RGB", "# the hsv of a comment"] {
+            for line in ["0 magenta 1 red", "0 300-1-1 1 0-1-1"] {
+                assert_eq!(hexes(&ramp(model, line)), ["#FF00FF", "#FF0000"], "{model} {line}");
+            }
+        }
+        assert_eq!(hexes(&ramp("# COLOR_MODEL = HSV", "0 0-1-1 1 240-1-1")), ["#FF0000", "#0000FF"]);
+        // A hue past a turn is kept as written, and a grey or white has none to go through.
+        assert_eq!(hexes(&ramp("# COLOR_MODEL = hsv", "0 0-1-1 1 360-1-1")).len(), 7, "once around");
+        for white in ["white", "#FFFFFF", "255", "gray100"] {
+            assert_eq!(hexes(&ramp("# COLOR_MODEL = hsv", &format!("0 blue 1 {white}"))), ["#0000FF", "#FFFFFF"], "{white}");
+        }
+        for c in ["#000000", "#808080", "#FF0000", "#00FF00", "#0000FF", "#FF0080", "#123456", "#C9C7A0", "#4E7A52", "#F05A28"] {
+            let c = Rgba::from_hex(c).unwrap();
+            assert_eq!(from_triplet(&to_hsv(c), true), Some(c));
         }
     }
 
