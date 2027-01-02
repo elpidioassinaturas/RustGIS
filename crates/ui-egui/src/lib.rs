@@ -123,6 +123,7 @@ mod readbudgetui;
 mod roadtypes;
 mod scalelistui;
 pub use presets::{MAX_BYTES as PRESET_MAX_BYTES, file_too_large as preset_file_too_large, is_preset as is_preset_file};
+mod scaleranges;
 #[cfg(not(target_arch = "wasm32"))]
 pub use readbudgetui::{read_budget_save_pending, settings_not_read_yet};
 #[cfg(not(target_arch = "wasm32"))]
@@ -175,6 +176,7 @@ mod sqlpane;
 #[cfg(not(target_arch = "wasm32"))]
 mod stacformula;
 mod stacui;
+mod startlists;
 mod table;
 mod textform;
 pub mod theme;
@@ -1699,6 +1701,8 @@ pub struct UiState {
     /// The projects last opened or saved on this computer, newest first, for the Project › Start
     /// page's Recent Projects (the desktop app).
     pub recent_projects: Vec<String>,
+    /// The lines of their preference this version can't use, saved again as they were.
+    recent_projects_unread: Vec<String>,
     /// Start-up preference: the projection the first map starts in (a [`Projection`] code);
     /// empty for Web Mercator.
     ///
@@ -1739,6 +1743,8 @@ pub struct UiState {
     pub(crate) shortcut_editor: shortcutui::Editor,
     /// Whether the Label Weights window is open.
     pub(crate) label_weights: bool,
+    /// The Visibility Ranges window, while open.
+    pub(crate) scale_ranges: Option<scaleranges::Draft>,
     /// Preserve unreadable saved shortcuts until the user explicitly resets them.
     pub(crate) shortcut_preferences_blocked: bool,
     /// Saved shortcuts are stored as a non-string newer format that Reset All cannot replace.
@@ -1985,6 +1991,8 @@ pub struct UiState {
     pub search: searchbox::State,
     /// The Data Sources pane's boxes, and the sources' generation last kept in the preferences.
     pub sources: sourcespane::State,
+    /// Whether the lists read as the app starts are still to be read.
+    start_lists: startlists::State,
     pub sources_saved: u64,
     pub connections_saved: u64,
     /// The choice of a default raster style last kept in the preferences.
@@ -2131,6 +2139,7 @@ impl Default for UiState {
             folder_asks: Vec::new(),
             last_project: None,
             recent_projects: Vec::new(),
+            recent_projects_unread: Vec::new(),
             start_projection: String::new(),
             start_projection_input: String::new(),
             graticule_crs_input: String::new(),
@@ -2150,6 +2159,7 @@ impl Default for UiState {
             keymap: keymap::Keymap::default(),
             shortcut_editor: shortcutui::Editor::default(),
             label_weights: false,
+            scale_ranges: None,
             shortcut_preferences_blocked: false,
             shortcut_preferences_unreplaceable: false,
             shortcut_preferences_overtaken: false,
@@ -2245,6 +2255,7 @@ impl Default for UiState {
             landing_summary: false,
             search: Default::default(),
             sources: Default::default(),
+            start_lists: Default::default(),
             sources_saved: 0,
             connections_saved: 0,
             raster_defaults_saved: Default::default(),
@@ -3138,13 +3149,6 @@ impl RustGisApp {
             self.ui.start_with = StartWith::Sample;
         }
         self.ui.last_project = self.services.load_pref.as_ref().and_then(|load| load("last_project")).filter(|p| !p.trim().is_empty());
-        self.ui.recent_projects = self
-            .services
-            .load_pref
-            .as_ref()
-            .and_then(|load| load(backstage::RECENT_PREF))
-            .map(|v| backstage::projects_from_pref(&v))
-            .unwrap_or_default();
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
         self.ui.ask_packages_folder =
             self.services.load_pref.as_ref().and_then(|load| load("ask_packages_folder")).is_some_and(|v| v == "on");
@@ -3161,20 +3165,6 @@ impl RustGisApp {
         self.ui.start_extent = self.services.load_pref.as_ref().and_then(|load| load("start_extent")).and_then(|v| parse_extent(&v));
         self.ui.start_basemap =
             self.services.load_pref.as_ref().and_then(|load| load("start_basemap")).and_then(|v| parse_start_basemap(&v));
-        self.ui.recent_crs = self
-            .services
-            .load_pref
-            .as_ref()
-            .and_then(|load| load(crspicker::RECENT_PREF))
-            .map(|v| crspicker::from_pref(&v))
-            .unwrap_or_default();
-        self.ui.favorite_crs = self
-            .services
-            .load_pref
-            .as_ref()
-            .and_then(|load| load(crsexplorer::FAVORITES_PREF))
-            .map(|v| crspicker::from_pref(&v))
-            .unwrap_or_default();
         // The parts of the main window that were in windows of their own, and where.
         let detached = self.services.load_pref.as_ref().and_then(|load| load(detach::PREF));
         detach::restore(&mut self, detached.as_deref());
@@ -3187,84 +3177,9 @@ impl RustGisApp {
             rustgis_engine::cmd::raster::use_default_style(&mut self.session, d);
         }
         self.ui.raster_defaults_saved = self.session.raster_defaults_chosen;
-        // The arrangements saved by name, before the favourite, which may name one; those this
-        // version can't use are said, and kept as they are with the preference. Text that isn't a
-        // list of them is said and never saved over: arrangements saved then last the session.
-        if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(LAYOUT_ARRANGEMENTS_PREF)) {
-            match rustgis_engine::cmd::layout::read_saved_arrangements(&text) {
-                Some((kept, unread)) => {
-                    if !unread.is_empty() {
-                        self.session.notify(
-                            crate::i18n::fmt(
-                                "Saved arrangements of publication layouts left out: {count} (not usable by this version, a second name for one kept, or past the limit of 20). They are kept with the preferences.",
-                                &[("count", &unread.len().to_string())],
-                            ),
-                            false,
-                        );
-                    }
-                    (self.session.layout_arrangements, self.ui.layout_arrangements_unread) = (kept, unread);
-                }
-                None => {
-                    self.ui.layout_arrangements_unreadable = true;
-                    self.session.notify(
-                        tl!("The saved arrangements of publication layouts can't be read: they are left as they are, and arrangements saved now last only until the app closes.").to_string(),
-                        false,
-                    );
-                }
-            }
-        }
-        self.ui.layout_arrangements_saved = self.session.layout_arrangements.clone();
-        // The relief presets saved by name (#3150): those this version can't use are said, and kept
-        // as they are with the preference; text that isn't a list of them is never saved over.
-        if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(RELIEF_PRESETS_PREF)) {
-            match rustgis_engine::cmd::relief_presets::read_saved(&text) {
-                Some((kept, unread)) => {
-                    if !unread.is_empty() {
-                        self.session.notify(
-                            crate::i18n::fmt(
-                                "Saved relief presets left out: {count} (not usable by this version, a second name for one kept, or past the limit of 50). They are kept with the preferences.",
-                                &[("count", &unread.len().to_string())],
-                            ),
-                            false,
-                        );
-                    }
-                    (self.session.relief_presets, self.session.relief_presets_unread) = (kept, unread);
-                }
-                None => {
-                    self.ui.relief_presets_unreadable = true;
-                    self.session.notify(
-                        tl!("The saved relief presets can't be read: they are left as they are, and presets saved now last only until the app closes.").to_string(),
-                        false,
-                    );
-                }
-            }
-        }
-        self.ui.relief_presets_saved = self.session.relief_presets.clone();
-        self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
-        // The favourite arrangement of publication layouts; one no longer valid is passed over,
-        // said, and classic used.
-        if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(LAYOUT_FAVOURITE_PREF)) {
-            let saved = &self.session.layout_arrangements;
-            let read = serde_json::from_str::<Value>(&text)
-                .map_err(|e| e.to_string())
-                .and_then(|v| rustgis_engine::cmd::layout::parse_arrangement(&v, saved).map(|_| v));
-            match read {
-                // A saved null is the default, named.
-                Ok(v) if v.is_null() => self.session.layout_favourite = Value::String("classic".into()),
-                Ok(v) => self.session.layout_favourite = v,
-                Err(why) => {
-                    self.session.layout_favourite = Value::String("classic".into());
-                    self.session.notify(
-                        crate::i18n::fmt(
-                            "The saved favourite arrangement of publication layouts can't be used ({why}), so \"classic\" is used.",
-                            &[("why", &why)],
-                        ),
-                        false,
-                    );
-                }
-            }
-        }
-        self.ui.layout_favourite_saved = self.session.layout_favourite.clone();
+        // The recent projects, the recent and favourite coordinate systems and what is saved by name,
+        // with the favourite arrangement, which may name a saved one.
+        startlists::load(&mut self);
         self.forms.distance_units = self
             .services
             .load_pref
@@ -3322,6 +3237,94 @@ impl RustGisApp {
             log::warn!("{e}");
         }
         self
+    }
+
+    /// Takes the arrangements of publication layouts saved by name from their preference; those this
+    /// version can't use are said, and kept as they are with the preference. Text that isn't a list
+    /// of them is said and never saved over: arrangements saved then last the session.
+    fn read_layout_arrangements(&mut self, stored: Option<&str>) {
+        if let Some(text) = stored {
+            match rustgis_engine::cmd::layout::read_saved_arrangements(text) {
+                Some((kept, unread)) => {
+                    if !unread.is_empty() {
+                        self.session.notify(
+                            crate::i18n::fmt(
+                                "Saved arrangements of publication layouts left out: {count} (not usable by this version, a second name for one kept, or past the limit of 20). They are kept with the preferences.",
+                                &[("count", &unread.len().to_string())],
+                            ),
+                            false,
+                        );
+                    }
+                    (self.session.layout_arrangements, self.ui.layout_arrangements_unread) = (kept, unread);
+                }
+                None => {
+                    self.ui.layout_arrangements_unreadable = true;
+                    self.session.notify(
+                        tl!("The saved arrangements of publication layouts can't be read: they are left as they are, and arrangements saved now last only until the app closes.").to_string(),
+                        false,
+                    );
+                }
+            }
+        }
+        self.ui.layout_arrangements_saved = self.session.layout_arrangements.clone();
+    }
+
+    /// Takes the favourite arrangement of publication layouts from its preference, after those saved by
+    /// name, which it may name; one no longer valid is passed over, said, and classic used.
+    fn read_layout_favourite(&mut self, stored: Option<&str>) {
+        if let Some(text) = stored {
+            let saved = &self.session.layout_arrangements;
+            let read = serde_json::from_str::<Value>(text)
+                .map_err(|e| e.to_string())
+                .and_then(|v| rustgis_engine::cmd::layout::parse_arrangement(&v, saved).map(|_| v));
+            match read {
+                // A saved null is the default, named.
+                Ok(v) if v.is_null() => self.session.layout_favourite = Value::String("classic".into()),
+                Ok(v) => self.session.layout_favourite = v,
+                Err(why) => {
+                    self.session.layout_favourite = Value::String("classic".into());
+                    self.session.notify(
+                        crate::i18n::fmt(
+                            "The saved favourite arrangement of publication layouts can't be used ({why}), so \"classic\" is used.",
+                            &[("why", &why)],
+                        ),
+                        false,
+                    );
+                }
+            }
+        }
+        self.ui.layout_favourite_saved = self.session.layout_favourite.clone();
+    }
+
+    /// Takes the relief presets saved by name (#3150) from their preference: those this version can't
+    /// use are said, and kept as they are with the preference; text that isn't a list of them is
+    /// never saved over.
+    fn read_relief_presets(&mut self, stored: Option<&str>) {
+        if let Some(text) = stored {
+            match rustgis_engine::cmd::relief_presets::read_saved(text) {
+                Some((kept, unread)) => {
+                    if !unread.is_empty() {
+                        self.session.notify(
+                            crate::i18n::fmt(
+                                "Saved relief presets left out: {count} (not usable by this version, a second name for one kept, or past the limit of 50). They are kept with the preferences.",
+                                &[("count", &unread.len().to_string())],
+                            ),
+                            false,
+                        );
+                    }
+                    (self.session.relief_presets, self.session.relief_presets_unread) = (kept, unread);
+                }
+                None => {
+                    self.ui.relief_presets_unreadable = true;
+                    self.session.notify(
+                        tl!("The saved relief presets can't be read: they are left as they are, and presets saved now last only until the app closes.").to_string(),
+                        false,
+                    );
+                }
+            }
+        }
+        self.ui.relief_presets_saved = self.session.relief_presets.clone();
+        self.ui.relief_presets_unread_saved = self.session.relief_presets_unread.clone();
     }
 
     /// The saved worldview and its detail, applied; each is its default when none is saved. `say` one
@@ -4923,20 +4926,21 @@ impl RustGisApp {
     /// keeps the list.
     fn remember_crs(&mut self, code: &str) {
         if crspicker::remember(&mut self.ui.recent_crs, code) {
-            self.save_pref(crspicker::RECENT_PREF, &self.ui.recent_crs.join("\n"));
+            self.save_start_list(crspicker::RECENT_PREF, &self.ui.recent_crs.join("\n"));
         }
     }
 
     /// Stars `code`, or takes its star off, and keeps the list.
     pub(crate) fn toggle_favorite_crs(&mut self, code: &str) {
         crsexplorer::toggle(&mut self.ui.favorite_crs, code);
-        self.save_pref(crsexplorer::FAVORITES_PREF, &self.ui.favorite_crs.join("\n"));
+        self.save_start_list(crsexplorer::FAVORITES_PREF, &self.ui.favorite_crs.join("\n"));
     }
 
     /// Forgets the recently used coordinate systems.
     pub(crate) fn clear_recent_crs(&mut self) {
         self.ui.recent_crs.clear();
-        self.save_pref(crspicker::RECENT_PREF, "");
+        self.ui.start_lists.forget_recent_crs();
+        self.save_start_list(crspicker::RECENT_PREF, "");
     }
 
     /// [`Self::remember_crs`] for a code the catalog lists (`EPSG:2056`), not a preset or a
@@ -6903,6 +6907,20 @@ impl RustGisApp {
         Some((name, shared))
     }
 
+    /// Says that the step being recorded names a layer by its number, as another one shares `name`:
+    /// once a recording for each name.
+    fn say_shared_name(&mut self, name: String) {
+        if self.ws.recording_shared_said.contains(&name) {
+            return;
+        }
+        let text = crate::i18n::fmt(
+            "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
+            &[("name", &name)],
+        );
+        self.session.notify(text, false);
+        self.ws.recording_shared_said.push(name);
+    }
+
     /// Applies the engine-held background tool owner, then records the completed operation in the
     /// recording it was started in, if that is still the one open.
     pub(crate) fn finish_gp(&mut self, id: u64, recording: Option<u64>) -> rustgis_engine::CmdResult {
@@ -7197,15 +7215,8 @@ impl RustGisApp {
                         o.insert("layer".into(), json!(name));
                     }
                 }
-                Some((name, true)) if !self.ws.recording_shared_said.contains(&name) => {
-                    let text = crate::i18n::fmt(
-                        "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
-                        &[("name", &name)],
-                    );
-                    self.session.notify(text, false);
-                    self.ws.recording_shared_said.push(name);
-                }
-                _ => {}
+                Some((name, true)) => self.say_shared_name(name),
+                None => {}
             }
             finished = again;
             (id, &finished)
@@ -7394,7 +7405,10 @@ impl RustGisApp {
     /// Saves the favourite arrangement of publication layouts, and those saved by name, when
     /// `layout.arrangement` changed them.
     fn save_layout_favourite(&mut self) {
-        if self.session.layout_arrangements != self.ui.layout_arrangements_saved && !self.ui.layout_arrangements_unreadable {
+        if self.session.layout_arrangements != self.ui.layout_arrangements_saved
+            && !self.ui.layout_arrangements_unreadable
+            && !self.ui.start_lists.waiting()
+        {
             // An arrangement removed, saved or replaced here takes with it the entries passed over
             // beside it under the same name but for case: one removed doesn't come back at the next
             // start, and one saved isn't passed over then for the older entry.
@@ -7429,6 +7443,7 @@ impl RustGisApp {
             return;
         }
         self.ui.layout_favourite_saved = self.session.layout_favourite.clone();
+        self.ui.start_lists.choose_favourite();
         if let Some(save) = &self.services.save_pref {
             save(LAYOUT_FAVOURITE_PREF, &self.session.layout_favourite.to_string());
         }
@@ -7438,6 +7453,9 @@ impl RustGisApp {
     /// changed them (#3150), with the entries this version passed over as they were. Not for an
     /// embedded session, which leaves the host's preferences alone.
     fn save_relief_presets(&mut self) {
+        if self.ui.start_lists.waiting() {
+            return;
+        }
         if self.session.relief_presets == self.ui.relief_presets_saved
             && self.session.relief_presets_unread == self.ui.relief_presets_unread_saved
         {
@@ -8171,6 +8189,7 @@ impl RustGisApp {
             "ui.shortcuts" => self.ui.shortcuts = true,
             "ui.customizeShortcuts" => self.ui.shortcut_editor.open = true,
             "ui.labelWeights" => self.ui.label_weights = true,
+            "ui.scaleRanges" => scaleranges::open(self),
             // Copy, cut and copy path also put their text on the system clipboard.
             "ui.copy" | "ui.cut" | "ui.copyPath" => {
                 let cmd = match id {
@@ -9521,11 +9540,12 @@ impl RustGisApp {
                 }
                 if !table && let Some(l) = self.session.map().layer(id) {
                     rustgis_engine::cmd::share::selected_only(p, l)?;
+                    rustgis_engine::cmd::share::xy_columns(p, &ext, l)?;
                 }
                 let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
                 let (command, target) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
                 let mut args = json!({target: id});
-                for key in std::iter::once("selectedOnly").chain(PARQUET_KEYS) {
+                for key in ["selectedOnly", "xy"].into_iter().chain(PARQUET_KEYS) {
                     if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
                         args[key] = v.clone();
                     }
@@ -9673,6 +9693,7 @@ impl RustGisApp {
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
                 if !table && let Some(l) = self.session.map().layer(id) {
                     rustgis_engine::cmd::share::selected_only(p, l)?;
+                    rustgis_engine::cmd::share::xy_columns(p, &ext, l)?;
                 }
                 let name = self.export_file_name(id, &ext, table, annotation_export)?;
                 let opened = self.session.opened;
@@ -9699,16 +9720,14 @@ impl RustGisApp {
                     self.dialogs.export_request = Some(request);
                     (self.dialogs.opened, name, request)
                 });
-                let base = json!({
-                    "mode": p.get("mode").cloned(),
-                    "tableName": p.get("tableName").cloned(),
-                    "selectedOnly": p.get("selectedOnly").cloned(),
-                    "geoparquet": p.get("geoparquet").cloned(),
-                    "covering": p.get("covering").cloned(),
-                    "spatialOrder": p.get("spatialOrder").cloned(),
-                });
+                // What the command is given besides the file and the layer, from the one list.
+                let given: serde_json::Map<String, Value> = ["mode", "tableName", "selectedOnly", "xy"]
+                    .into_iter()
+                    .chain(PARQUET_KEYS)
+                    .filter_map(|key| Some((key.to_string(), p.get(key).filter(|v| !v.is_null())?.clone())))
+                    .collect();
                 if gpkg.mode != rustgis_engine::data::io::GpkgMode::NewFile {
-                    let base = base.clone();
+                    let given = given.clone();
                     let owner = owner.clone();
                     return self.ask_open_file(None, &["gpkg"], Some(label), move |app, picked| {
                         let dialog_ok = export_dialog_answered(app, dialog);
@@ -9721,13 +9740,9 @@ impl RustGisApp {
                             stale_pick(app, if table { tl!("the project or table") } else { tl!("the project, map or layer") });
                             return Ok(Value::Null);
                         }
-                        let mut args = json!({"path": path});
+                        let mut args = Value::Object(given);
+                        args["path"] = json!(path);
                         args[target_key] = json!(id);
-                        for key in ["mode", "tableName", "selectedOnly"].into_iter().chain(PARQUET_KEYS) {
-                            if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
-                                args[key] = v.clone();
-                            }
-                        }
                         export_pick_started(app, command, args, dialog.is_some())
                     });
                 }
@@ -9747,13 +9762,9 @@ impl RustGisApp {
                     // in the name, as in "U.S. Cities", isn't taken for one).
                     let typed = std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case(&ext_for_path));
                     let path = if typed { path } else { format!("{path}.{ext_for_path}") };
-                    let mut args = json!({"path": path});
+                    let mut args = Value::Object(given);
+                    args["path"] = json!(path);
                     args[target_key] = json!(id);
-                    for key in ["mode", "tableName", "selectedOnly"].into_iter().chain(PARQUET_KEYS) {
-                        if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
-                            args[key] = v.clone();
-                        }
-                    }
                     // Written on a thread of its own, with progress and Cancel in the status bar.
                     export_pick_started(app, command, args, dialog.is_some())
                 });
@@ -11926,6 +11937,9 @@ impl RustGisApp {
             ctx.request_repaint_after(retry);
         }
         sourcespane::save_connections(self);
+        if let Some(retry) = startlists::retry(self) {
+            ctx.request_repaint_after(retry);
+        }
         self.save_raster_defaults();
         self.save_layout_favourite();
         self.save_relief_presets();
@@ -12406,6 +12420,7 @@ impl RustGisApp {
         stacformula::dialog(self, &ctx);
         layerchooser::show(self, &ctx);
         labelweights::show(self, &ctx);
+        scaleranges::show(self, &ctx);
         if !scriptwindow::owns_details(self, &ctx) {
             analysispane::script_details(self, &ctx);
         }
@@ -17376,6 +17391,30 @@ mod download_service_tests {
         );
     }
 
+    /// Waits for an export, written on a thread of its own, to land.
+    fn export_lands(app: &mut RustGisApp) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while crate::exportjob::land(app) {
+            assert!(std::time::Instant::now() < end, "the export never landed");
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: legacy polling for an export's completion
+        }
+    }
+
+    /// The desktop's export passes on the options given with the format, once a file is picked.
+    #[test]
+    fn export_features_to_excel_keeps_the_places_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cities.xlsx");
+        let mut app = RustGisApp::with_sample();
+        crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.display().to_string()));
+        app.run("ui.exportLayer", json!({"layer": "Cities", "format": "xlsx", "xy": true})).unwrap();
+        export_lands(&mut app);
+        let book = std::fs::read(&path).unwrap();
+        let sheet = rustgis_engine::data::sheets::read(&book, "cities", None, &Default::default()).unwrap().0;
+        let names: Vec<&str> = sheet.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names[..2], ["longitude", "latitude"], "{names:?}");
+    }
+
     /// Export Features into an existing GeoPackage: the file is picked to open, not to save over,
     /// and the layer goes in as the table named in the dialog, beside the file's others.
     #[test]
@@ -17392,12 +17431,7 @@ mod download_service_tests {
         crate::dialogs::PICKED.with(|p| *p.borrow_mut() = Some(path.display().to_string()));
         let p = json!({"format": "gpkg", "mode": "addTable", "tableName": "borders", "layer": id, "instance": instance});
         app.run("ui.exportLayer", p).unwrap();
-        // Written on a thread of its own: waits for it to land.
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while crate::exportjob::land(&mut app) {
-            assert!(std::time::Instant::now() < end, "the export never landed");
-            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: legacy polling for GeoPackage export completion
-        }
+        export_lands(&mut app);
         assert_eq!(rustgis_engine::data::source::layers(&path).unwrap(), ["Cities", "borders"]);
         let countries = app.session.map().layer_by_name("Countries").map(|l| l.dataset.features.len() as u64);
         assert_eq!(rustgis_engine::data::source::open_path(&path, Some("borders")).unwrap().info().count, countries);
