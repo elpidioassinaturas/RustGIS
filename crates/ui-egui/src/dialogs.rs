@@ -1679,13 +1679,11 @@ pub(crate) fn export_formats(web: bool) -> impl Iterator<Item = (&'static str, &
     FORMATS.iter().filter(move |(_, _, _, downloadable)| !web || *downloadable).map(|(_, label, ext, _)| (*label, *ext))
 }
 
-/// The formats Export Table offers: [`export_formats`], less, for a table without geometry,
-/// Shapefile and FlatGeobuf (which refuse it) and KML, KMZ and GPX (whose file would hold none
-/// of its rows). No table is written as a drawing (DXF).
-pub(crate) fn table_formats(web: bool, geometry: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
-    export_formats(web)
-        .filter(move |(_, e)| *e != "dxf")
-        .filter(move |(_, e)| geometry || !matches!(*e, "shp" | "fgb" | "kml" | "kmz" | "gpx"))
+/// Whether Export Table offers the format of extension `ext`: not Shapefile and FlatGeobuf (which
+/// refuse it) and KML, KMZ and GPX (whose file would hold none of its rows) for a table without
+/// geometry, nor a drawing (DXF) for any.
+fn table_takes(ext: &str, geometry: bool) -> bool {
+    ext != "dxf" && (geometry || !matches!(ext, "shp" | "fgb" | "kml" | "kmz" | "gpx"))
 }
 
 /// Export Table's first row: the standalone table written, picked from the project's. One whose
@@ -1770,13 +1768,12 @@ fn export_data(app: &mut RustGisApp, ui: &mut egui::Ui, table: bool) -> bool {
         if !table {
             selected_only_choice(app, ui);
         }
-        let geometry = !table
-            || app
-                .dialogs
-                .export_table
-                .and_then(|(id, _)| app.session.project.table(id))
-                .is_some_and(|t| t.dataset.geometry_type != GeometryType::None);
-        let formats = || table_formats(web, geometry);
+        let geometry = app
+            .dialogs
+            .export_table
+            .and_then(|(id, _)| app.session.project.table(id))
+            .is_some_and(|t| t.dataset.geometry_type != GeometryType::None);
+        let formats = || export_formats(web).filter(|(_, ext)| !table || table_takes(ext, geometry));
         // Another table picked may not take the format chosen for the last one.
         if table && !formats().any(|(_, e)| e == app.dialogs.mode) {
             app.dialogs.mode = "csv";
@@ -7315,7 +7312,7 @@ mod tests {
             h.run_steps(4);
             let offered = |label: &str| h.query_all_by_label(label).count() > 0;
             assert!(offered("GeoParquet") && offered("KML"), "web {web}: the Format list is open");
-            assert!(offered("FlatGeobuf"), "web {web}");
+            assert!(offered("FlatGeobuf") && offered("DXF"), "web {web}");
             assert_eq!(offered("GeoPackage"), !web, "web {web}");
         }
         let web: Vec<&str> = export_formats(true).map(|(_, e)| e).collect();
@@ -7445,6 +7442,12 @@ mod tests {
         );
         h.run_steps(4);
         assert_eq!(h.state().dialogs.mode, "shp", "a table with geometry takes a Shapefile");
+        h.get_by_label("Format").click();
+        h.run_steps(4);
+        assert!(h.query_all_by_label("FlatGeobuf").count() > 0, "the Format list is open");
+        assert_eq!(h.query_all_by_label("DXF").count(), 0, "no table is written as a drawing");
+        h.query_all_by_label("Shapefile").last().unwrap().click();
+        h.run_steps(4);
         h.get_by_label("Table").click();
         h.run_steps(4);
         // The Layers pane lists the table by this name too: the choice is the one drawn last.

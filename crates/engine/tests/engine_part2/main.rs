@@ -3,6 +3,12 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[cfg(not(target_arch = "wasm32"))]
+mod data_interop;
+#[cfg(not(target_arch = "wasm32"))]
+mod geopackage_edits;
+mod raster_grid_tools;
+mod source_read_ahead;
 use common::*;
 use rustgis_engine::{Project, Session, sample};
 use serde_json::{Value, json};
@@ -65,6 +71,8 @@ mod tile_fetch_error;
 mod tile_json_zoom;
 mod transparent_export;
 mod unplaced_read_coded;
+#[cfg(not(target_arch = "wasm32"))]
+mod web_map_page;
 #[cfg(not(target_arch = "wasm32"))]
 mod wfs_cut_answers;
 mod zip_geotiff;
