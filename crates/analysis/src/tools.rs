@@ -865,7 +865,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Bool,
                 required: false,
                 default: "false",
-                help: "Polygons: put back a vertex where a simplified edge would cross another ring of the feature or of a neighbouring feature, or come to cover one of their vertices, and keep a vertex at the same place as one of another ring.",
+                help: "Polygons: simplify a border two polygons share once, so they still meet along it, and put back a vertex where a simplified edge would cross another ring of the feature or of a neighbouring feature, or come to cover one of their vertices.",
             },
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
@@ -8436,7 +8436,7 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
             Ok(Some(SimplifiedRow { count: g.coord_count(), geometry, zm, kept: kept.filter(|_| preserve), said }))
         },
     )?;
-    let apart = if preserve { keep_features_apart(ds, &input_rows, &mut simplified)? } else { Apart::default() };
+    let apart = if preserve { keep_features_apart(ds, &input_rows, &mut simplified, tol)? } else { Apart::default() };
     for (r, made) in input_rows.into_iter().zip(simplified) {
         let Some(f) = ds.features.row(r) else { continue };
         // A feature without geometry has nothing to simplify: left out, and counted.
@@ -8465,9 +8465,12 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
             messages.push(note.text);
         }
     }
+    if apart.shared > 0 {
+        messages.push(format!("Simplify: {} stretch(es) of shared border simplified once for the polygons on both sides", apart.shared));
+    }
     if apart.put_back > 0 {
         messages.push(format!(
-            "Simplify: {} vertex(es) kept where an edge would cross or cover another ring, or at a place two rings share ({} feature(s))",
+            "Simplify: {} vertex(es) kept where an edge would cross or cover another ring, or a ring would lose its corners ({} feature(s))",
             apart.put_back, apart.features
         ));
     }
@@ -8492,7 +8495,10 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
 /// What Preserve Topology did ([`keep_features_apart`]).
 #[derive(Default)]
 struct Apart {
-    /// Vertices put back, shared ones included.
+    /// The stretches of border rings share, between the places where borders meet or a ring starts,
+    /// that lost vertices, each simplified once.
+    shared: usize,
+    /// Vertices put back, those on a shared border once for each ring.
     put_back: usize,
     /// Features that got some back.
     features: usize,
@@ -8504,18 +8510,19 @@ struct Apart {
 /// stopped ([`crate::control::uncapped`]): a second or two.
 const APART_WORK: usize = 1 << 28;
 
-/// Simplify's Preserve Topology (#4522): each polygon feature's vertices are kept where they are at
-/// the same place as another ring's, and put back where a simplified edge would cross another of
-/// its rings or of a feature whose box touches its own, or sweep over one of their vertices
-/// ([`crate::apart`]). Run after Douglas–Peucker on the calling thread, feature by feature until
-/// none changes: a vertex put back in one can call for one in a neighbour. Each polygon feature's
-/// output is then its own input vertices that are kept, so a border two features share has the
-/// same coordinates on both. Holds each polygon feature's vertices in the analysis plane (about 25
-/// bytes a vertex, and at most about 8 more for each ring's index), one entry per distinct place
-/// while shared ones are found (about 40 bytes), and two indices (16 bytes) for each two features
-/// whose boxes touch. A run that can't be stopped is refused past [`APART_WORK`].
-fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<SimplifiedRow>]) -> Result<Apart, String> {
-    use crate::apart::{Budget, Halt, Shape, keep_apart, keep_shared, touch};
+/// Simplify's Preserve Topology (#4522): a border two polygons share is simplified once for both
+/// (#5087), between the places where borders meet, and each polygon feature's vertices are put back
+/// where a simplified edge would cross another of its rings or of a feature whose box touches its
+/// own, or sweep over one of their vertices ([`crate::apart`]). Run after Douglas–Peucker on the
+/// calling thread, feature by feature until none changes: a vertex put back in one can call for one
+/// in a neighbour. Each polygon feature's output is then its own input vertices that are kept, so a
+/// border two features share has the same coordinates on both. Holds each polygon feature's
+/// vertices in the analysis plane (about 25 bytes a vertex, and at most about 8 more for each
+/// ring's index), up to about 100 more a vertex while shared places are found, then as much for
+/// each of them and 12 bytes for each vertex at one, and two indices (16 bytes) for each two
+/// features whose boxes touch. A run that can't be stopped is refused past [`APART_WORK`].
+fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<SimplifiedRow>], tol_m: f64) -> Result<Apart, String> {
+    use crate::apart::{Budget, Halt, Places, Shape, keep_apart, keep_corners, simplify_arcs, touch};
     let cap = crate::parallel::work_cap(APART_WORK, 1);
     let mut budget = Budget::new(cap);
     let halted = |h: Halt| -> String {
@@ -8535,6 +8542,8 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<Simplifi
     let mut shapes: Vec<Option<Shape>> = Vec::new();
     shapes.try_reserve_exact(rows.len()).map_err(|_| halted(Halt::Memory))?;
     let mut unmatched = vec![false; rows.len()];
+    // The features that keep all their vertices, and so do their neighbours along them.
+    let mut whole = vec![false; rows.len()];
     for (n, (&r, m)) in rows.iter().zip(made.iter()).enumerate() {
         if n % 1024 == 0 {
             crate::control::check()?;
@@ -8560,6 +8569,7 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<Simplifi
                 };
                 // Not matched to its own vertices: left as it was, and in the way of its neighbours.
                 unmatched[n] = matched.is_none();
+                whole[n] = unmatched[n] || said.broken > 0;
                 let shape = match matched {
                     Some(shape) => shape,
                     None => Shape::whole(&before).map_err(halted)?,
@@ -8590,8 +8600,17 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<Simplifi
             }
         }
     }
-    let mut added = keep_shared(&mut shapes, &mut budget).map_err(halted)?;
-    // Each feature is looked at again only once a neighbour got a vertex back.
+    let mut added = vec![0; shapes.len()];
+    let mut places = Places::new(&shapes, &whole, &mut budget).map_err(halted)?;
+    let arcs = simplify_arcs(&mut shapes, &mut places, &whole, &mut budget, |arc| {
+        let run = SimplifyRun::default();
+        let kept = simplify_run(arc, tol_m, &run);
+        if run.canceled.get() { Err(Halt::Cancelled) } else { Ok((kept, run.capped.get())) }
+    })
+    .map_err(halted)?;
+    keep_corners(&mut shapes, &places, &arcs, &mut added, &mut budget).map_err(halted)?;
+    apart.shared = arcs.shared;
+    // Each feature is looked at again only once it or a neighbour got a vertex back.
     let mut dirty = vec![true; shapes.len()];
     // Its progress: the features looked at in the first pass, which looks at them all.
     crate::control::begin(shapes.len());
@@ -8605,15 +8624,11 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<Simplifi
             if !std::mem::replace(&mut dirty[i], false) {
                 continue;
             }
-            let Some(mut shape) = shapes[i].take() else { continue };
-            let others: Vec<&Shape> = near[i].iter().filter_map(|&j| shapes[j].as_ref()).collect();
-            let put = keep_apart(&mut shape, &others, &mut budget);
-            shapes[i] = Some(shape);
-            let put = put.map_err(halted)?;
-            if put > 0 {
-                added[i] += put;
+            for more in keep_apart(&mut shapes, &places, (i, &near[i]), &mut added, &mut budget).map_err(halted)? {
                 changed = true;
-                near[i].iter().for_each(|&j| dirty[j] = true);
+                near[more].iter().for_each(|&j| dirty[j] = true);
+                // Its own rings are all looked at, unless a neighbour's border put it back.
+                dirty[more] |= more != i;
             }
         }
         if first {
@@ -8631,12 +8646,16 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<Simplifi
         let Some(f) = ds.features.row(r) else { continue };
         let (Some(g), Some(SimplifiedRow { geometry, zm, said, .. })) = (f.geometry(), m.as_mut()) else { continue };
         let Some(shape) = shapes[n].as_ref() else { continue };
+        let cut = arcs.cut[n];
+        if cut == Some(true) {
+            said.capped = 1;
+        }
         // A latitude past a pole was taken as the pole: the vertices kept as simplified, through the
         // plane, not the input's own.
         let kept = if unmatched[n] {
             None
         } else if said.past_pole > 0 {
-            if added[n] == 0 {
+            if added[n] == 0 && cut.is_none() {
                 continue;
             }
             from_multipolygon(&shape.kept_plane())
@@ -8665,6 +8684,8 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<Simplifi
         if added[n] > 0 {
             apart.put_back += added[n];
             apart.features += 1;
+        }
+        if added[n] > 0 || cut.is_some() {
             said.recount_invalid(&g, geometry);
         }
     }
@@ -17861,8 +17882,8 @@ mod tests {
 
     /// #4522: with Preserve Topology, a square's notch vertex stays where taking it away would have
     /// the square cover the triangle in the notch, as two features and as one MultiPolygon; a
-    /// border two features share keeps its vertices; features far apart, and a line layer, are
-    /// simplified as without it.
+    /// border two features share is simplified once for both; features far apart, and a line layer,
+    /// are simplified as without it.
     #[test]
     fn simplify_preserving_topology_keeps_parts_and_features_apart() {
         let m = |pts: &[(f64, f64)]| pts.iter().map(|&(x, y)| Coord::new(-45.0 + x / 111_320.0, y / 111_320.0)).collect::<Vec<_>>();
@@ -17887,7 +17908,7 @@ mod tests {
         assert_eq!(plain[0].coord_count(), 5);
         let (kept, said, _) = run(two, true);
         let kept_one =
-            "Simplify: 1 vertex(es) kept where an edge would cross or cover another ring, or at a place two rings share (1 feature(s))";
+            "Simplify: 1 vertex(es) kept where an edge would cross or cover another ring, or a ring would lose its corners (1 feature(s))";
         assert_eq!(said, ["Simplify: 10 → 10 vertices", kept_one]);
         // The input's own vertices, to the bit.
         assert_eq!(kept[0], Geometry::Polygon(vec![vec![square.clone()]]));
@@ -17899,17 +17920,14 @@ mod tests {
         assert!(losses.is_empty(), "{losses:?}");
         assert!(crate::validity::check(kept.first(), crate::validity::MAX_WORK).problems.is_empty(), "{kept:?}");
         assert_eq!(said, ["Simplify: 10 → 10 vertices", kept_one]);
-        // A border two features share, bent by less than the tolerance: kept on both sides.
+        // A border two features share, bent by less than the tolerance: simplified once for both.
         let left = m(&[(0.0, 0.0), (10.0, 0.0), (10.5, 5.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]);
         let right = m(&[(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 10.0), (10.5, 5.0), (10.0, 0.0)]);
         let (kept, said, _) = run(vec![Geometry::Polygon(vec![vec![left]]), Geometry::Polygon(vec![vec![right]])], true);
-        assert_eq!(kept.iter().map(Geometry::coord_count).collect::<Vec<_>>(), [6, 6]);
+        assert_eq!(kept.iter().map(Geometry::coord_count).collect::<Vec<_>>(), [5, 5]);
         assert_eq!(
             said,
-            [
-                "Simplify: 12 → 12 vertices",
-                "Simplify: 2 vertex(es) kept where an edge would cross or cover another ring, or at a place two rings share (2 feature(s))"
-            ]
+            ["Simplify: 12 → 10 vertices", "Simplify: 1 stretch(es) of shared border simplified once for the polygons on both sides"]
         );
         // Apart, nothing to keep: as without it.
         let far = vec![

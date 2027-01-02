@@ -13,6 +13,7 @@ mod merge;
 mod overlay_systems;
 mod polar;
 mod repair_geometry;
+mod simplify_borders;
 mod spatial_join_merge;
 mod summary_fields;
 mod tabulate_intersection;

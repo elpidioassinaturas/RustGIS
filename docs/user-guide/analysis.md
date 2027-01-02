@@ -793,20 +793,24 @@ least three different, non-collinear corners (plus the closing vertex), so a tol
 than a polygon produces a small ring instead of restoring its original vertices. Holes and
 multipart rings are retained. Without **Preserve Topology** (`preserveTopology`), this is not a
 topology-preserving simplifier: check the result where holes or neighboring polygons must stay
-aligned. With it, a polygon's vertex is put back where its simplified edge would cross another of
-its rings or of a feature whose extent touches its own, or come to cover one of their vertices (the
-vertex farthest from the edge, again until none does, as JTS's TopologyPreservingSimplifier does),
-and a vertex at exactly the same place as one of another ring, as along a border two features
-share, is kept; the run says how many vertices it kept. A shared border keeps its vertices rather
-than being simplified once for both, and the vertices kept are the input's own (but for latitudes
-past a pole, taken as the pole). Borders whose vertices are only near each other aren't shared:
-they keep vertices where they would cross. Where parts or features already cross or overlap
-before simplifying, the vertices around that are kept and they still cross. Each simplified edge is
-checked against the kept vertices and edges near it, found through an index of each ring, so the
-work grows most where long edges have many vertices near them, or a polygon has very many rings or
-neighbours: in a script, the Assistant or the web app, a layer that needs more than those take is
-refused, and the desktop app shows its progress and can cancel it. Lines
-are simplified as without it. A polygon feature that was valid and is
+aligned. With it, a border that two polygons share is simplified once, and both keep the same
+vertices of it, so there is no gap or overlap along it. A border is shared where both have their
+vertices at exactly the same places; each stretch is simplified between its ends, which are
+kept: the places where borders meet, where a polygon's ring starts or passes again, and beside a
+vertex that only one of the two has. A border shared with a feature left as it was (a coordinate
+missing) keeps all its vertices. A polygon's vertex is put back where its simplified edge would
+cross another of its rings or of a feature whose extent touches its own, or come to cover one of
+their vertices (the vertex farthest from the edge, again until none does, as JTS's
+TopologyPreservingSimplifier does), and on a shared border it is put back on both sides; the run
+says how many stretches it simplified and how many vertices it put back. The vertices kept are
+the input's own (but for latitudes past a pole, taken as the pole). Borders whose vertices are
+only near each other aren't shared: they keep vertices where they would cross. Where parts or
+features already cross or overlap before simplifying, the vertices around that are kept and they
+still cross. Each simplified edge is checked against the kept vertices and edges near it, found
+through an index of each ring, so the work grows most where long edges have many vertices near
+them, or a polygon has very many rings or neighbours: in a script, the Assistant or the web app,
+a layer that needs more than those take is refused, and the desktop app shows its progress and
+can cancel it. Lines are simplified as without it. A polygon feature that was valid and is
 invalid after simplifying (a part now covering another, say) is counted in the run's messages
 under `changed.invalid-geometry`, with the kinds of problem as Check Geometry names them; Repair
 Geometry can make it valid (its default Shells Minus Holes rule joins overlapping parts, while

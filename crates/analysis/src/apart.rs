@@ -2,8 +2,9 @@
 //! simplified segment can cross another ring, or sweep over one so that a part, a hole or a
 //! neighbouring feature ends up inside another. Here the vertices it took away are put back, one
 //! at a time, where a simplified segment would do that: the vertex farthest from the segment, as
-//! JTS's TopologyPreservingSimplifier does, until no segment does. A vertex at the same place as
-//! one of another ring (a border or corner two rings share) is kept, so it stays on both sides.
+//! JTS's TopologyPreservingSimplifier does, until no segment does. A border two rings share is
+//! simplified once, as an arc between the places where borders meet ([`simplify_arcs`]), and a
+//! vertex put back on it is put back in every ring that has it, so both sides stay the same.
 //! Everything is in the analysis plane; what is kept is said as a mask over each ring's vertices.
 //! Each ring has a tree of boxes over its vertices ([`boxes_of`]), so a simplified segment is
 //! checked against what is near it rather than against every kept vertex.
@@ -74,14 +75,13 @@ impl Ring {
         Ok(())
     }
 
-    fn put_back(&mut self, k: usize) {
-        if let Some(slot) = self.keep.get_mut(k)
-            && !*slot
-        {
-            *slot = true;
-            let at = self.kept.partition_point(|&i| i < k);
-            self.kept.insert(at, k);
-        }
+    /// Keeps vertex `k`; whether it wasn't.
+    fn put_back(&mut self, k: usize) -> bool {
+        let Some(slot) = self.keep.get_mut(k).filter(|slot| !**slot) else { return false };
+        *slot = true;
+        let at = self.kept.partition_point(|&i| i < k);
+        self.kept.insert(at, k);
+        true
     }
 }
 
@@ -268,46 +268,337 @@ fn key(c: Coord<f64>) -> (u64, u64) {
     ((c.x + 0.0).to_bits(), (c.y + 0.0).to_bits())
 }
 
-/// Keeps every vertex at the same place as a vertex of another ring, of its feature or another:
-/// a border or corner they share stays where it is on both sides. The number newly kept in each
-/// shape. Holds one entry per distinct place (about 40 bytes).
-pub(crate) fn keep_shared(shapes: &mut [Option<Shape>], budget: &mut Budget) -> Result<Vec<usize>, Halt> {
-    const SHARED: (usize, usize) = (usize::MAX, usize::MAX);
-    let total: usize = shapes.iter().flatten().map(Shape::vertices).sum();
-    let mut owners: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
-    owners.try_reserve(total).map_err(|_| Halt::Memory)?;
-    for (s, shape) in shapes.iter().enumerate() {
-        let Some(shape) = shape else { continue };
-        for (r, ring) in shape.rings.iter().enumerate() {
+/// A vertex of a shape's ring: the shape's place among the shapes, the ring's and its own. A ring's
+/// closing vertex isn't given: it is its first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Visit {
+    shape: u32,
+    ring: u32,
+    at: u32,
+}
+
+impl Visit {
+    fn new(shape: usize, ring: usize, at: usize) -> Result<Visit, Halt> {
+        let small = |n: usize| u32::try_from(n).map_err(|_| Halt::Memory);
+        Ok(Visit { shape: small(shape)?, ring: small(ring)?, at: small(at)? })
+    }
+
+    fn ring(self, shapes: &[Option<Shape>]) -> Option<&Ring> {
+        shapes.get(self.shape as usize)?.as_ref()?.rings.get(self.ring as usize)
+    }
+
+    fn ring_mut(self, shapes: &mut [Option<Shape>]) -> Option<&mut Ring> {
+        shapes.get_mut(self.shape as usize)?.as_mut()?.rings.get_mut(self.ring as usize)
+    }
+}
+
+/// A place two rings or more have a vertex at.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    /// Its vertices' run in [`Places::visits`].
+    from: usize,
+    len: usize,
+    /// Kept in every ring that has it, an arc's end: borders meet there, a ring starts there or
+    /// passes it twice, or a shape there is kept whole.
+    node: bool,
+    /// The arc it is in is simplified.
+    done: bool,
+}
+
+/// The places two rings or more have a vertex at.
+#[derive(Default)]
+pub(crate) struct Places {
+    at: HashMap<(u64, u64), Place>,
+    visits: Vec<Visit>,
+}
+
+/// A ring's vertices but the one that closes it.
+fn open(ring: &Ring) -> &[Coord<f64>] {
+    ring.at.split_last().map_or(&[], |(_, open)| open)
+}
+
+impl Places {
+    /// The places the shapes share. A shape of `whole` keeps all its vertices, and so do its
+    /// neighbours along it. Holds up to about 100 bytes a vertex while they are
+    /// counted, then as much for each place shared and 12 bytes for each vertex at one.
+    pub(crate) fn new(shapes: &[Option<Shape>], whole: &[bool], budget: &mut Budget) -> Result<Places, Halt> {
+        let total: usize = shapes.iter().flatten().map(Shape::vertices).sum();
+        let mut at: HashMap<(u64, u64), Place> = HashMap::new();
+        at.try_reserve(total).map_err(|_| Halt::Memory)?;
+        let rings = || {
+            shapes
+                .iter()
+                .enumerate()
+                .flat_map(|(s, shape)| shape.iter().flat_map(move |p| p.rings.iter().enumerate().map(move |(r, ring)| (s, r, ring))))
+        };
+        for (n, (_, _, ring)) in rings().enumerate() {
             budget.spend(ring.at.len())?;
-            for c in &ring.at {
-                let owner = owners.entry(key(*c)).or_insert((s, r));
-                if *owner != (s, r) {
-                    *owner = SHARED;
+            for c in open(ring) {
+                // Until they are all counted, `from` is the first ring there, and `node` whether
+                // another has come.
+                let p = at.entry(key(*c)).or_insert(Place { from: n, len: 0, node: false, done: false });
+                p.node |= p.from != n;
+                p.len += 1;
+            }
+        }
+        // In a map of their own: one keeps its room as entries leave it.
+        let all = at;
+        let mut at: HashMap<(u64, u64), Place> = HashMap::new();
+        at.try_reserve(all.values().filter(|p| p.node).count()).map_err(|_| Halt::Memory)?;
+        at.extend(all.into_iter().filter(|(_, p)| p.node));
+        let mut count = 0;
+        for p in at.values_mut() {
+            (p.from, count, p.len) = (count, count + p.len, 0);
+        }
+        let mut visits = try_filled(count, Visit { shape: 0, ring: 0, at: 0 })?;
+        for (s, r, ring) in rings() {
+            budget.spend(ring.at.len())?;
+            for (i, c) in open(ring).iter().enumerate() {
+                let Some(p) = at.get_mut(&key(*c)) else { continue };
+                if let Some(slot) = visits.get_mut(p.from + p.len) {
+                    *slot = Visit::new(s, r, i)?;
                 }
+                p.len += 1;
+            }
+        }
+        let mut places = Places { at, visits };
+        for place in places.at.values_mut() {
+            budget.spend(place.len)?;
+            let here = places.visits.get(place.from..place.from + place.len).unwrap_or_default();
+            place.node = is_node(here, shapes, whole);
+        }
+        Ok(places)
+    }
+
+    fn of(&self, c: Coord<f64>) -> Option<&Place> {
+        self.at.get(&key(c))
+    }
+
+    /// The vertices at `c`'s place, where two rings or more have one.
+    fn visits(&self, c: Coord<f64>) -> &[Visit] {
+        self.of(c).and_then(|p| self.visits.get(p.from..p.from + p.len)).unwrap_or_default()
+    }
+}
+
+/// Whether the vertices `here`, at one place, aren't all between the same two places, each in a
+/// ring of its own: where borders meet or end. A ring's first vertex, where it is cut open, and a
+/// place of a shape kept whole are taken as such ends too.
+fn is_node(here: &[Visit], shapes: &[Option<Shape>], whole: &[bool]) -> bool {
+    let mut first = None;
+    for (n, v) in here.iter().enumerate() {
+        let Some(ring) = v.ring(shapes) else { return true };
+        let at = v.at as usize;
+        let Some(before) = at.checked_sub(1) else { return true };
+        // The vertices of one ring are found in order, so a ring passing twice is next to itself.
+        let twice = n.checked_sub(1).and_then(|m| here.get(m)).is_some_and(|w| (w.shape, w.ring) == (v.shape, v.ring));
+        let (Some(a), Some(b)) = (ring.at.get(before), ring.at.get(at + 1)) else { return true };
+        let sides = (key(*a).min(key(*b)), key(*a).max(key(*b)));
+        if twice || whole.get(v.shape as usize) == Some(&true) || *first.get_or_insert(sides) != sides {
+            return true;
+        }
+    }
+    false
+}
+
+/// A run of vertices simplified: the places in it of those kept, its ends among them, and whether
+/// the work it may take ran out.
+pub(crate) type Run = (Vec<usize>, bool);
+
+/// What [`simplify_arcs`] did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Arcs {
+    /// The stretches two rings or more share that lost vertices, each simplified once.
+    pub(crate) shared: usize,
+    /// For each shape, whether its rings were cut in arcs, and then whether the work ran out.
+    pub(crate) cut: Vec<Option<bool>>,
+}
+
+/// Simplifies the rings that share places with another ring again, as arcs: each stretch of a ring
+/// between two nodes ([`Place::node`]), by `simplify`, and a border shared once for all the rings
+/// that have it, which then keep the same vertices. A ring without a shared place stays as it is,
+/// and so do the shapes of `whole`.
+pub(crate) fn simplify_arcs(
+    shapes: &mut [Option<Shape>],
+    places: &mut Places,
+    whole: &[bool],
+    budget: &mut Budget,
+    mut simplify: impl FnMut(&[Coord<f64>]) -> Result<Run, Halt>,
+) -> Result<Arcs, Halt> {
+    let mut arcs = Arcs { shared: 0, cut: vec![None; shapes.len()] };
+    if places.at.is_empty() {
+        return Ok(arcs);
+    }
+    for s in 0..shapes.len() {
+        if whole.get(s) == Some(&true) {
+            continue;
+        }
+        for r in 0..shapes.get(s).and_then(Option::as_ref).map_or(0, |p| p.rings.len()) {
+            let Some(ring) = shapes.get(s).and_then(|p| p.as_ref()?.rings.get(r)) else { continue };
+            budget.spend(ring.at.len())?;
+            if !open(ring).iter().any(|c| places.of(*c).is_some()) {
+                continue;
+            }
+            let last = ring.at.len() - 1;
+            let node = |i: &usize| *i == 0 || *i == last || ring.at.get(*i).and_then(|c| places.of(*c)).is_some_and(|p| p.node);
+            let ends: Vec<usize> = (0..=last).filter(node).collect();
+            let mut capped = false;
+            for end in ends.windows(2) {
+                let (a, b) = (end[0], end[1]);
+                let Some(ring) = shapes.get(s).and_then(|p| p.as_ref()?.rings.get(r)) else { continue };
+                let (Some(run), Some(&next)) = (ring.at.get(a..=b), ring.at.get(a + 1)) else { continue };
+                // A stretch is shared whole or not at all: past a node, its vertices are between the
+                // same two places in each ring that has them.
+                let shared = b > a + 1 && places.of(next).is_some();
+                if b == a + 1 || shared && places.of(next).is_some_and(|p| p.done) {
+                    continue;
+                }
+                budget.spend(run.len())?;
+                let run = try_copy(run)?;
+                let (kept, out) = simplify(&run)?;
+                capped |= out;
+                if shared && out {
+                    // The others that have it keep as many.
+                    for v in places.visits(next) {
+                        arcs.cut.get_mut(v.shape as usize).into_iter().for_each(|cut| *cut = Some(true));
+                    }
+                }
+                let mut keep = try_filled(run.len(), false)?;
+                kept.iter().for_each(|&i| keep.get_mut(i).into_iter().for_each(|k| *k = true));
+                for (i, (&c, &keep)) in run.iter().zip(&keep).enumerate().take(b - a).skip(1) {
+                    if let Some(place) = places.at.get_mut(&key(c)) {
+                        place.done = true;
+                        for &v in places.visits.get(place.from..place.from + place.len).unwrap_or_default() {
+                            if let Some(k) = v.ring_mut(shapes).and_then(|ring| ring.keep.get_mut(v.at as usize)) {
+                                *k = keep;
+                            }
+                        }
+                    } else if let Some(k) =
+                        shapes.get_mut(s).and_then(|p| p.as_mut()?.rings.get_mut(r)).and_then(|ring| ring.keep.get_mut(a + i))
+                    {
+                        *k = keep;
+                    }
+                }
+                arcs.shared += usize::from(shared && keep.contains(&false));
+            }
+            if let Some(cut) = arcs.cut.get_mut(s) {
+                *cut = Some(capped || *cut == Some(true));
+            }
+            // Its ends are kept, in the other rings as they come to them.
+            if let Some(ring) = shapes.get_mut(s).and_then(|p| p.as_mut()?.rings.get_mut(r)) {
+                ends.iter().for_each(|&i| ring.keep.get_mut(i).into_iter().for_each(|k| *k = true));
             }
         }
     }
-    let mut kept = vec![0; shapes.len()];
-    for (shape, count) in shapes.iter_mut().zip(kept.iter_mut()) {
-        let Some(shape) = shape else { continue };
+    for shape in shapes.iter_mut().flatten() {
         for ring in &mut shape.rings {
+            ring.rebuild_kept()?;
+        }
+    }
+    Ok(arcs)
+}
+
+/// Keeps vertex `k` of ring `r` of shape `s`, and those at its place in the other rings that have
+/// it. Counts each in `added`, and gives the shapes with one more.
+fn put_back(
+    shapes: &mut [Option<Shape>],
+    places: &Places,
+    (s, r, k): (usize, usize, usize),
+    added: &mut [usize],
+) -> Result<Vec<usize>, Halt> {
+    let Some(&c) = shapes.get(s).and_then(|p| p.as_ref()?.rings.get(r)?.at.get(k)) else { return Ok(Vec::new()) };
+    let own = [Visit::new(s, r, k)?];
+    let all = places.visits(c);
+    let mut more = Vec::new();
+    for v in if all.is_empty() { &own } else { all } {
+        if v.ring_mut(shapes).is_some_and(|ring| ring.put_back(v.at as usize)) {
+            let shape = v.shape as usize;
+            added.get_mut(shape).into_iter().for_each(|n| *n += 1);
+            more.push(shape);
+        }
+    }
+    Ok(more)
+}
+
+/// The loops ring `ring` makes, as the places of their vertices in it: from a place shared with
+/// another ring that it passes again to where it does, without the loops inside that one. The last
+/// is the ring from its first vertex to the one that closes it.
+fn loops(ring: &Ring, places: &Places) -> Result<Vec<Vec<usize>>, Halt> {
+    let mut found = Vec::new();
+    let mut way: Vec<usize> = Vec::new();
+    way.try_reserve_exact(ring.at.len()).map_err(|_| Halt::Memory)?;
+    let mut passed: HashMap<(u64, u64), usize> = HashMap::new();
+    for (i, &c) in ring.at.iter().enumerate() {
+        if i > 0 && i + 1 < ring.at.len() && !places.of(c).is_some_and(|p| p.node) {
+            way.push(i);
+            continue;
+        }
+        let Some(&from) = passed.get(&key(c)) else {
+            passed.try_reserve(1).map_err(|_| Halt::Memory)?;
+            passed.insert(key(c), way.len());
+            way.push(i);
+            continue;
+        };
+        let mut lap = try_copy(way.get(from..).unwrap_or_default())?;
+        way.truncate(from + 1);
+        for k in lap.iter().skip(1).filter_map(|&k| ring.at.get(k)) {
+            passed.remove(&key(*k));
+        }
+        lap.try_reserve_exact(1).map_err(|_| Halt::Memory)?;
+        lap.push(i);
+        found.push(lap);
+    }
+    Ok(found)
+}
+
+/// Puts back vertices of the rings cut in arcs ([`simplify_arcs`]), for each of a ring's [`loops`]
+/// left with fewer than three corners not in one line: the vertex farthest from the line its others
+/// are on, as Simplify keeps three of any ring. One all in one line gets all of its vertices.
+pub(crate) fn keep_corners(
+    shapes: &mut [Option<Shape>],
+    places: &Places,
+    arcs: &Arcs,
+    added: &mut [usize],
+    budget: &mut Budget,
+) -> Result<(), Halt> {
+    for s in (0..shapes.len()).filter(|&s| arcs.cut.get(s).is_some_and(Option::is_some)) {
+        for r in 0..shapes.get(s).and_then(Option::as_ref).map_or(0, |p| p.rings.len()) {
+            let Some(ring) = shapes.get(s).and_then(|p| p.as_ref()?.rings.get(r)) else { continue };
             budget.spend(ring.at.len())?;
-            let mut put_back = 0;
-            for (k, c) in ring.keep.iter_mut().zip(&ring.at) {
-                if !*k && owners.get(&key(*c)) == Some(&SHARED) {
-                    *k = true;
-                    put_back += 1;
+            for lap in loops(ring, places)? {
+                while let Some(ring) = shapes.get(s).and_then(|p| p.as_ref()?.rings.get(r)) {
+                    budget.spend(lap.len())?;
+                    let kept = |i: &usize| ring.keep.get(*i) == Some(&true);
+                    let corners = || lap.iter().filter(|i| kept(i)).filter_map(|&i| ring.at.get(i).copied());
+                    let Some(p) = corners().next() else { break };
+                    let q = corners().max_by(|a, b| apart(p, *a).total_cmp(&apart(p, *b))).unwrap_or(p);
+                    if corners().any(|c| orient(p, q, c) != Orientation::Collinear) {
+                        break;
+                    }
+                    // From the place they are all at, or the line they are on.
+                    let off =
+                        |c: Coord<f64>| if p == q { apart(p, c) } else { ((q.x - p.x) * (c.y - p.y) - (q.y - p.y) * (c.x - p.x)).abs() };
+                    let far = lap.iter().filter_map(|&i| Some((i, off(*ring.at.get(i)?)))).max_by(|a, b| a.1.total_cmp(&b.1));
+                    let back: Vec<usize> = match far {
+                        Some((k, d)) if d > 0.0 && !kept(&k) => vec![k],
+                        _ => lap.iter().copied().filter(|i| !kept(i)).collect(),
+                    };
+                    let all = back.len() != 1;
+                    for k in back {
+                        put_back(shapes, places, (s, r, k), added)?;
+                    }
+                    if all {
+                        break;
+                    }
                 }
-            }
-            if put_back > 0 {
-                // One pass over the ring, not an insertion each (a long shared border).
-                ring.rebuild_kept()?;
-                *count += put_back;
             }
         }
     }
-    Ok(kept)
+    Ok(())
+}
+
+/// How far `a` is from `b`.
+fn apart(a: Coord<f64>, b: Coord<f64>) -> f64 {
+    (a.x - b.x).hypot(a.y - b.y)
 }
 
 /// Which side of the line through `a` and `b` `c` is on, exactly (`RobustKernel::orient2d`: J. R.
@@ -421,21 +712,25 @@ impl Swept<'_> {
     }
 }
 
-/// Whether the simplified segment of `target`'s ring `r` from vertex `a` to vertex `b` crosses a
-/// segment of its rings or of `others`' as they are kept, or sweeps over one of their kept vertices
-/// ([`Swept`]).
-fn breaks(target: &Shape, r: usize, a: usize, b: usize, others: &[&Shape], budget: &mut Budget) -> Result<bool, Halt> {
-    let Some(ring) = target.rings.get(r) else { return Ok(false) };
+/// Whether the simplified segment of shape `t`'s ring `r` from vertex `a` to vertex `b` crosses a
+/// segment of its rings or of those of the shapes `near` it as they are kept, or sweeps over one of
+/// their kept vertices ([`Swept`]).
+fn breaks(
+    shapes: &[Option<Shape>],
+    (t, near): (usize, &[usize]),
+    r: usize,
+    (a, b): (usize, usize),
+    budget: &mut Budget,
+) -> Result<bool, Halt> {
+    let Some(ring) = shapes.get(t).and_then(|p| p.as_ref()?.rings.get(r)) else { return Ok(false) };
     let (Some(&p), Some(&q), Some(at)) = (ring.at.get(a), ring.at.get(b), ring.at.get(a..=b)) else { return Ok(false) };
     let swept = Swept { p, q, at, reach: bbox_of(at) };
     budget.spend(at.len())?;
-    for (s, shape) in std::iter::once(target).chain(others.iter().copied()).enumerate() {
+    for &s in std::iter::once(&t).chain(near) {
         budget.spend(1)?;
-        if !touch(shape.bbox, swept.reach) {
-            continue;
-        }
-        for (t, other) in shape.rings.iter().enumerate() {
-            let own = (s == 0 && t == r).then_some((a, b));
+        let Some(shape) = shapes.get(s).and_then(Option::as_ref).filter(|shape| touch(shape.bbox, swept.reach)) else { continue };
+        for (n, other) in shape.rings.iter().enumerate() {
+            let own = (s == t && n == r).then_some((a, b));
             if swept.blocked(other, own, 0, (0, other.at.len().saturating_sub(1)), budget)? {
                 return Ok(true);
             }
@@ -456,30 +751,37 @@ fn farthest(at: &[Coord<f64>], a: usize, b: usize) -> Option<usize> {
     (a + 1..b).filter_map(|k| at.get(k).map(|c| (k, off(*c)))).max_by(|x, y| x.1.total_cmp(&y.1)).map(|(k, _)| k)
 }
 
-/// Puts back vertices of `target` until none of its simplified segments crosses a segment of its
-/// rings or of `others`' as they are kept, or sweeps over one of their kept vertices. The number put
-/// back.
-pub(crate) fn keep_apart(target: &mut Shape, others: &[&Shape], budget: &mut Budget) -> Result<usize, Halt> {
-    let mut added = 0;
+/// Puts back vertices of shape `t` until none of its simplified segments crosses a segment of its
+/// rings or of those of the shapes `near` it as they are kept, or sweeps over one of their kept
+/// vertices. A vertex on a shared border is put back in the other rings that have it too
+/// ([`put_back`]), at once, so a border is never looked at with its two sides apart. Counts them in
+/// `added`, and gives the shapes that got some.
+pub(crate) fn keep_apart(
+    shapes: &mut [Option<Shape>],
+    places: &Places,
+    (t, near): (usize, &[usize]),
+    added: &mut [usize],
+    budget: &mut Budget,
+) -> Result<Vec<usize>, Halt> {
+    let mut more = Vec::new();
     loop {
         let mut changed = false;
-        for r in 0..target.rings.len() {
-            let kept = target.rings.get(r).map(|ring| ring.kept.clone()).unwrap_or_default();
+        for r in 0..shapes.get(t).and_then(Option::as_ref).map_or(0, |p| p.rings.len()) {
+            let kept = shapes.get(t).and_then(|p| p.as_ref()?.rings.get(r)).map(|ring| ring.kept.clone()).unwrap_or_default();
             for w in kept.windows(2) {
                 let (a, b) = (w[0], w[1]);
-                if b <= a + 1 || !breaks(target, r, a, b, others, budget)? {
+                if b <= a + 1 || !breaks(shapes, (t, near), r, (a, b), budget)? {
                     continue;
                 }
-                let Some(ring) = target.rings.get_mut(r) else { continue };
-                if let Some(k) = farthest(&ring.at, a, b) {
-                    ring.put_back(k);
-                    added += 1;
-                    changed = true;
-                }
+                let Some(k) = shapes.get(t).and_then(|p| farthest(&p.as_ref()?.rings.get(r)?.at, a, b)) else { continue };
+                more.extend(put_back(shapes, places, (t, r, k), added)?);
+                changed = true;
             }
         }
         if !changed {
-            return Ok(added);
+            more.sort_unstable();
+            more.dedup();
+            return Ok(more);
         }
     }
 }
@@ -500,6 +802,26 @@ mod tests {
 
     fn kept(s: &Shape) -> Vec<Vec<bool>> {
         s.masks().map(<[bool]>::to_vec).collect()
+    }
+
+    /// [`super::keep_apart`] of `target` beside `others`, no border shared: the number put back.
+    fn keep_apart(target: &mut Shape, others: &[&Shape], budget: &mut Budget) -> Result<usize, Halt> {
+        let mut shapes: Vec<Option<Shape>> = std::iter::once(&*target).chain(others.iter().copied()).cloned().map(Some).collect();
+        let (near, mut added) = ((1..shapes.len()).collect::<Vec<_>>(), vec![0; shapes.len()]);
+        super::keep_apart(&mut shapes, &Places::default(), (0, &near), &mut added, budget)?;
+        *target = shapes.swap_remove(0).unwrap();
+        Ok(added[0])
+    }
+
+    /// Simplifies a run by taking away what is within `tol` of the segment between its ends, or all
+    /// of it stays.
+    fn flatten(tol: f64) -> impl Fn(&[Coord<f64>]) -> Result<Run, Halt> {
+        move |run| {
+            let (p, q) = (run[0], run[run.len() - 1]);
+            let long = apart(p, q).max(f64::MIN_POSITIVE);
+            let flat = run.iter().all(|c| ((q.x - p.x) * (c.y - p.y) - (q.y - p.y) * (c.x - p.x)).abs() / long <= tol);
+            Ok((if flat { vec![0, run.len() - 1] } else { (0..run.len()).collect() }, false))
+        }
     }
 
     /// Segments meet where they cross or one's end lies on the other, not where they only share an
@@ -651,19 +973,58 @@ mod tests {
         assert_eq!(keep_apart(&mut target, &[&neighbour], &mut Budget::new(10_000)), Ok(1));
     }
 
-    /// A place two rings share is kept on both; `after` that isn't `before` with vertices taken
-    /// away is `None`.
+    /// A border two rings share, run along it either way, is simplified once and the same in both;
+    /// with the neighbour kept whole it stays. `after` that isn't `before` with vertices taken away
+    /// is `None`.
     #[test]
-    fn shared_places_are_kept_and_shapes_match_their_vertices() {
+    fn a_shared_border_is_one_arc_and_shapes_match_their_vertices() {
         let left = polygon(&[&[(0.0, 0.0), (5.0, 0.0), (5.2, 5.0), (5.0, 10.0), (0.0, 10.0), (0.0, 0.0)]]);
         let left_flat = polygon(&[&[(0.0, 0.0), (5.0, 0.0), (5.0, 10.0), (0.0, 10.0), (0.0, 0.0)]]);
         let right = polygon(&[&[(5.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 10.0), (5.2, 5.0), (5.0, 0.0)]]);
-        let mut shapes = vec![Shape::new(&left, &left_flat).unwrap(), Some(Shape::whole(&right).unwrap()), None];
-        assert_eq!(keep_shared(&mut shapes, &mut Budget::new(1_000)), Ok(vec![1, 0, 0]));
-        assert_eq!(kept(shapes[0].as_ref().unwrap()), [vec![true; 6]]);
-        assert_eq!(shapes[0].as_ref().unwrap().vertices(), 6);
+        let run = |whole: [bool; 3], tol: f64| {
+            let mut shapes = vec![Shape::new(&left, &left_flat).unwrap(), Some(Shape::whole(&right).unwrap()), None];
+            let mut budget = Budget::new(1_000);
+            let mut places = Places::new(&shapes, &whole, &mut budget).unwrap();
+            let arcs = simplify_arcs(&mut shapes, &mut places, &whole, &mut budget, flatten(tol)).unwrap();
+            (arcs, kept(shapes[0].as_ref().unwrap()), kept(shapes[1].as_ref().unwrap()))
+        };
+        let once = Arcs { shared: 1, cut: vec![Some(false), Some(false), None] };
+        assert_eq!(
+            run([false; 3], 1.0),
+            (once.clone(), vec![vec![true, true, false, true, true, true]], vec![vec![true, true, true, true, false, true]])
+        );
+        // Nothing to take away: none is said to be simplified.
+        assert_eq!(run([false; 3], 0.1), (Arcs { shared: 0, ..once }, vec![vec![true; 6]], vec![vec![true; 6]]));
+        let (arcs, a, b) = run([false, true, false], 1.0);
+        assert_eq!((arcs.shared, a, b), (0, vec![vec![true; 6]], vec![vec![true; 6]]));
+        // Out of work on the border, both are said to keep more.
+        let mut shapes = [&left, &right].map(|p| Some(Shape::whole(p).unwrap()));
+        let mut budget = Budget::new(1_000);
+        let mut places = Places::new(&shapes, &[false; 2], &mut budget).unwrap();
+        let out = |run: &[Coord<f64>]| Ok(((0..run.len()).collect(), run.iter().any(|c| c.x == 5.2)));
+        assert_eq!(simplify_arcs(&mut shapes, &mut places, &[false; 2], &mut budget, out).unwrap().cut, [Some(true); 2]);
         let moved = polygon(&[&[(0.0, 0.0), (5.0, 0.0), (6.0, 6.0), (0.0, 10.0), (0.0, 0.0)]]);
         assert!(Shape::new(&left, &moved).unwrap().is_none());
         assert!(Shape::new(&left, &MultiPolygon::new(vec![left.0[0].clone(), left.0[0].clone()])).unwrap().is_none());
+    }
+
+    /// A ring whose two borders would both become the segment between their ends gets a corner back,
+    /// and the neighbour on that border the same one.
+    #[test]
+    fn a_ring_between_two_borders_keeps_three_corners() {
+        let lens = polygon(&[&[(0.0, 0.0), (5.0, 1.0), (10.0, 0.0), (5.0, -2.0), (0.0, 0.0)]]);
+        let above = polygon(&[&[(0.0, 9.0), (10.0, 9.0), (10.0, 0.0), (5.0, 1.0), (0.0, 0.0), (0.0, 9.0)]]);
+        let below = polygon(&[&[(0.0, -9.0), (0.0, 0.0), (5.0, -2.0), (10.0, 0.0), (10.0, -9.0), (0.0, -9.0)]]);
+        let mut shapes: Vec<Option<Shape>> = [&lens, &above, &below].map(|p| Some(Shape::whole(p).unwrap())).into();
+        let (whole, mut added, mut budget) = ([false; 3], [0; 3], Budget::new(1_000));
+        let mut places = Places::new(&shapes, &whole, &mut budget).unwrap();
+        let arcs = simplify_arcs(&mut shapes, &mut places, &whole, &mut budget, flatten(3.0)).unwrap();
+        assert_eq!(arcs.shared, 2);
+        assert_eq!(kept(shapes[0].as_ref().unwrap()), [vec![true, false, true, false, true]]);
+        keep_corners(&mut shapes, &places, &arcs, &mut added, &mut budget).unwrap();
+        assert_eq!(kept(shapes[0].as_ref().unwrap()), [vec![true, false, true, true, true]]);
+        assert_eq!(added, [1, 0, 1]);
+        assert_eq!(kept(shapes[1].as_ref().unwrap()), [vec![true, true, true, false, true, true]]);
+        assert_eq!(kept(shapes[2].as_ref().unwrap()), [vec![true; 6]]);
     }
 }
