@@ -2,7 +2,7 @@
 
 use rustgis_data::io::read_geojson;
 use rustgis_geom::{Coord, lonlat_to_merc};
-use rustgis_map::{Bookmark, Camera, ClassMethod, Marker, Ramp, Renderer, Rgba, Symbol};
+use rustgis_map::{Bookmark, Camera, ClassMethod, Map, Marker, Ramp, Renderer, Rgba, Symbol};
 
 use crate::Project;
 
@@ -12,17 +12,31 @@ pub use rustgis_render::sample_data::{
 
 /// The worldview this system calls for: `RUSTGIS_WORLDVIEW` (a worldview's code, such as `ind`)
 /// when set, else China when the system's time zone or first locale is mainland China's. Nothing
-/// is looked up over the network. Test builds of the engine don't look at the system.
+/// is looked up over the network. The engine's unit tests don't look at the system; its
+/// integration tests turn that off with [`detect_worldview`].
 pub fn system_worldview() -> Worldview {
     if let Some(w) = std::env::var("RUSTGIS_WORLDVIEW").ok().and_then(|v| Worldview::from_code(&v)) {
         return w;
     }
-    if cfg!(test) {
+    if !DETECT.load(std::sync::atomic::Ordering::Relaxed) {
         return Worldview::DEFAULT;
     }
     let tz = iana_time_zone::get_timezone().ok();
     let locales: Vec<String> = sys_locale::get_locales().take(4).collect();
     Worldview::detect(tz.as_deref(), locales.iter().map(String::as_str))
+}
+
+/// Whether [`system_worldview`] looks at the system's time zone and locales: not in the engine's
+/// unit tests, whose sample must not depend on the computer they run on. Integration tests link
+/// the library as it ships, with this on, and turn it off with [`detect_worldview`].
+static DETECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(!cfg!(test));
+
+/// Turns looking at the system's time zone and locales for the worldview on or off. For the
+/// engine's integration tests, which call it before their first session: off, they get the
+/// default worldview unless `RUSTGIS_WORLDVIEW` names another, which always comes first.
+#[doc(hidden)]
+pub fn detect_worldview(on: bool) {
+    DETECT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The worldview a preference asks for: a worldview's code, or the system's for `auto` (or
@@ -52,7 +66,9 @@ pub fn apply_view(pref: &str, detail: &str) -> View {
 /// engine's own tests, which mustn't touch the computer's cache).
 static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(!cfg!(test));
 
-/// Turns keeping downloaded worldviews in the cache folder on or off (off for tests).
+/// Turns keeping downloaded worldviews in the cache folder on or off: off for the engine's
+/// integration tests, which mustn't touch the computer's cache.
+#[doc(hidden)]
 pub fn keep_downloads(on: bool) {
     KEEP.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -170,7 +186,7 @@ pub(crate) fn fetch_with(
             if let Some((work, done)) = mine.lock().ok().and_then(|mut g| g.take()) {
                 // A panic (a parser on hostile bytes) is the download's error, not a silent stall.
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                    .unwrap_or_else(|_| Err("the download stopped unexpectedly".to_string()));
+                    .unwrap_or_else(|payload| Err(crate::bug("the download", payload.as_ref())));
                 done(r);
             }
         });
@@ -191,7 +207,7 @@ pub fn download_blocking(v: View) -> Result<(), String> {
     }
     let url = v.url().ok_or("the default worldview is built in")?;
     let bytes = crate::render::rustgis_tiles::cache::download_blocking_within(&url, v.max_bytes(), DOWNLOAD_TIMEOUT)
-        .map_err(|e| format!("couldn't download the {} worldview: {e}", v.worldview.name()))?;
+        .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, format!("couldn't download the {} worldview", v.worldview.name())))?;
     accept(v, bytes)
 }
 
@@ -205,9 +221,46 @@ pub fn holds_countries(s: &crate::Session, v: View) -> bool {
     dataset(v).is_some_and(|d| s.map().layers.iter().any(|l| l.name == "Countries" && l.dataset.features == d.features))
 }
 
-/// Swaps an untouched sample project's countries from view `from` to `to`: only in a project
-/// that is unsaved, unchanged and has nothing to undo, and only a layer named `Countries` holding
-/// exactly the built-in countries of `from`. Returns whether a layer was swapped.
+/// The largest areas one country administers and another claims, cut from the built-in countries
+/// (#5647) and then into stripes: a pattern fill would keep the sample's map off the GPU and make
+/// it a picture in a PDF.
+pub(crate) const DISPUTED: &str = include_str!("../data/disputed.geojson");
+const DISPUTED_NAME: &str = "Disputed areas";
+const SAMPLE_NAME: &str = "World Atlas";
+
+/// The disputed areas, read once.
+fn disputed() -> Option<&'static rustgis_data::Dataset> {
+    static READ: std::sync::OnceLock<Option<rustgis_data::Dataset>> = std::sync::OnceLock::new();
+    READ.get_or_init(|| read_geojson(DISPUTED, DISPUTED_NAME).ok().map(|(ds, _)| ds)).as_ref()
+}
+
+/// Hatches the disputed areas in a layer just above the countries: for the built-in countries
+/// only, whose outlines they follow.
+fn add_disputed(map: &mut Map) {
+    let Some(ds) = disputed() else { return };
+    let id = map.add_dataset(ds.clone());
+    if let Some(l) = map.layer_mut(id) {
+        // Light stripes with dark edges, to show on every population class.
+        l.renderer = Renderer::Single(Symbol {
+            fill: Rgba::new(255, 255, 255, 208),
+            stroke: Rgba::rgb(0x4A, 0x56, 0x60),
+            stroke_width: 0.5,
+            size: 0.0,
+            marker: Marker::Circle,
+        });
+    }
+    if let (Some(from), Some(countries)) = (map.layer_index(id), map.layers.iter().position(|l| l.name == "Countries"))
+        && countries > from + 1
+    {
+        // It can't fail: only a layer in a group is held in place, and the sample has no groups.
+        let _ = map.move_layer(from, countries - 1);
+    }
+}
+
+/// Swaps an untouched sample project's countries from view `from` to `to`, and drops or adds the
+/// disputed areas' layer, which only the default view has. Only in a project that is unsaved,
+/// unchanged and has nothing to undo, and only a layer named `Countries` holding exactly the
+/// built-in countries of `from`. Returns whether a layer was swapped.
 ///
 /// It runs on the UI thread, where the app applies a chosen worldview, and copies the view's
 /// countries read ahead of time. The copy shares the features (`Features` is copy on write):
@@ -226,6 +279,21 @@ pub fn swap_countries(s: &mut crate::Session, from: View, to: View) -> bool {
     l.dataset = new.clone();
     l.selection.clear();
     l.touch_geometry();
+    let countries = l.id;
+    if from == View::DEFAULT {
+        // Only the sample's own layer: one that someone else gave the name stays.
+        let ours = |l: &&rustgis_map::Layer| l.name == DISPUTED_NAME && disputed().is_some_and(|d| l.dataset.features == d.features);
+        let gone: Vec<u32> = s.map().layers.iter().filter(ours).map(|l| l.id).collect();
+        crate::cmd::layer::drop_layers(s, &gone);
+        if s.active_layer.is_some_and(|id| gone.contains(&id)) {
+            s.active_layer = Some(countries);
+        }
+        if s.table_layer.is_some_and(|id| gone.contains(&id)) {
+            s.table_layer = None;
+        }
+    } else if to == View::DEFAULT && s.project.name == SAMPLE_NAME && s.map().layer_by_name(DISPUTED_NAME).is_none() {
+        add_disputed(s.map_mut());
+    }
     true
 }
 
@@ -234,12 +302,45 @@ const COUNTRY_BORDER: Rgba = Rgba::rgb(0x7D, 0x8C, 0x96);
 
 /// "World Atlas": countries by population, cities sized by population, rivers and lakes.
 pub fn world_project() -> Project {
-    let mut p = Project::new("World Atlas");
+    // The default built-in worldview never changes, and `Features` is copy-on-write, so caching
+    // the built project avoids re-parsing the four Natural Earth GeoJSON files and recomputing
+    // Jenks breaks on every sample open and test. Renew live map and layer instance ids on each
+    // copy so a fresh sample session never shares identities with an earlier one.
+    // The view is read once and decides: the default view's countries are `COUNTRIES`, built in.
+    // (Not the text's address: each crate that uses the constant has its own copy of it.)
+    let shown = view();
+    if shown == View::DEFAULT {
+        static DEFAULT_WORLD: std::sync::OnceLock<Project> = std::sync::OnceLock::new();
+        let mut p = DEFAULT_WORLD
+            .get_or_init(|| {
+                // This bundled project is shared by later sessions, even if its first caller cancels.
+                let _probe = rustgis_data::progress::install(None);
+                build_world_project(COUNTRIES, true)
+            })
+            .clone();
+        for map in &mut p.maps {
+            map.renew_instance_id();
+            for layer in &mut map.layers {
+                layer.renew_instance_id();
+            }
+        }
+        return p;
+    }
+    // `view` gives a view only once its countries are at hand, so `text` has them; the fallback
+    // is what `countries` takes too.
+    build_world_project(text(shown).unwrap_or(COUNTRIES), false)
+}
+
+fn build_world_project(countries_text: &str, disputed: bool) -> Project {
+    let mut p = Project::new(SAMPLE_NAME);
+    // A finished atlas drawn in Web Mercator, not a new project: a layer added to it doesn't give
+    // it a system.
+    p.crs_from_first_layer = false;
     let map = p.map_mut();
     map.name = "World".into();
     map.basemap = rustgis_map::Basemap::Ocean;
     let mut add = |name: &str, text: &str| read_geojson(text, name).ok().map(|(ds, _)| map.add_dataset(ds));
-    let countries = add("Countries", countries());
+    let countries = add("Countries", countries_text);
     let lakes = add("Lakes", LAKES);
     let rivers = add("Rivers", RIVERS);
     let cities = add("Cities", CITIES);
@@ -295,6 +396,9 @@ pub fn world_project() -> Project {
         l.labels.default.bold = true;
         l.labels.default.color = Rgba::rgb(0x5A, 0x2A, 0x14);
         l.max_scale = None;
+    }
+    if disputed {
+        add_disputed(map);
     }
     map.bookmarks = vec![
         Bookmark::new("World", cam(10.0, 15.0, 26_000.0)),

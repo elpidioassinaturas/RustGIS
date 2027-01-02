@@ -11,6 +11,8 @@ are shortcuts for the common ones, and ``Layer`` wraps one layer of the map.
 >>> s.to_png("map.png")
 >>> s.save("atlas.rgis")
 
+``rustgis.connect()`` gives the same methods on the project open in the RustGIS desktop app.
+
 In Jupyter, ``rustgis.Map`` shows the RustGIS app in the cell, in step with its session
 (``pip install "rustgis[jupyter]"``); in a Qt application, ``rustgis.qt.MapWidget`` does
 (``pip install "rustgis[qt]"``).
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import warnings
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
@@ -27,9 +30,144 @@ from ._rustgis import Engine as _Engine
 from ._rustgis import RustGISError, __version__
 from ._rustgis import load_plugins as _load_plugins
 
-__all__ = ["Layer", "Map", "RustGISError", "Session", "__version__", "load_plugins"]
+__all__ = [
+    "App",
+    "ApproximatedWarning",
+    "AssumedWarning",
+    "ChangedWarning",
+    "DataLossWarning",
+    "DroppedWarning",
+    "Layer",
+    "Map",
+    "NotConnectedError",
+    "RustGISError",
+    "Session",
+    "__version__",
+    "connect",
+    "load_plugins",
+]
 
 PathLike = Union[str, "os.PathLike[str]"]
+
+
+# The guide's page of loss codes (rustgis_data::loss::GUIDE), an entry for each code.
+_LOSS_GUIDE = "https://rustgis.app/user-guide/loss-codes/"
+
+
+class DataLossWarning(UserWarning):
+    """A command lost data: it dropped, changed, approximated or assumed something.
+
+    Raised through :mod:`warnings` for each notice that carries a loss code, so
+    ``warnings.filterwarnings("error", category=rustgis.DataLossWarning)`` turns a loss into
+    an exception. The notice also stays in :meth:`Session.notices`. Losses whose notices the
+    session no longer keeps (past its last 200) are warned once per code, with their count.
+
+    Attributes:
+        code: The loss code, such as ``"dropped.ring"``: never translated, renamed or reused.
+            The guide has an entry for each code, with what to do about it (``url``).
+        kind: The code's kind: ``"dropped"``, ``"changed"``, ``"approximated"`` or ``"assumed"``.
+        url: The code's entry in the guide: what it means and what to do about it.
+    """
+
+    def __init__(self, message: str, code: str) -> None:
+        """Keeps the notice's text as the message, and its code.
+
+        Args:
+            message: The notice's text.
+            code: The loss code.
+        """
+        super().__init__(message)
+        self.code = code
+        self.kind = code.split(".", 1)[0]
+        self.url = _LOSS_GUIDE + "#" + code
+
+    def __reduce__(self) -> Tuple[Any, ...]:
+        """Pickles with the code and what was added to it (notes), so a warning turned into an
+        error crosses a process boundary, as in a process pool.
+
+        Returns:
+            The class, its arguments and its state.
+        """
+        return (type(self), (self.args[0], self.code), self.__dict__)
+
+
+class DroppedWarning(DataLossWarning):
+    """Something in the input isn't in the result (``dropped.*`` codes)."""
+
+
+class ChangedWarning(DataLossWarning):
+    """A value is in the result but different (``changed.*`` codes)."""
+
+
+class ApproximatedWarning(DataLossWarning):
+    """The result stands in for something it couldn't represent exactly (``approximated.*``)."""
+
+
+class AssumedWarning(DataLossWarning):
+    """The data didn't say, so RustGIS picked (``assumed.*`` codes)."""
+
+
+_LOSS_WARNINGS = {
+    "dropped": DroppedWarning,
+    "changed": ChangedWarning,
+    "approximated": ApproximatedWarning,
+    "assumed": AssumedWarning,
+}
+
+# Warnings point at the caller's line, not at this package's.
+_PACKAGE = (os.path.join(os.path.dirname(__file__), ""),)
+
+
+def _warn_losses(engine: _Engine, failure: Optional[BaseException] = None) -> None:
+    """Raises each loss this thread's calls reported since the last call as a
+    :class:`DataLossWarning`.
+
+    Every loss is warned of, even after a filter turns one into an error: that first one is
+    raised once all are, and the later ones promoted too are added to it as notes. After a
+    failed call (``failure``), each promoted warning is added to that exception as a note
+    instead, and nothing is raised here.
+
+    Args:
+        engine: The session's engine.
+        failure: The exception the call raised, if it failed.
+    """
+    raised: Optional[Warning] = None
+    for kind, code, text in engine._take_losses():
+        category = _LOSS_WARNINGS.get(kind, DataLossWarning)
+        try:
+            warnings.warn(category(f"{text} [{code}]", code), skip_file_prefixes=_PACKAGE)
+        except Warning as promoted:
+            noted = failure if failure is not None else raised
+            if noted is None:
+                raised = promoted
+            else:
+                noted.add_note(f"{type(promoted).__name__}: {promoted}")
+    if raised is not None:
+        raise raised
+
+
+def _native(engine: _Engine, operation: Any, *args: Any) -> Any:
+    """Calls one of the engine's methods, then raises the losses it reported as warnings.
+
+    A failed call still raises them, as it can have lost data it couldn't take back, but its own
+    exception stays the one raised: a warning a filter turns into an error is added to it as a
+    note.
+
+    Args:
+        engine: The session's engine.
+        operation: The engine method.
+        *args: Its arguments.
+
+    Returns:
+        What the method returned.
+    """
+    try:
+        result = operation(*args)
+    except BaseException as failure:
+        _warn_losses(engine, failure)
+        raise
+    _warn_losses(engine)
+    return result
 
 
 def __getattr__(name: str) -> Any:
@@ -120,8 +258,12 @@ class Layer:
 
     @property
     def count(self) -> int:
-        """How many features the layer holds."""
-        return int(self.info.get("features") or 0)
+        """How many features the layer holds: for a layer read in place, its source's total (for a
+        large PostGIS table the planner's estimate, not an exact count), or the features loaded now
+        when the source doesn't say how many, which may be only part of the layer. 0 for a raster."""
+        info = self.info
+        found = info.get("features")
+        return int((info.get("loaded") if found is None else found) or 0)
 
     @property
     def bounds(self) -> Optional[Tuple[float, float, float, float]]:
@@ -158,7 +300,9 @@ class Layer:
             type: ``"single"`` (one symbol), ``"unique"`` (a colour per value), ``"graduated"``
                 (colours by class) or ``"proportional"`` (symbol sizes by value).
             field: The field the colours or sizes come from (not for ``"single"``).
-            **params: More ``layer.symbology`` parameters: ``classes`` (1 to 12), ``method``
+            **params: More ``layer.symbology`` parameters: ``classes`` (a whole number from 1 to
+                12 for automatic graduated methods, or manual with no bounds to keep; values
+                outside that range are refused), ``method``
                 (``"naturalBreaks"``, ``"equalInterval"``, ``"quantile"``,
                 ``"geometricInterval"``, ``"standardDeviation"``, ``"arithmeticProgression"``,
                 ``"headTailBreaks"``, ``"manual"``),
@@ -182,6 +326,19 @@ class Layer:
             The layer.
         """
         self.session.run("layer.transparency", layer=self.id, value=value)
+        return self
+
+    def set_credit(self, credit: Optional[str]) -> "Layer":
+        """Sets who the layer's data is from, shown in the map's credits and map exports.
+
+        Args:
+            credit: Text of at most 500 characters; ``""`` for none; None for what the file
+                says (a GeoTIFF's copyright).
+
+        Returns:
+            The layer.
+        """
+        self.session.run("layer.credit", layer=self.id, credit=credit)
         return self
 
     def filter(self, where: Optional[str]) -> "Layer":
@@ -239,7 +396,8 @@ class Layer:
     # Reading and writing -------------------------------------------------------------------
 
     def to_geojson(self, selected: bool = False) -> Dict[str, Any]:
-        """The layer's features as a GeoJSON FeatureCollection, in longitude and latitude.
+        """The layer's features as a GeoJSON FeatureCollection, in longitude and latitude, each
+        feature's properties in the order of the layer's fields.
 
         All of a layer read in place (a large file, a database table) is read from its source on
         each call, into memory, as Load All Features reads it and within its limits; rows that
@@ -286,6 +444,10 @@ class Layer:
         *,
         mode: Optional[str] = None,
         table_name: Optional[str] = None,
+        geoparquet: Optional[str] = None,
+        covering: Optional[bool] = None,
+        spatial_order: Optional[bool] = None,
+        selected_only: Optional[bool] = None,
     ) -> Any:
         """Writes the layer's features to a file (``share.exportLayer``).
 
@@ -302,14 +464,33 @@ class Layer:
                 there is none) or ``"replaceTable"`` (replacing its table of that name, which
                 must be there).
             table_name: The GeoPackage table (the layer's name when left out).
+            geoparquet: For a GeoParquet: ``"1.1"`` (the default, read by more programs) or
+                ``"2.0"`` (Parquet's own geometry type, whose row-group statistics let readers
+                skip the parts of the file outside an area).
+            covering: For a GeoParquet: whether to keep the ``bbox`` column with each row's
+                box (kept in 1.1 and left out in 2.0 when left out).
+            spatial_order: For a GeoParquet: whether to write the rows reordered by location, so
+                reads of an area skip more of the file (reordered in 2.0 and kept in 1.1 when
+                left out; kept, with a notice, for a layer written from its source a chunk at a
+                time or a definition query that reads @row_number).
+            selected_only: Whether to write only the selected features that the definition query
+                keeps; refused when there are none (every feature it keeps when left out).
         """
-        params: Dict[str, Any] = {"layer": self.id, "path": os.fspath(path)}
+        params: Dict[str, Any] = {"layer": self.id, "path": self.session._path(path)}
         if crs is not None:
             params["crs"] = crs
         if mode is not None:
             params["mode"] = mode
         if table_name is not None:
             params["tableName"] = table_name
+        if geoparquet is not None:
+            params["geoparquet"] = geoparquet
+        if covering is not None:
+            params["covering"] = covering
+        if spatial_order is not None:
+            params["spatialOrder"] = spatial_order
+        if selected_only is not None:
+            params["selectedOnly"] = selected_only
         return self.session.run("share.exportLayer", params)
 
     def __eq__(self, other: object) -> bool:
@@ -355,9 +536,17 @@ class _Api:
         """
         raise NotImplementedError
 
-    def _root(self) -> "Session":
+    def _root(self) -> "_Api":
         """The session that holds the project: this one, or the one a :class:`Map` shows."""
         raise NotImplementedError
+
+    def _path(self, path: PathLike) -> str:
+        """A path or web address as this session's commands take it.
+
+        Args:
+            path: The path or address.
+        """
+        return os.fspath(path)
 
     def _data_command(self, path: PathLike) -> Tuple[str, Dict[str, Any]]:
         """The command adding a file, and its parameters.
@@ -365,7 +554,7 @@ class _Api:
         Args:
             path: The file.
         """
-        return "layer.addData", {"path": os.fspath(path)}
+        return "layer.addData", {"path": self._path(path)}
 
     def _outputs(self, result: Any) -> Any:
         """A command's result as layers: the :class:`Layer` it added, a list when it added
@@ -373,8 +562,8 @@ class _Api:
 
         A file of several layers (the tables of a GeoPackage, a GDAL file split by geometry
         type) reports the first as ``"layer"`` and every one as ``"layers"``, so ``"layers"``
-        decides. Any standalone tables that were actually added are in :meth:`info`, not
-        returned. GeoPackage attribute-only tables are not imported when adding a whole file.
+        decides. Any standalone tables that were actually added, a GeoPackage's attribute tables
+        among them, are in :meth:`info`, not returned.
 
         Args:
             result: The command's result.
@@ -470,7 +659,7 @@ class _Api:
         Args:
             path: The project file.
         """
-        return self.run("project.open", path=os.fspath(path))
+        return self.run("project.open", path=self._path(path))
 
     def save(self, path: PathLike) -> Any:
         """Saves the project to ``path`` (``.rgis``); the app opens it as it is.
@@ -478,7 +667,7 @@ class _Api:
         Args:
             path: Where to save.
         """
-        return self.run("project.saveAs", path=os.fspath(path))
+        return self.run("project.saveAs", path=self._path(path))
 
     def info(self) -> Dict[str, Any]:
         """The project's summary: the active map, basemap, view and layers."""
@@ -487,8 +676,10 @@ class _Api:
     # Layers --------------------------------------------------------------------------------
 
     def layers(self) -> List[Dict[str, Any]]:
-        """The active map's layers, top first, each with its id, name, type, feature count,
-        fields, renderer and visibility."""
+        """The active map's layers, top first, each with its id, name, type, feature count
+        (``features``: a layer read in place gives its source's total, an estimate for a large
+        PostGIS table, or None; ``loaded`` is how many are in memory; both are in a feature layer's
+        entry only, not a raster's), fields, renderer and visibility."""
         return list(self.info().get("layers", []))
 
     def layer_names(self) -> List[str]:
@@ -531,7 +722,9 @@ class _Api:
             found = found or [entry for entry in layers if str(entry.get("id")) == layer.strip()]
         if not found:
             what = f"with id {layer}" if isinstance(layer, int) else f"named '{layer}'"
-            raise RustGISError(f"no layer {what}")
+            error = RustGISError(f"[error.layer-not-found] no layer {what}")
+            error.code = "error.layer-not-found"
+            raise error
         return found[0]
 
     def __getitem__(self, name: Union[str, int]) -> Layer:
@@ -559,18 +752,33 @@ class _Api:
         """The active map's layers, top first."""
         return iter([Layer._of(self, int(entry["id"])) for entry in self.layers()])
 
-    def add_data(self, path: PathLike, name: Optional[str] = None, **params: Any) -> Any:
+    def add_data(
+        self,
+        path: PathLike,
+        name: Optional[str] = None,
+        *,
+        encoding: Optional[Union[str, int]] = None,
+        **params: Any,
+    ) -> Any:
         """Adds a file as a layer, or as a standalone table when it has no geometry.
 
         Args:
             path: The file: GeoJSON, CSV, Shapefile (or a zip of them), GeoPackage, GeoParquet,
                 FlatGeobuf, KML/KMZ, GPX, GeoTIFF, ASCII grid, and the formats GDAL or DuckDB
-                read when they are installed.
+                read when they are installed. An ArcGIS package (``.ppkx``, ``.mpkx``,
+                ``.lpkx``, ``.mpk``, ``.lpk``) is unpacked to the packages folder
+                (``RUSTGIS_PACKAGES_DIR``, else ``RustGIS/Packages`` among the documents) and
+                the data in it added; ``layer=`` picks one dataset by its path inside it
+                (``"p30/chile.gdb/roads"``), as ``info.fileLayers`` lists them.
             name: The layer's name (the file's name when left out). Native multi-layer imports
                 apply it only to the first layer. GDAL or DuckDB files split into several layers keep
                 their generated names and report the ignored name in a notice.
+            encoding: A dBASE code page name or number (e.g. ``"Shift_JIS"`` or ``932``) for
+                Shapefiles and dBASE tables, including ZIP members. Overrides file metadata.
             **params: More ``layer.addData`` parameters, e.g. ``layer=`` for one table of a
-                GeoPackage, ``x=`` and ``y=`` for a CSV's coordinate columns.
+                GeoPackage, ``x=`` and ``y=`` for a CSV's coordinate columns, ``scaled=False``
+                to keep a raster's values as stored rather than applying its bands' scale and
+                offset.
 
         Returns:
             The new :class:`Layer`, a list of them when the file adds several (the tables
@@ -579,6 +787,8 @@ class _Api:
         command, args = self._data_command(path)
         if name is not None:
             params["name"] = name
+        if encoding is not None:
+            params["encoding"] = encoding
         return self._outputs(self.run(command, {**args, **params}))
 
     def add_geojson(self, data: Union[Dict[str, Any], str, PathLike], name: str = "GeoJSON") -> Any:
@@ -633,7 +843,7 @@ class _Api:
         """
         if name is not None:
             params["name"] = name
-        return self.run("map.addTiles", url=url, **params)
+        return self.run("map.addTiles", url=self._path(url), **params)
 
     def add_pmtiles(
         self,
@@ -681,13 +891,16 @@ class _Api:
         """What the map shows, as ``(west, south, east, north)`` in degrees."""
         return tuple(self.info()["extent"])  # type: ignore[return-value]
 
-    def set_basemap(self, name: str) -> Any:
+    def set_basemap(self, name: str, color: Optional[str] = None) -> Any:
         """Sets the map's basemap.
 
         Args:
             name: ``"paper"``, ``"midnight"``, ``"ocean"``, ``"atlas"`` or ``"blank"``.
+            color: The blank basemap's paper colour, ``"#RRGGBB"`` (left as it was when not given).
         """
-        return self.run("map.basemap", name=name)
+        if color is None:
+            return self.run("map.basemap", name=name)
+        return self.run("map.basemap", name=name, color=color)
 
     def set_center(
         self,
@@ -751,6 +964,13 @@ class _Api:
         return self.run("map.zoomToExtent", extent=box)
 
 
+# The two settings are process-wide. Serialize the setting commands and startup
+# bookkeeping, leaving project loading free to run concurrently or start another session.
+_PROCESS_SETTINGS = {"gp.threads": "threads", "gp.readBudget": "mib"}
+_SETTINGS_LOCK = threading.RLock()
+_STARTING: Dict[str, List[Tuple[Optional[object], Optional[int], int]]] = {}
+
+
 class Session(_Api):
     """A RustGIS project open in memory: its maps, layers, symbology, layouts and undo history.
 
@@ -775,6 +995,12 @@ class Session(_Api):
             leaves it as it is, at first the cores up to 16. The same as
             ``s.run("gp.threads", threads=n)``, which also takes ``threads=None`` to go back to
             the default.
+        read_budget_mib: Cap in MiB for complete chunked feature reads, given up to
+            three-quarters of the computer's memory less what RustGIS holds, and no more
+            than is free; a larger cap is lowered to that, and ``notices()`` says so.
+            Applies to every session in the process. ``None`` leaves the setting as it
+            is, initially Automatic. Use ``s.run("gp.readBudget", mib=None)`` to restore
+            Automatic.
 
     Example:
         >>> s = rustgis.Session(data=["parcels.gpkg"])
@@ -791,17 +1017,30 @@ class Session(_Api):
         plugins: bool = False,
         use_saved_secrets: bool = False,
         threads: Optional[int] = None,
+        read_budget_mib: Optional[int] = None,
     ) -> None:
         """Starts a session, optionally opening a project, the sample and data files."""
         if plugins:
             for problem in load_plugins():
                 warnings.warn(problem, RuntimeWarning, stacklevel=2)
         self._engine = _Engine(use_saved_secrets)
-        previous = None
-        if threads is not None:
-            previous = self.run("gp.threads")["threads"]
-            self.run("gp.threads", threads=threads)
+        settings = []
+        for command, value in (("gp.threads", threads), ("gp.readBudget", read_budget_mib)):
+            if value is not None:
+                key = _PROCESS_SETTINGS[command]
+                encoded = self._encode_params(command, {key: value})
+                settings.append((command, key, json.loads(encoded)[key], encoded))
+        token = object()
         try:
+            if settings:
+                with _SETTINGS_LOCK:
+                    for command, key, value, encoded in settings:
+                        previous, before, written = self._write_setting(key, encoded)
+                        prior = _STARTING.get(command)
+                        if prior is None or prior[-1][2] != before:
+                            prior = [(None, previous, before)]
+                        prior.append((token, value, written))
+                        _STARTING[command] = prior
             if sample:
                 self.run("project.sample")
             if project is not None:
@@ -809,12 +1048,50 @@ class Session(_Api):
             if data is not None:
                 for path in [data] if isinstance(data, (str, os.PathLike)) else data:
                     self.add_data(path)
-        except BaseException:
-            # A session that failed to start leaves the process's setting as it found it, unless
-            # it was changed again meanwhile.
-            if threads is not None and self.run("gp.threads")["threads"] == threads:
-                self.run("gp.threads", threads=previous)
+        except BaseException as failure:
+            if settings:
+                self._finish_start(token, failure)
             raise
+        else:
+            if settings:
+                self._finish_start(token)
+
+    def _finish_start(self, token: object, failure: Optional[BaseException] = None) -> None:
+        with _SETTINGS_LOCK:
+            for command, key in _PROCESS_SETTINGS.items():
+                starts = _STARTING.get(command)
+                if starts is None:
+                    continue
+                for index, (owner, value, generation) in enumerate(starts):
+                    if owner is token:
+                        if failure is None:
+                            # A committed value supersedes earlier starts, even for the same value.
+                            starts[:index + 1] = [(None, value, generation)]
+                        else:
+                            starts.pop(index)
+                            # Forget failed starts underneath a newer owner too, so a later
+                            # rollback cannot bring a failed start's setting back.
+                            if index == len(starts):
+                                try:
+                                    previous_owner, previous, _ = starts[-1]
+                                    restored = self._write_setting(key, json.dumps({key: previous}), generation)
+                                    if restored is None:
+                                        starts.clear()
+                                    else:
+                                        # Reactivate the prior start with the restore's generation.
+                                        starts[-1] = (previous_owner, previous, restored[2])
+                                except BaseException as restore_error:
+                                    BaseException.add_note(failure, f"Could not restore {command}: {restore_error}")
+                                    # The current setting is uncertain. No earlier start owns it.
+                                    starts.clear()
+                        if len(starts) <= 1:
+                            del _STARTING[command]
+                        break
+
+    def _write_setting(
+        self, key: str, encoded: str, expected: Optional[int] = None,
+    ) -> Optional[Tuple[Optional[int], int, int]]:
+        return self._engine._write_setting(key, encoded, expected)
 
     def run(self, command: str, params: Optional[Dict[str, Any]] = None, /, **kwargs: Any) -> Any:
         """Runs a RustGIS command by id.
@@ -840,12 +1117,25 @@ class Session(_Api):
         """
         merged: Dict[str, Any] = dict(params or {})
         merged.update(kwargs)
+        encoded = self._encode_params(command, merged)
+        key = _PROCESS_SETTINGS.get(command)
+        if key is not None:
+            with _SETTINGS_LOCK:
+                result = self._run_encoded(command, encoded)
+                if key in merged:
+                    _STARTING.pop(command, None)
+                return result
+        return self._run_encoded(command, encoded)
+
+    @staticmethod
+    def _encode_params(command: str, merged: Dict[str, Any]) -> str:
         try:
-            encoded = json.dumps(merged, default=_jsonable, allow_nan=False) if merged else ""
+            return json.dumps(merged, default=_jsonable, allow_nan=False) if merged else ""
         except ValueError as e:
             raise ValueError(f"{command}: parameters must be finite numbers, text, lists and dicts ({e})") from e
-        text = self._engine.run(command, encoded)
-        return json.loads(text)
+
+    def _run_encoded(self, command: str, encoded: str) -> Any:
+        return json.loads(_native(self._engine, self._engine.run, command, encoded))
 
     def notices(self) -> List[Tuple[str, bool]]:
         """What commands have reported since the last call: warnings about a file, a tool's
@@ -863,7 +1153,7 @@ class Session(_Api):
             layer: The layer's id.
             selected: Only its selected features.
         """
-        return self._engine.layer_geojson(layer, selected)
+        return _native(self._engine, self._engine.layer_geojson, layer, selected)
 
     def _root(self) -> "Session":
         """The session that holds the project: this one."""
@@ -885,7 +1175,7 @@ class Session(_Api):
         Returns:
             The JSON text; ``run("project.openText", text=...)`` opens it.
         """
-        return self._engine.project_json()
+        return _native(self._engine, self._engine.project_json)
 
     # Maps ----------------------------------------------------------------------------------
 
@@ -909,7 +1199,9 @@ class Session(_Api):
             The PNG bytes.
         """
         png = bytes(
-            self._engine.render_png(
+            _native(
+                self._engine,
+                self._engine.render_png,
                 None if width is None else float(width),
                 None if height is None else float(height),
                 None if dpi is None else float(dpi),
@@ -943,3 +1235,7 @@ def _jsonable(value: Any) -> Any:
     if hasattr(value, "tolist"):
         return value.tolist()
     raise TypeError(f"{type(value).__name__} isn't JSON serialisable")
+
+
+# Last: it builds on the classes above.
+from ._connect import App, NotConnectedError, connect  # noqa: E402

@@ -20,6 +20,11 @@
 //! `{"plugin": path}` loads a `.rgplugin` or a plugin folder for the run (as `rustgis-cli run
 //! --plugin` does), and `{"testPlugin": "panel"}` the plugin tests use, with a panel
 //! (`"pick"`: one of picks on the map),
+//! `{"testSummary": "plugin:<plugin>/<command>"}` starts a data cube summary under way for that
+//! plugin command, one of its 4 slices read, as a plugin's `cube.reduce` on a STAC collection
+//! leaves one (the status bar shows it with its progress and Cancel); only in a debug build (`cargo
+//! run` without `--release`), as the engine keeps its test hooks out of release builds, and a
+//! release build says so and goes on,
 //! `{"titlebar": {"left_inset": 80, "height": 34}}`
 //! draws the header as a macOS unified title bar (`null` turns it off), and
 //! `{"width": w, "height": h}` on the first line sets the size (default 1480×900),
@@ -32,12 +37,20 @@
 //! `"watchFiles": true` on the first line watches linked files for changes, as the desktop app
 //! does; `{"copy": [from, to]}` replaces `to` with a copy of `from` (written beside it, then
 //! renamed over it) and `{"remove": path}` deletes a file, as another program would.
+//! `{"picked": {"name": name, "path": path}}` gives the app the file at `path` as the browser's
+//! or the phone's picker answers, under `name` (which starts with the picker's mark, such as
+//! `ASSISTANT_PICK`).
 //! `"recovery": "/abs/dir"` on the first line gives the run that recovery folder, as the desktop
 //! app has one (Settings › Autosave; a copy left there is offered by the recovery dialog).
 //! `"touch": true` on the first line gives the run a stand-in for a phone's touch interface (the
 //! map alone), kept as a phone's shell keeps it: the View tab then has Touch Interface.
+//! The phone's foreground recovery policy requires both `"recovery"` and `"touch": true`.
+//! A recovery folder without touch uses the desktop interval.
 //! `"gridFolders": true` on the first line reads and keeps datum grids in RustGIS's grid folder, as
 //! the desktop app does (Settings › Datum Grids; set `RUSTGIS_APP_DATA_DIR` for a run's own).
+//! `RUSTGIS_UI_HOLD_MS=100` in the environment warns, on the standard error, of each frame or
+//! command that holds the interface thread past that many milliseconds, as a development build of
+//! the desktop app does.
 //! `"memorySecrets": true` on the first line supplies an isolated in-memory credential store for
 //! Remember/Forget screenshots. It never opens the OS keychain or writes credentials to disk.
 //!
@@ -173,16 +186,33 @@ fn main() {
         rustgis_ui_egui::rustgis_engine::data::raster::crs::use_grid_folders();
     }
     let mut app = RustGisApp::with_sample();
+    if std::env::var_os("RUSTGIS_UI_HOLD_MS").is_some() {
+        app.watch_interface_thread();
+    }
     // As the desktop app does: Add Data, Load All, models and scripts run on a thread of their own.
     app.reads_off_frame = lines.first().and_then(|l| l.get("readsOffFrame")).and_then(Value::as_bool).unwrap_or(false);
-    if lines.first().and_then(|l| l.get("touch")).and_then(Value::as_bool) == Some(true) {
+    let touch = lines.first().and_then(|l| l.get("touch")).and_then(Value::as_bool) == Some(true);
+    if touch {
         app.touch = Some(touch_stand_in);
     }
     // As the desktop app does: linked files changed on disk are reported (#1477).
     app.watch_files = lines.first().and_then(|l| l.get("watchFiles")).and_then(Value::as_bool).unwrap_or(false);
     if let Some(dir) = lines.first().and_then(|l| l.get("recovery")).and_then(Value::as_str) {
-        let store = rustgis_ui_egui::FolderStore::open(std::path::Path::new(dir)).expect("recovery folder");
-        app = app.with_services(rustgis_ui_egui::Services { recovery: Some(Box::new(store)), ..Default::default() });
+        let dir = std::path::Path::new(dir);
+        let store = if touch { rustgis_ui_egui::FolderStore::open(dir) } else { rustgis_ui_egui::FolderStore::open_desktop(dir) };
+        let store = match store {
+            Ok(store) => store,
+            Err(error) => {
+                eprintln!("could not open recovery folder: {error}");
+                std::process::exit(2);
+            }
+        };
+        if touch {
+            app = app.with_edit_recovery(Box::new(store));
+        } else {
+            app = app.with_services(rustgis_ui_egui::Services { recovery: Some(Box::new(store)), ..Default::default() });
+            app.start_recovery_journal();
+        }
     }
     if lines.first().and_then(|l| l.get("memorySecrets")).and_then(Value::as_bool) == Some(true) {
         app.session.database_logins.set_store(Some(std::sync::Arc::new(rustgis_engine::data::secrets::MemorySecrets::new())));
@@ -246,9 +276,9 @@ fn main() {
             for _ in 0..4 {
                 harness.step();
             }
-            // A tilted map's exact frame is drawn off the UI thread: wait for it.
+            // A tilted map's exact frame and a layout's page are drawn off the UI thread: wait.
             let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while harness.state().map.drawing() && std::time::Instant::now() < end {
+            while (harness.state().map.drawing() || harness.state().page_drawing()) && std::time::Instant::now() < end {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 harness.step();
             }
@@ -266,6 +296,15 @@ fn main() {
             let beside = format!("{to}.ui_shot-copy");
             if let Err(e) = std::fs::copy(from, &beside).and_then(|_| std::fs::rename(&beside, to)) {
                 eprintln!("copy {from} → {to}: {e}");
+            }
+        } else if let Some(picked) = l.get("picked") {
+            // A file the browser's or the phone's picker gave, marked as its picker marks it.
+            let (name, path) = (picked["name"].as_str().unwrap_or_default(), picked["path"].as_str().unwrap_or_default());
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    let _ = harness.state_mut().open_picked(name, &bytes);
+                }
+                Err(e) => eprintln!("picked {path}: {e}"),
             }
         } else if let Some(path) = l.get("remove").and_then(Value::as_str) {
             if let Err(e) = std::fs::remove_file(path) {
@@ -310,6 +349,18 @@ fn main() {
             for _ in 0..3 {
                 harness.step();
             }
+        } else if let Some(owner) = l.get("testSummary").and_then(|v| v.as_str()) {
+            // The engine's test hooks need its `testing` feature and debug assertions: never in a
+            // release build.
+            #[cfg(debug_assertions)]
+            {
+                harness.state_mut().session.start_test_summary(owner);
+                for _ in 0..3 {
+                    harness.step();
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            eprintln!("testSummary needs a debug build (cargo run without --release): {owner} has no summary started");
         } else if let Some(t) = l.get("titlebar") {
             let num = |k: &str| t.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
             harness.state_mut().ui.titlebar = t.is_object().then(|| rustgis_ui_egui::TitlebarMetrics {

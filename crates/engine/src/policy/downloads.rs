@@ -10,10 +10,22 @@ use std::{
     },
 };
 
+/// The keys of a window the app reads off the frame (`"window"`, #1330): the app copies these
+/// from the request, and a landed window holding any other key is refused.
+pub const WINDOW_KEYS: [&str; 3] = ["bbox", "cellSize", "cog"];
+
+/// The address a claim's GRIB range is downloaded from ([`crate::cmd::layer::ranged_address`]),
+/// when it asks for one (`"bytes"`).
+fn ranged_claim(p: &Value) -> Option<String> {
+    let url = p.get("url")?.as_str()?;
+    let range = crate::cmd::layer::byte_range(p, url).ok()??;
+    Some(crate::cmd::layer::ranged_address(url, range))
+}
+
 /// What a window the app read off the frame says it read (`"window"`, #1330) is what its request
 /// asked for: a box, and its cell size and `"cog"` if the request gave them, nothing else.
 fn asked_window(asked: &Value, window: &Value) -> bool {
-    const KEYS: [&str; 3] = ["bbox", "cellSize", "cog"];
+    const KEYS: [&str; 3] = WINDOW_KEYS;
     let given = |k: &str| asked.get(k).filter(|v| !v.is_null());
     given("bbox").is_some()
         && window.as_object().is_some_and(|w| w.keys().all(|k| KEYS.contains(&k.as_str())) && KEYS.iter().all(|k| given(k) == w.get(*k)))
@@ -154,12 +166,7 @@ impl Session {
         if !added && !self.url_waits.given_up(n, p) {
             return Ok(None);
         }
-        self.downloaded.retain(|(k, _)| *k != id);
-        self.landed_reads.retain(|(k, _)| *k != id);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.landed_windows.retain(|(k, _)| *k != id);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.landed_pages.retain(|(k, _)| *k != id);
+        self.work.discard_download_data(id);
         let url = crate::sources::address_in_message(p.get("url").and_then(Value::as_str).unwrap_or("download"));
         if added {
             Ok(Some(format!("{url}: it was added already for its plugin command, so it wasn't added again")))
@@ -313,6 +320,11 @@ impl Session {
         {
             asked_now.push((number, asked));
         }
+        if let Some(tracked) = self.last_url_requests.as_mut()
+            && !tracked.contains(&number)
+        {
+            tracked.push(number);
+        }
         self.request_only = true;
         Ok(json!({"pending":true,"url":p.get("url").and_then(Value::as_str).map(crate::sources::redact)}))
     }
@@ -353,6 +365,45 @@ impl Session {
             n => self.notify(format!("{n} deferred URL requests were revoked before they started"), true),
         }
         live
+    }
+    fn is_live_queued_url_request(&self, request: &UrlRequest) -> bool {
+        self.check_delivery_owner(&request.authority).is_ok()
+            && self
+                .policy
+                .work
+                .queued
+                .get(&request.key)
+                .and_then(|q| q.c.upgrade())
+                .is_some_and(|c| self.check_continuation_origin(&c).is_ok())
+    }
+    /// Keys of live, deliverable queued URL requests waiting for [`Self::take_url_requests`].
+    pub fn queued_url_keys(&self) -> Vec<u64> {
+        self.url_requests.iter().filter(|r| self.is_live_queued_url_request(r)).map(|r| r.key).collect()
+    }
+    /// Key of the live, deliverable queued URL request carrying `"request": number`, if present.
+    pub fn queued_url_key_for_request(&self, number: u64) -> Option<u64> {
+        self.url_requests
+            .iter()
+            .find(|r| self.is_live_queued_url_request(r) && r.params.get("request").and_then(Value::as_u64) == Some(number))
+            .map(|r| r.key)
+    }
+    /// Begins collecting request numbers created or joined by [`Self::request_url`], returning any
+    /// outer tracking buffer to pass back into [`Self::take_last_url_requests`] when done (#5123).
+    pub fn track_url_requests(&mut self) -> Option<Vec<u64>> {
+        self.last_url_requests.replace(Vec::new())
+    }
+    /// Stops the current tracking scope, restores `previous`, and returns the request numbers
+    /// created or joined since the matching [`Self::track_url_requests`] call. Numbers collected
+    /// inside a nested scope are returned only to the inner caller and are not merged into
+    /// `previous`.
+    pub fn take_last_url_requests(&mut self, previous: Option<Vec<u64>>) -> Vec<u64> {
+        std::mem::replace(&mut self.last_url_requests, previous).unwrap_or_default()
+    }
+    /// Whether any live, deliverable queued URL request satisfies `predicate` (for example, a
+    /// recordable bbox `layer.addUrl` queued earlier in the same UI frame before the frame loop
+    /// drains [`Self::take_url_requests`]).
+    pub fn has_queued_url_request(&self, mut predicate: impl FnMut(u64, &Value) -> bool) -> bool {
+        self.url_requests.iter().any(|r| self.is_live_queued_url_request(r) && predicate(r.key, &r.params))
     }
     /// Claims one engine-issued request immediately before its first I/O.
     pub fn download_started_for(&mut self, request: &UrlRequest) -> Result<u64, String> {
@@ -395,11 +446,7 @@ impl Session {
     /// Rechecks every new stage, including a probe's fallback and later pages or keys.
     pub fn download_continues(&mut self, id: u64) -> Result<(), String> {
         self.download_owner(id)?;
-        if !self.download_is_pending(id)
-            && !self.downloaded.iter().any(|(n, _)| *n == id)
-            && !self.landed_reads.iter().any(|(n, _)| *n == id)
-            && !self.landed_window(id)
-        {
+        if !self.work.has_download(id) {
             return Err("this download belongs to a replaced project or was dropped".into());
         }
         if let Some(claim) = self.policy.work.claims.get(&id)
@@ -411,32 +458,44 @@ impl Session {
                     crate::cmd::geolibre::discard_pending(self, &claim.params);
                 }
             }
-            self.downloading.retain(|n| *n != id);
-            self.downloaded.retain(|(n, _)| *n != id);
-            self.landed_reads.retain(|(n, _)| *n != id);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.landed_windows.retain(|(n, _)| *n != id);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.landed_pages.retain(|(n, _)| *n != id);
+            self.work.downloading.retain(|n| *n != id);
+            self.work.discard_download_data(id);
             return Err(e);
         }
         Ok(())
-    }
-    /// Whether a window read off the frame landed for download `id` (#1330).
-    fn landed_window(&self, id: u64) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        return self.landed_windows.iter().any(|(n, _)| *n == id);
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = id;
-            false
-        }
     }
     /// Owns a principal-free predicate that survives queues and browser awaits.
     pub fn download_still(&self, id: u64) -> Option<crate::render::rustgis_tiles::cache::Still> {
         let claim = self.policy.work.claims.get(&id)?;
         let (c, live) = (claim.c.clone(), claim.live.clone());
-        Some(Arc::new(move || live.load(Ordering::SeqCst) && c.check().is_ok()))
+        let unsigned = !c.allows_reserved();
+        let still: crate::render::rustgis_tiles::cache::Still = Arc::new(move || live.load(Ordering::SeqCst) && c.check().is_ok());
+        // The app starts the download under this context: it carries the stop on implicit signing
+        // that the command's own context did, for a request that may not use connections.
+        Some(if unsigned { rustgis_data::source::remote::unsigned_still(still) } else { still })
+    }
+
+    /// Where download `id` was asked, and the command that asked for it when its claim names a
+    /// registered command, for its failure as it lands (the window says it as that command, not
+    /// the step that adds what was downloaded). A download the window's own Add Data From URL
+    /// started holds no claim: it is that command's, in the project open now, on no layer. A
+    /// per-layer import download (`geolibreLayer`) names no command: the import already created its
+    /// map and may have added other layers. Fetching the project itself (`geolibreProject`) keeps
+    /// its command. None for one of a project replaced since.
+    pub fn download_asked(&self, id: u64) -> Option<(Option<&'static str>, crate::StartedOn)> {
+        let Some(claim) = self.policy.work.claims.get(&id) else {
+            let command = crate::cmd::spec("layer.addUrl").map(|spec| spec.id);
+            return self
+                .work
+                .downloading
+                .contains(&id)
+                .then(|| (command, crate::StartedOn::new(self.opened, self.map().instance_id(), None)));
+        };
+        let command = match &claim.c.node.op {
+            super::plan::Op::Command(spec) if !(claim.import && claim.params.get("geolibreLayer").is_some()) => Some(spec.id),
+            _ => None,
+        };
+        Some((command, claim.c.started_on()))
     }
     /// Completes a read-in-place probe under its engine-held owner and exact original address.
     pub fn add_in_place_for(&mut self, id: u64, p: &Value) -> CmdResult {
@@ -446,7 +505,7 @@ impl Session {
         self.download_params(id, p, true)?;
         let r = self.resume(&c, |s| s.run_url_completion(id, "layer.addUrl", p));
         self.policy.work.claims.remove(&id);
-        self.downloading.retain(|n| *n != id);
+        self.work.downloading.retain(|n| *n != id);
         r?
     }
     /// Native delivery resumes the claim. Ordinary user-owned downloads retain their ingress.
@@ -481,9 +540,12 @@ impl Session {
                     && crate::cmd::bool_value(value) == Some(false)
                     && claim.params.get(key).and_then(crate::cmd::bool_value) == Some(true))
                 || (key == "window" && asked_window(&claim.params, value))
+                // A GRIB file's range (`"bytes"`): the app downloads, and completes with, the
+                // address that range makes of the claim's own, and no other.
+                || (key == "url" && ranged_claim(&claim.params).is_some_and(|u| value.as_str() == Some(u.as_str())))
                 // How an ArcGIS service draws the layer, read by the app from its description
                 // while reading its features (#2080).
-                || (key == "drawingInfo" && value.is_object() && claim.params.get("service").and_then(Value::as_bool) == Some(true));
+                || (key == "drawingInfo" && value.is_object() && crate::cmd::read_flag(&claim.params, "service"));
             if !refinement && claim.params.get(key) != Some(value) {
                 return Err("the download's address or parameters changed since it was requested".into());
             }
@@ -562,5 +624,55 @@ mod tests {
         let view = json!({"url": "https://x.org/a.tif", "bbox": "view", "cellSize": null});
         assert!(asked_window(&view, &json!({"bbox": "view"})), "a null cell size is none given");
         assert!(!asked_window(&json!({"url": "https://x.org/a.tif"}), &json!({})), "no box asked");
+    }
+
+    /// Callers that do not opt into `track_url_requests()` must not accumulate request numbers in
+    /// `Session::last_url_requests`, while opt-in tracking captures created and joined requests
+    /// without duplicates and restores outer tracking on completion (#5123).
+    #[test]
+    fn url_request_tracking_is_opt_in_and_clears_on_take() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let first = json!({"url": "https://example.invalid/a.fgb", "bbox": [1.0, 2.0, 3.0, 4.0]});
+        let second = json!({"url": "https://example.invalid/b.fgb", "bbox": [5.0, 6.0, 7.0, 8.0]});
+        let nested_new = json!({"url": "https://example.invalid/nested.fgb", "bbox": [13.0, 14.0, 15.0, 16.0]});
+        let req_num = |s: &crate::Session, url: &str| {
+            s.url_requests
+                .iter()
+                .find(|r| r.params.get("url").and_then(serde_json::Value::as_str) == Some(url))
+                .and_then(|r| r.params.get("request").and_then(serde_json::Value::as_u64))
+                .expect("queued request number")
+        };
+
+        // Untracked calls leave `last_url_requests` as `None`.
+        s.request_url(&first).unwrap();
+        let first_num = req_num(&s, "https://example.invalid/a.fgb");
+        assert!(s.last_url_requests.is_none());
+        assert!(s.take_last_url_requests(None).is_empty());
+
+        // Opt-in tracking records both newly created and joined requests once, and restores `None`.
+        let outer = s.track_url_requests();
+        assert!(outer.is_none());
+        s.request_url(&first).unwrap(); // joins existing `first`
+        s.request_url(&second).unwrap(); // creates `second`
+        let second_num = req_num(&s, "https://example.invalid/b.fgb");
+        s.request_url(&second).unwrap(); // joins `second` (deduped)
+
+        // Nested tracking collects only the inner scope's requests (including newly created ones)
+        // without merging them into the saved outer buffer.
+        let outer_buffer = s.track_url_requests();
+        assert_eq!(outer_buffer, Some(vec![first_num, second_num]));
+        s.request_url(&first).unwrap();
+        s.request_url(&nested_new).unwrap();
+        let nested_num = req_num(&s, "https://example.invalid/nested.fgb");
+        assert_eq!(s.take_last_url_requests(outer_buffer), vec![first_num, nested_num]);
+
+        let tracked = s.take_last_url_requests(outer);
+        assert_eq!(tracked, vec![first_num, second_num]);
+        assert!(s.last_url_requests.is_none());
+
+        // Subsequent untracked calls retain nothing.
+        let third = json!({"url": "https://example.invalid/c.fgb", "bbox": [9.0, 10.0, 11.0, 12.0]});
+        s.request_url(&third).unwrap();
+        assert!(s.last_url_requests.is_none());
     }
 }

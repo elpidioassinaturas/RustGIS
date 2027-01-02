@@ -5,8 +5,8 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
+use rustgis_data::Geometry;
 use rustgis_data::raster::Raster;
-use rustgis_data::{Feature, Geometry};
 use rustgis_geom::{Coord, Extent, MERCATOR_R, lonlat_to_merc};
 use rustgis_map::view::TerrainEncoding;
 use rustgis_map::{Camera, Map};
@@ -19,6 +19,9 @@ use super::{Ground, Heights};
 /// every shore of the layer is read at the one wider step that fits (a national coastline at 30 m
 /// would take millions, and makes a pond beside it read at that step too).
 const MAX_SHORE_SAMPLES: usize = 1 << 22;
+
+/// The fewest rows of a water layer a thread of [`polygons`] converts.
+const ROWS_PER_THREAD: usize = 64;
 
 /// The most cells along each side of the grid that finds the lakes near a point.
 const MAX_GRID: usize = 256;
@@ -59,11 +62,16 @@ pub(crate) struct Water {
     /// Polygons left on the ground: no height read along their shore and no level given.
     pub(super) unlevelled: usize,
     /// Polygons whose shore was read at wider steps than half a cell of the ground, to keep
-    /// within [`MAX_SHORE_SAMPLES`]: their lowest shore may lie between two steps.
+    /// within [`MAX_SHORE_SAMPLES`]: their lowest shore may lie between two steps. Read by the
+    /// tests: the app counts them from the shapes alone ([`coarse_shores`]).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the tests check the budget's count"))]
     pub(super) coarse: usize,
     /// When to read it again: over elevation tiles, soon while a tile along the shores is on its
     /// way, after the tile cache's wait when one failed; never otherwise.
     retry: Option<web_time::Duration>,
+    /// Whether any polygon in this water layer actually sampled ground shores (false when every
+    /// polygon carried an explicit level field value).
+    sampled_shores: bool,
 }
 
 /// One polygon of the water layer (a part of a multipolygon is a lake of its own).
@@ -267,6 +275,7 @@ impl Water {
         // Half the ground's cell, or the shortest step that keeps every shore within the budget.
         let (step, wider) = shore_step(cell_size(ground).map(|c| c / 2.0), perimeter / budget.max(1) as f64);
         let coarse = if wider { unread } else { 0 };
+        let mut sampled_shores = false;
         for (rings, given) in polygons {
             let mut e = Extent::EMPTY;
             rings.iter().flatten().for_each(|c| e.expand(*c));
@@ -276,6 +285,7 @@ impl Water {
             let level = match given {
                 Some(level) => Some(level),
                 None => {
+                    sampled_shores = true;
                     let shore = shore_level(&rings, ground, step);
                     missing |= shore.missing;
                     shore.low
@@ -342,7 +352,7 @@ impl Water {
         } else {
             None
         };
-        Water { lakes, extent, cols, rows, cells, broad, unlevelled, coarse, retry }
+        Water { lakes, extent, cols, rows, cells, broad, unlevelled, coarse, retry, sampled_shores }
     }
 }
 
@@ -435,7 +445,7 @@ fn ring_length(r: &[Coord]) -> f64 {
 /// What a water layer's lakes and levels were read from: rebuilt when any of it changes.
 #[derive(Clone)]
 struct Key {
-    rows: Weak<Vec<Feature>>,
+    rows: Weak<rustgis_data::Table>,
     /// The rows the layer draws ([`drawn_rows`]): `None` for all of them.
     drawn: Option<Vec<bool>>,
     layer: String,
@@ -451,10 +461,7 @@ enum HeightsKey {
 
 impl Key {
     fn same(&self, o: &Key) -> bool {
-        self.rows.ptr_eq(&o.rows)
-            && self.drawn == o.drawn
-            && self.layer == o.layer
-            && self.level == o.level
+        self.same_source(o)
             && match (&self.heights, &o.heights) {
                 (HeightsKey::Raster(a), HeightsKey::Raster(b)) => a.ptr_eq(b),
                 (HeightsKey::Tiles { url: a, encoding: e, zoom: x }, HeightsKey::Tiles { url: b, encoding: f, zoom: y }) => {
@@ -462,6 +469,36 @@ impl Key {
                 }
                 _ => false,
             }
+    }
+
+    fn same_source(&self, o: &Key) -> bool {
+        self.rows.ptr_eq(&o.rows) && self.drawn == o.drawn && self.layer == o.layer && self.level == o.level
+    }
+
+    /// Whether a cached `Water` built for `self` can serve `requested` without re-reading every
+    /// shore on the UI thread (#2640): exact matches always reuse, and level-field-only layers
+    /// never depend on tile zoom. Shores read from elevation tiles are reused only at the same
+    /// zoom, so a view's levels never depend on the zooms visited before it.
+    fn reusable_for(&self, requested: &Key, water: &Water) -> bool {
+        if !self.same_source(requested) {
+            return false;
+        }
+        match (&self.heights, &requested.heights) {
+            (HeightsKey::Raster(a), HeightsKey::Raster(b)) => a.ptr_eq(b),
+            (HeightsKey::Tiles { url: a, encoding: e, zoom: cached_z }, HeightsKey::Tiles { url: b, encoding: f, zoom: req_z }) => {
+                if a != b || e != f {
+                    return false;
+                }
+                if cached_z == req_z {
+                    return true;
+                }
+                if !water.sampled_shores {
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 }
 
@@ -484,19 +521,63 @@ fn still_good(water: &Water, read_at: web_time::Instant) -> bool {
 /// without it).
 fn polygons(layer: &rustgis_map::Layer, level: Option<&str>, drawn: Option<&[bool]>) -> Vec<(Vec<Vec<Coord>>, Option<f64>)> {
     let field = level.and_then(|f| layer.dataset.field_index(f));
-    let mut polygons = Vec::new();
-    for (row, ft) in layer.dataset.features.iter().enumerate() {
-        if drawn.is_some_and(|d| !d.get(row).copied().unwrap_or(false)) {
-            continue;
+    // Its conversion to longitude/latitude, made once for its polygons (none: a system that can't
+    // be converted, of which the map draws nothing either).
+    let to = layer.dataset.shown_conversion().ok();
+    let features = &layer.dataset.features;
+    // The polygons of rows `rows`, in order.
+    let of = |rows: std::ops::Range<usize>| {
+        let mut polygons = Vec::new();
+        for row in rows {
+            if drawn.is_some_and(|d| !d.get(row).copied().unwrap_or(false)) {
+                continue;
+            }
+            let Some(ft) = features.row(row) else { continue };
+            // In longitude/latitude, whatever system the layer holds its coordinates in; a polygon
+            // that can't be given there holds no water, as the map draws none of it.
+            let geometry = ft.geometry();
+            let Some(lonlat) = geometry.as_deref().zip(to.as_ref()).and_then(|(g, to)| rustgis_data::Dataset::converted_to_lonlat(to, g))
+            else {
+                continue;
+            };
+            let Geometry::Polygon(parts) = &*lonlat else { continue };
+            let given = field.and_then(|i| ft.value(i).as_f64()).filter(|v| v.is_finite());
+            for rings in parts {
+                let rings: Vec<Vec<Coord>> = rings.iter().map(|r| r.iter().map(|c| lonlat_to_merc(*c)).collect()).collect();
+                polygons.push((rings, given));
+            }
         }
-        let Some(Geometry::Polygon(parts)) = &ft.geometry else { continue };
-        let given = field.and_then(|i| ft.attrs.get(i)).and_then(rustgis_data::Value::as_f64).filter(|v| v.is_finite());
-        for rings in parts {
-            let rings: Vec<Vec<Coord>> = rings.iter().map(|r| r.iter().map(|c| lonlat_to_merc(*c)).collect()).collect();
-            polygons.push((rings, given));
-        }
+        polygons
+    };
+    // Converted on several threads, a run of rows each, and put together in row order: the same
+    // polygons as one thread. A thread the system refuses leaves its rows to this one.
+    let n = features.len();
+    let threads = if cfg!(target_arch = "wasm32") { 1 } else { rustgis_data::threads::for_items(n / ROWS_PER_THREAD) };
+    if threads <= 1 {
+        return of(0..n);
     }
-    polygons
+    let run = n.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let started: Vec<_> = (0..threads)
+            .map(|t| {
+                let rows = (t * run).min(n)..((t + 1) * run).min(n);
+                let job = std::thread::Builder::new().name("rustgis-water".into()).spawn_scoped(scope, {
+                    let rows = rows.clone();
+                    let of = &of;
+                    move || of(rows)
+                });
+                (rows, job.ok())
+            })
+            .collect();
+        let mut polygons = Vec::new();
+        for (rows, job) in started {
+            match job.map(|j| j.join()) {
+                Some(Ok(part)) => polygons.extend(part),
+                _ => polygons.extend(of(rows)),
+            }
+        }
+        polygons
+    })
 }
 
 /// The water layer named by `map`'s terrain, when it is a polygon layer there holding all its
@@ -556,7 +637,7 @@ fn drawn_rows(map: &Map, layer: &rustgis_map::Layer, camera: &Camera) -> Option<
 /// `Ground::of` runs a few times a frame, and each reads them over every row, so they are read
 /// again only when one of these changes.
 struct KeptKey {
-    rows: Weak<Vec<Feature>>,
+    rows: Weak<rustgis_data::Table>,
     fields: Vec<rustgis_data::Field>,
     query: Option<String>,
     /// The time binding's field and window.
@@ -601,6 +682,7 @@ fn shores(polygons: &[(Vec<Vec<Coord>>, Option<f64>)]) -> (f64, usize) {
 /// of `camera`, when it names a polygon layer there: the polygons that view draws.
 pub(super) fn of(map: &Map, camera: &Camera, ground: &Ground) -> Option<Arc<Water>> {
     let (layer, level) = water_layer(map)?;
+    crate::note_held_read(layer);
     let key = Key {
         rows: layer.dataset.features.allocation_key(),
         drawn: drawn_rows(map, layer, camera),
@@ -612,7 +694,7 @@ pub(super) fn of(map: &Map, camera: &Camera, ground: &Ground) -> Option<Arc<Wate
         },
     };
     if let Ok(last) = LAST.lock()
-        && let Some((_, water, _)) = last.iter().find(|(k, w, at)| k.same(&key) && still_good(w, *at))
+        && let Some((_, water, _)) = last.iter().rev().find(|(k, w, at)| k.reusable_for(&key, w) && still_good(w, *at))
     {
         return Some(water.clone());
     }
@@ -633,17 +715,36 @@ pub(super) fn of(map: &Map, camera: &Camera, ground: &Ground) -> Option<Arc<Wate
 /// 14° off the normal.
 const GLINT_SHININESS: i32 = 24;
 
-/// The sun the water glints in when no Shaded Relief layer is drawn: the hillshade's usual one,
+/// The sun of a terrain when no Shaded Relief layer is drawn: the hillshade's usual one,
 /// azimuth 315° (north-west) and altitude 45°.
-const GLINT_SUN: (f64, f64) = (315.0, 45.0);
+const USUAL_SUN: (f64, f64) = (315.0, 45.0);
+
+/// The sun that lights `map`'s terrain in a view of `camera`, its azimuth and altitude (degrees,
+/// the altitude 0 to 90): that of the first Shaded Relief layer drawn at the view's centre (shown,
+/// its groups too, within their scale ranges, and not wholly transparent, as `relief_water` takes
+/// it), or [`USUAL_SUN`].
+pub fn relief_sun(map: &Map, camera: &Camera) -> (f64, f64) {
+    let scale = map.ground_res_at(camera) / rustgis_geom::PIXEL_M;
+    let (azimuth, altitude) = map
+        .layers
+        .iter()
+        .filter(|l| map.draws_at(l, scale) && map.layer_opacity(l) > 0.0)
+        .find_map(|l| match l.raster.as_ref()?.style.renderer {
+            rustgis_map::RasterRenderer::ShadedRelief { azimuth, altitude, .. } if azimuth.is_finite() && altitude.is_finite() => {
+                Some((azimuth, altitude))
+            }
+            _ => None,
+        })
+        .unwrap_or(USUAL_SUN);
+    (azimuth, altitude.clamp(0.0, 90.0))
+}
 
 /// The least glint (a share of the way to white) worth drawing: under one level of 8-bit colour.
 const GLINT_LEAST: f64 = 0.5 / 255.0;
 
 /// A tilted view's sun glint on the terrain's water (#1915): where the flat water would reflect
 /// the sun toward the eye, its colour goes toward white, broad and faint, so the water shines a
-/// little on the sun's side. The sun is the first Shaded Relief layer drawn at the view's centre's,
-/// or [`GLINT_SUN`].
+/// little on the sun's side. The sun is [`relief_sun`]'s.
 pub(crate) struct Glint {
     water: Arc<Water>,
     /// The tilted view's camera, and its eye in the frame of [`Camera::ground_px`] (logical px).
@@ -667,19 +768,8 @@ impl Glint {
             return None;
         }
         let water = ground.water.clone()?;
-        // A Shaded Relief layer drawn at the view's centre (shown, its groups too, within their
-        // scale ranges), as `relief_water` takes it.
-        let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-        let (azimuth, altitude) = map
-            .layers
-            .iter()
-            .filter(|l| map.draws_at(l, scale))
-            .find_map(|l| match l.raster.as_ref()?.style.renderer {
-                rustgis_map::RasterRenderer::ShadedRelief { azimuth, altitude, .. } => Some((azimuth, altitude)),
-                _ => None,
-            })
-            .unwrap_or(GLINT_SUN);
-        let (a, e) = (azimuth.to_radians(), altitude.clamp(0.0, 90.0).to_radians());
+        let (azimuth, altitude) = relief_sun(map, &view.camera);
+        let (a, e) = (azimuth.to_radians(), altitude.to_radians());
         // East and south (the map's x right and y down), turned to the view's bearing as
         // `Camera::ground_px` turns the map.
         let (ux, uy) = (a.sin() * e.cos(), -a.cos() * e.cos());
@@ -738,7 +828,7 @@ impl Glint {
 
 /// How far inside the water's outline its shore band reaches, in logical pixels (#1915): a few,
 /// as relief artists draw it.
-const SHORE_PX: f32 = 4.0;
+pub(crate) const SHORE_PX: f32 = 4.0;
 
 /// The strokes the shore band is drawn with, each narrower than the one before, so it fades from
 /// the outline inward in as many steps.
@@ -813,8 +903,46 @@ pub(crate) fn paint_shore(pm: &mut crate::Canvas, water: &Water, frame: &crate::
 }
 
 #[cfg(test)]
+impl Water {
+    /// Lakes at known levels (Web Mercator rings) over `raster`, for tests elsewhere.
+    pub(crate) fn levelled(raster: Raster, lakes: Vec<(Vec<Vec<Coord>>, f64)>) -> Water {
+        Water::build(lakes.into_iter().map(|(rings, level)| (rings, Some(level))).collect(), &raster_ground(raster), MAX_SHORE_SAMPLES)
+    }
+}
+
+/// The ground of an elevation `raster` alone, for tests.
+#[cfg(test)]
+fn raster_ground(raster: Raster) -> Ground {
+    Ground { heights: Heights::Raster { raster: Arc::new(raster), wrap_width: None }, exaggeration: 1.0, body: 1.0, water: None }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A water layer held in another system holds its water where the same layer held in
+    /// longitude/latitude does (#2032 C2).
+    #[test]
+    fn a_held_water_layer_gives_the_same_polygons() {
+        use rustgis_data::{Dataset, GeometryType};
+        let ring = |x: f64, y: f64| {
+            vec![Coord::new(x, y), Coord::new(x + 0.01, y), Coord::new(x + 0.01, y + 0.01), Coord::new(x, y + 0.01), Coord::new(x, y)]
+        };
+        let mut d = Dataset::new("lake", GeometryType::Polygon, vec![]);
+        d.push(Some(Geometry::Polygon(vec![vec![ring(11.5, 48.7)], vec![ring(11.52, 48.71)]])), vec![]);
+        let plain = rustgis_map::Layer::new(1, d.clone());
+        d.hold_in(rustgis_data::raster::Crs::Epsg(32632)).unwrap();
+        let held = rustgis_map::Layer::new(2, d);
+        let (a, b) = (polygons(&plain, None, None), polygons(&held, None, None));
+        assert_eq!(a.len(), 2);
+        assert_eq!(a.len(), b.len());
+        for ((ra, _), (rb, _)) in a.iter().zip(&b) {
+            assert_eq!(ra.len(), rb.len());
+            for (x, y) in ra.iter().flatten().zip(rb.iter().flatten()) {
+                assert!((x.x - y.x).abs() < 1e-3 && (x.y - y.y).abs() < 1e-3, "{x:?} vs {y:?}");
+            }
+        }
+    }
 
     fn square(x0: f64, y0: f64, side: f64) -> Vec<Coord> {
         vec![Coord::new(x0, y0), Coord::new(x0 + side, y0), Coord::new(x0 + side, y0 + side), Coord::new(x0, y0 + side)]
@@ -871,6 +999,7 @@ mod tests {
                 read: std::cell::RefCell::new(read),
                 pending: std::cell::RefCell::new(false),
                 waiting: std::cell::RefCell::new(std::collections::HashSet::new()),
+                unheighted: std::cell::RefCell::new(std::collections::HashSet::new()),
             },
             exaggeration: 2.0,
             body: 1.0,
@@ -885,6 +1014,8 @@ mod tests {
                 depth: Some(300.0),
                 walls: rustgis_map::view::BLOCK_WALLS,
                 walls_layer: None,
+                walls_top: None,
+                water: None,
                 shape: rustgis_map::view::BlockShape::Box,
             }),
             water: None,
@@ -924,7 +1055,7 @@ mod tests {
         assert!((f.height(at(0.25, 0.0)).unwrap() - shore).abs() < 0.05 * shore);
         // An edited layer is read again: the lake moved off the slope leaves it on the ground.
         let l = m.layers.iter_mut().find(|l| l.name == "lagos").unwrap();
-        l.dataset.features.clear();
+        l.dataset.features.truncate_rows(0);
         let g = Ground::of(&m, &camera).unwrap();
         assert_eq!(g.height(at(0.25, 0.0)), g.raw_height(at(0.25, 0.0)).map(|h| h * 2.0));
         // No water layer of that name: the ground as before.
@@ -952,9 +1083,9 @@ mod tests {
         lagos(&mut m).definition_query = Some("nivel > 0".into());
         assert_eq!(flat(&m), (false, true, 0), "the query keeps the reservoir only");
         // The rows the query kept are kept for the next view, not for edited features.
-        lagos(&mut m).dataset.features[0].attrs[0] = rustgis_data::Value::Float(3000.0);
+        lagos(&mut m).dataset.features.set_value(0, 0, rustgis_data::Value::Float(3000.0));
         assert_eq!(flat(&m), (true, true, 0), "the pond given a level: the query keeps it");
-        lagos(&mut m).dataset.features[0].attrs[0] = rustgis_data::Value::Null;
+        lagos(&mut m).dataset.features.set_value(0, 0, rustgis_data::Value::Null);
         assert_eq!(flat(&m), (false, true, 0));
         lagos(&mut m).definition_query = None;
         assert_eq!(flat(&m), (true, true, 1), "the query taken off: the water read again");
@@ -1172,6 +1303,7 @@ mod tests {
                 read: std::cell::RefCell::new(read),
                 pending: std::cell::RefCell::new(false),
                 waiting: std::cell::RefCell::new(std::collections::HashSet::new()),
+                unheighted: std::cell::RefCell::new(std::collections::HashSet::new()),
             },
             exaggeration: 1.0,
             body: 1.0,
@@ -1208,6 +1340,7 @@ mod tests {
                 read: std::cell::RefCell::new(read),
                 pending: std::cell::RefCell::new(pending),
                 waiting: std::cell::RefCell::new(std::collections::HashSet::new()),
+                unheighted: std::cell::RefCell::new(std::collections::HashSet::new()),
             },
             exaggeration: 1.0,
             body: 1.0,
@@ -1276,8 +1409,7 @@ mod tests {
             "Float32",
         )
         .unwrap();
-        let g =
-            Ground { heights: Heights::Raster { raster: Arc::new(raster), wrap_width: None }, exaggeration: 1.0, body: 1.0, water: None };
+        let g = raster_ground(raster);
         let c = cell_size(&g).unwrap();
         assert!((c - 1.0).abs() < 1e-6, "{c}");
     }
@@ -1350,10 +1482,23 @@ mod tests {
                 z_factor: 1.0,
                 shadow: 0.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.0,
                 rock: None,
                 ambient: None,
                 balanced: false,
+                shadow_softness: None,
+                aerial: 0.0,
+                terrain_type: 0.0,
+                flats: None,
+                generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
+                adapt: 0.0,
+                z_adjust: None,
+                tones: None,
+                rock_hachures: None,
+                stops: None,
             };
         };
         let camera = rustgis_map::Camera { center: lonlat_to_merc(Coord::new(0.35, -0.05)), res: 300.0, bearing: 0.0, pitch: 0.0 };
@@ -1405,10 +1550,23 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
             balanced: false,
+            shadow_softness: None,
+            aerial: 0.0,
+            terrain_type: 0.0,
+            flats: None,
+            generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
+            z_adjust: None,
+            tones: None,
+            rock_hachures: None,
+            stops: None,
         };
         camera.center = lonlat_to_merc(Coord::new(0.35, -0.3));
         let view = crate::View { width: 300.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
@@ -1456,10 +1614,23 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
             balanced: false,
+            shadow_softness: None,
+            aerial: 0.0,
+            terrain_type: 0.0,
+            flats: None,
+            generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
+            z_adjust: None,
+            tones: None,
+            rock_hachures: None,
+            stops: None,
         };
         let camera = rustgis_map::Camera { center: lonlat_to_merc(Coord::new(0.25, -0.1)), res: 300.0, bearing: 0.0, pitch: 0.0 };
         let view = crate::View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
@@ -1490,10 +1661,23 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
             balanced: false,
+            shadow_softness: None,
+            aerial: 0.0,
+            terrain_type: 0.0,
+            flats: None,
+            generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
+            z_adjust: None,
+            tones: None,
+            rock_hachures: None,
+            stops: None,
         };
         let camera = rustgis_map::Camera { center: lonlat_to_merc(Coord::new(0.35, -0.05)), res: 300.0, bearing: 0.0, pitch: 0.0 };
         let view = crate::View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
@@ -1535,10 +1719,23 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
             balanced: false,
+            shadow_softness: None,
+            aerial: 0.0,
+            terrain_type: 0.0,
+            flats: None,
+            generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
+            adapt: 0.0,
+            z_adjust: None,
+            tones: None,
+            rock_hachures: None,
+            stops: None,
         };
         m.view.terrain.as_mut().unwrap().water.as_mut().unwrap().glint = glint;
         camera.center = lonlat_to_merc(Coord::new(0.35, -0.3));
@@ -1627,9 +1824,21 @@ mod tests {
         let dem = m.layers.iter().find(|l| l.raster.is_some()).map(|l| l.id).unwrap();
         m.layer_mut(dem).unwrap().max_scale = Some(1e12);
         let north_west = sun(&m);
-        let (a, e) = (GLINT_SUN.0.to_radians(), GLINT_SUN.1.to_radians());
+        let (a, e) = (USUAL_SUN.0.to_radians(), USUAL_SUN.1.to_radians());
         let want = [a.sin() * e.cos(), -a.cos() * e.cos(), e.sin()];
         assert!(north_west.iter().zip(want).all(|(s, w)| (s - w).abs() < 1e-9), "{north_west:?} against {want:?}");
+        // Wholly transparent, by itself or its group, the relief's sun is not used either.
+        m.layer_mut(dem).unwrap().max_scale = None;
+        m.layer_mut(dem).unwrap().transparency = 100.0;
+        let transparent = sun(&m);
+        assert!(transparent.iter().zip(want).all(|(s, w)| (s - w).abs() < 1e-9), "transparent: {transparent:?} against {want:?}");
+        m.layer_mut(dem).unwrap().transparency = 0.0;
+        let mut g = rustgis_map::LayerGroup::new("g");
+        g.children = vec![dem];
+        g.transparency = 100.0;
+        m.groups.push(g);
+        let grouped = sun(&m);
+        assert!(grouped.iter().zip(want).all(|(s, w)| (s - w).abs() < 1e-9), "grouped: {grouped:?} against {want:?}");
     }
 
     /// The test hill's lake drawn in mid-blue over a Shaded Relief, seen from straight above
@@ -1808,5 +2017,41 @@ mod tests {
         };
         assert!(pending(0.35), "the band's shore tiles are waited for");
         assert!(!pending(0.0), "nothing read without the band");
+    }
+
+    #[test]
+    fn water_cache_reuses_level_field_water_across_zooms_only() {
+        let mut ds = rustgis_data::Dataset::new("lakes", rustgis_data::GeometryType::Polygon, vec![]);
+        ds.push(None, vec![]);
+        let key_at = |zoom, encoding| Key {
+            rows: ds.features.allocation_key(),
+            drawn: None,
+            layer: "lakes".into(),
+            level: None,
+            heights: HeightsKey::Tiles { url: "https://e.com/{z}/{x}/{y}.png".into(), encoding, zoom },
+        };
+        let empty = |sampled_shores, retry| Water {
+            lakes: Vec::new(),
+            extent: Extent::EMPTY,
+            cols: 1,
+            rows: 1,
+            cells: vec![Vec::new()],
+            broad: BroadGrid { extent: Extent::EMPTY, side: 1, cells: vec![Vec::new()] },
+            unlevelled: 0,
+            coarse: 0,
+            retry,
+            sampled_shores,
+        };
+        let k10 = key_at(10, TerrainEncoding::Terrarium);
+        let complete = empty(true, None);
+        assert!(k10.reusable_for(&key_at(10, TerrainEncoding::Terrarium), &complete), "same zoom reuses shore read");
+        assert!(
+            !k10.reusable_for(&key_at(8, TerrainEncoding::Terrarium), &complete),
+            "different zoom re-reads to stay view-history independent"
+        );
+        assert!(!k10.reusable_for(&key_at(11, TerrainEncoding::Terrarium), &complete), "zooming in re-reads finer shores");
+        assert!(!k10.reusable_for(&key_at(10, TerrainEncoding::Mapbox), &complete), "different encoding never reuses");
+        let level_only = empty(false, None);
+        assert!(k10.reusable_for(&key_at(15, TerrainEncoding::Terrarium), &level_only), "level-field water ignores tile zoom");
     }
 }

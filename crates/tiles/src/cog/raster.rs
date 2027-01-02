@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rustgis_data::raster::{ColorHint, Raster};
 use web_time::Instant;
 
-use super::{AT_ONCE, BUDGET, Bands, Info, RETRY, TileState, fetch_all, get_tile, split, tiles, with_info};
+use super::{AT_ONCE, BUDGET, Bands, Info, RETRY, TileState, get_tile, split, tiles, with_info};
 
 /// The most samples (every band) of the overview a layer holds.
-const OVERVIEW_SAMPLES: usize = if cfg!(target_arch = "wasm32") { 1 << 20 } else { 2 << 20 };
+pub const OVERVIEW_SAMPLES: usize = if cfg!(target_arch = "wasm32") { 1 << 20 } else { 2 << 20 };
 /// The most chunks read for it.
 const OVERVIEW_CHUNKS: usize = 512;
 /// The most chunks of the coarsest level, held when no level fits [`OVERVIEW_SAMPLES`] (a file
@@ -29,6 +29,19 @@ pub const WINDOW_SAMPLES: usize = 16 << 20;
 /// in at most [`OVERVIEW_CHUNKS`] chunks, else the coarsest when it fits half the tiles kept in at
 /// most [`FALLBACK_CHUNKS`]; `None` when not even that does (a large image without overviews).
 pub fn overview_level(info: &Info) -> Option<usize> {
+    overview_choice(info).ok()
+}
+
+/// Why no image can be held within the overview limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverviewRefusal {
+    NoImage,
+    NoOverviews,
+    IncompleteScan,
+    CoarsestTooLarge { width: u32, height: u32, bands: usize },
+}
+
+pub fn overview_choice(info: &Info) -> Result<usize, OverviewRefusal> {
     let layout = &info.layout;
     let bands = layout.bands.max(1);
     let planes = if layout.planar { bands } else { 1 };
@@ -50,20 +63,123 @@ pub fn overview_level(info: &Info) -> Option<usize> {
             let (samples, chunks) = size(layout.levels.get(last)?);
             (samples <= BUDGET / 2 && chunks <= FALLBACK_CHUNKS).then_some(last)
         })
+        .ok_or_else(|| match layout.levels.last() {
+            None => OverviewRefusal::NoImage,
+            Some(_) if !layout.scan_complete => OverviewRefusal::IncompleteScan,
+            Some(_) if layout.levels.len() == 1 && !layout.discarded_overviews => OverviewRefusal::NoOverviews,
+            Some(l) => OverviewRefusal::CoarsestTooLarge { width: l.width, height: l.height, bands },
+        })
+}
+
+/// Chooses a level for the native uncached hold. The existing small-level choices also
+/// work for a local read. Larger coarsest overviews use the loader's separate output budget,
+/// since their decoded tiles will never occupy the drawing cache.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn local_overview_choice(info: &Info) -> Result<usize, OverviewRefusal> {
+    if !info.layout.scan_complete {
+        return Err(OverviewRefusal::IncompleteScan);
+    }
+    overview_choice(info).or_else(|reason| {
+        let levels = &info.layout.levels;
+        let index = levels.len().saturating_sub(1);
+        let planes = if info.layout.planar { info.layout.bands.max(1) } else { 1 };
+        levels
+            .get(index)
+            .filter(|level| index > 0 && (level.tiles() as usize).saturating_mul(planes) <= FALLBACK_CHUNKS)
+            .map(|_| index)
+            .ok_or(reason)
+    })
 }
 
 /// Reads a file's overview (see [`overview_level`]) as a raster, every band, then calls `done`.
 /// The raster says it is an overview of the full image when it is one.
 pub fn overview(url: &str, done: Box<dyn FnOnce(Result<Raster, String>) + Send>) {
     let file = split(url).0.to_string();
+    // The read's Cancel (a layer's overview read installs one as it starts it), looked at before
+    // each batch of tiles: the header may land later, on another thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    let probe = rustgis_data::progress::current();
+    #[cfg(target_arch = "wasm32")]
+    let probe: Option<Arc<dyn rustgis_data::progress::Probe>> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    if super::is_local_file(&file) {
+        return local_overview(file, done);
+    }
     let f = file.clone();
     with_info(
         &file,
         Box::new(move |r| match r {
-            Ok(info) => read_overview(info, f, done),
+            Ok(info) => read_overview(info, f, probe, done),
             Err(e) => done(Err(e)),
         }),
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_overview(path: String, done: Box<dyn FnOnce(Result<Raster, String>) + Send>) {
+    spawn_local_overview(
+        path,
+        |path| {
+            super::area::info_blocking(path).and_then(|info| super::drawn(info, false)).and_then(|info| local_overview_blocking(path, info))
+        },
+        done,
+    );
+}
+
+/// Reads a complete local overview asynchronously from the header Add Data admitted.
+/// `settle` handles any fallback on that same worker, before reporting completion.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn local_overview_for_header<T: Send + 'static>(
+    path: String,
+    info: Arc<Info>,
+    settle: impl FnOnce(Result<Raster, String>) -> Result<T, String> + Send + 'static,
+    done: Box<dyn FnOnce(Result<T, String>) + Send>,
+) {
+    spawn_local_overview(path, |path| settle(local_overview_blocking(path, info)), done);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_local_overview<T: Send + 'static>(
+    path: String,
+    read: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+    done: Box<dyn FnOnce(Result<T, String>) + Send>,
+) {
+    use rustgis_data::progress;
+    let ceiling = crate::cache::ceiling_for(&path);
+    if let Err(error) = super::local_read_allowed(&path, ceiling) {
+        done(Err(error));
+        return;
+    }
+    let still = crate::cache::current_still();
+    let probe = progress::current();
+    // The file is read under the open guard of the run that asked, as its header is (#4005).
+    let guard = rustgis_data::open_guard::current();
+    let observe = rustgis_data::provenance::active();
+    let done = Arc::new(Mutex::new(Some(done)));
+    let worker = done.clone();
+    let started = std::thread::Builder::new().name("TIFF overview".into()).spawn(move || {
+        // The files read are observed here when the caller's command lists them (#5265): `done`
+        // is called inside the capture, to take them (`rustgis_data::provenance::current`).
+        let _capture = observe.then(rustgis_data::provenance::Capture::start);
+        rustgis_data::open_guard::with_guard(guard, || {
+            crate::cache::with_optional_still(still, || {
+                let _probe = progress::install(probe);
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let answer = read(&path);
+                    crate::cache::check_still(&crate::cache::current_still()).and(answer)
+                }))
+                .unwrap_or_else(|_| Err(format!("{path}: reading the TIFF overview panicked")));
+                if let Some(done) = worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    done(answer);
+                }
+            })
+        });
+    });
+    if let Err(error) = started
+        && let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        crate::cache::caller_callback(done)(Err(format!("could not start reading the TIFF overview: {error}")));
+    }
 }
 
 /// [`overview`], waited for (natively; at most two minutes).
@@ -74,17 +190,134 @@ pub fn overview_blocking(url: &str) -> Result<Raster, String> {
     rx.recv_timeout(rustgis_data::raster::IN_PLACE_WAIT).map_err(|_| format!("{}: no answer in two minutes", split(url).0))?
 }
 
-fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raster, String>) + Send>) {
-    let Some(coarsest) = info.layout.levels.last() else {
-        done(Err(format!("{url}: the GeoTIFF has no image")));
-        return;
+/// A header-only drawing grid: one transparent cell per band spanning the full image.
+/// Its bands carry the source's metadata and a provisional display range.
+pub fn display_grid(path: &str, info: &Info, scaled: bool) -> Result<Raster, String> {
+    let layout = &info.layout;
+    let full = layout.levels.first().ok_or("the GeoTIFF has no image")?;
+    let mut transform = layout.transform;
+    transform.pixel_width *= f64::from(full.width);
+    transform.pixel_height *= f64::from(full.height);
+    let mut raster = Raster::unmeasured(
+        file_name(path),
+        1,
+        1,
+        vec![vec![f32::NAN]; layout.bands],
+        transform,
+        layout.crs,
+        layout.nodata,
+        layout.color.clone(),
+        layout.data_type,
+    )
+    .map_err(|e| e.to_string())?;
+    raster.overview = Some((full.width, full.height));
+    rustgis_data::raster::cog::describe_overview(&mut raster, path, layout, 0, Vec::new());
+    // What scaling applied, said as `physical_units` says it of the overview: a preview whose
+    // overview never lands says it from here.
+    if scaled {
+        let (applied, _) = raster.to_physical_counted();
+        raster.lost.extend(applied.into_iter().map(rustgis_data::loss::Note::plain));
+    }
+    let range = match layout.sample_bits {
+        Some(bits @ (1 | 2 | 4)) => (0.0, f32::from((1u16 << bits) - 1)),
+        _ => super::type_range(layout, false),
     };
-    let Some((level, l)) = overview_level(&info).and_then(|i| Some((i, info.layout.levels.get(i)?))) else {
-        done(Err(format!(
-            "{url}: its smallest image, {} × {} with {} band(s), is too large to hold as the layer's overview: \
-             a GeoTIFF with overviews (as GDAL's COG driver or gdaladdo make) is read in place",
-            coarsest.width, coarsest.height, info.layout.bands
-        )));
+    #[cfg(not(target_arch = "wasm32"))]
+    let sidecar = info.revision.get().and_then(|revision| revision.pam.parsed());
+    #[cfg(target_arch = "wasm32")]
+    let sidecar: Option<Arc<rustgis_data::raster::pam::Pam>> = None;
+    for (i, band) in raster.bands.iter_mut().enumerate() {
+        let stored = sidecar
+            .as_deref()
+            .and_then(|p| p.band(i + 1))
+            .and_then(|b| b.stats)
+            .or_else(|| layout.described.as_ref().and_then(|p| p.band(i + 1)).and_then(|b| b.stats));
+        let (mut min, mut max) = stored.map_or((f64::from(range.0), f64::from(range.1)), |s| (s.min, s.max));
+        if let Some(scale) = raster.applied_scales.get(i).copied().flatten() {
+            min = min * scale.scale + scale.offset;
+            max = max * scale.scale + scale.offset;
+        }
+        band.stats.min = min.min(max);
+        band.stats.max = min.max(max);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(revision) = info.revision.get() {
+        let file = std::path::Path::new(path);
+        rustgis_data::provenance::path(file);
+        revision.pam.record_inputs(file);
+        raster.set_source_revision(revision.file.clone());
+        raster.set_pam_snapshot(revision.pam.clone());
+    }
+    Ok(raster)
+}
+
+/// Reads the overview from the exact local header that passed admission. Looking it up a
+/// second time could use a replacement file whose layout has not passed that check.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn local_overview_blocking(path: &str, info: Arc<Info>) -> Result<Raster, String> {
+    super::local_read_allowed(path, crate::cache::ceiling_for(path))?;
+    crate::cache::check_still(&crate::cache::current_still())?;
+    rustgis_data::progress::check().map_err(|error| error.to_string())?;
+    let revision = info.revision.get().ok_or("the local TIFF header has no verified file revision")?;
+    if !revision.current(path) {
+        super::retire_local(path, &info);
+        return Err(format!("{path}: {}", super::LOCAL_CHANGED));
+    }
+    let level = local_overview_choice(&info).map_err(|reason| format!("{path}: {}", overview_error(&info, reason)))?;
+    let path_on_disk = std::path::Path::new(path);
+    let hold = rustgis_data::raster::cog::hold_local_level(path_on_disk, &revision.file, &info.header, &info.layout, level);
+    rustgis_data::progress::check().map_err(|error| error.to_string())?;
+    if hold.is_err() && !revision.current(path) {
+        super::retire_local(path, &info);
+        return Err(format!("{path}: {}", super::LOCAL_CHANGED));
+    }
+    let hold = hold.map_err(|error| format!("{path}: {error}"))?;
+    let mut raster =
+        hold.into_raster(&file_name(path), path, &info.layout, level, revision.file.clone()).map_err(|error| format!("{path}: {error}"))?;
+    rustgis_data::progress::check().map_err(|error| error.to_string())?;
+    if !revision.current(path) {
+        super::retire_local(path, &info);
+        return Err(format!("{path}: {}", super::LOCAL_CHANGED));
+    }
+    revision.pam.record_inputs(path_on_disk);
+    raster.set_pam_snapshot(revision.pam.clone());
+    crate::cache::check_still(&crate::cache::current_still())?;
+    info.remote.check().map_err(|error| format!("{path}: {error}"))?;
+    Ok(raster)
+}
+
+fn overview_error(info: &Info, reason: OverviewRefusal) -> String {
+    match reason {
+        OverviewRefusal::NoImage => "the GeoTIFF has no image".to_string(),
+        OverviewRefusal::NoOverviews => {
+            "the GeoTIFF has no overviews and the full image is too large to hold. Add smaller overviews to read it in place".to_string()
+        }
+        OverviewRefusal::IncompleteScan => {
+            info.layout.scan_stop_reason().unwrap_or("the TIFF image directory scan ended before a usable overview was found").to_string()
+        }
+        OverviewRefusal::CoarsestTooLarge { width, height, bands } => format!(
+            "the smallest usable image ({width} × {height}, {bands} bands) exceeds the in-place overview limit. Use a smaller area or a coarser overview"
+        ),
+    }
+}
+
+/// Reads the level a layer holds ([`overview_level`]), every band, its tiles asked for together,
+/// as a raster with what the header says of it. The shared cache verifies remote ranges.
+fn read_overview(
+    info: Arc<Info>,
+    url: String,
+    probe: Option<Arc<dyn rustgis_data::progress::Probe>>,
+    done: Box<dyn FnOnce(Result<Raster, String>) + Send>,
+) {
+    let level = match overview_choice(&info) {
+        Ok(level) => level,
+        Err(reason) => {
+            done(Err(format!("{url}: {}", overview_error(&info, reason))));
+            return;
+        }
+    };
+    let Some(l) = info.layout.levels.get(level) else {
+        done(Err(format!("{url}: no such overview")));
         return;
     };
     let bands: Vec<usize> = (0..info.layout.bands.max(1)).collect();
@@ -95,11 +328,13 @@ fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raste
     };
     let (w, h) = (l.width, l.height);
     let i = info.clone();
-    fetch_all(
+    let stop = probe.map(|probe| -> super::Stop { Arc::new(move || probe.cancelled()) });
+    super::fetch_all_until(
         info,
         url.clone(),
         level,
         (0..n).collect(),
+        stop,
         Box::new(move |r| {
             done(r.and_then(|got| {
                 let (data, _) = assemble(&i, level, (0, w), (0, h), &bands, |c| got.get(c as usize).cloned());
@@ -116,19 +351,30 @@ fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raste
                     i.layout.data_type,
                 )
                 .map_err(|e| format!("{url}: {e}"))?;
-                if let Some(full) = i.layout.levels.first().filter(|_| level > 0) {
-                    r.overview = Some((full.width, full.height));
-                }
-                // What the header holds for a raster: its colour table (drawn grey in place; the
-                // layer's symbology colours it), the bands' and classes' names, and what was lost.
-                if let Some(table) = &i.layout.palette {
-                    r.color = ColorHint::Palette(table.clone());
-                }
-                r.lost = i.layout.lost.clone();
-                if let Some(described) = &i.layout.described {
-                    r.apply_pam(described, rustgis_data::raster::pam::GDAL_METADATA);
-                }
-                r.source = Some(url.clone());
+                // The values `f32` rounded as the overview's tiles were decoded, by band, as the
+                // whole-file reader counts them for the overview it reads: said when the layer is
+                // added.
+                // Only a tile's pixels inside the image count: an edge tile's padding isn't held.
+                let (tw, th, across) = (l.tile_width.max(1), l.tile_height.max(1), l.across().max(1));
+                let rounded: Vec<u64> = bands
+                    .iter()
+                    .map(|&b| {
+                        let mut n = 0u64;
+                        for tile in 0..l.tiles() {
+                            let Some((c, at)) = i.layout.chunk(l, tile, b) else { continue };
+                            let Some(t) = got.get(c as usize).filter(|t| t.may_round(at)) else { continue };
+                            let (x0, y0) = ((tile % across).saturating_mul(tw), (tile / across).saturating_mul(th));
+                            let (cols, rows) = (tw.min(w.saturating_sub(x0)), th.min(h.saturating_sub(y0)));
+                            for y in 0..rows {
+                                for x in 0..cols {
+                                    n += u64::from(t.rounded_at(at, (y * tw + x) as usize));
+                                }
+                            }
+                        }
+                        n
+                    })
+                    .collect();
+                rustgis_data::raster::cog::describe_overview(&mut r, &url, &i.layout, level, rounded);
                 Ok(r)
             }))
         }),
@@ -138,7 +384,7 @@ fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raste
 /// A file's name, from its address (without its query).
 fn file_name(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
-    path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("raster").to_string()
+    path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("raster").to_string()
 }
 
 /// The chunks a window of a level needs, of the bands given (each band of a tile its own chunk
@@ -165,12 +411,49 @@ fn chunks_of(info: &Info, level: usize, cols: (u32, u32), rows: (u32, u32), band
 /// tiles of the level before stay while its own arrive. One that doesn't is read from a coarser
 /// level.
 pub fn fits(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands: &[usize]) -> bool {
-    let Ok(Some(info)) = super::info(split(url).0) else { return true };
-    let Some(l) = info.layout.levels.get(level) else { return false };
-    let per_chunk = (l.tile_width as usize) * (l.tile_height as usize) * info.layout.chunk_bands();
-    let n = chunks_of(&info, level, cols, rows, bands).len();
-    ((cols.1.saturating_sub(cols.0)) as usize).saturating_mul(rows.1.saturating_sub(rows.0) as usize) <= WINDOW_SAMPLES
-        && n.saturating_mul(per_chunk) <= BUDGET / 2
+    let Ok(Some(info)) = super::info(split(url).0) else {
+        return true;
+    };
+    fits_with_info(&info, url, level, cols, rows, bands)
+}
+
+/// Tests the view against the same header used to choose its level and read its tiles.
+pub fn fits_with_info(info: &Info, url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands: &[usize]) -> bool {
+    fits_ranges_with_info(info, url, level, &[cols], rows, bands)
+}
+
+/// Tests all the pieces of one view against one cache budget. A view that wraps at the seam
+/// supplies two column ranges; a tile column touched by both is charged once.
+pub fn fits_ranges_with_info(info: &Info, url: &str, level: usize, cols: &[(u32, u32)], rows: (u32, u32), bands: &[usize]) -> bool {
+    let Some(l) = info.layout.levels.get(level) else {
+        return false;
+    };
+    let (first, second) = match cols {
+        [first] => (*first, (0, 0)),
+        [first, second] => (*first, *second),
+        _ => return false,
+    };
+    let len = |(lo, hi): (u32, u32)| hi.saturating_sub(lo) as usize;
+    let width = len(first).max(len(second));
+    if width.saturating_mul(len(rows)) > WINDOW_SAMPLES {
+        return false;
+    }
+    // Count the in-bounds columns and rows before allocating any keys.
+    let axis = |(lo, hi): (u32, u32), size: u32, step: u32| {
+        let hi = hi.min(size);
+        let step = step.max(1);
+        if lo < hi { (lo / step, hi.div_ceil(step)) } else { (0, 0) }
+    };
+    let first = axis(first, l.width, l.tile_width);
+    let second = axis(second, l.width, l.tile_width);
+    let shared = len((first.0.max(second.0), first.1.min(second.1)));
+    let columns = (len(first) - shared).saturating_add(len(second));
+    let rows = len(axis(rows, l.height, l.tile_height));
+    // A chunky tile supplies all bands; a planar tile supplies one distinct band.
+    let planes = if info.layout.planar { bands.iter().collect::<HashSet<_>>().len() } else { usize::from(!bands.is_empty()) };
+    let n = columns.saturating_mul(rows).saturating_mul(planes);
+    let decoded = info.estimated_decoded_tile_bytes(l);
+    n.saturating_mul(super::cache_entry_bytes(split(url).0, decoded)) <= super::tile_budget() / 2
 }
 
 /// The part of a level in view, as [`window`] has it now.
@@ -183,13 +466,20 @@ pub struct Window {
     /// Tiles in it couldn't be read lately (other levels stand in for them, and they are asked
     /// for again when their wait is over).
     pub failed: bool,
+    /// The scale and offset of each band read, in the order asked for, as the header the window
+    /// was read with gives them ([`rustgis_data::raster::cog::layout_scalings`]): `None` for a band
+    /// without one. A reader putting its values in physical units scales by these, so a file
+    /// rewritten since its layer was read is drawn as it now says.
+    pub scalings: Vec<Option<rustgis_data::raster::pam::Scaling>>,
 }
 
 /// Tiles whose read failed lately, and until when they aren't asked for again ([`RETRY`] after, or
 /// as long as their server asked to be left), so a map drawn again and again doesn't ask for them
-/// each time. The map is drawn again when that time comes.
-pub(super) fn failed() -> &'static Mutex<HashMap<(String, usize, u32), Instant>> {
-    static F: OnceLock<Mutex<HashMap<(String, usize, u32), Instant>>> = OnceLock::new();
+/// each time. A cooldown belongs to its header, so neither an earlier failure nor a late old
+/// completion suppresses tiles of a replacement. The map is drawn again when the wait ends.
+type FailedKey = (String, usize, u32, u64);
+pub(super) fn failed() -> &'static Mutex<HashMap<FailedKey, Instant>> {
+    static F: OnceLock<Mutex<HashMap<FailedKey, Instant>>> = OnceLock::new();
     F.get_or_init(Mutex::default)
 }
 
@@ -201,9 +491,15 @@ const MAX_FAILED: usize = 4096;
 /// then; a dropped or retired read is no resource failure (see [`crate::cache::keep_failure`]):
 /// not remembered, it is asked for again when it is drawn next, and the tiles that
 /// pushed it out draw the map as they land.
-fn tile_landed(key: (String, usize, u32), r: &Result<Bands, String>) {
+fn tile_landed(key: FailedKey, r: &Result<Bands, String>) {
     match r {
-        Err(e) if e == super::REACH_CHANGED || !crate::cache::keep_failure(e, &crate::cache::current_still()) => return,
+        Err(e)
+            if e == super::REACH_CHANGED
+                || super::revision_changed(e)
+                || !crate::cache::keep_failure(e, &crate::cache::current_still()) =>
+        {
+            return;
+        }
         Err(e) => {
             let until = Instant::now() + crate::cache::retry_wait(e, RETRY);
             remember_failed(&mut failed().lock().unwrap_or_else(|e| e.into_inner()), key, until);
@@ -222,16 +518,35 @@ pub fn asked(file: &str, level: usize) -> usize {
     t.map.iter().filter(|((u, l, _), s)| u == file && *l == level && matches!(s, TileState::Ready(..) | TileState::Loading(..))).count()
 }
 
+/// The ready chunks protected for this file, for renderer tests.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub fn protected(file: &str, level: usize) -> HashSet<u32> {
+    let t = tiles().lock().unwrap_or_else(|e| e.into_inner());
+    t.map
+        .iter()
+        .filter_map(|(key, state)| match state {
+            TileState::Ready(_, _, _, _, header) if key.0 == file && key.1 == level && t.is_visible(key, *header) => Some(key.2),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Forgets the failed tiles of `file` (`None`: of every file), so they are asked for at once: a
 /// login or a connection changed (see [`crate::cache::forget`] and [`crate::cache::clear`]).
 pub(super) fn forget_failed(file: Option<&str>) {
     forget_failed_in(&mut failed().lock().unwrap_or_else(|e| e.into_inner()), file);
 }
 
-fn forget_failed_in(f: &mut HashMap<(String, usize, u32), Instant>, file: Option<&str>) {
+/// Forgets the failed tiles of every file `of` picks.
+pub(super) fn forget_failed_where(of: impl Fn(&str) -> bool) {
+    failed().lock().unwrap_or_else(|e| e.into_inner()).retain(|(u, ..), _| !of(u));
+}
+
+fn forget_failed_in(f: &mut HashMap<FailedKey, Instant>, file: Option<&str>) {
     match file {
         None => f.clear(),
-        Some(file) => f.retain(|(u, _, _), _| u != file),
+        Some(file) => f.retain(|(u, ..), _| u != file),
     }
 }
 
@@ -239,7 +554,7 @@ fn forget_failed_in(f: &mut HashMap<(String, usize, u32), Instant>, file: Option
 /// first; failing that, the one whose wait ends soonest (asked for again a little early, once)
 /// makes room, rather than the new one, which would be asked for again at each draw, whatever its
 /// server asked for.
-fn remember_failed(f: &mut HashMap<(String, usize, u32), Instant>, key: (String, usize, u32), until: Instant) {
+fn remember_failed(f: &mut HashMap<FailedKey, Instant>, key: FailedKey, until: Instant) {
     if f.len() >= MAX_FAILED && !f.contains_key(&key) {
         let now = Instant::now();
         f.retain(|_, at| now < *at);
@@ -259,29 +574,115 @@ fn remember_failed(f: &mut HashMap<(String, usize, u32), Instant>, key: (String,
 /// goes up as each lands, so the map is drawn again.
 pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands: &[usize], color: ColorHint) -> Result<Window, String> {
     let file = split(url).0;
-    let Some(info) = super::info(file)? else { return Ok(Window { raster: None, pending: true, failed: false }) };
+    let Some(info) = super::info(file)? else { return Ok(Window { raster: None, pending: true, failed: false, scalings: Vec::new() }) };
+    window_with_info(&info, file, level, cols, rows, bands, color)
+}
+
+/// Gives the screen's local tiles priority over unrelated reads. A view that wraps at
+/// the longitude seam supplies both column ranges together.
+/// Retiring a remote header invalidates its rendered tiles, but its decoded tiles age
+/// out of this cache. Keep remote tiles evictable so a retired version cannot retain priority.
+pub fn protect_window(info: &Info, url: &str, level: usize, cols: &[(u32, u32)], rows: (u32, u32), bands: &[usize]) {
+    let file = split(url).0;
+    if !info.uses_stored_tiles()
+        || crate::cache::check_still(&crate::cache::current_still()).is_err()
+        || !info.reach.within(crate::cache::ceiling_for(file))
+        || crate::logins::check(file).is_err()
+        || !fits_ranges_with_info(info, file, level, cols, rows, bands)
+    {
+        return;
+    }
+    let chunks = cols
+        .iter()
+        .map(|&cols| chunks_of(info, level, cols, rows, bands))
+        .reduce(|mut first, second| {
+            first.extend(second);
+            first
+        })
+        .unwrap_or_default();
+    let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
+    // Retirement invalidates the header before taking this lock to drop its tiles.
+    if info.remote.check().is_ok() {
+        t.show(file, super::Visible { header: info.id, level, chunks });
+    }
+}
+
+/// Assembles a window from the verified header that supplied the view's geometry.
+pub fn window_with_info(
+    info: &Arc<Info>,
+    url: &str,
+    level: usize,
+    cols: (u32, u32),
+    rows: (u32, u32),
+    bands: &[usize],
+    color: ColorHint,
+) -> Result<Window, String> {
+    window_for_display(info, url, level, cols, rows, bands, color, None)
+}
+
+/// A screen preview only needs a buffer when something is ready to draw. It can sample a
+/// tile at a smaller size when several of its pixels fit inside one screen pixel.
+#[expect(clippy::too_many_arguments, reason = "the drawing window plus its sampling stride and shared request budget")]
+pub fn preview_window(
+    info: &Arc<Info>,
+    url: &str,
+    level: usize,
+    cols: (u32, u32),
+    rows: (u32, u32),
+    bands: &[usize],
+    color: ColorHint,
+    stride: u32,
+    requests: &mut usize,
+) -> Result<Window, String> {
+    window_for_display(info, url, level, cols, rows, bands, color, Some((stride.max(1), requests)))
+}
+
+/// The number of new chunks that a screen preview can queue per frame, shared by all its windows.
+pub const PREVIEW_REQUESTS: usize = AT_ONCE;
+
+#[expect(clippy::too_many_arguments, reason = "the drawing window plus its optional preview settings")]
+fn window_for_display(
+    info: &Arc<Info>,
+    url: &str,
+    level: usize,
+    cols: (u32, u32),
+    rows: (u32, u32),
+    bands: &[usize],
+    color: ColorHint,
+    preview: Option<(u32, &mut usize)>,
+) -> Result<Window, String> {
+    let file = split(url).0;
+    let still = crate::cache::current_still();
+    crate::cache::check_still(&still)?;
+    crate::logins::check(file).map_err(str::to_string)?;
+    if !info.reach.within(crate::cache::ceiling_for(file)) {
+        return Err(super::REACH_CHANGED.into());
+    }
+    info.remote.check()?;
     let l = info.layout.levels.get(level).ok_or("no such overview")?;
     let (c0, c1) = (cols.0.min(l.width), cols.1.min(l.width));
     let (r0, r1) = (rows.0.min(l.height), rows.1.min(l.height));
     if c0 >= c1 || r0 >= r1 || bands.is_empty() {
         return Ok(Window::default());
     }
-    if ((c1 - c0) as usize).saturating_mul((r1 - r0) as usize) > WINDOW_SAMPLES {
-        return Err("the view is too large a part of the GeoTIFF to read at once".into());
-    }
     if let Some(b) = bands.iter().find(|b| **b >= info.layout.bands.max(1)) {
         return Err(format!("the GeoTIFF has {} bands, not {}", info.layout.bands, b.saturating_add(1)));
     }
+    if !fits_with_info(info, file, level, (c0, c1), (r0, r1), bands) {
+        return Err("the view is too large a part of the GeoTIFF to read at once".into());
+    }
     // The chunks the window needs: those kept (marked as used, so they stay), and the others
     // asked for.
-    let chunks = chunks_of(&info, level, (c0, c1), (r0, r1), bands);
+    let chunks = chunks_of(info, level, (c0, c1), (r0, r1), bands);
     let mut kept: HashMap<u32, Bands> = HashMap::new();
     let mut ask = Vec::new();
     {
         let mut t = tiles().lock().unwrap_or_else(|e| e.into_inner());
+        // Recheck retirement under the cache lock before using the header's tiles.
+        info.remote.check()?;
         for &c in &chunks {
             let key = (file.to_string(), level, c);
-            match t.used(&key, info.reach) {
+            match t.used(&key, info.reach, info.id) {
                 Some(b) => {
                     kept.insert(c, b);
                 }
@@ -297,7 +698,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
         f.retain(|_, until| now < *until);
         // Those failed lately wait; the map draws again when the first may be asked for.
         let mut next: Option<Instant> = None;
-        ask.retain(|c| match f.get(&(file.to_string(), level, *c)) {
+        ask.retain(|c| match f.get(&(file.to_string(), level, *c, info.id)) {
             Some(until) => {
                 next = Some(next.map_or(*until, |n| n.min(*until)));
                 false
@@ -313,11 +714,16 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
     // tiles needing more would push its own first requests out of the queue, to ask for them all
     // again at the next draw. The rest are asked for as the map draws again (a tile landing draws
     // it), and are on their way till then.
-    for c in ask.into_iter().take(AT_ONCE) {
-        let key = (file.to_string(), level, c);
+    let is_preview = preview.is_some();
+    let mut window_requests = AT_ONCE;
+    let (stride, requests) = preview.unwrap_or((1, &mut window_requests));
+    let asked = ask.len().min(*requests);
+    *requests -= asked;
+    for c in ask.into_iter().take(asked) {
+        let key = (file.to_string(), level, c, info.id);
         get_tile(info.clone(), file.to_string(), level, c, Box::new(move |r| tile_landed(key, &r)));
         // A tile the file leaves out (a sparse file's) is kept at once: not waited for.
-        if let Some(b) = tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), level, c), info.reach) {
+        if let Some(b) = tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), level, c), info.reach, info.id) {
             kept.insert(c, b);
         }
     }
@@ -327,26 +733,38 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
     let missing: Vec<u32> = chunks.iter().copied().filter(|c| !kept.contains_key(c)).collect();
     let (pending, waiting) = {
         let f = failed().lock().unwrap_or_else(|e| e.into_inner());
-        let failed_now = |c: &u32| f.contains_key(&(file.to_string(), level, *c));
+        let failed_now = |c: &u32| f.contains_key(&(file.to_string(), level, *c, info.id));
         (missing.iter().any(|c| !failed_now(c)), waiting || missing.iter().any(failed_now))
     };
-    let (mut data, gaps) = assemble(&info, level, (c0, c1), (r0, r1), bands, |c| kept.get(&c).cloned());
-    // Until they arrive, its missing tiles show the levels kept (the one zoomed from), not holes.
-    if !gaps.is_empty() {
-        // The tiles kept, looked up one at a time: the cache isn't held while the gaps fill.
-        let kept = |o: usize, c: u32| tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), o, c), info.reach);
-        stand_in(&info, level, (c0, c1), (r0, r1), bands, &mut data, &gaps, kept);
+    if is_preview && kept.is_empty() {
+        return Ok(Window { pending, failed: waiting, ..Window::default() });
     }
+    let size = [c1 - c0, r1 - r0];
+    let [width, height] = size.map(|n| n.div_ceil(stride));
+    let data = if stride > 1 {
+        sample_preview(info, l, [c0, r0], size, [width, height], bands, &kept)
+    } else {
+        let (mut data, gaps) = assemble(info, level, (c0, c1), (r0, r1), bands, |c| kept.get(&c).cloned());
+        // Until they arrive, its missing tiles show the levels kept (the one zoomed from), not holes.
+        if !gaps.is_empty() {
+            // The tiles kept, looked up one at a time: the cache isn't held while the gaps fill.
+            let kept =
+                |o: usize, c: u32| tiles().lock().unwrap_or_else(|e| e.into_inner()).used(&(file.to_string(), o, c), info.reach, info.id);
+            stand_in(info, level, (c0, c1), (r0, r1), bands, &mut data, &gaps, kept);
+        }
+        data
+    };
     let t = info.layout.transform_of(l);
     let transform = rustgis_data::raster::GeoTransform {
         origin_x: t.origin_x + f64::from(c0) * t.pixel_width,
         origin_y: t.origin_y + f64::from(r0) * t.pixel_height,
-        ..t
+        pixel_width: t.pixel_width * (f64::from(c1 - c0) / f64::from(width)),
+        pixel_height: t.pixel_height * (f64::from(r1 - r0) / f64::from(height)),
     };
-    let raster = Raster::unmeasured(
+    let mut raster = Raster::unmeasured(
         file_name(file),
-        c1 - c0,
-        r1 - r0,
+        width,
+        height,
         data,
         transform,
         info.layout.crs,
@@ -355,7 +773,46 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
         info.layout.data_type,
     )
     .map_err(|e| e.to_string())?;
-    Ok(Window { raster: Some(raster), pending, failed: waiting })
+    raster.white_is_zero = info.layout.white_is_zero;
+    raster.sample_bits = info.layout.sample_bits;
+    info.remote.check()?;
+    crate::cache::check_still(&still)?;
+    let all = rustgis_data::raster::cog::layout_scalings(&info.layout);
+    let scalings = bands.iter().map(|b| all.get(*b).copied().flatten()).collect();
+    Ok(Window { raster: Some(raster), pending, failed: waiting, scalings })
+}
+
+/// Sample cell centres across the same ground footprint as the input window.
+fn sample_preview(
+    info: &Info,
+    level: &rustgis_data::raster::cog::Level,
+    [c0, r0]: [u32; 2],
+    [cols, rows]: [u32; 2],
+    [width, height]: [u32; 2],
+    bands: &[usize],
+    kept: &HashMap<u32, Bands>,
+) -> Vec<Vec<f32>> {
+    let sample = |i, src, dst| ((f64::from(i) + 0.5) * f64::from(src) / f64::from(dst)) as u32;
+    let (tw, th) = (level.tile_width.max(1), level.tile_height.max(1));
+    bands
+        .iter()
+        .map(|&band| {
+            (0..height)
+                .flat_map(|y| {
+                    let row = r0 + sample(y, rows, height);
+                    (0..width).map(move |x| {
+                        let col = c0 + sample(x, cols, width);
+                        let value = (row / th)
+                            .checked_mul(level.across())
+                            .and_then(|t| t.checked_add(col / tw))
+                            .and_then(|tile| info.layout.chunk(level, tile, band))
+                            .and_then(|(chunk, at)| kept.get(&chunk)?.value(at, ((row % th) * tw + col % tw) as usize));
+                        value.unwrap_or(f32::NAN)
+                    })
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// A part of a window a chunk not kept leaves empty: the band (its place among those read), and
@@ -396,35 +853,44 @@ fn stand_in(
         let mut found: HashMap<u32, Option<Bands>> = HashMap::new();
         open.retain(|g| {
             let (Some(&b), Some(dst)) = (bands.get(g.k), data.get_mut(g.k)) else { return false };
+            // The level's pixel under each column's centre, and the runs of columns in one of its
+            // tiles: a tile not kept is passed over a run at a time, not a pixel at a time (#2761).
+            let across = |x: u32| (((f64::from(x) + 0.5) * sx) as u32).min(ol.width.saturating_sub(1));
+            let columns: Vec<u32> = (g.cols.0..g.cols.1).map(across).collect();
+            let runs: Vec<(u32, &[u32], usize)> = columns
+                .chunk_by(|a, b| a / tw == b / tw)
+                .scan((g.cols.0 - cols.0) as usize, |at, run| {
+                    let from = *at;
+                    *at += run.len();
+                    Some((run.first().map_or(0, |x| x / tw), run, from))
+                })
+                .collect();
             // Whether a pixel still empty found that level's tile not kept.
             let mut short = false;
-            // The chunk the last pixel came from: its neighbours mostly share it.
-            let mut last: Option<(u32, Option<Bands>)> = None;
             for y in g.rows.0..g.rows.1 {
                 let oy = (((f64::from(y) + 0.5) * sy) as u32).min(ol.height.saturating_sub(1));
                 let row = (y - rows.0) as usize * ww;
-                for x in g.cols.0..g.cols.1 {
-                    let Some(v) = dst.get_mut(row + (x - cols.0) as usize).filter(|v| v.is_nan()) else { continue };
-                    // The pixel of that level under this one's centre.
-                    let ox = (((f64::from(x) + 0.5) * sx) as u32).min(ol.width.saturating_sub(1));
-                    let tile = (oy / th) * ol.across() + ox / tw;
-                    let Some((c, at)) = info.layout.chunk(ol, tile, b) else {
+                for (tx, run, from) in &runs {
+                    let Some(out) = dst.get_mut(row + from..row + from + run.len()) else { continue };
+                    // Filled already: that level isn't asked for these pixels.
+                    if !out.iter().any(|v| v.is_nan()) {
+                        continue;
+                    }
+                    let Some((c, at)) = info.layout.chunk(ol, (oy / th) * ol.across() + tx, b) else {
                         short = true;
                         continue;
                     };
-                    if last.as_ref().is_none_or(|(lc, _)| *lc != c) {
-                        let chunk = found.entry(c).or_insert_with(|| kept(o, c)).clone();
-                        last = Some((c, chunk));
-                    }
-                    let value = last
-                        .as_ref()
-                        .and_then(|(_, ch)| ch.as_ref())
-                        .and_then(|ch| ch.get(at))
-                        .and_then(|p| p.get(((oy % th) * tw + ox % tw) as usize));
-                    match value {
-                        // That level's value, no data included: it is what the image has there.
-                        Some(s) => *v = *s,
-                        None => short = true,
+                    let chunk = found.entry(c).or_insert_with(|| kept(o, c));
+                    let Some(chunk) = chunk else {
+                        short = true;
+                        continue;
+                    };
+                    for (v, ox) in out.iter_mut().zip(*run).filter(|(v, _)| v.is_nan()) {
+                        match chunk.value(at, ((oy % th) * tw + ox % tw) as usize) {
+                            // That level's value, no data included: it is what the image has there.
+                            Some(s) => *v = s,
+                            None => short = true,
+                        }
                     }
                 }
             }
@@ -468,13 +934,13 @@ fn assemble(
                     gaps.push(Gap { k, cols: (x0, x1), rows: (y0, y1) });
                     continue;
                 };
-                let (Some(plane), Some(dst)) = (data.get(at), out.get_mut(k)) else { continue };
+                let Some(dst) = out.get_mut(k) else { continue };
                 for y in y0..y1 {
                     let src = ((y - ty * th) * tw + (x0 - tx * tw)) as usize;
                     let to = (y - rows.0) as usize * ww + (x0 - cols.0) as usize;
                     let n = (x1 - x0) as usize;
-                    if let (Some(s), Some(d)) = (plane.get(src..src + n), dst.get_mut(to..to + n)) {
-                        d.copy_from_slice(s);
+                    if let Some(d) = dst.get_mut(to..to + n) {
+                        data.copy_values(at, src, d);
                     }
                 }
             }
@@ -490,11 +956,85 @@ mod tests {
     use super::super::Tiles;
     use rustgis_data::raster::cog::{Example, Level, Parse, Sparse, example_with, layout};
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn remote_window_accounts_for_long_signed_tile_keys() {
+        const CHILD: &str = "RUSTGIS_TEST_REMOTE_CACHE_BUDGET";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cog::raster::tests::remote_window_accounts_for_long_signed_tile_keys"])
+                .env(CHILD, "1")
+                .env(rustgis_data::memory::OVERRIDE, (384 << 20).to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        assert_eq!(super::super::tile_budget(), 96 << 20);
+        // The budget uses the 36,864 entries of this grid. Rejected windows need no TIFF pixels.
+        let mut info = info_of(rustgis_data::raster::cog::example(32, 16));
+        info.layout.levels[0].width = 3072;
+        info.layout.levels[0].height = 3072;
+        let info = Arc::new(info);
+        let prefix = "https://signed.example/data.tif?token=";
+        let file = format!("{prefix}{}", "x".repeat(1600 - prefix.len()));
+        assert!(fits_with_info(&info, &file, 0, (0, 1024), (0, 1024), &[0]));
+        assert!(!fits_with_info(&info, &file, 0, (0, 3072), (0, 3072), &[0]), "the URL keys alone exceed the cache");
+        let rejected = window_with_info(&info, &file, 0, (0, 3072), (0, 3072), &[0], ColorHint::Gray);
+        assert!(rejected.is_err_and(|e| e.contains("too large")));
+        assert_eq!(asked(&file, 0), 0, "an oversized window must be refused before requesting any tiles");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_seam_window_protects_only_a_fitting_union_of_chunks() {
+        const CHILD: &str = "RUSTGIS_TEST_SEAM_CACHE_BUDGET";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cog::raster::tests::a_seam_window_protects_only_a_fitting_union_of_chunks"])
+                .env(CHILD, "1")
+                .env(rustgis_data::memory::OVERRIDE, (384 << 20).to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("rustgis-cog-visible-seam-{}.tif", std::process::id()));
+        let file = example_with(&Example { size: 64, tile: 32, bands: 16, wide: true, global: Some(0.), ..Example::default() });
+        std::fs::write(&path, &file).unwrap();
+        let mut info = info_of(file);
+        info.revision
+            .set(super::super::LocalRevision {
+                file: rustgis_data::raster::FileRevision::of(&path).unwrap(),
+                pam: rustgis_data::raster::pam::Snapshot::capture(&path).unwrap(),
+            })
+            .unwrap();
+        let level = &mut info.layout.levels[0];
+        (level.width, level.height, level.tile_width, level.tile_height) = (1024, 1024, 512, 512);
+        let url = path.to_str().unwrap();
+        let rows = (480, 544);
+        assert!(fits_with_info(&info, url, 0, (0, 32), rows, &[0]));
+        assert!(fits_with_info(&info, url, 0, (992, 1024), rows, &[0]));
+        protect_window(&info, url, 0, &[(0, 32), (992, 1024)], rows, &[0]);
+        assert!(!tiles().lock().unwrap().visible.contains_key(url), "the combined seam window is too large to protect");
+        // Two ranges touching the same tile column must count that column only once.
+        protect_window(&info, url, 0, &[(0, 32), (480, 512)], rows, &[0]);
+        let shown = &tiles().lock().unwrap().visible[url].0.chunks;
+        assert_eq!(shown, &[0, 2].into_iter().collect());
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A file's info, as reading its header gives it.
     fn info_of(file: Vec<u8>) -> Info {
         let Ok(Parse::Done(layout)) = layout(&Sparse::default().with(0, file)) else { panic!("not a COG") };
         let transformer = layout.crs.transformer().unwrap();
         Info {
+            id: super::super::next_header(),
+            remote: Arc::default(),
             layout: *layout,
             header: Sparse::default(),
             reach: crate::address::Reach::Local,
@@ -507,6 +1047,10 @@ mod tests {
             stretching: Mutex::default(),
             stretch_failed: Mutex::default(),
             alpha: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            revision: std::sync::OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            kept_for_local_layer: Default::default(),
         }
     }
 
@@ -524,7 +1068,76 @@ mod tests {
         assert_eq!(overview_level(&info), Some(0));
         // One 20 000 a side (400 million values in 6241 tiles): none.
         info.layout.levels = vec![level(20_000)];
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::NoOverviews));
+        info.layout.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::AssumedCrs, "assumed WGS 84"));
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::NoOverviews));
+        info.layout.discarded_overviews = true;
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::CoarsestTooLarge { width: 20_000, height: 20_000, bands: 1 }));
+        info.layout.discarded_overviews = false;
+        info.layout.levels = vec![level(40_000), level(20_000)];
+        assert_eq!(overview_choice(&info), Err(OverviewRefusal::CoarsestTooLarge { width: 20_000, height: 20_000, bands: 1 }));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pam_native_hold_can_choose_a_coarsest_level_larger_than_the_tile_cache_budget() {
+        let mut info = info_of(example_with(&Example { size: 32, tile: 16, ..Example::default() }));
+        let levels = &mut info.layout.levels;
+        levels[0].width = 125_274;
+        levels[0].height = 118_107;
+        levels[0].tile_width = 512;
+        levels[0].tile_height = 512;
+        levels[1].width = 3_915;
+        levels[1].height = 3_691;
+        levels[1].tile_width = 512;
+        levels[1].tile_height = 512;
+        info.layout.bands = 4;
+        assert!(matches!(overview_choice(&info), Err(OverviewRefusal::CoarsestTooLarge { .. })));
+        assert_eq!(local_overview_choice(&info), Ok(1));
+        info.layout.scan_complete = false;
+        assert_eq!(local_overview_choice(&info), Err(OverviewRefusal::IncompleteScan));
+    }
+
+    #[test]
+    fn no_usable_overview_reports_where_the_scan_stopped() {
+        let mut info = info_of(example_with(&Example { size: 64, tile: 16, ..Example::default() }));
+        let first = info.layout.levels[0].clone();
+        info.layout.levels = (0..32).map(|i| Level { width: 20_064 - i, height: 20_064 - i, ..first.clone() }).collect();
+        info.layout.scan_complete = false;
         assert_eq!(overview_level(&info), None);
+        const STOPPED: &str = "the scan for overviews stopped at 32 levels: later images aren't read";
+        info.layout.lost.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedOverLimit, STOPPED));
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_overview(Arc::new(info), "scan-limited.tif".to_string(), None, Box::new(move |r| tx.send(r).unwrap()));
+        let error = rx.try_recv().unwrap().unwrap_err();
+        assert!(error.contains(STOPPED), "{error}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_overview_reports_a_panicking_read_to_its_caller() {
+        use rustgis_data::progress::{Probe, install};
+        let _turn = crate::cache::turn();
+        struct PanicOnRead;
+        impl Probe for PanicOnRead {
+            fn cancelled(&self) -> bool {
+                panic!("test overview worker panic")
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+
+        let path = std::env::temp_dir().join(format!("rustgis-cog-overview-panic-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::cog::example(16, 16)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = install(Some(Arc::new(PanicOnRead)));
+        overview(path.to_str().unwrap(), Box::new(move |answer| tx.send(answer).unwrap()));
+        drop(probe);
+        // test-wait: allow the background read to report its terminal result.
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(10));
+        super::super::forget_local_file(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(answer.unwrap().unwrap_err().contains("reading the TIFF overview panicked"));
     }
 
     /// A project file may ask a window for any band number (its layer's renderer): the one past
@@ -542,6 +1155,45 @@ mod tests {
         assert_eq!(e, format!("the GeoTIFF has 1 bands, not {}", usize::MAX));
     }
 
+    /// A gap takes each pixel from the nearest level kept, whichever of its tiles are, as looking
+    /// each pixel up by itself does: across tile edges, in sizes that don't halve evenly (#2761).
+    #[test]
+    fn stand_ins_take_each_pixel_from_the_nearest_level_kept() {
+        let mut info = info_of(example_with(&Example { size: 64, tile: 16, ..Example::default() }));
+        let first = info.layout.levels[0].clone();
+        let level = |w: u32, h: u32, t: u32| Level { width: w, height: h, tile_width: t, tile_height: t, ..first.clone() };
+        info.layout.levels = vec![level(157, 121, 16), level(79, 61, 16), level(40, 31, 8), level(20, 16, 8)];
+        // A tile's value says its level, its number and its pixel.
+        let value = |o: usize, c: u32, i: u32| (o as u32 * 1_000_000 + c * 1_000 + i) as f32;
+        let tile = |o: usize, c: u32| {
+            let n = info.layout.levels[o].tile_width.pow(2);
+            Bands::new(vec![(0..n).map(|i| value(o, c, i)).collect::<Vec<f32>>()].into())
+        };
+        for (level, cols, rows) in [(1, (3, 71), (5, 58)), (0, (40, 157), (33, 121)), (2, (0, 40), (1, 31))] {
+            for seed in 0..40u32 {
+                let has = |o: usize, c: u32| o != level && (c * 31 + o as u32 * 17 + seed * 13) % 5 < seed % 5;
+                let kept = |o: usize, c: u32| has(o, c).then(|| tile(o, c));
+                let (mut data, gaps) = assemble(&info, level, cols, rows, &[0], |_| None);
+                stand_in(&info, level, cols, rows, &[0], &mut data, &gaps, kept);
+                let l = &info.layout.levels;
+                for (i, got) in data[0].iter().enumerate() {
+                    let w = (cols.1 - cols.0) as usize;
+                    let (x, y) = (cols.0 + (i % w) as u32, rows.0 + (i / w) as u32);
+                    let mut want = f32::NAN;
+                    for o in (1..4).flat_map(|d| [level.checked_sub(d), Some(level + d)]).flatten().filter(|o| *o < 4) {
+                        let at = |v: u32, from: u32, to: u32| (((f64::from(v) + 0.5) * f64::from(to) / f64::from(from)) as u32).min(to - 1);
+                        let (ox, oy, t) = (at(x, l[level].width, l[o].width), at(y, l[level].height, l[o].height), l[o].tile_width);
+                        let c = oy / t * l[o].across() + ox / t;
+                        if want.is_nan() && has(o, c) {
+                            want = value(o, c, oy % t * t + ox % t);
+                        }
+                    }
+                    assert_eq!(got.to_bits(), want.to_bits(), "level {level}, seed {seed}, pixel {x}, {y}");
+                }
+            }
+        }
+    }
+
     /// A window's missing tiles are filled from the level kept, but not its own no-data pixels.
     #[test]
     fn stand_ins_fill_only_the_tiles_missing() {
@@ -550,7 +1202,7 @@ mod tests {
         let file = "test://stand-in.tif";
         // Level 1 (32 a side) kept: its tile 0 is level 0's pixels 0 to 32, all 7.
         let mut t = Tiles::default();
-        let _ = t.keep((file.to_string(), 1, 0), Arc::new(vec![vec![7.0; 16 * 16]].into()), 256, crate::address::Reach::Local);
+        let _ = t.keep((file.to_string(), 1, 0), Arc::new(vec![vec![7.0; 16 * 16]].into()), crate::address::Reach::Local, info.id);
         // Level 0's tile 0 here, one pixel of it no data; tile 1, right of it, not yet.
         let mut own = vec![3.0; 16 * 16];
         own[16 + 1] = f32::NAN;
@@ -558,7 +1210,7 @@ mod tests {
         let (cols, rows) = ((0, 32), (0, 16));
         let (mut data, gaps) = assemble(&info, 0, cols, rows, &[0], |c| (c == 0).then(|| own.clone()));
         assert_eq!(gaps.len(), 1);
-        stand_in(&info, 0, cols, rows, &[0], &mut data, &gaps, |o, c| t.used(&(file.to_string(), o, c), info.reach));
+        stand_in(&info, 0, cols, rows, &[0], &mut data, &gaps, |o, c| t.used(&(file.to_string(), o, c), info.reach, info.id));
         let at = |x: usize, y: usize| data[0][y * 32 + x];
         assert_eq!((at(0, 0), at(20, 5), at(31, 15)), (3.0, 7.0, 7.0), "tile 1 from level 1");
         assert!(at(1, 1).is_nan(), "tile 0's no-data pixel stays empty");
@@ -570,7 +1222,7 @@ mod tests {
     fn failed_tiles_make_room_for_the_newest() {
         let mut f = HashMap::new();
         let now = Instant::now();
-        let key = |i: u32| ("https://x.org/a.tif".to_string(), 0usize, i);
+        let key = |i: u32| ("https://x.org/a.tif".to_string(), 0usize, i, 0);
         for i in 0..MAX_FAILED as u32 {
             remember_failed(&mut f, key(i), now + std::time::Duration::from_secs(60 + u64::from(i)));
         }
@@ -588,7 +1240,7 @@ mod tests {
     fn a_dropped_tile_isnt_remembered_as_failed() {
         let _turn = crate::cache::turn();
         let _alarm = crate::cache::alarm_turn();
-        let key = |c: u32| ("test://dropped.tif".to_string(), 0usize, c);
+        let key = |c: u32| ("test://dropped.tif".to_string(), 0usize, c, 0);
         tile_landed(key(1), &Err(crate::cache::DROPPED.to_string()));
         assert!(!failed().lock().unwrap().contains_key(&key(1)));
         tile_landed(key(2), &Err("HTTP 503".to_string()));
@@ -603,13 +1255,22 @@ mod tests {
         assert!(!failed().lock().unwrap().contains_key(&key(5)), "a policy change retries without a resource cooldown");
     }
 
+    #[test]
+    fn a_replaced_header_is_not_a_tile_failure() {
+        let _turn = crate::cache::turn();
+        let _alarm = crate::cache::alarm_turn();
+        let key = ("https://retired-window.example/a.tif".into(), 0, 0, 0);
+        tile_landed(key.clone(), &Err(super::super::REMOTE_CHANGED.into()));
+        assert!(!failed().lock().unwrap().contains_key(&key), "a replacement's tile must retry immediately");
+    }
+
     /// Failed tiles are forgotten with their file (a login or a connection changed: asked for at
     /// once), and all of them when the cache is cleared.
     #[test]
     fn failed_tiles_are_forgotten_with_their_file() {
         let until = Instant::now() + std::time::Duration::from_secs(60);
-        let a = ("test://forgotten-a.tif".to_string(), 0usize, 1u32);
-        let b = ("test://forgotten-b.tif".to_string(), 0usize, 1u32);
+        let a = ("test://forgotten-a.tif".to_string(), 0usize, 1u32, 0);
+        let b = ("test://forgotten-b.tif".to_string(), 0usize, 1u32, 0);
         let mut f = HashMap::new();
         remember_failed(&mut f, a.clone(), until);
         remember_failed(&mut f, b.clone(), until);
@@ -693,7 +1354,7 @@ mod tests {
         info.reach = crate::address::Reach::Public;
         let url = "https://cog-window-reload.example/a.tif";
         let key = (url.to_string(), 0, 0);
-        super::super::tiles().lock().unwrap().keep(key, Arc::new(vec![vec![99.0; 256]].into()), 256, crate::address::Reach::Local);
+        super::super::tiles().lock().unwrap().keep(key, Arc::new(vec![vec![99.0; 256]].into()), crate::address::Reach::Local, info.id);
         crate::cache::restrict_to_public("https://cog-window-reload.example/{s}.tif");
         super::super::infos()
             .lock()

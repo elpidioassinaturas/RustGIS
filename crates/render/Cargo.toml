@@ -8,18 +8,26 @@ description = "RustGIS L3: CPU map renderer (tiny-skia), label placement, PNG ex
 [lints]
 workspace = true
 
+[features]
+# Test rasters and test-only tile endpoints for the tests of the crates over this one (`testing`).
+testing = ["rustgis-tiles/testing"]
+
 [dependencies]
 rustgis-geom = { workspace = true }
 rustgis-data = { workspace = true }
 rustgis-map = { workspace = true }
 tiny-skia = { workspace = true }
+resvg = { workspace = true }
+svgtypes = { workspace = true }
+simplecss = { workspace = true }
+kurbo = { workspace = true }
 bytemuck = { workspace = true }
 lyon = { workspace = true }
 ab_glyph = { workspace = true }
 unicode-segmentation = { workspace = true }
 epaint_default_fonts = { workspace = true }
 log = { workspace = true }
-image = { workspace = true, features = ["jpeg"] }
+image = { workspace = true, features = ["jpeg", "webp"] }
 base64 = { workspace = true }
 web-time = { workspace = true }
 serde_json = { workspace = true }
@@ -29,4 +37,7 @@ ttf-parser = { workspace = true }
 rustgis-tiles = { workspace = true }
 
 [dev-dependencies]
+# A layer's rows as a slice, for tests written before they became columns (#2431).
+rustgis-data = { workspace = true, features = ["row-slice"] }
+rustgis-tiles = { workspace = true, features = ["testing"] }
 tempfile = "3"

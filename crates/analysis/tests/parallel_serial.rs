@@ -2,9 +2,9 @@
 //! one thread gives, bit for bit. Each case makes a scene of polygons, points and a raster whose
 //! sizes straddle the tools' thresholds (256 features, 200,000 units of raster work), runs every
 //! tool on it with the thread setting at one and at several, and compares the outputs exactly:
-//! features, their order, values (floats by their bits), messages and raster cells. Nothing may
-//! differ: a refusal included, since the work caps that grow with the threads (#1291) are far
-//! above these scenes.
+//! features, their order, values (floats by their bits), messages, coded losses and raster cells.
+//! Nothing may differ: a refusal included, since the work caps that grow with the threads (#1291)
+//! are far above these scenes.
 //!
 //! The thread setting holds for the whole process, so the property is one test, alone in its
 //! file. Pull requests run a fixed seed; the nightly a new one with more cases. A failure gives
@@ -17,9 +17,14 @@ use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
 use rustgis_data::{Coord, Dataset, Extent, Field, FieldType, Geometry, GeometryType, Value, threads};
 use serde_json::{Value as Json, json};
 
-/// A number from the environment, else `default`.
+/// A number from the environment, else `default`; one set that isn't a whole number (or isn't
+/// text) fails, so a typo doesn't run the defaults without a word (#2639).
 fn env(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    match std::env::var(name) {
+        Ok(v) => v.trim().parse().unwrap_or_else(|_| panic!("{name}={v:?} isn't a whole number")),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(e) => panic!("{name}: {e}"),
+    }
 }
 
 /// The layers and the raster a case runs the tools on.
@@ -157,13 +162,19 @@ fn weighted(s: &Scene, scale: f64) -> Vec<(Coord, f64)> {
         .collect()
 }
 
-/// What a tool made: its layer and messages as their debug text (which writes a float exactly),
-/// and a raster's cells by their bits.
+/// What a tool made: its layer, messages and losses (code and text) as their debug text (which
+/// writes a float exactly), and a raster's cells by their bits.
 type Made = Result<(String, Vec<u32>), String>;
+
+/// A vector or table tool's output, messages and coded losses in one comparable string.
+fn made(r: rustgis_analysis::ToolResult) -> (String, Vec<u32>) {
+    let losses: Vec<_> = r.losses.iter().map(|loss| (&loss.code, &loss.text)).collect();
+    (format!("{:?} {:?} {losses:?}", r.output, r.messages), Vec::new())
+}
 
 /// Every tool's output on the scene, by name, or its error.
 fn outputs(s: &Scene) -> Vec<(String, Made)> {
-    let tool = |id: &str, p: Json| rustgis_analysis::run(id, s, &p).map(|r| (format!("{:?} {:?}", r.output, r.messages), Vec::new()));
+    let tool = |id: &str, p: Json| rustgis_analysis::run(id, s, &p).map(made);
     let stats = json!([{"field": "v", "statistic": "SUM"}, {"field": "v", "statistic": "MEAN"}, {"field": "n", "statistic": "SUM"}]);
     let overlays = ["clip", "erase", "intersect", "identity", "union", "symmetricalDifference", "update", "split"];
     let mut out: Vec<(String, Made)> = overlays
@@ -206,7 +217,7 @@ fn outputs(s: &Scene) -> Vec<(String, Made)> {
     add("viewshed", viewshed.map(|v| (format!("{} {}", v.through_gaps, v.read_nearest), v.cells.iter().map(|c| c.to_bits()).collect())));
     let with_raster = WithRaster(s, &dem);
     let zonal = rustgis_analysis::run("zonalStats", &with_raster, &json!({"raster": "dem", "polygons": "polygons"}));
-    add("zonal statistics", zonal.map(|r| (format!("{:?} {:?}", r.output, r.messages), Vec::new())));
+    add("zonal statistics", zonal.map(made));
 
     let extent = Extent::new(-0.2, -0.2, 4.2, 4.2);
     let cell = 4.4 / f64::from(s.across);
@@ -236,7 +247,7 @@ impl Inputs for WithRaster<'_> {
         &[]
     }
     fn raster(&self, name: &str) -> Option<RasterInput<'_>> {
-        (name == "dem").then_some(RasterInput { raster: self.1, path: None, embedded: None })
+        (name == "dem").then_some(RasterInput { raster: self.1, path: None, embedded: None, header_only: false })
     }
 }
 
@@ -257,7 +268,8 @@ fn several_threads_give_what_one_thread_gives() {
     let mut bytes = [0u8; 32];
     bytes[..8].copy_from_slice(&seed.to_le_bytes());
     // About two seconds a case.
-    let cases = u32::try_from(env("PROPERTY_CASES", 6)).unwrap_or(6);
+    let cases = env("PROPERTY_CASES", 6);
+    let cases = u32::try_from(cases).unwrap_or_else(|_| panic!("PROPERTY_CASES={cases} is past {}", u32::MAX));
     let config = Config { cases, failure_persistence: None, ..Config::default() };
     let mut runner = TestRunner::new_with_rng(config, TestRng::from_seed(RngAlgorithm::ChaCha, &bytes));
     let result = runner.run(&scene(), |s| {

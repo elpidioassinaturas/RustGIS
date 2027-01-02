@@ -40,13 +40,15 @@ pub fn sign_in(username: String, password: String, totp: String, slot: Slot<Resu
         Err(e) => return put(Err(e)),
     };
     drop(password);
+    // A sign-out while it is on its way wins: its answer isn't kept then.
+    let sent = copernicus::sending();
     SIGNING_IN.set(true);
     wasm_bindgen_futures::spawn_local(async move {
         let result = async {
             let (status, answer) = crate::arcgis::form_request(copernicus::TOKEN_URL, Some(&body), None, WHO).await?;
-            let info = copernicus::login_answer(&username, status, &answer)?;
-            // Files refused before the sign-in are asked for again.
-            cache::clear();
+            let info = copernicus::login_answer(&sent, &username, status, &answer)?;
+            // Another account's reads go, late answers included, and files refused before are asked for again.
+            cache::sign_out();
             Ok(info.username)
         }
         .await;
@@ -67,7 +69,7 @@ pub async fn renew_if_due(url: &str, still: Option<cache::Still>) {
     }
     if RENEWING.get() {
         while RENEWING.get() && copernicus::authorization(url).is_none() {
-            if cache::check_still(&still).is_err() || crate::arcgis::sleep(WAIT_MS).await.is_err() {
+            if cache::check_still(&still).is_err() || crate::web::delay(WAIT_MS).await.is_err() {
                 return;
             }
         }

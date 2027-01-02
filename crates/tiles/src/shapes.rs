@@ -10,20 +10,28 @@
 //! draws them, but for what that ignores too (`line-gap-width`, `line-offset`,
 //! `fill-translate`).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rustgis_geom::Extent;
 
 use crate::cache::Payload;
-use crate::draw::{Drawn, Frame, Label, Pass, draw_layers, tiles_in};
+use crate::draw::{Drawn, Frame, Label, Pass, draw_layers_outcome, tiles_in};
 use crate::mvt::{GeomKind, Tile};
 use crate::source::{Resolve, Resolved, Spec, resolve};
-use crate::sprite::{Load, Sprite};
+use crate::sprite::{Image, Load, Sprite};
 use crate::style::{FeatureCtx, LayerKind, LineCap, LineJoin, PATTERNS, Rgba, Source, StyleLayer};
 use crate::template;
 
 /// The width of a fill's outline, points (as [`draw`](crate::draw::draw) strokes it).
 pub const OUTLINE_WIDTH: f32 = 0.75;
+
+/// The widest line, largest circle radius and widest circle outline drawn, points: the same on
+/// the GPU map, in [`draw`](crate::draw::draw) whatever its pixels per point, and to
+/// [`pick`](crate::draw::pick).
+pub(crate) const MAX_LINE_WIDTH: f32 = 512.0;
+pub(crate) const MAX_CIRCLE_RADIUS: f32 = 256.0;
+pub(crate) const MAX_CIRCLE_STROKE: f32 = 64.0;
 
 /// The most lengths a dash pattern drawn from [`shapes`] has, an odd count repeated once over
 /// (as tiny-skia draws it): a style showing a longer one is declined.
@@ -66,7 +74,23 @@ pub struct DataTile {
 /// otherwise (the style isn't ready, has more than one vector source or shows raster layers
 /// here), for the caller to draw it as before. With `labels`, the labels of a pixmap that size
 /// at `frame`.
+///
+/// Records fetch status against `view` (the fetch extent); callers drawing a screen must use
+/// [`vector_tiles_in_view`] with the screen extent instead.
 pub fn vector_tiles(spec: &Spec, frame: &Frame, view: &Extent, reach: Option<&Extent>, labels: Option<(u32, u32)>) -> Option<VectorTiles> {
+    vector_tiles_in_view(spec, frame, view, reach, labels, view)
+}
+
+/// Like [`vector_tiles`], counting fetch status only over tiles intersecting `status_view`
+/// (the actual viewport, excluding any fetch margin).
+pub fn vector_tiles_in_view(
+    spec: &Spec,
+    frame: &Frame,
+    view: &Extent,
+    reach: Option<&Extent>,
+    labels: Option<(u32, u32)>,
+    status_view: &Extent,
+) -> Option<VectorTiles> {
     let Resolve::Ready(r) = resolve(spec) else { return None };
     if !(frame.m_per_px.is_finite() && frame.m_per_px > 0.0 && frame.ppp.is_finite() && frame.ppp > 0.0) {
         return None;
@@ -78,7 +102,8 @@ pub fn vector_tiles(spec: &Spec, frame: &Frame, view: &Extent, reach: Option<&Ex
     let mut pending = false;
     let mut error = crate::draw::left_out(&r, frame, true);
     let mut selection_error = None;
-    let selection = tiles_in(src, view, reach, frame, zoom, &mut pending, &mut selection_error);
+    let status = draws_shapes_at(&r, &source, zoom).then_some((source.as_str(), status_view));
+    let selection = tiles_in(src, view, reach, frame, zoom, &mut pending, &mut selection_error, status);
     // Mesh backgrounds cover only returned data squares. When selection leaves holes,
     // ordinary drawing paints the whole background and the remaining geometry together.
     if selection.mesh_gaps
@@ -90,10 +115,14 @@ pub fn vector_tiles(spec: &Spec, frame: &Frame, view: &Extent, reach: Option<&Ex
         crate::draw::add_error(&mut error, note);
     }
     let tiles = selection.items.into_iter().map(|it| DataTile { payload: it.payload, at: it.at, z: it.z, clip: it.clip }).collect();
+    let mut outcome = selection.outcome;
     let mut d = Drawn::default();
     if let Some(size) = labels {
-        draw_layers(None, size, &frame.extent(size.0, size.1), &r, frame, Pass::Labels, &mut d);
+        let (_, label_outcome) =
+            draw_layers_outcome(None, size, &frame.extent(size.0, size.1), Some(status_view), &r, frame, Pass::Labels, &mut d);
+        outcome.merge(label_outcome);
     }
+    crate::status::record_outcome(spec, &outcome);
     if let Some(refused) = d.error {
         crate::draw::add_error(&mut error, refused);
     }
@@ -152,6 +181,20 @@ fn drawn_source(r: &Resolved, level: u8) -> Option<String> {
     source.map(String::from)
 }
 
+/// Whether a drawable shape layer uses `source` at the current fractional `zoom`.
+///
+/// [`drawn_source`] checks the whole integer level `[level, level + 1)` so tiles can be fetched
+/// for mesh preparation ahead of a sub-level `minzoom`, while the GPU filters mesh runs by the
+/// current zoom; only an active shape source should count toward fetch status.
+fn draws_shapes_at(r: &Resolved, source: &str, zoom: f32) -> bool {
+    r.style.layers.iter().any(|l| {
+        l.visible_at(zoom)
+            && l.source.as_deref() == Some(source)
+            && matches!(l.kind, LayerKind::Fill | LayerKind::FillExtrusion | LayerKind::Line | LayerKind::Circle)
+            && !l.has_paint("line-pattern")
+    })
+}
+
 /// The shapes of one style layer in a tile, the zooms they show at, and the size of the tile's
 /// square in its own units.
 pub struct Run {
@@ -179,14 +222,21 @@ pub type Pair<T> = [T; 2];
 /// How a shape is painted. Colours are straight RGBA, 0..1, their opacity applied.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Paint {
-    /// Polygons filled (even-odd) with `color`. A fill with the sprite's image `pattern` (to
-    /// be repeated at its own size in points) has its image's average colour for `color`.
-    Fill { color: Pair<[f32; 4]>, pattern: Option<String> },
+    /// Polygons filled (even-odd) with `color`. One filled with an image of the sprite has the
+    /// image's average colour for `color`, for where the image itself can't be drawn.
+    Fill { color: Pair<[f32; 4]>, pattern: Option<Pattern> },
     /// Lines, or a polygon's rings: `width` points wide, `dashes` (if any) in widths.
     Line { color: Pair<[f32; 4]>, width: Pair<f32>, cap: LineCap, join: LineJoin, dashes: Option<Vec<f32>>, rings: bool },
     /// Points as discs `radius` points across, outlined by a ring `stroke.1` points wide
     /// centred on their edge.
     Circle { color: Pair<[f32; 4]>, radius: Pair<f32>, stroke: Option<(Pair<[f32; 4]>, Pair<f32>)> },
+}
+
+/// An image of the sprite (in [`TileShapes::patterns`]) a fill repeats at its own size in points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pattern {
+    pub name: String,
+    pub opacity: Pair<f32>,
 }
 
 fn rgba(c: Rgba, opacity: f32) -> [f32; 4] {
@@ -195,7 +245,7 @@ fn rgba(c: Rgba, opacity: f32) -> [f32; 4] {
 }
 
 /// Widths and radii as [`draw`](crate::draw::draw) takes them: finite and at most `max`, else 0.
-fn sane(v: f32, max: f32) -> f32 {
+pub(crate) fn sane(v: f32, max: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, max) } else { 0.0 }
 }
 
@@ -212,7 +262,15 @@ pub struct TileShapes {
     /// The ids of the style's sprites its pattern fills were made from, if it has any: other
     /// sprites read (one that failed read after all, say) change them.
     pub sheets: Option<Vec<String>>,
+    /// The images its pattern fills repeat, by name: at most [`MAX_PATTERNS`], and
+    /// [`MAX_PATTERN_PIXELS`] together. Those past have their average colour only.
+    pub patterns: BTreeMap<String, Image>,
 }
+
+/// The most images a tile's fills repeat, and how many pixels they have together: a sprite can name
+/// thousands, each cut from it apart.
+pub const MAX_PATTERNS: usize = 64;
+pub const MAX_PATTERN_PIXELS: usize = 2048 * 2048;
 
 /// The average colour of a sprite's image (straight RGBA, 0..1).
 fn average(img: &tiny_skia::Pixmap) -> Option<[f32; 4]> {
@@ -245,8 +303,9 @@ pub fn shapes(style: &Resolved, source: &str, tile: &Tile, level: u8) -> TileSha
 fn shapes_with(style: &Resolved, source: &str, tile: &Tile, level: u8, load: &dyn Fn() -> Load) -> TileShapes {
     // The sprite, loaded the first time a pattern needs it.
     let mut sheet: Option<Option<Arc<Sprite>>> = None;
-    // Each pattern's average colour, found once (a pass over its pixels).
-    let mut averages: std::collections::HashMap<String, Option<[f32; 4]>> = std::collections::HashMap::new();
+    // Each pattern's average colour, found once (a pass over its pixels), and the images kept.
+    let mut averages: BTreeMap<String, Option<[f32; 4]>> = BTreeMap::new();
+    let (mut patterns, mut pixels): (BTreeMap<String, Image>, usize) = (BTreeMap::new(), 0);
     let mut waiting = false;
     let (lo, hi) = (f32::from(level), f32::from(level) + 1.0);
     // The level's last zoom (the next level excluded): a step at the next level isn't blended
@@ -325,25 +384,28 @@ fn shapes_with(style: &Resolved, source: &str, tile: &Tile, level: u8, load: &dy
                                 else {
                                     break 'p out;
                                 };
-                                let found = match averages.get(&name) {
-                                    Some(a) => *a,
+                                // Until the sprite is here, what it has isn't known.
+                                let Some(sprite) = sprite else { break 'p out };
+                                let avg = match averages.get(&name) {
+                                    Some(avg) => *avg,
                                     None => {
-                                        let a = sprite.as_ref().and_then(|s| s.image(&name, None)).and_then(|img| average(&img.pixmap));
-                                        // Only once the sprite is here: until then it isn't known.
-                                        if sprite.is_some() {
-                                            averages.insert(name.clone(), a);
+                                        let image = sprite.image(&name, None);
+                                        let avg = image.as_ref().and_then(|image| average(&image.pixmap));
+                                        averages.insert(name.clone(), avg);
+                                        if let Some(image) = image.filter(|_| avg.is_some()) {
+                                            let more = image.pixmap.pixels().len();
+                                            if patterns.len() < MAX_PATTERNS && pixels.saturating_add(more) <= MAX_PATTERN_PIXELS {
+                                                pixels += more;
+                                                patterns.insert(name.clone(), image);
+                                            }
                                         }
-                                        a
+                                        avg
                                     }
                                 };
-                                let Some(avg) = found else {
-                                    break 'p out;
-                                };
-                                color = [
-                                    [avg[0], avg[1], avg[2], avg[3] * oa.clamp(0.0, 1.0)],
-                                    [avg[0], avg[1], avg[2], avg[3] * ob.clamp(0.0, 1.0)],
-                                ];
-                                Some(name)
+                                let Some(avg) = avg else { break 'p out };
+                                let opacity = [oa.clamp(0.0, 1.0), ob.clamp(0.0, 1.0)];
+                                color = opacity.map(|o| [avg[0], avg[1], avg[2], avg[3] * o]);
+                                Some(Pattern { name, opacity })
                             }
                             None => None,
                         };
@@ -362,7 +424,7 @@ fn shapes_with(style: &Resolved, source: &str, tile: &Tile, level: u8, load: &dy
                     }
                     LayerKind::Line if matches!(f.kind, GeomKind::LineString | GeomKind::Polygon) => {
                         let (Some(ca), Some(cb)) = (layer.line_color(&a), layer.line_color(&b)) else { break 'p out };
-                        let width = [sane(layer.line_width(&a), 512.0), sane(layer.line_width(&b), 512.0)];
+                        let width = [sane(layer.line_width(&a), MAX_LINE_WIDTH), sane(layer.line_width(&b), MAX_LINE_WIDTH)];
                         if width == [0.0, 0.0] {
                             break 'p out;
                         }
@@ -377,14 +439,17 @@ fn shapes_with(style: &Resolved, source: &str, tile: &Tile, level: u8, load: &dy
                     }
                     LayerKind::Circle if f.kind == GeomKind::Point => {
                         let (Some(ca), Some(cb)) = (layer.circle_color(&a), layer.circle_color(&b)) else { break 'p out };
-                        let radius = [sane(layer.circle_radius(&a), 256.0), sane(layer.circle_radius(&b), 256.0)];
+                        let radius = [sane(layer.circle_radius(&a), MAX_CIRCLE_RADIUS), sane(layer.circle_radius(&b), MAX_CIRCLE_RADIUS)];
                         if radius == [0.0, 0.0] {
                             break 'p out;
                         }
                         let (oa, ob) = (layer.circle_opacity(&a), layer.circle_opacity(&b));
                         let stroke = match (layer.circle_stroke_color(&a), layer.circle_stroke_color(&b)) {
                             (Some(sa), Some(sb)) => {
-                                let w = [sane(layer.circle_stroke_width(&a), 64.0), sane(layer.circle_stroke_width(&b), 64.0)];
+                                let w = [
+                                    sane(layer.circle_stroke_width(&a), MAX_CIRCLE_STROKE),
+                                    sane(layer.circle_stroke_width(&b), MAX_CIRCLE_STROKE),
+                                ];
                                 (w != [0.0, 0.0]).then_some(([rgba(sa, oa), rgba(sb, ob)], w))
                             }
                             _ => None,
@@ -407,7 +472,7 @@ fn shapes_with(style: &Resolved, source: &str, tile: &Tile, level: u8, load: &dy
     }
     // (None could be read, or none yet: none.)
     let sheets = sheet.map(|s| s.map_or_else(Vec::new, |s| s.sheet_ids()));
-    TileShapes { runs, waiting, sheets }
+    TileShapes { runs, waiting, sheets, patterns }
 }
 
 #[cfg(test)]
@@ -468,6 +533,7 @@ mod tests {
             layers: Vec::new(),
             style_layers: style.into(),
             hidden_layers: Vec::new(),
+            nearest: false,
         };
         (spec, dir)
     }
@@ -601,6 +667,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A tile naming many large images keeps no more of them than a sheet holds; the rest are filled
+    /// in their average colour, not left out.
+    #[test]
+    fn a_tile_keeps_a_bounded_set_of_images() {
+        let _turn = crate::cache::turn();
+        let style = r#"[{"id": "p", "type": "fill", "source": "x", "source-layer": "l", "paint": {"fill-pattern": ["get", "n"]}}]"#;
+        let (spec, dir) = archive("many-images", style);
+        let style = ready(&spec);
+        let square = |n: usize| Feature {
+            id: None,
+            kind: GeomKind::Polygon,
+            geometry: vec![vec![[0.0, 0.0], [9.0, 0.0], [9.0, 9.0]]],
+            props: vec![("n".into(), Value::String(format!("i{n}")))],
+        };
+        let tile = Tile { layers: vec![Layer { name: "l".into(), extent: 4096, features: Vec::new() }] };
+        let kept = |names: usize, side: u32| {
+            let mut tile = tile.clone();
+            tile.layers[0].features = (0..names).map(square).collect();
+            // Every name the same part of the sprite.
+            let index: serde_json::Map<_, _> =
+                (0..names).map(|n| (format!("i{n}"), serde_json::json!({"x": 0, "y": 0, "width": side, "height": side}))).collect();
+            let mut sheet = tiny_skia::Pixmap::new(side, side).unwrap();
+            sheet.fill(tiny_skia::Color::WHITE);
+            let sprite = Arc::new(Sprite::new(&index.into(), sheet));
+            let source = style.style.layers[0].source.as_deref().unwrap();
+            let s = shapes_with(&style, source, &tile, 2, &|| Load::Ready(sprite.clone()));
+            assert_eq!(s.runs.iter().map(|r| r.shapes.len()).sum::<usize>(), names);
+            s.patterns.len()
+        };
+        assert_eq!((kept(100, 8), kept(6, 1024)), (MAX_PATTERNS, 4));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_pattern_changing_with_the_zoom_is_drawn_zoom_by_zoom() {
         let _turn = crate::cache::turn();
@@ -727,5 +826,86 @@ mod tests {
         let f = Frame { m_per_px: f64::NAN, ..frame(2.5) };
         assert!(vector_tiles(&spec, &f, &frame(2.5).extent(300, 200), None, None).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inactive_shape_source_does_not_clear_label_fetch_error() {
+        let _turn = crate::cache::turn();
+        crate::cache::clear();
+
+        let empty_mvt = crate::mvt::encode(&Tile { layers: Vec::new() });
+        crate::cache::set_fetcher(move |url, done| {
+            if url == "https://inactive-shape.example/style.json" {
+                done(Ok(serde_json::json!({
+                    "version": 8,
+                    "sources": {
+                        "fills": {"type": "vector", "tiles": ["https://inactive-fills.example/{z}/{x}/{y}.pbf"]},
+                        "labels": {"type": "vector", "tiles": ["https://inactive-labels.example/{z}/{x}/{y}.pbf"]}
+                    },
+                    "layers": [
+                        {"id": "f", "type": "fill", "source": "fills", "source-layer": "parks", "minzoom": 2.5, "paint": {"fill-color": "#99cc99"}},
+                        {"id": "l", "type": "symbol", "source": "labels", "source-layer": "pois", "layout": {"text-field": "name"}}
+                    ]
+                })
+                .to_string()
+                .into_bytes()));
+            } else if url.starts_with("https://inactive-fills.example/") {
+                done(Ok(empty_mvt.clone()));
+            } else {
+                done(Err("http status: 400".into()));
+            }
+        });
+
+        let spec = Spec {
+            kind: Kind::Style,
+            url: "https://inactive-shape.example/style.json".into(),
+            subdomains: Vec::new(),
+            min_zoom: 0,
+            max_zoom: 14,
+            tile_size: 512,
+            tms: false,
+            attribution: String::new(),
+            layers: Vec::new(),
+            style_layers: String::new(),
+            hidden_layers: Vec::new(),
+            nearest: false,
+        };
+        let _ = resolve(&spec);
+        crate::cache::wait(std::time::Duration::from_secs(5));
+        assert!(matches!(resolve(&spec), Resolve::Ready(_)));
+
+        let tile_ext = crate::template::TileId { z: 2, x: 1, y: 1 }.extent();
+        let frame_at = |z: f64| {
+            let m_per_px = 2.0 * template::HALF_WORLD / (512.0 * z.exp2());
+            Frame {
+                left: (tile_ext.min_x + tile_ext.max_x) * 0.5 - 64.0 * m_per_px,
+                top: (tile_ext.min_y + tile_ext.max_y) * 0.5 + 64.0 * m_per_px,
+                m_per_px,
+                ppp: 1.0,
+            }
+        };
+
+        // At zoom 2.2 the fill (`minzoom: 2.5`) is inactive: its tiles are still fetched for mesh
+        // preparation, but its Ready tiles must not hide the always-visible label source's failure.
+        let f22 = frame_at(2.2);
+        let v22 = f22.extent(128, 128);
+        let _ = vector_tiles_in_view(&spec, &f22, &v22, None, Some((128, 128)), &v22);
+        crate::cache::wait(std::time::Duration::from_secs(5));
+        let vt22 = vector_tiles_in_view(&spec, &f22, &v22, None, Some((128, 128)), &v22).expect("mesh-eligible style");
+        assert!(!vt22.pending && !vt22.tiles.is_empty(), "fill tiles still fetched for mesh preparation");
+        assert_eq!(
+            crate::status::fetch_error(&spec).as_deref(),
+            Some("every tile in view failed: http status: 400 (1 tile)"),
+            "inactive fill source's Ready tile must not clear failing label source's fetchError"
+        );
+
+        // At zoom 2.6 the fill is active (`>= minzoom: 2.5`), so its Ready tile clears `fetchError`.
+        let f26 = frame_at(2.6);
+        let v26 = f26.extent(128, 128);
+        let vt26 = vector_tiles_in_view(&spec, &f26, &v26, None, Some((128, 128)), &v26).expect("mesh-eligible style");
+        assert!(!vt26.pending && !vt26.tiles.is_empty());
+        assert_eq!(crate::status::fetch_error(&spec), None, "active fill source's Ready tile clears fetchError");
+
+        crate::cache::clear();
     }
 }

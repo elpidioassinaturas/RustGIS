@@ -10,13 +10,15 @@
 //! When a case fails, fix the tool with RustGIS's own code. Don't translate GEOS's source to make
 //! it pass: GEOS is LGPL-2.1, and RustGIS is Apache-2.0 with no third-party code.
 
+#![expect(clippy::disallowed_methods, reason = "a check on the tools, by another engine than the one they use")]
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use geo::{Area, BooleanOps, Euclidean, HausdorffDistance, Length, MultiLineString, MultiPolygon};
+use geo::{Area, BooleanOps, CoordsIter, Euclidean, HausdorffDistance, Length, MultiLineString, MultiPolygon};
 use rustgis_analysis::convert::{to_multiline, to_multipolygon};
 use rustgis_analysis::{Inputs, Output};
-use rustgis_data::{Dataset, Geometry, Value};
+use rustgis_data::{Dataset, Geometry, ValueRef};
 use serde_json::Value as Json;
 
 /// Polygons may differ by this fraction of their area (0.1 ppm: 160 m² of a 40 km square).
@@ -55,8 +57,8 @@ impl Inputs for Layers {
 fn text(ds: &Dataset, row: usize, field: &str) -> Option<String> {
     let fi = ds.field_index(field)?;
     match ds.value(row, fi) {
-        Value::Null => None,
-        Value::Text(t) => Some(t.clone()),
+        ValueRef::Null => None,
+        ValueRef::Text(t) => Some(t.to_string()),
         v => Some(v.to_string()),
     }
 }
@@ -201,6 +203,13 @@ fn check(case: &Json, layers: &Layers) -> Vec<String> {
                 Some(ds) => {
                     let key = key_fields(expect);
                     rows.iter().map(|r| key_text(ds, *r, key.as_deref())).collect()
+                }
+                None => return vec![format!("a selection in '{layer}', which isn't a reference layer")],
+            },
+            Output::SelectionBitmap { layer, rows } => match layers.0.get(&layer) {
+                Some(ds) => {
+                    let key = key_fields(expect);
+                    rows.iter_ones().map(|r| key_text(ds, r, key.as_deref())).collect()
                 }
                 None => return vec![format!("a selection in '{layer}', which isn't a reference layer")],
             },
@@ -392,7 +401,12 @@ fn generated_overlay_batch() {
         let projected = |name: &str| {
             layers.0[name].features.iter().map(|f| overlay_coordinates(f.geometry.as_ref().expect("generated polygon"))).collect::<Vec<_>>()
         };
-        let mut reply = serde_json::json!({"a": projected("a"), "b": projected("b")});
+        // Every operation's grid step is at most the step for the combined input extent. Use
+        // that bound so the oracle does not demand connections narrower than production's grid.
+        let polygons: Vec<_> =
+            layers.0.values().flat_map(|ds| ds.features.iter().filter_map(|f| f.geometry.as_ref()).filter_map(to_multipolygon)).collect();
+        let step = rustgis_data::overlay::grid_step(polygons.iter().flat_map(|m| m.coords_iter().map(|c| (c.x, c.y))));
+        let mut reply = serde_json::json!({"a": projected("a"), "b": projected("b"), "grid_step": step});
         for tool in case["tools"].as_array().expect("overlay tools").iter().map(|t| t.as_str().expect("tool id")) {
             let mask = match tool {
                 "clip" | "erase" => tool,

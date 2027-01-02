@@ -108,7 +108,18 @@ pub(crate) fn draw(
             let ramp = fills::ramp(color, color2, stops, discrete);
             let burst =
                 Burst { ramp: &ramp, distance: distance.map(|d| d * ppp), blur: f32::from(blur) * ppp, outer_only: edges.is_some() };
-            shapeburst(pm.pixels(), part, edges.as_ref().unwrap_or(path), &burst);
+            let edges = edges.as_ref().unwrap_or(path);
+            pm.on_pixels(Some(path.bounds()), |pm, (dx, dy)| {
+                if (dx, dy) == (0.0, 0.0) {
+                    return shapeburst(pm, part, edges, &burst);
+                }
+                // On a padded canvas (a layer casting a drop shadow) or a feature's own picture, moved onto it.
+                let onto = Transform::from_translate(dx, dy);
+                if let (Some(path), Some(edges)) = (path.clone().transform(onto), edges.clone().transform(onto)) {
+                    let clip = part.clip.and_then(|c| Rect::from_ltrb(c.left() + dx, c.top() + dy, c.right() + dx, c.bottom() + dy));
+                    shapeburst(pm, &Part { path: &path, clip, ..*part }, &edges, &burst);
+                }
+            });
             true
         }
         _ => false,
@@ -478,7 +489,8 @@ fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
     // The parabola rooted at p, where it crosses the one rooted at q.
     let cross = |q: usize, p: usize| {
         let (fq, fp) = (at(f, q), at(f, p));
-        ((fq + (q * q) as f32) - (fp + (p * p) as f32)) / (2.0 * (q as f32 - p as f32))
+        let (qf, pf) = (q as f64, p as f64);
+        (((f64::from(fq) + qf * qf) - (f64::from(fp) + pf * pf)) / (2.0 * (qf - pf))) as f32
     };
     let mut k = 0usize;
     if let (Some(v0), [z0, z1, ..]) = (v.first_mut(), &mut *z) {
@@ -512,12 +524,14 @@ fn edt_1d(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
 }
 
 /// Blurs `s` (a `w` × `h` grid) about `radius` cells wide: three box blurs each way, close to a
-/// Gaussian.
-fn blur(s: &mut [f32], w: usize, h: usize, radius: usize) {
+/// Gaussian. Also a layer's drop shadow's ([`crate::shadow`]).
+pub(crate) fn blur(s: &mut [f32], w: usize, h: usize, radius: usize) {
     if s.len() != w * h {
         return;
     }
-    let r = (radius / 3).max(1);
+    // A box wider than the grid's longer side is held to it: its cost would grow with a radius
+    // nothing bounds. Such a blur comes out a little less even than it would have.
+    let r = (radius / 3).clamp(1, w.max(h).max(1));
     let mut line = Vec::new();
     for _ in 0..3 {
         for row in s.chunks_exact_mut(w) {
@@ -750,5 +764,26 @@ mod tests {
         let mut s: Vec<f32> = (0..w * h).map(|i| if i % w < 4 { 0.0 } else { 1.0 }).collect();
         blur(&mut s, w, h, 3);
         assert!(s[3] > 0.0 && s[4] < 1.0, "{s:?}");
+        // One far wider than the grid is one as wide as it.
+        let mut held = s.clone();
+        blur(&mut s, w, h, usize::MAX / 2);
+        blur(&mut held, w, h, w.max(h) * 3);
+        assert_eq!(s, held);
+    }
+
+    #[test]
+    fn edt_1d_handles_large_indices_without_overflow_or_rounding_loss() {
+        // Past 65,536, `q * q` overflows 32-bit `usize` on wasm32, and `(q * q) as f32` rounds
+        // away small `f` differences (ULP >= 256 in f32).
+        let n = 65_538;
+        let mut f = vec![1e20f32; n];
+        f[65_536] = 0.0;
+        f[65_537] = 10.0;
+        let (mut out, mut v, mut z) = (vec![0.0f32; n], vec![0usize; n], vec![0.0f32; n + 1]);
+        edt_1d(&f, &mut out, &mut v, &mut z);
+        assert_eq!(out[65_536], 0.0);
+        assert_eq!(out[65_537], 1.0);
+        assert_eq!(out[65_535], 1.0);
+        assert_eq!(out[65_534], 4.0);
     }
 }

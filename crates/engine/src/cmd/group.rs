@@ -94,7 +94,8 @@ fn in_service(m: &Map, id: u32) -> bool {
     m.service_groups.iter().any(|g| g.children.iter().any(|c| c.layer == id))
 }
 
-fn name_of(p: &Value) -> Result<Option<String>, String> {
+/// The `name` a group or a service group is given, trimmed: text of 1 to 200 characters.
+pub(crate) fn name_of(p: &Value) -> Result<Option<String>, String> {
     if p.get("name").is_some_and(|v| !v.is_null() && !v.is_string()) {
         return Err("name must be text".into());
     }
@@ -293,7 +294,7 @@ fn remove(s: &mut Session, p: &Value) -> CmdResult {
     let mut gone = s.map().subgroups(id);
     gone.push(id);
     crate::cmd::layer::drop_layers(s, &layers);
-    s.map_mut().groups.retain(|g| !gone.contains(&g.id));
+    s.map_mut().remove_groups(&gone);
     if s.active_layer.is_some_and(|a| layers.contains(&a)) {
         s.active_layer = s.map().layers.first().map(|l| l.id);
     }
@@ -409,6 +410,24 @@ fn indent_destination(map: &Map, item: Outline) -> Result<u32, String> {
         Outline::Group(id) => map.group(id).and_then(|g| g.parent),
     };
     group_above(map, parent, item)
+}
+/// Whether Indent can currently move `item` into the group just above it: not a service layer, a
+/// layer group sits immediately above at the same level, and for a group there is room under
+/// [`MAX_GROUP_DEPTH`]. Kept separate from `indent_destination` so strict script planning can
+/// still bind `group.indent` when an earlier step frees nesting depth.
+pub fn can_indent(map: &Map, item: Outline) -> bool {
+    if let Outline::Layer(id) = item
+        && in_service(map, id)
+    {
+        return false;
+    }
+    let Ok(into) = indent_destination(map, item) else {
+        return false;
+    };
+    match item {
+        Outline::Layer(_) => true,
+        Outline::Group(id) => map.can_nest(id, Some(into)).is_ok(),
+    }
 }
 /// Computes the parent and following layer used by the real layer outdent.
 fn outdent_layer_destination(map: &Map, id: u32) -> Result<(Option<u32>, Option<u32>), String> {

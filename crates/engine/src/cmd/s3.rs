@@ -23,7 +23,7 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"connections": connections}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
-        C::new("s3.list", "List S3 Bucket", "Home › Add › S3", list).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).view().params(
+        C::new("s3.list", "List S3 Bucket", "Home › Add › S3", list).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).param_effects(declared_reach).view().params(
             r#"{"url"?: "s3://bucket/prefix/", "bucket"?: text, "prefix"?: text, "connection"?: "a connection's name: its buckets when no bucket is given; a bucket listed through it is served by it from then on", "limit"?: number (default 1000, at most 10000)}"#,
         ),
     ]
@@ -45,18 +45,7 @@ fn credentials(p: &Value) -> Result<(Option<Credentials>, Option<String>, Option
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(name) = text("profile") {
-            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from);
-            let file = |var: &str, default: &str| {
-                std::env::var_os(var).map(std::path::PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".aws").join(default)))
-            };
-            // Small text files; anything else is ignored.
-            let read = |path: Option<std::path::PathBuf>| {
-                path.filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 1 << 20))
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .unwrap_or_default()
-            };
-            let pr =
-                s3::profile(&read(file("AWS_SHARED_CREDENTIALS_FILE", "credentials")), &read(file("AWS_CONFIG_FILE", "config")), &name);
+            let pr = s3::load_profile(&name);
             return match pr.credentials {
                 Some(c) => Ok((Some(c), pr.region, pr.endpoint, "profile")),
                 None => Err(format!("the AWS profile '{name}' has no access key (in ~/.aws/credentials or ~/.aws/config)")),
@@ -206,6 +195,35 @@ fn target(p: &Value) -> Result<(Option<String>, String), String> {
     Ok((bucket, prefix))
 }
 
+/// Resolves the bucket listing connection and request URL for `s3.list`. When no signed
+/// connection is authorized for this scope, wraps the URL with [`s3::anonymous`] so transport
+/// preparation never attaches an implicit bucket or endpoint signer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn bucket_list_url(
+    s: &Session,
+    bucket: &str,
+    prefix: &str,
+    token: Option<&str>,
+    named: Option<&s3::Connection>,
+) -> Result<String, String> {
+    if named.is_some() && !s.policy_allows_reserved() {
+        return Err("listing through a named S3 connection requires user authorization".into());
+    }
+    let allow_implicit = !s.web_logins.is_anonymous() && s.policy_allows_reserved();
+    let conn = named.cloned().or_else(|| s3::for_bucket(bucket).filter(|c| allow_implicit || c.credentials.is_none()));
+    let url = s3::list_url(bucket, prefix, token, conn.as_ref());
+    match &conn {
+        Some(c) if c.credentials.is_some() => match s3::binding_of(&c.name) {
+            Some(_) => {
+                let binding = owned_saved_binding(s, c).ok_or_else(|| format!("no S3 connection named '{}'", c.name))?;
+                s3::bound_url(&binding, &url)
+            }
+            None => Ok(url),
+        },
+        _ => Ok(s3::anonymous(&url)),
+    }
+}
+
 pub(super) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let (bucket, prefix) = target(p)?;
     let named = match ps(p, "connection").map(str::trim).filter(|n| !n.is_empty()) {
@@ -267,14 +285,9 @@ pub(super) fn list(s: &mut Session, p: &Value) -> CmdResult {
                 None => s3::grant(&c.name, &bucket),
             }
         }
-        let conn = named.or_else(|| s3::for_bucket(&bucket).filter(|c| !s.web_logins.is_anonymous() || c.credentials.is_none()));
         let (mut prefixes, mut objects, mut token, mut pages) = (Vec::new(), Vec::new(), None::<String>, 0);
         loop {
-            let url = s3::list_url(&bucket, &prefix, token.as_deref(), conn.as_ref());
-            let url = match &conn {
-                Some(c) => through(c, url)?,
-                None => url,
-            };
+            let url = bucket_list_url(s, &bucket, &prefix, token.as_deref(), named.as_ref())?;
             let page = s3::parse_list(&fetch(&url)?)?;
             prefixes.extend(page.prefixes);
             objects.extend(page.objects);

@@ -1,5 +1,6 @@
 """Tests for the rustgis Python package (run after `maturin develop`)."""
 
+import itertools
 import json
 import shutil
 import subprocess
@@ -79,6 +80,25 @@ def test_errors_raise_rustgis_error(sample):
         sample.layer("No such layer").to_geojson()
 
 
+def test_an_error_says_its_code_its_layer_and_what_it_left(sample):
+    with pytest.raises(rustgis.RustGISError) as failed:
+        sample.run("layer.rename", layer="No such layer", name="x")
+    assert failed.value.code == "error.layer-not-found"
+    assert failed.value.subject is None
+    assert failed.value.outcome == "unchanged"
+
+    cities = next(l["id"] for l in sample.layers() if l["name"] == "Cities")
+    with pytest.raises(rustgis.RustGISError) as failed:
+        sample.run("layer.rename", layer="Cities", name="")
+    assert failed.value.code == "error.missing-parameter"
+    assert failed.value.subject == {"kind": "layer", "id": cities}
+    assert failed.value.outcome == "unchanged"
+
+    # One raised without a command has the attributes too.
+    plain = rustgis.RustGISError("x")
+    assert (plain.code, plain.subject, plain.outcome) == (None, None, None)
+
+
 def test_parameters_must_be_json(sample):
     with pytest.raises(ValueError, match="finite"):
         sample.run("map.setScale", scale=float("nan"))
@@ -92,6 +112,26 @@ def test_geojson_round_trip(sample):
     assert sample.layer("Megacities").info["features"] == len(big["features"])
     sample.undo()
     assert "Megacities" not in [l["name"] for l in sample.layers()]
+
+
+def test_geojson_keeps_the_layers_field_order(tmp_path):
+    source = {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [-45, -20]}, "properties": {"b": 1, "C": "x", "a": 2}},
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [-44, -20]}, "properties": {"b": 3, "C": "y", "a": 4}},
+        ],
+    }
+    path = tmp_path / "ordered.geojson"
+    path.write_text(json.dumps(source), encoding="utf-8")
+    session = rustgis.Session()
+    layer = session.add_data(path)
+    layer.select("a = 4")
+    whole, selected = layer.to_geojson(), layer.to_geojson(selected=True)
+    assert [len(c["features"]) for c in (whole, selected)] == [2, 1]
+    for feature in whole["features"] + selected["features"]:
+        assert list(feature["properties"]) == ["b", "C", "a"]
+    assert whole["features"][1]["properties"] == selected["features"][0]["properties"] == source["features"][1]["properties"]
 
 
 def test_png(sample, tmp_path):
@@ -117,6 +157,119 @@ def test_data_files(tmp_path):
     ]}))
     s = rustgis.Session(data=path)
     assert s.layers()[0]["features"] == 2
+
+
+def _feed(hole):
+    """A GeoRSS feed of one polygon with this hole."""
+    return (
+        '<?xml version="1.0"?><rss version="2.0" xmlns:georss="http://www.georss.org/georss" '
+        'xmlns:gml="http://www.opengis.net/gml"><channel><title>t</title><item><title>i</title><georss:where>'
+        "<gml:Polygon><gml:exterior><gml:LinearRing><gml:posList>0 0 0 4 4 4 0 0</gml:posList></gml:LinearRing>"
+        f"</gml:exterior><gml:interior><gml:LinearRing><gml:posList>{hole}</gml:posList></gml:LinearRing>"
+        "</gml:interior></gml:Polygon></georss:where></item></channel></rss>"
+    )
+
+
+def test_losses_are_warnings_with_their_code(tmp_path):
+    lossy, clean = tmp_path / "lossy.rss", tmp_path / "clean.rss"
+    lossy.write_text(_feed("1 x"))
+    clean.write_text(_feed("1 1 1 2 2 2 1 1"))
+    s = rustgis.Session()
+    with pytest.warns(rustgis.DroppedWarning, match=r"\[dropped\.ring\]") as seen:
+        s.add_data(lossy)
+    [warning] = [w for w in seen if issubclass(w.category, rustgis.DataLossWarning)]
+    assert (warning.message.code, warning.message.kind) == ("dropped.ring", "dropped")
+    import pickle
+
+    copy = pickle.loads(pickle.dumps(warning.message))
+    assert (type(copy), str(copy), copy.code) == (rustgis.DroppedWarning, str(warning.message), "dropped.ring")
+    assert warning.filename == __file__, "the warning points at the caller's line"
+    text = str(warning.message).removesuffix(" [dropped.ring]")
+    assert (text, False) in s.notices(), "the notice is kept too"
+    # Python's filters decide: an error filter raises it, after the command ran.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", category=rustgis.DataLossWarning)
+        with pytest.raises(rustgis.DroppedWarning):
+            s.add_data(lossy)
+        assert len(s.layers()) == 2
+        s.add_data(clean)
+    # A command's loss: a fraction written to a whole-number field.
+    s.run("layer.addDataText", fileName="records.csv", text="n\n1\n2\n")
+    s.run("edit.enable", on=True)
+    with pytest.warns(rustgis.ChangedWarning) as seen:
+        s.run("edit.calculateField", table="records", field="n", expression="n + 1.5")
+    assert [w.message.code for w in seen if issubclass(w.category, rustgis.DataLossWarning)] == ["changed.truncated"]
+    [url] = [w.message.url for w in seen if issubclass(w.category, rustgis.DataLossWarning)]
+    assert url == "https://rustgis.app/user-guide/loss-codes/#changed.truncated"
+    s.notices()
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        s.run("edit.calculateField", table="records", field="n", expression="n + 1")
+    assert not [w for w in seen if issubclass(w.category, rustgis.DataLossWarning)]
+
+
+def test_a_loss_is_raised_on_the_call_that_reported_it(tmp_path):
+    import threading
+
+    lossy = tmp_path / "lossy.rss"
+    lossy.write_text(_feed("1 x"))
+    s = rustgis.Session()
+    s._engine.run("layer.addData", json.dumps({"path": str(lossy)}))
+    # Another thread's call on the same session doesn't take this thread's loss.
+    other = []
+    thread = threading.Thread(target=lambda: other.extend(s._engine._take_losses()))
+    thread.start()
+    thread.join()
+    assert other == []
+    assert [code for _, code, _ in s._engine._take_losses()] == ["dropped.ring"]
+
+
+_WMS = (
+    '<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms" xmlns:xlink="http://www.w3.org/1999/xlink">'
+    "<Service><Title>Test WMS</Title></Service><Capability><Request><GetMap><Format>image/png</Format><DCPType><HTTP><Get>"
+    '<OnlineResource xlink:href="https://maps.example.com/wms?"/></Get></HTTP></DCPType></GetMap></Request>'
+    "<Layer><CRS>EPSG:3857</CRS><Layer><Name>roads</Name><Title>Roads</Title><Style><Name>default</Name><LegendURL>"
+    '<Format>image/png</Format><OnlineResource xlink:href="https://maps.example.com/legends/' + "a" * 5000 + '.png"/>'
+    "</LegendURL></Style></Layer></Layer></Capability></WMS_Capabilities>"
+)
+
+
+def test_a_failed_command_keeps_its_error_and_still_says_its_loss():
+    # A legend left out is counted, so it is said even though the script failed after it.
+    add = json.dumps({"url": "https://maps.example.com/wms", "layer": "roads", "text": _WMS})
+    script = f"service.add {add}\nlayer.addDataText {json.dumps({'fileName': 'broken.geojson', 'text': '{'})}"
+    s = rustgis.Session()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", category=rustgis.DataLossWarning)
+        with pytest.raises(rustgis.RustGISError) as failed:
+            s.run("script.run", script=script)
+    assert any("DroppedWarning" in note and "[dropped.legend]" in note for note in failed.value.__notes__)
+    with pytest.warns(rustgis.DroppedWarning, match=r"\[dropped\.legend\]"):
+        with pytest.raises(rustgis.RustGISError):
+            s.run("script.run", script=script)
+
+
+def test_every_loss_of_a_call_is_said_when_one_is_an_error(tmp_path):
+    lossy = tmp_path / "lossy.rss"
+    lossy.write_text(_feed("1 x"))
+    add = json.dumps({"url": "https://maps.example.com/wms", "layer": "roads", "text": _WMS})
+    script = f"layer.addData {json.dumps({'path': str(lossy)})}\nservice.add {add}"
+    s = rustgis.Session()
+    # The first promoted warning is raised once the others are said, each in a note.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", category=rustgis.DataLossWarning)
+        with pytest.raises(rustgis.DataLossWarning) as raised:
+            s.run("script.run", script=script)
+    codes = {raised.value.code} | {code for code in ("dropped.ring", "dropped.legend") if any(code in n for n in raised.value.__notes__)}
+    assert codes == {"dropped.ring", "dropped.legend"}
+    # A failed call keeps its own error, with each promoted warning as a note.
+    failing = f"{script}\nlayer.addDataText {json.dumps({'fileName': 'broken.geojson', 'text': '{'})}"
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", category=rustgis.DataLossWarning)
+        with pytest.raises(rustgis.RustGISError) as failed:
+            s.run("script.run", script=failing)
+    notes = " ".join(failed.value.__notes__)
+    assert "[dropped.legend]" in notes
 
 
 @pytest.mark.parametrize("as_text", [False, True])
@@ -256,7 +409,7 @@ def test_a_layer_is_the_same_after_a_rename(sample):
     assert "removed" in repr(cities)
 
 
-def test_styling_filtering_and_selection(sample):
+def test_styling_filtering_and_selection(sample, tmp_path):
     countries = sample["Countries"].style("graduated", field="pop_est", classes=5)
     assert "Graduated" in countries.info["renderer"]
     cities = sample["Cities"]
@@ -264,8 +417,12 @@ def test_styling_filtering_and_selection(sample):
     assert n == cities.selected > 0
     selected = cities.to_geojson(selected=True)["features"]
     assert len(selected) == n and all(f["properties"]["pop_max"] > 10_000_000 for f in selected)
+    out = tmp_path / "big.geojson"
+    assert cities.to_file(out, selected_only=True)["features"] == n
     cities.clear_selection()
     assert cities.selected == 0 and cities.to_geojson(selected=True)["features"] == []
+    with pytest.raises(rustgis.RustGISError, match="no features are selected"):
+        cities.to_file(out, selected_only=True)
     cities.filter("pop_max > 10000000")
     assert cities.info["definitionQuery"]
     cities.filter(None)
@@ -377,6 +534,13 @@ def test_the_view(sample):
     assert abs(sample.info()["center"]["lon"] - 114.17) < 0.01
     sample.set_basemap("paper")
     assert sample.info()["basemap"] == "paper"
+    # The blank basemap's paper colour (#2532); with another basemap it is a warning.
+    sample.set_basemap("blank", color="#F1EADF")
+    assert sample.info()["basemap"] == "blank"
+    assert "blank basemap only" in sample.set_basemap("paper", color="#F1EADF")["warning"]
+    assert sample.info()["basemap"] == "paper"
+    with pytest.raises(rustgis.RustGISError, match="RRGGBB"):
+        sample.set_basemap("blank", color="cream")
 
 
 
@@ -415,24 +579,121 @@ def test_a_layer_read_in_place_exports_its_whole_source(tmp_path):
     assert [text for text, _ in session.notices() if "1 row couldn't be read and was left out" in text]
 
 
-def test_geojson_export_reports_lost_heights_without_repeating_opening_notes(tmp_path):
-    for stream in (False, True):
+@pytest.mark.parametrize("state", ["missing", "changed"])
+def test_streamed_export_keeps_typed_reread_code(tmp_path, state):
+    session = rustgis.Session()
+    path = tmp_path / "[error.permission-denied] waiting for the file's bytes-backing.geojson"
+    path.write_text(json.dumps(POINTS))
+    layer = session.add_data(path, stream=True, name="Parcels")
+    assert len(layer.to_geojson()["features"]) == 2
+    if state == "missing":
+        path.unlink()
+    else:
+        path.write_text("{}")
+    with pytest.raises(rustgis.RustGISError) as failed:
+        layer.to_geojson()
+    message = str(failed.value)
+    if state == "missing":
+        assert message.startswith("[error.file-not-found] "), message
+    else:
+        assert not message.startswith("[error."), message
+        assert "changed on disk" in message
+    assert "Parcels" in message
+
+
+def test_geojson_export_keeps_duplicate_columns_and_warns_once(tmp_path):
+    session = rustgis.Session()
+    csv = tmp_path / "points.csv"
+    csv.write_text("longitude,latitude,v, v\n1,2,3,4\n")
+    whole = session.add_data(csv)
+    fgb = tmp_path / "stream.fgb"
+    session.run("share.exportLayer", layer=whole.id, path=str(fgb))
+    streamed = session.add_data(fgb, stream=True)
+    for layer in (whole, streamed):
+        with pytest.warns(rustgis.ChangedWarning, match=r"\[changed\.field-name\]") as seen:
+            props = layer.to_geojson()["features"][0]["properties"]
+        assert len(seen) == 1
+        assert (props["v"], props["v_1"]) == (3, 4)
+    assert whole.to_geojson(selected=True)["features"] == []
+    session.run("select.rows", layer=whole.id, rows=[0])
+    with pytest.warns(rustgis.ChangedWarning, match=r"\[changed\.field-name\]"):
+        props = whole.to_geojson(selected=True)["features"][0]["properties"]
+    assert (props["v"], props["v_1"]) == (3, 4)
+
+
+def test_geojson_export_keeps_heights_or_reports_them_without_repeating_opening_notes(tmp_path):
+    # A height is kept, read whole or in place; a number past it is dropped, and said.
+    for stream, position in itertools.product((False, True), ([1, 2, 3], [1, 2, 3, 4])):
         session = rustgis.Session()
         path = tmp_path / "heights.geojson"
         path.write_text(json.dumps({"type": "FeatureCollection", "features": [{
-            "type": "Feature", "geometry": {"type": "Point", "coordinates": [1, 2, 3]}, "properties": {}
+            "type": "Feature", "geometry": {"type": "Point", "coordinates": position}, "properties": {}
         }]}))
         layer = session.add_data(path, stream=stream)
         opening = [text for text, _ in session.notices()]
         exported = layer.to_geojson()
-        assert exported["features"][0]["geometry"]["coordinates"] == [1, 2]
+        assert exported["features"][0]["geometry"]["coordinates"] == [1, 2, 3]
         notes = [text for text, _ in session.notices()]
-        assert any("as GeoJSON" in text and "no Z or M" in text for text in notes)
+        lost = [text for text in notes if "lacks the Z or M" in text or "more numbers than x, y and a height" in text]
+        assert len(lost) == (len(position) - 3), (stream, position, notes)
         assert not set(opening).intersection(notes), "opening reader notes must not be replayed"
         clean = session.add_geojson(POINTS, name="clean")
         session.notices()
         clean.to_geojson()
         assert session.notices() == []
+
+
+def test_selected_rows_say_the_measures_of_one_that_loses_its_geometry():
+    s = rustgis.Session()
+    s.add_geojson(POINTS, name="gauges")
+    project = json.loads(s.project_json())
+    project["requires"] = ["feature-heights", "native-coordinates"]
+    dataset = project["maps"][0]["layers"][0]["dataset"]
+    dataset["held_in"] = dataset["crs"] = {"Epsg": 32631}
+    # Neither place is one in longitude and latitude that can be given.
+    for row in dataset["features"]:
+        row["geometry"] = {"Point": {"x": 1e9, "y": 5_411_500.0}}
+    dataset["features"][0]["m"] = [7.5]
+    other = rustgis.Session()
+    other.run("project.openText", text=json.dumps(project))
+    layer = other["gauges"]
+    layer.select("name = 'Hong Kong'")
+    other.notices()
+    assert [f["geometry"] for f in layer.to_geojson(selected=True)["features"]] == [None]
+    said = [text for text, _ in other.notices()]
+    assert [text for text in said if "1 feature(s) of gauges have M values" in text], said
+    layer.select("name <> 'Hong Kong'")
+    other.notices()
+    layer.to_geojson(selected=True)
+    assert not [text for text, _ in other.notices() if "M values" in text]
+
+
+def test_selected_rows_say_the_vertical_system_geojson_leaves_out():
+    s = rustgis.Session()
+    s.add_geojson(POINTS, name="gauges")
+    project = json.loads(s.project_json())
+    project["requires"] = ["feature-heights", "crs-block"]
+    dataset = project["maps"][0]["layers"][0]["dataset"]
+    dataset["features"][0]["z"] = [7.5]
+    dataset["crs_block"] = {"vertical": {
+        "type": "VerticalCRS",
+        "name": "NAP height",
+        "datum": {"type": "VerticalReferenceFrame", "name": "Normaal Amsterdams Peil"},
+        "coordinate_system": {"subtype": "vertical", "axis": [
+            {"name": "Gravity-related height", "abbreviation": "H", "direction": "up", "unit": "metre"}
+        ]},
+        "id": {"authority": "EPSG", "code": 5709},
+    }}
+    other = rustgis.Session()
+    other.run("project.openText", text=json.dumps(project))
+    layer = other["gauges"]
+    # Of the rows selected: one with a height, then those without.
+    for where, count in (("name = 'Hong Kong'", 1), ("name <> 'Hong Kong'", 0)):
+        layer.select(where)
+        other.notices()
+        layer.to_geojson(selected=True)
+        said = [text for text, _ in other.notices()]
+        assert len([text for text in said if "NAP height" in text]) == count, (where, said)
 
 
 def test_a_layer_of_another_session_is_refused(sample):
@@ -461,3 +722,169 @@ def test_threads_set_the_count_for_the_process():
     finally:
         rustgis.Session().run("gp.threads", threads=None)
     assert rustgis.Session().run("gp.threads")["threads"] is None
+
+
+def test_read_budget_applies_to_the_process_and_restores_after_failed_start(tmp_path):
+    try:
+        s = rustgis.Session(read_budget_mib=1)
+        assert s.run("gp.readBudget") == {"mib": 1, "bytes": 1 << 20}
+        assert rustgis.Session().run("gp.readBudget")["mib"] == 1
+        with pytest.raises(rustgis.RustGISError, match="expected a whole number"):
+            rustgis.Session(read_budget_mib=0)
+        with pytest.raises(rustgis.RustGISError):
+            rustgis.Session(tmp_path / "missing.rgis", read_budget_mib=2)
+        assert s.run("gp.readBudget")["mib"] == 1
+    finally:
+        rustgis.Session().run("gp.readBudget", mib=None)
+    assert rustgis.Session().run("gp.readBudget")["mib"] is None
+
+
+def test_a_read_budget_the_memory_cannot_give_is_said():
+    lowered = "more than this computer can give now"
+    try:
+        s = rustgis.Session(read_budget_mib=1)
+        assert not any(lowered in text for text, _ in s.notices())
+        # Two pebibytes: more than any computer's memory.
+        s = rustgis.Session(read_budget_mib=1 << 31)
+        assert any(lowered in text for text, _ in s.notices())
+        assert s.run("gp.readBudget")["bytes"] < (1 << 31) << 20
+    finally:
+        rustgis.Session().run("gp.readBudget", mib=None)
+
+
+@pytest.mark.parametrize("inner_succeeds", [True, False])
+def test_failed_start_does_not_undo_another_starts_settings(inner_succeeds):
+    s = rustgis.Session(threads=2, read_budget_mib=64)
+
+    def inner_data():
+        raise RuntimeError("inner start failed")
+        yield
+
+    def outer_data():
+        if inner_succeeds:
+            # Rewriting the same values is still a new successful setting of both.
+            rustgis.Session(threads=3, read_budget_mib=128)
+        else:
+            with pytest.raises(RuntimeError, match="inner start failed"):
+                rustgis.Session(data=inner_data(), threads=4, read_budget_mib=256)
+        raise RuntimeError("outer start failed")
+        yield
+
+    try:
+        with pytest.raises(RuntimeError, match="outer start failed"):
+            rustgis.Session(data=outer_data(), threads=3, read_budget_mib=128)
+        assert (s.run("gp.threads")["threads"], s.run("gp.readBudget")["mib"]) == (
+            (3, 128) if inner_succeeds else (2, 64)
+        )
+    finally:
+        s.run("gp.threads", threads=None)
+        s.run("gp.readBudget", mib=None)
+
+
+def test_start_error_survives_failed_settings_restore(monkeypatch):
+    s = rustgis.Session(threads=2, read_budget_mib=64)
+    write_setting = rustgis.Session._write_setting
+
+    def fail_thread_restore(self, key, encoded, expected=None):
+        if key == "threads" and expected is not None:
+            raise rustgis.RustGISError("restore failed")
+        return write_setting(self, key, encoded, expected)
+
+    def data():
+        raise RuntimeError("startup failed")
+        yield
+
+    try:
+        monkeypatch.setattr(rustgis.Session, "_write_setting", fail_thread_restore)
+        with pytest.raises(RuntimeError, match="startup failed") as error:
+            rustgis.Session(data=data(), threads=3, read_budget_mib=128)
+        assert error.value.__notes__ == ["Could not restore gp.threads: restore failed"]
+        assert s.run("gp.readBudget")["mib"] == 64
+    finally:
+        s.run("gp.threads", threads=None)
+        s.run("gp.readBudget", mib=None)
+
+
+def test_failed_nested_start_restores_normalized_setting():
+    class Scalar:
+        value = 3
+
+        def item(self):
+            return self.value
+
+    s = rustgis.Session(threads=2)
+    threads = Scalar()
+
+    def inner_data():
+        raise RuntimeError("inner start failed")
+        yield
+
+    def outer_data():
+        threads.value = 5
+        with pytest.raises(RuntimeError, match="inner start failed"):
+            rustgis.Session(data=inner_data(), threads=4)
+        assert s.run("gp.threads")["threads"] == 3
+        raise RuntimeError("outer start failed")
+        yield
+
+    try:
+        with pytest.raises(RuntimeError, match="outer start failed"):
+            rustgis.Session(data=outer_data(), threads=threads)
+        assert s.run("gp.threads")["threads"] == 2
+    finally:
+        s.run("gp.threads", threads=None)
+
+
+def test_failed_start_preserves_settings_written_by_a_script():
+    s = rustgis.Session(threads=2, read_budget_mib=64)
+
+    def data():
+        s.run("script.run", script='gp.threads {"threads":4}\ngp.readBudget {"mib":256}')
+        raise RuntimeError("startup failed")
+        yield
+
+    try:
+        with pytest.raises(RuntimeError, match="startup failed"):
+            rustgis.Session(data=data(), threads=3, read_budget_mib=128)
+        assert s.run("gp.threads")["threads"] == 4
+        assert s.run("gp.readBudget")["mib"] == 256
+    finally:
+        s.run("gp.threads", threads=None)
+        s.run("gp.readBudget", mib=None)
+
+
+def test_failed_start_preserves_same_value_setting_written_by_script():
+    s = rustgis.Session(threads=2)
+    try:
+        def data():
+            s.run("script.run", script='gp.threads {"threads":3}')
+            raise RuntimeError("startup failed")
+            yield
+
+        with pytest.raises(RuntimeError, match="startup failed"):
+            rustgis.Session(data=data(), threads=3)
+        assert s.run("gp.threads")["threads"] == 3
+    finally:
+        s.run("gp.threads", threads=None)
+
+
+@pytest.mark.parametrize("layer, detail", [(4294967295, "with id 4294967295"), ("Missing parcels", "named 'Missing parcels'")])
+def test_layer_resolvers_report_missing_layer_code(sample, layer, detail):
+    with pytest.raises(rustgis.RustGISError) as failed:
+        sample.layer(layer)
+    assert str(failed.value) == f"[error.layer-not-found] no layer {detail}"
+    # The native GeoJSON adapter also accepts names, independently of Layer's summary lookup.
+    with pytest.raises(rustgis.RustGISError) as failed:
+        sample._engine.layer_geojson(layer, False)
+    assert str(failed.value) == f"[error.layer-not-found] no layer {detail}"
+
+
+def test_removed_layer_geojson_and_command_context_keep_leading_code(sample):
+    layer = sample.layer("Cities")
+    sample.remove_layer(layer)
+    with pytest.raises(rustgis.RustGISError) as failed:
+        layer.to_geojson()
+    assert str(failed.value) == f"[error.layer-not-found] no layer with id {layer.id}"
+    with pytest.raises(rustgis.RustGISError) as failed:
+        sample.run("layer.remove", layer="Missing parcels")
+    assert str(failed.value) == "[error.layer-not-found] layer.remove: no layer named 'Missing parcels'"

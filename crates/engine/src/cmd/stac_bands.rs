@@ -16,11 +16,11 @@ use super::workflows::Work;
 use crate::{CmdResult, CommandSpec as C, Session};
 
 pub fn commands() -> Vec<C> {
-    vec![C::new("stac.addBands", "Add STAC Bands", "Home › Add › Web Data › STAC Search", add_bands).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-        r#"{"item": a STAC item (from stac.search), "combination"?: "trueColor"|"colorInfrared"|"shortwaveInfrared"|"falseColorUrban"|"agriculture"|"geology"|"bathymetric" (default trueColor), "red"?, "green"?, "blue"?: band names (red, nir, swir16… or an asset's key) used instead of a combination, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)}"#,
+    vec![C::new("stac.addBands", "Add STAC Bands", "Home › Add › Web Data › STAC Search", add_bands).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).raster("Add STAC Bands", bands_work).params(
+        r#"{"item": a STAC item (from stac.search), "combination"?: "trueColor"|"colorInfrared"|"shortwaveInfrared"|"falseColorUrban"|"agriculture"|"geology"|"bathymetric" (default trueColor), "red"?, "green"?, "blue"?: band names (red, nir, swir16… or an asset's key) used instead of a combination, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)}"#,
     ),
-    C::new("stac.addIndex", "Add STAC Index", "Home › Add › Web Data › STAC Search", add_index).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-        r#"{"item": a STAC item (from stac.search), "index": "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue; their scale and offset applied), "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
+    C::new("stac.addIndex", "Add STAC Index", "Home › Add › Web Data › STAC Search", add_index).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).raster("Add STAC Index", index_work).params(
+        r#"{"item": a STAC item (from stac.search), "index"?: "ndvi"|"ndwi"|"savi"|"nbr"|"ndbi"|"evi"|"ci"|"gemi" (the Indices section's formulas, on the item's bands: NDVI nir and red, NDWI green and nir, SAVI nir and red, NBR nir and swir22, NDBI swir16 and nir, EVI nir, red and blue, CIgreen nir and green, GEMI nir and red; their scale and offset applied; CIgreen leaves cells with green 0 or below, and GEMI cells with red 1 or above or near infrared plus red -0.5, without a value), "formula"?: the user's own index instead of index, in quoted prose: arithmetic over the item's band names (red, nir, swir16… or an asset's key), numbers (1e-4 too), + - * / and brackets, such as "(nir - red) / (nir + red)"; at most 16 bands and 1,000 characters; drawn red to blue over -1 to 1, "bbox"?: [west, south, east, north] in degrees | "view" (default), "cellSize"?: the coarsest overview whose cells are at most this size is read, and of a GeoTIFF in strips one strip and column in as many as that size holds on it (default: about 2,048 cells across the box), "name"?: text, "ran"?: (internal: a raster the app has worked out)} → a raster layer of one band"#,
     )]
 }
 
@@ -65,12 +65,13 @@ mod desktop {
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use rustgis_data::loss::{LossCode, Note};
     use rustgis_data::raster::Raster;
-    use rustgis_map::{Ramp, RasterLayer, RasterRenderer, Stretch};
+    use rustgis_map::{Ramp, RasterRenderer, Stretch};
     use serde_json::{Value, json};
 
     use super::super::layer::{WindowAsked, WindowRaster};
-    use super::super::workflows::{Made, Then, Work};
+    use super::super::workflows::{Work, made_noted};
     use crate::Session;
     use crate::render::rustgis_tiles::stac::{self, bands as sb};
 
@@ -80,15 +81,16 @@ mod desktop {
     /// A kilometre of a degree of latitude, in metres.
     const DEGREE_M: f64 = 111_320.0;
 
-    /// The item given and the bands its GeoTIFF files offer.
-    fn item_of(p: &Value) -> Result<(stac::Item, Vec<sb::Band>), String> {
+    /// The item given and the bands its GeoTIFF files offer; `to` says what they are read for
+    /// (`a band combination`, `an index`), for the refusal of an item with none.
+    fn item_of(p: &Value, to: &str) -> Result<(stac::Item, Vec<sb::Band>), String> {
         let item = match p.get("item").filter(|v| v.is_object()) {
             Some(v) => stac::item_from_json(v, None).ok_or("item isn't a STAC item")?,
             None => return Err("give item: a STAC item, as stac.search answers".into()),
         };
         let all = sb::bands(&item);
         if all.is_empty() {
-            return Err(format!("{}: it has no GeoTIFF asset to make a band combination from", item.id));
+            return Err(format!("{}: it has no GeoTIFF asset to make {to} from", item.id));
         }
         Ok((item, all))
     }
@@ -133,10 +135,13 @@ mod desktop {
     }
 
     pub(super) fn work(s: &Session, p: &Value) -> Result<Work, String> {
-        let (item, all) = item_of(p)?;
+        let (item, all) = item_of(p, "a band combination")?;
         // A parameter of the other command is refused, not dropped.
         if given(p, "index") {
             return Err("index is for stac.addIndex (stac.addBands takes a combination, or red, green and blue)".into());
+        }
+        if given(p, "formula") {
+            return Err("formula is for stac.addIndex (stac.addBands takes a combination, or red, green and blue)".into());
         }
         // The three bands: a combination, or the three named.
         let named = ["red", "green", "blue"].map(|k| text(p, k)).into_iter().collect::<Result<Vec<_>, _>>()?;
@@ -164,11 +169,23 @@ mod desktop {
             None => format!("{} {label}", item.id),
         };
         let channels = [wanted[0].clone(), wanted[1].clone(), wanted[2].clone()];
+        // Taken now: the files are read later, off the session, without its saved logins when
+        // it runs anonymously (a plugin's command).
+        let anonymous = s.web_logins.is_anonymous();
+        let signs = item.signs_with_planetary_computer();
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let (made, notes) = read_and_stack(&name, &channels, &picked, &hrefs, bbox, cell)?;
-            made_saying(made, notes, json!({"bands": channels, "bbox": bbox}))
+            let (made, notes) = read_and_stack(&name, &channels, &picked, &hrefs, bbox, cell, anonymous, signs)?;
+            made_noted(made, notes, json!({"bands": channels, "bbox": bbox}), |layer| {
+                layer.style.renderer = RasterRenderer::Rgb { red: 0, green: 1, blue: 2 };
+            })
         }))
+    }
+
+    /// What `stac.addIndex` is asked to make: a built-in index, or the user's own formula (as typed, and checked).
+    enum Asked {
+        Index(&'static sb::Index),
+        Formula(String, sb::Formula),
     }
 
     /// `stac.addIndex`: the bands an index reads, read as a combination's are (the item's files, by
@@ -176,64 +193,107 @@ mod desktop {
     /// Indices section's formula. The band math checks Cancel and counts its rows as it runs (see
     /// `band_math`); Cancel is also looked at before each file.
     pub(super) fn index(s: &Session, p: &Value) -> Result<Work, String> {
-        let (item, all) = item_of(p)?;
+        let (item, all) = item_of(p, "an index")?;
         if let Some(k) = ["combination", "red", "green", "blue"].into_iter().find(|k| given(p, k)) {
             return Err(format!("{k} is for stac.addBands (stac.addIndex takes an index)"));
         }
-        let id = text(p, "index")?.ok_or_else(|| {
-            let ids: Vec<&str> = sb::INDICES.iter().map(|i| i.id).collect();
-            format!("give index: {}", ids.join(", "))
-        })?;
-        let ix = sb::INDICES.iter().find(|i| i.id.eq_ignore_ascii_case(id)).ok_or_else(|| {
-            let ids: Vec<&str> = sb::INDICES.iter().map(|i| i.id).collect();
-            format!("unknown index '{id}' (the indices are {})", ids.join(", "))
-        })?;
-        let wanted: Vec<String> = ix.channels.iter().map(|c| (*c).to_string()).collect();
-        let (picked, hrefs, bbox, cell) = plan(s, p, &item, &all, &wanted, false)?;
-        // Where each input is in the bands read, for the formula (the ones it doesn't use are never named).
-        let at = |names: &[&str]| ix.channels.iter().position(|c| names.contains(c)).map_or(1, |i| i as u64 + 1);
-        let expr = super::super::imagery::index_expression(
-            ix.id,
-            at(&["blue"]),
-            at(&["green"]),
-            at(&["red"]),
-            at(&["nir"]),
-            at(&["swir16", "swir22"]),
-        )?;
+        // A built-in index by its id, or the user's own formula over band names: one of the two.
+        let what = match (text(p, "index")?, text(p, "formula")?) {
+            (Some(_), Some(_)) => return Err("give index or formula, not both".into()),
+            (None, None) => {
+                let ids: Vec<&str> = sb::INDICES.iter().map(|i| i.id).collect();
+                return Err(format!("give index: {} (or formula: arithmetic over band names)", ids.join(", ")));
+            }
+            (Some(id), None) => Asked::Index(sb::INDICES.iter().find(|i| i.id.eq_ignore_ascii_case(id)).ok_or_else(|| {
+                let ids: Vec<&str> = sb::INDICES.iter().map(|i| i.id).collect();
+                format!("unknown index '{id}' (the indices are {})", ids.join(", "))
+            })?),
+            (None, Some(f)) => match sb::hyphenated(f, &all) {
+                Some(why) => return Err(why),
+                None => Asked::Formula(f.to_string(), sb::formula(f)?),
+            },
+        };
+        let (wanted, keys_first): (Vec<String>, bool) = match &what {
+            Asked::Index(ix) => (ix.channels.iter().map(|c| (*c).to_string()).collect(), false),
+            // Names the user typed: an asset's exact key comes first, as for stac.addBands' own bands.
+            Asked::Formula(_, f) => (f.names.clone(), true),
+        };
+        let (picked, hrefs, bbox, cell) = plan(s, p, &item, &all, &wanted, keys_first)?;
+        let (expr, undefined): (String, Vec<rustgis_analysis::rasterops::Undefined>) = match &what {
+            Asked::Index(ix) => {
+                // Where each input is in the bands read, for the formula (the ones it doesn't use are never named).
+                let at = |names: &[&str]| ix.channels.iter().position(|c| names.contains(c)).map_or(1, |i| i as u64 + 1);
+                let expr = super::super::imagery::index_expression(
+                    ix.id,
+                    at(&["blue"]),
+                    at(&["green"]),
+                    at(&["red"]),
+                    at(&["nir"]),
+                    at(&["swir16", "swir22"]),
+                )?;
+                // CIgreen and GEMI divide where they can't: those cells are said, not just left empty.
+                (expr, super::super::imagery::index_undefined(ix.id, at(&["green"]), at(&["red"]), at(&["nir"])))
+            }
+            Asked::Formula(_, f) => (f.expression.clone(), Vec::new()),
+        };
+        let index_id = match &what {
+            Asked::Index(ix) => ix.id,
+            Asked::Formula(..) => "",
+        };
         let name = match text(p, "name")? {
             Some(n) => super::super::within("name", "the output's name", n, 200)?,
-            None => format!("{} {}", item.id, ix.id.to_ascii_uppercase()),
+            None => match &what {
+                Asked::Index(ix) => format!("{} {}", item.id, ix.id.to_ascii_uppercase()),
+                Asked::Formula(text, _) => formula_name(&item.id, text),
+            },
         };
-        let id = ix.id;
+        // How the layer is drawn and recorded, and what an error calls it.
+        let (look, record, called) = match &what {
+            Asked::Index(ix) => (index_look(ix.id), json!({"index": ix.id}), format!("the {} index", ix.id)),
+            // A formula's range is unknown: the -1 to 1 of a normalized difference, red to blue.
+            Asked::Formula(text, _) => ((Ramp::Diverging, -1.0, 1.0), json!({"formula": text}), "the formula".to_string()),
+        };
+        let anonymous = s.web_logins.is_anonymous();
+        let signs = item.signs_with_planetary_computer();
+        let own_formula = matches!(what, Asked::Formula(..));
         Ok(Box::new(move || {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let (stacked, notes) = read_and_stack(&name, &wanted, &picked, &hrefs, bbox, cell)?;
-            let band = rustgis_analysis::rasterops::band_math(&stacked, &expr)?;
+            let (stacked, mut notes) = read_and_stack(&name, &wanted, &picked, &hrefs, bbox, cell, anonymous, signs)?;
+            let (band, past, left) = rustgis_analysis::rasterops::band_math_guarded(&stacked, &expr, &undefined)?;
+            // One notice for the cells left without a value, past the range of 32-bit floats or
+            // where the index is undefined; an index with none says why from the same counts.
+            let loss = super::super::imagery::index_value_loss(index_id, past, left);
+            let left_why = loss.as_ref().map(|n| n.text.clone());
+            notes.extend(loss);
             // An index with no value anywhere (every cell 0 / 0, say) is no result: an error, not an empty layer.
             if !rustgis_analysis::rasterops::has_values(&band, stacked.width as usize)? {
-                return Err(format!(
-                    "the {id} index has no value in any cell: its bands are zero or empty here, so it can't be worked out"
-                ));
+                return Err(no_value_error(&called, own_formula, left_why));
             }
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let raster = rustgis_analysis::rasterops::derive(&stacked, &name, vec![band])?;
-            let then = noted(raster.name.clone(), notes);
-            // The encode below is one step with no look inside it: Cancel is looked at before it.
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let bytes = rustgis_data::raster::geotiff::write_all(&raster).map_err(|e| e.to_string())?;
-            let layer_name = raster.name.clone();
-            let mut layer = RasterLayer::from_bytes(raster, format!("{layer_name}.tif"), bytes);
             // Drawn in colour over the range the index means something in, not grey over this window's own.
-            let (ramp, min, max) = index_look(id);
-            layer.style.renderer = RasterRenderer::Stretch { band: 0, ramp, invert: false };
-            layer.style.stretch = Stretch::Custom { min, max, bands: None };
-            Ok(super::super::workflows::made_layer(
-                layer_name,
-                layer,
-                Some(json!({"index": id, "bands": wanted, "bbox": bbox})),
-                Some(then),
-            ))
+            let (ramp, min, max) = look;
+            let mut record = record;
+            record["bands"] = json!(wanted);
+            record["bbox"] = json!(bbox);
+            made_noted(raster, notes, record, |layer| {
+                layer.style.renderer = RasterRenderer::Stretch { band: 0, ramp, invert: false, stops: None };
+                layer.style.stretch = Stretch::Custom { min, max, bands: None };
+            })
         }))
+    }
+
+    /// What an index with no value in any cell says: a formula can be undefined by itself (a division by
+    /// `red - red`), so its bands aren't blamed; an index left without a value where it is undefined
+    /// says those cells (`why`, with their count); any other, that its bands are zero or empty.
+    pub(super) fn no_value_error(called: &str, own_formula: bool, why: Option<String>) -> String {
+        if own_formula {
+            return format!("{called} gives no finite value in any cell: check the formula, and that its bands have values here");
+        }
+        match why {
+            Some(why) => format!("{called} has no value in any cell: {why}, so it can't be worked out"),
+            None => format!("{called} has no value in any cell: its bands are zero or empty here, so it can't be worked out"),
+        }
     }
 
     /// The colours an index is drawn in and the values they run between (low to high): greens for
@@ -245,6 +305,9 @@ mod desktop {
             "nbr" => (Ramp::Diverging, -0.5, 0.5),
             "ndbi" => (Ramp::Thermal, -0.5, 0.5),
             "evi" => (Ramp::Forest, 0.0, 1.0),
+            // CIgreen is not bounded to 1: 0 (no more near infrared than green) to 10, past which healthy leaves all look alike.
+            "ci" => (Ramp::Forest, 0.0, 10.0),
+            "gemi" => (Ramp::Forest, 0.0, 1.0),
             _ => (Ramp::Forest, -0.1, 0.9),
         }
     }
@@ -287,9 +350,17 @@ mod desktop {
     }
 
     /// One file's window, every band, from its signed address (only the file's own address is ever said).
-    fn read_one(signed: &str, bbox: [f64; 4], cell: (f64, bool), bands: usize, stop: &AtomicBool) -> Result<WindowRaster, String> {
+    fn read_one(
+        signed: &str,
+        bbox: [f64; 4],
+        cell: (f64, bool),
+        bands: usize,
+        stop: &AtomicBool,
+        budget: &Budget,
+    ) -> Result<WindowRaster, String> {
         let asked = WindowAsked::of(signed, bbox, Some(cell.0), bands);
-        super::super::layer::read_window_raster(&if cell.1 { asked.automatic() } else { asked }, stop)
+        let asked = if cell.1 { asked.automatic() } else { asked };
+        super::super::layer::read_window_raster_admitted(&asked, stop, &|cells, bands| budget.admit(cells, bands))
     }
 
     /// The windows of these files (address, bands to read), in order: the files are independent and
@@ -302,7 +373,16 @@ mod desktop {
     /// index's two to three), each bounded by the window reader's own limit on values. An ordinary
     /// window (one band, about 4 million values) is far below it; files of many bands can take up to
     /// about that many times one window's peak, where reading them one at a time took one.
-    pub(super) fn read_windows(files: &[(String, usize)], bbox: [f64; 4], cell: (f64, bool)) -> Result<Vec<WindowRaster>, String> {
+    /// `anonymous`: the files are read without any saved login or implicit credentials. `signs`: the
+    /// item is the Planetary Computer's, so its unsigned Azure files are signed ([`stac::needs_signing`]).
+    pub(super) fn read_windows(
+        files: &[(String, usize)],
+        bbox: [f64; 4],
+        cell: (f64, bool),
+        anonymous: bool,
+        signs: bool,
+        budget: &Budget,
+    ) -> Result<Vec<WindowRaster>, String> {
         // The run's request predicate is of this thread: each reader thread is given it, as the shared
         // helpers give their workers, so a request whose claim has gone is not sent.
         let still = rustgis_data::source::remote::current_still();
@@ -315,7 +395,7 @@ mod desktop {
         let mut signed = Vec::with_capacity(files.len());
         for (href, _) in files {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let url = stac::sign_blocking(href)?;
+            let url = crate::service_logins::fetch_url(anonymous, &stac::sign_blocking(href, signs)?);
             // The item is a document's: its files connect to public addresses only, whatever a public-looking
             // name resolves to. Marked (the address as given, and as signed) before any reader starts.
             crate::render::rustgis_tiles::cache::restrict_to_public(href);
@@ -334,13 +414,13 @@ mod desktop {
                         // Taken as references and values, so the reader thread owns what it uses.
                         let (stop_r, cause_r, diagnostics_r, still_r) = (&stop, &cause, &diagnostics, &still);
                         let (signed_s, bands_n) = (signed.as_str(), *bands);
-                        let message = format!("{href}: the read failed unexpectedly");
+                        let what = format!("{href}: the read");
                         let reader = std::thread::Builder::new().name("STAC band window".into()).spawn_scoped(scope, move || {
                             let _diagnostics = diagnostics_r.enter();
                             rustgis_data::source::remote::with_optional_still(still_r.clone(), || {
                                 // A reader that panics stops the run too (the guard, unless it is disarmed on return).
-                                let mut guard = PanicStop { stop: stop_r, cause: cause_r, message, armed: true };
-                                let read = read_one(signed_s, bbox, cell, bands_n, stop_r);
+                                let mut guard = PanicStop { stop: stop_r, cause: cause_r, what, armed: true };
+                                let read = read_one(signed_s, bbox, cell, bands_n, stop_r, budget);
                                 guard.armed = false;
                                 // A file that failed stops the reads beside it: they would only finish to be dropped.
                                 if let Err(e) = &read {
@@ -361,11 +441,11 @@ mod desktop {
                 started
                     .into_iter()
                     .map(|(href, signed, bands, reader)| match reader {
-                        Ok(r) => r.join().unwrap_or_else(|_| Err(format!("{href}: the read failed unexpectedly"))),
+                        Ok(r) => r.join().unwrap_or_else(|payload| Err(crate::bug(&format!("{href}: the read"), payload.as_ref()))),
                         Err(_) => {
                             // Looked at before it starts: once started, this read runs to its end.
                             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                            let read = read_one(signed, bbox, cell, bands, &stop);
+                            let read = read_one(signed, bbox, cell, bands, &stop, budget);
                             if let Err(e) = &read {
                                 note_failure(&stop, &cause, e);
                             }
@@ -390,14 +470,21 @@ mod desktop {
     pub(super) struct PanicStop<'a> {
         pub(super) stop: &'a AtomicBool,
         pub(super) cause: &'a std::sync::Mutex<Option<String>>,
-        pub(super) message: String,
+        /// What was being done (`a.tif: the read`): what failed, in the message.
+        pub(super) what: String,
         pub(super) armed: bool,
     }
 
     impl Drop for PanicStop<'_> {
+        /// Said as a bug, with the reference the panic hook gave this thread's panic, when it gave
+        /// one ([`rustgis_data::incident`]).
         fn drop(&mut self) {
             if self.armed {
-                note_failure(self.stop, self.cause, &self.message);
+                let message = match rustgis_data::incident::last_id() {
+                    Some(id) => rustgis_data::incident::message(&self.what, false, &id),
+                    None => format!("{} failed unexpectedly", self.what),
+                };
+                note_failure(self.stop, self.cause, &message);
             }
         }
     }
@@ -428,24 +515,25 @@ mod desktop {
     /// naming every band of the files it is for and how many files. The notes of a kind differ by a
     /// number or an edge name from file to file, so they are matched by [`note_kind`], and each file's
     /// own wording is kept; a file counts once for a kind, however many of its notes are of it.
-    pub(super) fn merge_notes(files: &[(Vec<String>, Vec<String>)]) -> Vec<String> {
-        let mut merged: Vec<(String, Vec<String>, Vec<String>, usize)> = Vec::new();
+    pub(super) fn merge_notes(files: &[(Vec<String>, Vec<Note>)]) -> Vec<Note> {
+        // A notice's kind, and the code it has: a coded note is never merged with a plain one.
+        let mut merged: Vec<((String, Option<LossCode>), Vec<String>, Vec<String>, usize)> = Vec::new();
         for (whos, notes) in files {
-            let mut counted: Vec<String> = Vec::new();
+            let mut counted: Vec<(String, Option<LossCode>)> = Vec::new();
             for n in notes {
-                let kind = note_kind(n);
+                let kind = (note_kind(&n.text), n.loss);
                 let first = !counted.contains(&kind);
                 match merged.iter_mut().find(|(k, ..)| *k == kind) {
                     Some((_, texts, bands, files)) => {
-                        if !texts.contains(n) {
-                            texts.push(n.clone());
+                        if !texts.contains(&n.text) {
+                            texts.push(n.text.clone());
                         }
                         if first {
                             bands.extend(whos.iter().cloned());
                             *files += 1;
                         }
                     }
-                    None => merged.push((kind.clone(), vec![n.clone()], whos.clone(), 1)),
+                    None => merged.push((kind.clone(), vec![n.text.clone()], whos.clone(), 1)),
                 }
                 if first {
                     counted.push(kind);
@@ -454,10 +542,54 @@ mod desktop {
         }
         merged
             .into_iter()
-            .map(|(_, texts, bands, files)| {
-                format!("{} ({files} file{}): {}", bands.join(", "), if files == 1 { "" } else { "s" }, texts.join("; "))
+            .map(|((_, loss), texts, bands, files)| Note {
+                text: format!("{} ({files} file{}): {}", bands.join(", "), if files == 1 { "" } else { "s" }, texts.join("; ")),
+                loss,
+                tally: None,
             })
             .collect()
+    }
+
+    /// What the windows of one stack may hold, asked as each file's header places its window and
+    /// before its values are read: every band of every window (all held at once) and the stack's copy of
+    /// each band picked, on the widest window's grid. An index's result comes after the windows are
+    /// dropped, and is never larger than they were, so it is not added to them.
+    pub(super) struct Budget {
+        picked: usize,
+        limit: usize,
+        /// The values of the windows admitted, and the cells of the widest.
+        admitted: std::sync::Mutex<(u64, u64)>,
+    }
+
+    impl Budget {
+        pub(super) fn new(picked: usize, limit: usize) -> Self {
+            Self { picked, limit, admitted: std::sync::Mutex::new((0, 0)) }
+        }
+
+        /// A window of `cells` cells and `bands` bands, or why it and those before it don't fit.
+        pub(super) fn admit(&self, cells: u64, bands: usize) -> Result<(), String> {
+            let mut admitted = self.admitted.lock().map_err(|_| "the memory count was lost".to_string())?;
+            let held = admitted.0.saturating_add(cells.saturating_mul(bands as u64));
+            let widest = admitted.1.max(cells);
+            let values = held.saturating_add(widest.saturating_mul(self.picked as u64));
+            if values > self.limit as u64 {
+                return Err(format!(
+                    "{} band(s) over windows of up to {widest} cells need more memory than is free: zoom in or use a larger cell size",
+                    self.picked
+                ));
+            }
+            *admitted = (held, widest);
+            Ok(())
+        }
+    }
+
+    /// A formula layer's name when none is given: the item's id and the formula, or "custom index" in
+    /// its place (and alone, for an id that long) where that would pass 200 characters. Nothing is cut.
+    pub(super) fn formula_name(id: &str, formula: &str) -> String {
+        [format!("{id} {formula}"), format!("{id} custom index")]
+            .into_iter()
+            .find(|n| n.chars().count() <= 200)
+            .unwrap_or_else(|| "custom index".into())
     }
 
     /// The three windows, read, and put on one grid: the raster of three bands, and what to say.
@@ -468,7 +600,9 @@ mod desktop {
         hrefs: &[String],
         bbox: [f64; 4],
         cell: (f64, bool),
-    ) -> Result<(Raster, Vec<String>), String> {
+        anonymous: bool,
+        signs: bool,
+    ) -> Result<(Raster, Vec<Note>), String> {
         // One read for a file, whichever of its bands are wanted (the first to want it sets the count), and
         // every band of the file is read, so the count asked is the file's, not the band's place.
         // The cost grows with the file's band count (a 13-band file is about 13 times the bytes
@@ -481,10 +615,15 @@ mod desktop {
                 files.push((href.clone(), band.in_file.max(band.index) as usize));
             }
         }
-        let read = read_windows(&files, bbox, cell)?;
+        // Planned from the memory left, before any value is read, for combinations and indices alike.
+        // The floor (256 MB of values) takes three one-band files at the default window; the budget
+        // counts every band a file holds, so a combination from large multi-band files can be
+        // refused there, with a way out.
+        let budget = Budget::new(picked.len(), rustgis_data::memory::planned(1 << 26, usize::MAX, 4));
+        let read = read_windows(&files, bbox, cell, anonymous, signs, &budget)?;
         // What each file's read said, merged into one notice for a kind (see [`merge_notes`]).
         let mut windows: Vec<(String, WindowRaster)> = Vec::new();
-        let mut said: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let mut said: Vec<(Vec<String>, Vec<Note>)> = Vec::new();
         for ((href, _), w) in files.into_iter().zip(read) {
             let whos: Vec<String> =
                 picked.iter().zip(channels).zip(hrefs).filter(|(_, h)| **h == href).map(|((_, c), _)| c.clone()).collect();
@@ -534,8 +673,8 @@ mod desktop {
     /// the catalog's scale and offset applied. A cell with no value in any is no data in all. The rows
     /// are worked one after another on this thread (about 4 million cell transforms a band at the
     /// default window, which is brief), looking at Cancel and counting progress on each.
-    pub(super) fn stack(name: &str, channels: &[String], sources: &[(&Raster, &sb::Band)]) -> Result<(Raster, Vec<String>), String> {
-        let (Some((first, _)), true) = (sources.first(), sources.len() >= 2) else { return Err("a stack needs at least two bands".into()) };
+    pub(super) fn stack(name: &str, channels: &[String], sources: &[(&Raster, &sb::Band)]) -> Result<(Raster, Vec<Note>), String> {
+        let Some((first, _)) = sources.first() else { return Err("a stack needs at least one band".into()) };
         if sources.iter().any(|(r, _)| r.crs != first.crs) {
             return Err("the bands are in different coordinate systems: they can't be put on one grid".into());
         }
@@ -544,9 +683,9 @@ mod desktop {
             .iter()
             .map(|(r, _)| *r)
             .min_by(|x, y| x.transform.pixel_width.abs().total_cmp(&y.transform.pixel_width.abs()))
-            .ok_or("a stack needs at least two bands")?;
+            .ok_or("a stack needs at least one band")?;
         let (w, h) = (finest.width as usize, finest.height as usize);
-        let mut bands: Vec<Vec<f32>> = Vec::with_capacity(3);
+        let mut bands: Vec<Vec<f32>> = Vec::with_capacity(sources.len());
         // Progress counts the rows of every band; each row looks at Cancel.
         rustgis_data::progress::begin(sources.len() * h);
         for (raster, band) in sources {
@@ -597,7 +736,7 @@ mod desktop {
                 channels.join(", ")
             ));
         }
-        let mut notes = Vec::new();
+        let mut notes: Vec<Note> = Vec::new();
         // The window reader rounds whole numbers past 2^24 and doubles to 32-bit floats: said once, by band.
         let rounded: Vec<&str> = sources
             .iter()
@@ -606,9 +745,12 @@ mod desktop {
             .map(|(_, c)| c.as_str())
             .collect();
         if !rounded.is_empty() {
-            notes.push(format!(
-                "{} read with values rounded to 32-bit floats (whole numbers past 16,777,216, or more digits than a 32-bit float holds): the stacked values are the rounded ones",
-                rounded.join(", ")
+            notes.push(Note::loss(
+                LossCode::ChangedRounded,
+                format!(
+                    "{} read with values rounded to 32-bit floats (whole numbers past 16,777,216, or more digits than a 32-bit float holds): the stacked values are the rounded ones",
+                    rounded.join(", ")
+                ),
             ));
         }
         // A band taken from a colour image (the item has no file of its own for it) is not in the
@@ -622,11 +764,11 @@ mod desktop {
             .map(|((_, b), who)| format!("{who} (band {} of {})", b.index, b.asset))
             .collect();
         if !from_colour.is_empty() && !one_image {
-            notes.push(format!(
+            notes.push(Note::plain(format!(
                 "{} {} taken from a file of several bands, as the item has no file of its own: the values may not be in the units of the other bands (a colour image's are 8-bit)",
                 from_colour.join(", "),
                 if from_colour.len() == 1 { "is" } else { "are" }
-            ));
+            )));
         }
         // Integer files the catalog gives no scale for are used as stored: not reflectance, which the
         // indices' constants and a colour mixed with scaled bands assume. One notice, naming them.
@@ -637,10 +779,10 @@ mod desktop {
             .map(|((r, _), who)| format!("{who} ({})", r.data_type))
             .collect();
         if !unscaled.is_empty() {
-            notes.push(format!(
+            notes.push(Note::plain(format!(
                 "{} have no scale in the catalog, so their integer values are used as stored, not as reflectance: an index, or a colour mixing them with scaled bands, will be off",
                 unscaled.join(", ")
-            ));
+            )));
         }
         let size = finest.transform.pixel_width.abs();
         let resampled: Vec<&str> = sources
@@ -650,14 +792,14 @@ mod desktop {
             .map(|(_, c)| c.as_str())
             .collect();
         if !resampled.is_empty() {
-            notes.push(format!(
+            notes.push(Note::plain(format!(
                 "{} read on a coarser grid than the finest of the bands, and put on it by nearest cell",
                 resampled.join(", ")
-            ));
+            )));
         }
         if left > 0 {
             let share = left as f64 * 100.0 / (w * h).max(1) as f64;
-            notes.push(format!("{left} cells ({share:.1}%) have no value in at least one band (no data, or outside a band's window) and are no data in every band"));
+            notes.push(Note::plain(format!("{left} cells ({share:.1}%) have no value in at least one band (no data, or outside a band's window) and are no data in every band")));
         }
         let mut raster = rustgis_analysis::rasterops::derive(finest, name, bands)?;
         for (b, c) in raster.bands.iter_mut().zip(channels) {
@@ -665,37 +807,62 @@ mod desktop {
         }
         Ok((raster, notes))
     }
-
-    /// The made raster, kept as a GeoTIFF and drawn as red, green and blue, with what to say of it
-    /// once it is added (by its name on the map) and what the command answers besides.
-    fn made_saying(raster: Raster, notes: Vec<String>, extra: Value) -> Result<Made, String> {
-        // The encode is one step with no look inside it: Cancel is looked at before it.
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let bytes = rustgis_data::raster::geotiff::write_all(&raster).map_err(|e| e.to_string())?;
-        let name = raster.name.clone();
-        let mut layer = RasterLayer::from_bytes(raster, format!("{name}.tif"), bytes);
-        layer.style.renderer = RasterRenderer::Rgb { red: 0, green: 1, blue: 2 };
-        let then = noted(name.clone(), notes);
-        Ok(super::super::workflows::made_layer(name, layer, Some(extra), Some(then)))
-    }
-
-    /// What to say of a made layer once it is added: each note, by the layer's name on the map.
-    fn noted(name: String, notes: Vec<String>) -> Then {
-        Box::new(move |s: &mut Session, v: &mut Value| {
-            let id = v.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok());
-            let added = id.and_then(|id| s.map().layer(id)).map_or(name, |l| l.name.clone());
-            for note in notes {
-                s.notify(format!("{added}: {note}"), false);
-            }
-        })
-    }
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[expect(clippy::unwrap_used, reason = "a test module gated on more than `test`, which clippy's allow-unwrap-in-tests does not see")]
 mod tests {
-    use super::desktop::{auto_cell, index_look, note_kind, read_windows, stack};
+    #[test]
+    fn an_index_with_every_cell_excluded_says_why_and_other_empty_results_keep_their_words() {
+        let why = crate::cmd::imagery::index_undefined_note("gemi", 4).map(|n| n.text);
+        let e = no_value_error("the gemi index", false, why);
+        assert!(e.contains("4 cells where red is 1 or above") && !e.contains("zero or empty"), "{e}");
+        assert!(no_value_error("the ndvi index", false, None).contains("zero or empty"));
+        assert!(no_value_error("the formula", true, None).contains("check the formula"));
+        // Every cell past the range of 32-bit floats: said, not blamed on empty bands.
+        let why = crate::cmd::imagery::index_value_loss("ci", 6, 0).map(|n| n.text);
+        let e = no_value_error("the ci index", false, why);
+        assert!(e.contains("past the range of 32-bit floats") && !e.contains("zero or empty"), "{e}");
+    }
+
+    /// The cells an index leaves without a value are one `dropped.value` notice, with both counts.
+    #[test]
+    fn an_index_says_its_cells_without_a_value_in_one_loss() {
+        use rustgis_data::loss::LossCode;
+        let loss = |past, undefined| crate::cmd::imagery::index_value_loss("ci", past, undefined);
+        let both = loss(2, 3).unwrap();
+        assert_eq!(both.loss, Some(LossCode::DroppedValue));
+        assert!(both.text.contains("2 cells past the range") && both.text.contains("3 cells where green"), "{}", both.text);
+        assert!(loss(2, 0).unwrap().text.starts_with("2 cells past"));
+        assert!(loss(0, 3).unwrap().text.starts_with("3 cells where green"));
+        assert!(loss(0, 0).is_none());
+    }
+
+    #[test]
+    fn a_formulas_default_layer_name_is_never_cut() {
+        assert_eq!(formula_name("scene", "nir * 2"), "scene nir * 2");
+        assert_eq!(formula_name("scene", &"nir+".repeat(60)), "scene custom index");
+        assert_eq!(formula_name(&"i".repeat(200), "nir"), "custom index");
+    }
+
+    #[test]
+    fn windows_too_large_for_memory_are_refused_before_their_values_are_read() {
+        // Three one-band windows of 100 cells and 3 copies are 600 values: one fewer is refused.
+        let budget = Budget::new(3, 599);
+        assert!(budget.admit(100, 1).is_ok());
+        assert!(budget.admit(100, 1).is_ok());
+        assert!(budget.admit(100, 1).is_err_and(|e| e.contains("larger cell size")));
+        let exact = Budget::new(3, 600);
+        assert!((0..3).all(|_| exact.admit(100, 1).is_ok()));
+        // What is read is what counts, however fine the cell size asked.
+        assert!(Budget::new(3, 600).admit(1, 3).is_ok());
+        assert!(Budget::new(16, usize::MAX - 1).admit(u64::MAX, 16).is_err());
+    }
+
+    use super::desktop::{Budget, auto_cell, formula_name, index_look, no_value_error, note_kind, read_windows, stack};
     use crate::render::rustgis_tiles::stac::bands::Band;
+    use rustgis_data::loss::{LossCode, Note};
     use rustgis_data::raster::{ColorHint, GeoTransform, Raster, crs::Crs};
     use serde_json::json;
 
@@ -798,8 +965,32 @@ mod tests {
         assert_eq!(expr, "2.5 * (b1 - b2) / (b1 + 6 * b2 - 7.5 * b3 + 1)");
         let v = rustgis_analysis::rasterops::band_math(&stacked, &expr).unwrap();
         assert!(v.iter().all(|x| (x - 0.5797).abs() < 1e-3), "EVI of 0.5, 0.1, 0.05: {v:?}");
-        // One band is not a stack; an unknown index is refused.
-        assert!(stack("s", &names[..1], &[(&nir, &band(1.0, 0.0))]).is_err());
+        // CIgreen reads nir and green: 0.5 / 0.1 - 1 = 4. GEMI reads nir and red: 0.852902 at 0.5 and 0.1 (Pinty and Verstraete 1992).
+        let green = grid(2, 2, 0.0001, vec![1000.0; 4]);
+        let ci = INDICES.iter().find(|i| i.id == "ci").unwrap();
+        let names: Vec<String> = ci.channels.iter().map(|c| (*c).to_string()).collect();
+        assert_eq!(names, ["nir", "green"]);
+        let (stacked, _) = stack("s", &names, &[(&nir, &band(0.0001, 0.0)), (&green, &band(0.0001, 0.0))]).unwrap();
+        let expr = crate::cmd::imagery::index_expression("ci", 1, 2, 1, 1, 1).unwrap();
+        let v = rustgis_analysis::rasterops::band_math(&stacked, &expr).unwrap();
+        assert!(v.iter().all(|x| (x - 4.0).abs() < 1e-3), "CIgreen of 0.5 and 0.1: {v:?}");
+        let gemi = INDICES.iter().find(|i| i.id == "gemi").unwrap();
+        let names: Vec<String> = gemi.channels.iter().map(|c| (*c).to_string()).collect();
+        assert_eq!(names, ["nir", "red"]);
+        let (stacked, _) = stack("s", &names, &[(&nir, &band(0.0001, 0.0)), (&red, &band(0.0001, 0.0))]).unwrap();
+        let expr = crate::cmd::imagery::index_expression("gemi", 1, 1, 2, 1, 1).unwrap();
+        let v = rustgis_analysis::rasterops::band_math(&stacked, &expr).unwrap();
+        assert!(v.iter().all(|x| (x - 0.852902).abs() < 1e-3), "GEMI of 0.5 and 0.1: {v:?}");
+        // One band is a stack of one (a formula over a single band, such as nir * 2); none is not; an unknown index is refused.
+        let (one, _) = stack("s", &names[..1], &[(&nir, &band(1.0, 0.0))]).unwrap();
+        assert_eq!(one.bands.len(), 1);
+        let doubled = rustgis_analysis::rasterops::band_math(
+            &one,
+            &crate::render::rustgis_tiles::stac::bands::formula("nir * 2").unwrap().expression,
+        )
+        .unwrap();
+        assert!(doubled.iter().all(|x| (x - 10000.0).abs() < 1e-3), "twice nir (5000 raw): {doubled:?}");
+        assert!(stack("s", &names[..0], &[]).is_err());
         assert!(crate::cmd::imagery::index_expression("nope", 1, 1, 1, 1, 1).is_err());
     }
 
@@ -895,7 +1086,7 @@ mod tests {
         // Two bands from colour images are one notice naming both; all from one image (the units agree) say nothing.
         let three: Vec<String> = vec!["nir".into(), "red".into(), "green".into()];
         let (_, notes) = stack("s", &three, &[(&a, &band(1.0, 0.0)), (&a, &colour(1)), (&a, &colour(1))]).unwrap();
-        let said: Vec<&String> = notes.iter().filter(|n| n.contains("several bands")).collect();
+        let said: Vec<&Note> = notes.iter().filter(|n| n.contains("several bands")).collect();
         assert!(said.len() == 1 && said[0].contains("red (band 1 of visual), green (band 1 of visual) are taken"), "{notes:?}");
         let (_, same) = stack("s", &names, &[(&a, &colour(1)), (&a, &colour(1))]).unwrap();
         assert!(!same.iter().any(|n| n.contains("several bands")), "one image: {same:?}");
@@ -950,16 +1141,21 @@ mod tests {
         // A claim that has gone: the reads stop before any request is sent, on the reader threads too.
         let gone: rustgis_data::source::remote::Still = std::sync::Arc::new(|| false);
         let files = vec![("https://127.0.0.1:9/a.tif".to_string(), 1), ("https://127.0.0.1:9/b.tif".to_string(), 1)];
-        let err = rustgis_data::source::remote::with_still(gone, || read_windows(&files, [10.0, 45.0, 10.1, 45.1], (10.0, false))).err();
+        let err = rustgis_data::source::remote::with_still(gone, || {
+            read_windows(&files, [10.0, 45.0, 10.1, 45.1], (10.0, false), false, false, &Budget::new(3, usize::MAX))
+        })
+        .err();
         assert!(err.is_some_and(|e| e.contains("cancelled before it was sent")), "the predicate reached the reads");
     }
 
     #[test]
     fn the_automatic_cell_size_never_says_the_full_image_is_finer_but_the_users_does() {
         use crate::cmd::layer::finer_than_file;
-        // A 10 m file read for a box small enough that the automatic cell is 4.88 m: no level fits.
-        let auto = auto_cell([10.0, 45.0, 10.1, 45.1]) / 1000.0;
+        // A 10 m file read for a box small enough that the automatic cell is about 5 m: no level fits.
+        let auto = auto_cell([10.0, 45.0, 10.1, 45.1]);
+        assert!((4.0..10.0).contains(&auto), "finer than the file: {auto}");
         assert_eq!(finer_than_file(Some(auto), false, true), None, "the automatic size says nothing");
+        assert_eq!(finer_than_file(Some(auto), false, false), Some(auto), "the same size, the user's, is said");
         assert_eq!(finer_than_file(Some(5.0), false, false), Some(5.0), "a size the user gave, finer than the file, is said");
         assert_eq!(finer_than_file(Some(50.0), true, false), None, "a level that fits says nothing");
     }
@@ -998,6 +1194,8 @@ mod tests {
         assert!(
             super::bands_work(&s, &with(json!({}), "index", json!("ndvi"))).err().is_some_and(|e| e.contains("index is for stac.addIndex"))
         );
+        let formula = super::bands_work(&s, &with(json!({}), "formula", json!("nir / red"))).err();
+        assert!(formula.is_some_and(|e| e.contains("formula is for stac.addIndex")));
         for k in ["combination", "red", "green", "blue"] {
             let err = super::index_work(&s, &with(json!({"index": "ndvi"}), k, json!("red"))).err();
             assert!(err.is_some_and(|e| e.contains(&format!("{k} is for stac.addBands"))), "{k}");
@@ -1005,6 +1203,17 @@ mod tests {
         // Blank and null are not given; each command alone is fine.
         assert!(super::bands_work(&s, &with(json!({}), "index", json!(" "))).is_ok());
         assert!(super::index_work(&s, &with(json!({"index": "ndvi"}), "combination", json!(null))).is_ok());
+        // The user's own formula: alone it is planned; with an index, or naming a band the item lacks, or
+        // not arithmetic, it is refused with why, before any file is read.
+        let formula = |f: &str| with(json!({}), "formula", json!(f));
+        assert!(super::index_work(&s, &formula("(nir - red) / (nir + red) * 1e-4")).is_ok());
+        assert!(super::index_work(&s, &formula("green / BLUE")).is_ok(), "any case");
+        let err = |p: serde_json::Value| super::index_work(&s, &p).err().unwrap_or_default();
+        assert!(err(with(formula("nir / red"), "index", json!("ndvi"))).contains("not both"));
+        let e = err(formula("(nir - swir16) / nir"));
+        assert!(e.contains("no band 'swir16'") && e.contains("it has"), "{e}");
+        assert!(err(formula("sqrt(nir)")).contains("reads as a function"));
+        assert!(err(with(json!({}), "formula", json!("  "))).contains("give index"), "blank is not given");
     }
 
     #[test]
@@ -1090,7 +1299,7 @@ mod tests {
         let url = "https://rustgis-public-only.example/b.tif";
         assert_eq!(cache::ceiling_for(url), Reach::Local, "unmarked, a URL's ceiling is local");
         let _ = rustgis_data::source::remote::with_still(gone, || {
-            read_windows(&[(url.to_string(), 1)], [10.0, 45.0, 10.1, 45.1], (10.0, false))
+            read_windows(&[(url.to_string(), 1)], [10.0, 45.0, 10.1, 45.1], (10.0, false), false, false, &Budget::new(1, usize::MAX))
         });
         assert_eq!(cache::ceiling_for(url), Reach::Public, "the read of it connects to public addresses only");
     }
@@ -1129,17 +1338,19 @@ mod tests {
         // A reader that panics (the guard dropped while unwinding, still armed) stops the others.
         let panicked = std::thread::scope(|s| {
             s.spawn(|| {
-                let _guard = PanicStop { stop: &stop, cause: &cause, message: "a.tif: the read failed unexpectedly".into(), armed: true };
+                let _guard = PanicStop { stop: &stop, cause: &cause, what: "a.tif: the read".into(), armed: true };
                 panic!("a reader panics");
             })
             .join()
         });
         assert!(panicked.is_err());
         assert!(stop.load(Ordering::Relaxed));
-        assert_eq!(cause.lock().unwrap().as_deref(), Some("a.tif: the read failed unexpectedly"));
+        // Said as a bug: with the incident's reference when the panic hook is in.
+        let said = cause.lock().unwrap().clone().unwrap_or_default();
+        assert!(said.starts_with("a.tif: the read failed unexpectedly"), "{said}");
         // One that returned (disarmed) leaves the run alone.
         let (stop, cause) = (AtomicBool::new(false), Mutex::new(None));
-        drop(PanicStop { stop: &stop, cause: &cause, message: "x".into(), armed: false });
+        drop(PanicStop { stop: &stop, cause: &cause, what: "x".into(), armed: false });
         assert!(!stop.load(Ordering::Relaxed) && cause.lock().unwrap().is_none());
     }
 
@@ -1168,8 +1379,9 @@ mod tests {
         let mut lossy = grid(2, 2, 0.0001, vec![1000.0; 4]);
         lossy.rounded = vec![3];
         let (_, notes) = stack("s", &names, &[(&clean, &band(1.0, 0.0)), (&lossy, &band(1.0, 0.0))]).unwrap();
-        let said: Vec<&String> = notes.iter().filter(|n| n.contains("rounded")).collect();
+        let said: Vec<&Note> = notes.iter().filter(|n| n.contains("rounded")).collect();
         assert!(said.len() == 1 && said[0].starts_with("red read with values rounded"), "{notes:?}");
+        assert_eq!(said[0].loss, Some(LossCode::ChangedRounded));
         let (_, none) = stack("s", &names, &[(&clean, &band(1.0, 0.0)), (&clean, &band(1.0, 0.0))]).unwrap();
         assert!(!none.iter().any(|n| n.contains("rounded")), "{none:?}");
     }
@@ -1177,14 +1389,15 @@ mod tests {
     #[test]
     fn the_notes_of_the_files_are_one_notice_for_a_kind_counting_each_file_once() {
         use super::desktop::merge_notes;
-        let edges = |e: &str| format!("the box reaches past the file's {e} edge(s): the window is cut to the file");
+        let edges = |e: &str| Note::plain(format!("the box reaches past the file's {e} edge(s): the window is cut to the file"));
         let pieces =
-            "3 piece(s) of the box's edges not followed to a quarter of a pixel: the window may fall short of a bent edge".to_string();
+            Note::plain("3 piece(s) of the box's edges not followed to a quarter of a pixel: the window may fall short of a bent edge");
         let w = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         // Two files whose edge notes name different edges: one notice, two files, both wordings kept.
         let two = merge_notes(&[(w(&["red"]), vec![edges("north")]), (w(&["green", "blue"]), vec![edges("south")])]);
         assert_eq!(two.len(), 1, "{two:?}");
-        assert!(two[0].starts_with("red, green, blue (2 files): ") && two[0].contains("north") && two[0].contains("south"), "{two:?}");
+        assert!(two[0].text.starts_with("red, green, blue (2 files): ") && two[0].contains("north") && two[0].contains("south"), "{two:?}");
+        assert_eq!(two[0].loss, None);
         // A file with two notes of one kind counts once, its bands listed once.
         let once = merge_notes(&[(w(&["red"]), vec![edges("north"), edges("east")])]);
         assert_eq!(once.len(), 1);
@@ -1192,6 +1405,18 @@ mod tests {
         // Different kinds stay apart; a clean run says nothing.
         assert_eq!(merge_notes(&[(w(&["red"]), vec![edges("north"), pieces])]).len(), 2);
         assert!(merge_notes(&[(w(&["red"]), Vec::new()), (w(&["green"]), Vec::new())]).is_empty());
+        // The same words as a coded and as a plain note are two notices, each keeping its code.
+        let rounded = |code: Option<LossCode>| Note { text: "values rounded to 32-bit floats".into(), loss: code, tally: None };
+        let split = merge_notes(&[
+            (w(&["red"]), vec![rounded(Some(LossCode::ChangedRounded))]),
+            (w(&["green"]), vec![rounded(None)]),
+            (w(&["blue"]), vec![rounded(Some(LossCode::ChangedRounded))]),
+        ]);
+        assert_eq!(split.len(), 2, "{split:?}");
+        let coded = split.iter().find(|n| n.loss == Some(LossCode::ChangedRounded)).unwrap();
+        assert!(coded.starts_with("red, blue (2 files): "), "{split:?}");
+        let plain = split.iter().find(|n| n.loss.is_none()).unwrap();
+        assert!(plain.starts_with("green (1 file): "), "{split:?}");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use rustgis_geom::{Coord, lonlat_to_merc, merc_to_lonlat};
 use serde::{Deserialize, Serialize};
 
 /// The PROJ definition of an EPSG code, as GDAL 3.13.3 writes it (`OSRExportToProj4`, with its
-/// `+towgs84`) from terrio-crs's EPSG catalog (PROJ 9.9.0, EPSG v13.102), or of a code the catalog
+/// `+towgs84`) from terrio-crs's EPSG catalog (PROJ 9.9.1, EPSG v13.108), or of a code the catalog
 /// can't compute that RustGIS read before ([`UNCOMPUTED_EPSG`]). `None` for a code neither has, or
 /// one of heights alone. terrio-crs transforms a catalog code from the catalog itself
 /// ([`Crs::transformer`]).
@@ -158,7 +158,7 @@ pub fn bare_number_is_esri(code: u32) -> bool {
 }
 
 /// The PROJ definition of one of Esri's projected coordinate systems (`ESRI:102033`, South
-/// America Albers), as GDAL 3.13.3 writes it from terrio-crs's catalog of them (PROJ 9.9.0's ESRI
+/// America Albers), as GDAL 3.13.3 writes it from terrio-crs's catalog of them (PROJ 9.9.1's ESRI
 /// authority), else of one the catalog lacks that RustGIS read before ([`UNCOMPUTED_ESRI`]).
 /// `None` for a code neither has.
 pub fn esri_proj4(code: u32) -> Option<&'static str> {
@@ -237,7 +237,8 @@ pub fn esri_wkt(code: u32) -> Option<&'static str> {
 /// One of Esri's projected coordinate systems by its code (`ESRI:102033`): transformed by the WKT
 /// terrio-crs's catalog gives it, with the datum transformation PROJ 9.9.0 picks, where the
 /// catalog has it; else (or where its WKT can't be transformed) by its PROJ definition. `None`
-/// for a code [`esri_proj4`] lacks.
+/// for a code [`esri_proj4`] lacks. It takes none of the room files' own systems have
+/// ([`MAX_CUSTOM`]).
 pub fn esri_crs(code: u32) -> Option<Crs> {
     let proj4 = esri_proj4(code)?;
     let custom = |wkt: Option<&str>| {
@@ -266,6 +267,10 @@ pub enum Crs {
     /// A projection defined in the file (see [`Crs::custom`]); the number is its place in this
     /// run's table, so it is never saved (rasters are read again from their files).
     Custom(u32),
+    /// A local engineering system: Cartesian, in metres, with no datum and no place on the globe
+    /// (#1971). Laid on Web Mercator's plane to draw and index it; never converted to or from a
+    /// georeferenced system ([`Crs::engineering_mismatch`]).
+    Engineering,
 }
 
 /// How a [`Crs`] is saved: a custom system by its PROJ definition, never by its number in a run's
@@ -276,6 +281,7 @@ pub enum Crs {
 enum SavedCrs {
     LonLat,
     WebMercator,
+    Engineering,
     Epsg(u16),
     Proj {
         proj4: String,
@@ -290,6 +296,7 @@ impl From<Crs> for SavedCrs {
         match c {
             Crs::LonLat => SavedCrs::LonLat,
             Crs::WebMercator => SavedCrs::WebMercator,
+            Crs::Engineering => SavedCrs::Engineering,
             Crs::Epsg(e) => SavedCrs::Epsg(e),
             Crs::Custom(_) => match c.custom_def() {
                 Some(d) => {
@@ -312,10 +319,11 @@ thread_local! {
 
 /// Whether saving `value` saves a system whose PROJ definition doesn't place points as its WKT
 /// does ([`CustomCrs::wkt_needed`]): an older release reads only the definition, so a saved file
-/// with one requires `crs-wkt`. Written to nowhere to find out, and only when this run has such a
-/// system.
+/// with one requires `crs-wkt`. Serializes `value` to `io::sink()` (when this run has such a
+/// system); kept as a serialization oracle for tests alongside the direct [`Crs::needs_wkt`]
+/// field walks.
 pub fn saves_wkt(value: &impl Serialize) -> bool {
-    let table: Vec<std::sync::Arc<CustomCrs>> = custom_table().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let table: Vec<std::sync::Arc<CustomCrs>> = custom_table().lock().unwrap_or_else(|e| e.into_inner()).entries.clone();
     if !table.iter().any(|d| d.wkt_needed()) {
         return false;
     }
@@ -330,7 +338,10 @@ impl TryFrom<SavedCrs> for Crs {
         Ok(match s {
             SavedCrs::LonLat => Crs::LonLat,
             SavedCrs::WebMercator => Crs::WebMercator,
-            SavedCrs::Epsg(e) => Crs::Epsg(e),
+            SavedCrs::Engineering => Crs::Engineering,
+            // A code another variant stands for (4326, 3857 and its aliases), as a file written
+            // by hand or by another program may give it, is that variant, as `from_epsg` gives it.
+            SavedCrs::Epsg(e) => Crs::from_epsg(u32::from(e)).unwrap_or(Crs::Epsg(e)),
             SavedCrs::Proj { proj4, label, wkt } => Crs::custom(CustomCrs { proj4, label, wkt, ..CustomCrs::default() })?,
         })
     }
@@ -356,16 +367,44 @@ pub struct CustomCrs {
     pub wkt: Option<String>,
 }
 
-/// The most custom systems one run keeps.
+/// The most custom systems one run keeps, besides ESRI codes' own ([`CustomCrs::is_esri`]): there are
+/// only so many of those, so they need no limit.
 const MAX_CUSTOM: usize = 1024;
-/// The most of them typed as PROJ strings (`Crs::parse`): text from commands can't take the room
-/// files' own systems need.
+/// The most of them typed in a command, as WKT and as PROJ strings each: text from commands can't
+/// take the room files' own systems need.
 const MAX_TYPED: usize = 256;
 /// The name a system typed as a PROJ string gets.
 const TYPED_LABEL: &str = "Custom PROJ";
 
-fn custom_table() -> &'static std::sync::Mutex<Vec<std::sync::Arc<CustomCrs>>> {
-    static T: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Arc<CustomCrs>>>> = std::sync::OnceLock::new();
+/// The custom systems kept for the run, and how many of them were typed as WKT and as PROJ strings,
+/// and are ESRI codes' own.
+#[derive(Default)]
+struct CustomTable {
+    entries: Vec<std::sync::Arc<CustomCrs>>,
+    typed_wkt: usize,
+    typed_proj: usize,
+    esri: usize,
+}
+
+impl CustomTable {
+    /// Refuses one more system, `typed` in a command as WKT (`wkt`) or a PROJ string, when there is no room for it.
+    /// An ESRI code's own system needs none.
+    fn room(&self, typed: bool, wkt: bool) -> Result<(), String> {
+        if self.entries.len().saturating_sub(self.esri) >= MAX_CUSTOM {
+            return Err("too many coordinate systems defined by files".into());
+        }
+        if typed && wkt && self.typed_wkt >= MAX_TYPED {
+            return Err("too many coordinate systems typed as WKT".into());
+        }
+        if typed && !wkt && self.typed_proj >= MAX_TYPED {
+            return Err("too many coordinate systems typed as PROJ strings".into());
+        }
+        Ok(())
+    }
+}
+
+fn custom_table() -> &'static std::sync::Mutex<CustomTable> {
+    static T: std::sync::OnceLock<std::sync::Mutex<CustomTable>> = std::sync::OnceLock::new();
     T.get_or_init(Default::default)
 }
 
@@ -420,13 +459,14 @@ pub fn bare_vn2000_error(text: &str) -> String {
 /// `xy_grids`, `z_grids`, `gridlist`…), so a grid key PROJ adds later is refused too.
 fn validate_proj_string(proj4: &str) -> Result<(), String> {
     for token in proj4.split_whitespace() {
-        let t = token.trim_start_matches('+');
-        let (key, val) = t.split_once('=').unwrap_or((t, ""));
-        if proj_key_refused(key, val) {
-            return Err(format!("parameter '+{t}' is not allowed in coordinate system definition"));
-        }
-        if val.contains("..") || val.contains('/') || val.contains('\\') {
-            return Err("file path in parameter is not allowed in coordinate system definition".into());
+        for part in token.trim_start_matches('+').split('+') {
+            let (key, val) = part.split_once('=').unwrap_or((part, ""));
+            if proj_key_refused(key, val) {
+                return Err(format!("parameter '+{part}' is not allowed in coordinate system definition"));
+            }
+            if val.contains("..") || val.contains('/') || val.contains('\\') {
+                return Err("file path in parameter is not allowed in coordinate system definition".into());
+            }
         }
     }
     Ok(())
@@ -438,38 +478,53 @@ fn validate_proj_string(proj4: &str) -> Result<(), String> {
 pub(crate) fn proj_key_refused(key: &str, val: &str) -> bool {
     let key = key.trim().to_ascii_lowercase();
     key.contains("grid")
-        || ["init", "file", "catalog", "step"].contains(&key.as_str())
-        || (key == "proj" && val.trim().eq_ignore_ascii_case("pipeline"))
+        || ["init", "file", "catalog", "step", "model"].contains(&key.as_str())
+        || (key == "proj"
+            && matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "pipeline" | "defmodel" | "tinshift" | "gridshift" | "hgridshift" | "vgridshift" | "xyzgridshift"
+            ))
 }
 
 impl Crs {
     /// A file's own coordinate system: checked (terrio-crs must compute its PROJ definition) and
-    /// added to the run's table, once per definition.
+    /// added to the run's table, once per definition. An ESRI code's own takes none of the room
+    /// files' systems have.
     pub fn custom(def: CustomCrs) -> Result<Crs, String> {
         Crs::register(def, false)
     }
 
-    /// Adds a system to the run's table; one `typed` as a PROJ string counts against
-    /// `MAX_TYPED` too, checked under the same lock as the insertion.
-    fn register(def: CustomCrs, typed: bool) -> Result<Crs, String> {
+    /// [`Crs::custom`] for a system a command makes, which counts against `MAX_TYPED`.
+    pub fn custom_typed(def: CustomCrs) -> Result<Crs, String> {
+        Crs::register(def, true)
+    }
+
+    /// The system the run's table already holds under `def`'s definition.
+    pub(super) fn registered(def: &CustomCrs) -> Option<Crs> {
+        let t = custom_table().lock().unwrap_or_else(|e| e.into_inner());
+        let i = t.entries.iter().position(|d| d.proj4 == def.proj4 && d.wkt == def.wkt)?;
+        u32::try_from(i).ok().map(Crs::Custom)
+    }
+
+    /// Adds a system to the run's table; one `typed` as WKT counts against the WKT allowance and
+    /// one as a PROJ string against the PROJ strings' (`MAX_TYPED` each), checked under the same
+    /// lock as the insertion. A definition already in the table is returned as it is, without
+    /// counting again.
+    pub(super) fn register(def: CustomCrs, typed: bool) -> Result<Crs, String> {
+        let (wkt, esri) = (def.wkt.is_some(), def.is_esri());
         // Room in the table first, so a definition refused for want of it isn't built (and kept).
         {
             let t = custom_table().lock().unwrap_or_else(|e| e.into_inner());
-            if !t.iter().any(|d| d.proj4 == def.proj4 && d.wkt == def.wkt) {
-                if t.len() >= MAX_CUSTOM {
-                    return Err("too many coordinate systems defined by files".into());
-                }
-                if typed && t.iter().filter(|d| d.label == TYPED_LABEL).count() >= MAX_TYPED {
-                    return Err("too many coordinate systems typed as PROJ strings".into());
-                }
+            if !esri && !t.entries.iter().any(|d| d.proj4 == def.proj4 && d.wkt == def.wkt) {
+                t.room(typed, wkt)?;
             }
         }
         def.transformer().map(|_| ()).map_err(|e| format!("{}: {e}", def.proj4))?;
         let mut t = custom_table().lock().unwrap_or_else(|e| e.into_inner());
         let index = |i: usize| u32::try_from(i).map(Crs::Custom).map_err(|_| "too many coordinate systems defined by files".to_string());
-        if let Some(i) = t.iter().position(|d| d.proj4 == def.proj4 && d.wkt == def.wkt) {
+        if let Some(i) = t.entries.iter().position(|d| d.proj4 == def.proj4 && d.wkt == def.wkt) {
             // Keys a file brings fill in a system first known without them (from a saved project).
-            if let Some(slot) = t.get_mut(i)
+            if let Some(slot) = t.entries.get_mut(i)
                 && slot.geokeys.is_empty()
                 && !def.geokeys.is_empty()
             {
@@ -477,22 +532,29 @@ impl Crs {
             }
             return index(i);
         }
-        if t.len() >= MAX_CUSTOM {
-            return Err("too many coordinate systems defined by files".into());
+        if esri {
+            t.esri += 1;
+        } else {
+            t.room(typed, wkt)?;
+            t.typed_wkt += usize::from(typed && wkt);
+            t.typed_proj += usize::from(typed && !wkt);
         }
-        if typed && t.iter().filter(|d| d.label == TYPED_LABEL).count() >= MAX_TYPED {
-            return Err("too many coordinate systems typed as PROJ strings".into());
-        }
-        t.push(std::sync::Arc::new(def));
-        index(t.len() - 1)
+        t.entries.push(std::sync::Arc::new(def));
+        index(t.entries.len() - 1)
     }
 
     /// The definition of a [`Crs::Custom`].
     pub fn custom_def(self) -> Option<std::sync::Arc<CustomCrs>> {
         match self {
-            Crs::Custom(i) => custom_table().lock().unwrap_or_else(|e| e.into_inner()).get(i as usize).cloned(),
+            Crs::Custom(i) => custom_table().lock().unwrap_or_else(|e| e.into_inner()).entries.get(i as usize).cloned(),
             _ => None,
         }
+    }
+
+    /// Whether saving this coordinate system requires `crs-wkt` because its PROJ definition
+    /// doesn't place points as its WKT does ([`CustomCrs::wkt_needed`]).
+    pub fn needs_wkt(self) -> bool {
+        matches!(self, Crs::Custom(_)) && self.custom_def().is_some_and(|d| d.wkt_needed())
     }
 
     /// The coordinate system for an EPSG code, or `None` when it isn't known.
@@ -509,13 +571,29 @@ impl Crs {
 
     /// A coordinate system given as text: `EPSG:2263`, `2263` (a number EPSG lacks and ESRI has,
     /// such as `102033`, is ESRI's: [`bare_number_is_esri`]), `ESRI:102033`, an OGC URN or URL
-    /// ending in the code, WKT, a PROJ string (`+proj=…`, naming no grid or definition files), or an explicit
+    /// ending in the code, WKT, a PROJ string (`+proj=…`, naming no grid or definition files), an explicit
     /// VN-2000 system: `VN-2000 / UTM zone 48N` (EPSG:3405), `… 49N` (EPSG:3406) or
-    /// `VN-2000 / TM-3` (EPSG:5897, central meridian 105°). A bare `VN-2000` is ambiguous.
+    /// `VN-2000 / TM-3` (EPSG:5897, central meridian 105°), or `ENGINEERING` (any case) for a
+    /// local engineering system in metres ([`Crs::Engineering`]). A bare `VN-2000` is ambiguous.
     pub fn parse(text: &str) -> Result<Crs, String> {
+        Self::parse_impl(text, std::convert::identity, false)
+    }
+
+    /// Like [`Crs::parse`], for text a command is given: WKT counts against `MAX_TYPED`.
+    pub fn parse_typed(text: &str) -> Result<Crs, String> {
+        Self::parse_impl(text, std::convert::identity, true)
+    }
+
+    /// Like [`Crs::parse`], with stable codes for malformed or ambiguous identifiers.
+    /// Unknown catalog entries, WKT/PROJ failures and registration limits remain unclassified.
+    pub fn parse_coded(text: &str) -> Result<Crs, String> {
+        Self::parse_impl(text, |detail| crate::error::ErrorCode::InvalidCrs.message(detail), true)
+    }
+
+    fn parse_impl(text: &str, invalid: impl Fn(String) -> String, typed_wkt: bool) -> Result<Crs, String> {
         let t = text.trim();
         if t.contains('[') {
-            return super::wkt::crs_from_wkt(t);
+            return super::wkt::crs_from_wkt_as(t, typed_wkt);
         }
         if t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("+proj=")) {
             if t.len() > 1024 {
@@ -535,12 +613,15 @@ impl Crs {
                 true,
             );
         }
+        if squash(t) == "ENGINEERING" {
+            return Ok(Crs::Engineering);
+        }
         let up = t.to_ascii_uppercase();
         if up.ends_with("CRS84") {
             return Ok(Crs::LonLat);
         }
         if is_bare_vn2000(t) {
-            return Err(bare_vn2000_error(t));
+            return Err(invalid(bare_vn2000_error(t)));
         }
         if squash(t).starts_with("VN2000") {
             return vn2000_epsg(t).and_then(|c| Crs::from_epsg(c.into())).ok_or_else(|| format!("unknown coordinate system '{t}'"));
@@ -553,7 +634,7 @@ impl Crs {
             let c = Some(n)
                 .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|n| n.parse::<u32>().ok())
-                .ok_or_else(|| format!("'{t}': an ESRI code is a number, such as ESRI:102033"))?;
+                .ok_or_else(|| invalid(format!("'{t}': an ESRI code is a number, such as ESRI:102033")))?;
             return esri_crs(c).ok_or_else(|| format!("unknown coordinate system ESRI:{c}"));
         }
         let known = t.chars().all(|c| c.is_ascii_digit()) || up.contains("EPSG");
@@ -562,50 +643,334 @@ impl Crs {
             Ok(c) if known => Crs::from_epsg(c)
                 .or_else(|| (t.bytes().all(|b| b.is_ascii_digit()) && bare_number_is_esri(c)).then(|| esri_crs(c)).flatten())
                 .ok_or_else(|| format!("unknown coordinate system EPSG:{c}")),
-            _ => Err(format!("'{t}': give a coordinate system as EPSG:<code>, WKT, or +proj string")),
+            _ => Err(invalid(format!("'{t}': give a coordinate system as an EPSG code (EPSG:4326), WKT, or +proj string"))),
         }
     }
 
-    /// The EPSG code (0 for a custom system, which has none).
+    /// The EPSG code (0 for a custom or local engineering system, which has none).
     pub fn epsg(self) -> u16 {
         match self {
             Crs::LonLat => 4326,
             Crs::WebMercator => 3857,
             Crs::Epsg(c) => c,
-            Crs::Custom(_) => 0,
+            Crs::Custom(_) | Crs::Engineering => 0,
         }
     }
 
-    /// Text [`Crs::parse`] reads back as this system: `EPSG:32645`, or a custom one's definition.
+    /// The EPSG code of the 2D geographic coordinate system this system's datum belongs to
+    /// (`4326` for WGS 84 and its UTM zones, `4258` for ETRS89), or `None` when none is known.
+    pub fn geographic_code(self) -> Option<u32> {
+        match self {
+            Crs::LonLat | Crs::WebMercator => Some(4326),
+            Crs::Epsg(c) => terrio_crs::SpatialRef::from_epsg(u32::from(c)).ok()?.geographic_code(),
+            Crs::Custom(_) => {
+                let d = self.custom_def()?;
+                let sr = match &d.wkt {
+                    Some(w) => super::wkt::spatial_ref_of_wkt(w),
+                    None => terrio_crs::SpatialRef::from_proj4(&format!("{} +type=crs", d.proj4)).ok()?,
+                };
+                sr.geographic_code()
+            }
+            Crs::Engineering => None,
+        }
+    }
+
+    /// The system in x and y alone of one whose EPSG code also says what heights are in: the
+    /// horizontal part of a compound system (`EPSG:28992` of `EPSG:7415`), or the 2D system of a
+    /// geographic 3D one (`EPSG:4326` of `EPSG:4979`). `None` for any other, or when it isn't known.
+    pub(crate) fn without_heights(self) -> Option<Crs> {
+        let system = terrio_crs::SpatialRef::from_epsg(u32::from(self.epsg())).ok()?;
+        let code = match system.compound_parts() {
+            Some((horizontal, _)) => horizontal,
+            None if system.has_height() && system.is_geographic() => system.geographic_code()?,
+            None => return None,
+        };
+        Crs::from_epsg(code)
+    }
+
+    /// Text [`Crs::parse`] reads back as this system: `EPSG:32645`, `ENGINEERING`, or a custom
+    /// one's definition.
     pub fn code(self) -> String {
+        if self == Crs::Engineering {
+            return "ENGINEERING".into();
+        }
         match self.custom_def() {
             Some(d) => d.proj4.clone(),
             None => format!("EPSG:{}", self.epsg()),
         }
     }
 
-    /// `EPSG:32645`, or a custom system's name.
+    /// `EPSG:32645`, `Engineering (local metres)`, or a custom system's name.
     pub fn label(self) -> String {
+        if self == Crs::Engineering {
+            return "Engineering (local metres)".into();
+        }
         match self.custom_def() {
             Some(d) => d.label.clone(),
             None => format!("EPSG:{}", self.epsg()),
         }
     }
 
+    /// Whether `text`, a system given as text, is one [`Crs::parse`] reads as [`Crs::Engineering`]:
+    /// `ENGINEERING`, or a local engineering system's WKT in metres or of no unit. Reads nothing
+    /// else and registers nothing.
+    pub fn names_engineering(text: &str) -> bool {
+        let t = text.trim();
+        if t.contains('[') { super::wkt::names_engineering(t) } else { squash(t) == "ENGINEERING" }
+    }
+
+    /// Why coordinates can't be converted between `self` and `other`: one is a local engineering
+    /// system, with no place on the globe, and the other isn't. `None` when both or neither are.
+    pub fn engineering_mismatch(self, other: Crs) -> Option<String> {
+        let (a, b) = match (self == Crs::Engineering, other == Crs::Engineering) {
+            (true, false) => (self, other),
+            (false, true) => (other, self),
+            _ => return None,
+        };
+        Some(format!(
+            "{} is a local engineering system, with no place on the globe, so its coordinates can't be converted to or from {}; Define Projection gives a layer a georeferenced system",
+            a.label(),
+            b.label()
+        ))
+    }
+
     /// Whether coordinates are in degrees.
     pub fn is_geographic(self) -> bool {
         match self {
             Crs::LonLat => true,
-            Crs::WebMercator => false,
+            Crs::WebMercator | Crs::Engineering => false,
             Crs::Epsg(c) => epsg_proj4(c).is_some_and(geographic_def),
             Crs::Custom(_) => self.custom_def().is_some_and(|d| geographic_def(&d.proj4)),
         }
     }
 
+    /// Whether this CRS is Web Mercator (EPSG:3857) or a custom definition equivalent to it
+    /// (for example a GeoTIFF Mercator that arrived as `Crs::Custom`) (#2643).
+    pub fn is_web_mercator(self) -> bool {
+        match self {
+            Crs::WebMercator => true,
+            Crs::LonLat | Crs::Engineering => false,
+            Crs::Epsg(code) => Self::from_epsg(u32::from(code)) == Some(Crs::WebMercator),
+            Crs::Custom(_) => {
+                let Ok(t) = self.transformer().map(Transformer::unnoted) else { return false };
+                if t.is_geographic() {
+                    return false;
+                }
+                let Ok(wm) = Crs::WebMercator.transformer().map(Transformer::unnoted) else { return false };
+                const CHECKS: [(f64, f64); 4] = [(0.0, 0.0), (10.0, 45.0), (-120.0, -30.0), (150.0, 60.0)];
+                CHECKS.iter().all(|&(lon, lat)| {
+                    let c = Coord::new(lon, lat);
+                    let (Some(a), Some(b)) = (t.from_lonlat(c), wm.from_lonlat(c)) else { return false };
+                    a.is_finite() && b.is_finite() && (a.x - b.x).hypot(a.y - b.y) <= 1.0
+                })
+            }
+        }
+    }
+
+    /// Degrees per unit of a geographic system's coordinates: 1 for one in degrees, 0.9 for one
+    /// held in grads (100 to a right angle); 1 for a system that isn't geographic or whose
+    /// conversion can't be made.
+    pub fn degrees_per_unit(self) -> f64 {
+        match self.transformer().map(|t| t.kind) {
+            Ok(Kind::Terrio(live)) => live.first.unit,
+            _ => 1.0,
+        }
+    }
+
+    /// Metres per unit of its coordinates: 1 for a system in metres, 0.3048 for one in feet,
+    /// 0.304800609601219 for one in US survey feet; 1 when its conversion gives none (longitude/
+    /// latitude, whose degrees are no length, and Web Mercator) or can't be made (a layer held in
+    /// a system has made it: [`Dataset::hold_in`] converts through it).
+    ///
+    /// [`Dataset::hold_in`]: crate::Dataset::hold_in
+    pub fn metres_per_unit(self) -> f64 {
+        self.unit_and_axes().0
+    }
+
+    /// [`Crs::metres_per_unit`] and [`Crs::axis_directions`] together, from one conversion.
+    pub fn unit_and_axes(self) -> (f64, [(f64, f64); 2]) {
+        let t = self.transformer().ok();
+        let unit = t.as_ref().and_then(|t| t.params().map(|p| p.to_meter)).filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0);
+        (unit, t.map_or([(1.0, 0.0), (0.0, 1.0)], |t| t.axis_directions()))
+    }
+
+    /// The system as terrio-crs computes it, for a conversion of its own to build on (heights,
+    /// [`super::heights`]). Refused for a local drawing's, which has no place on the globe.
+    pub(super) fn spatial_ref(self) -> Result<terrio_crs::SpatialRef, String> {
+        let code = match self {
+            Crs::LonLat => 4326,
+            Crs::WebMercator => 3857,
+            Crs::Engineering => return Err(format!("{} has no place on the globe", self.label())),
+            Crs::Epsg(_) | Crs::Custom(_) => match self.transformer()?.kind {
+                Kind::Terrio(live) => return Ok(live.peek().sr.clone()),
+                Kind::LonLat => 4326,
+                Kind::Merc => 3857,
+                Kind::Engineering => return Err(format!("{} has no place on the globe", self.label())),
+            },
+        };
+        terrio_crs::SpatialRef::from_epsg(code).map_err(|e| e.to_string())
+    }
+
+    /// For a system whose coordinates are longitude and latitude, a full turn in their unit (360,
+    /// or 400 in grads) and whether the latitude comes first; `None` for a projected one.
+    pub(super) fn turn(self) -> Option<(f64, bool)> {
+        match self {
+            Crs::LonLat => Some((360.0, false)),
+            Crs::WebMercator | Crs::Engineering => None,
+            Crs::Epsg(_) | Crs::Custom(_) => match self.transformer().ok()?.kind {
+                Kind::Terrio(live) => {
+                    let t = live.peek();
+                    t.geographic.then_some((360.0 / t.unit, t.lat_first))
+                }
+                Kind::LonLat => Some((360.0, false)),
+                Kind::Merc | Kind::Engineering => None,
+            },
+        }
+    }
+
+    /// Which way its coordinates point ([`Transformer::axis_directions`]): east, then north, for
+    /// one whose conversion can't be made (as [`Crs::metres_per_unit`], not one a layer is held in).
+    pub fn axis_directions(self) -> [(f64, f64); 2] {
+        self.unit_and_axes().1
+    }
+
+    /// Whether it is a projection of the whole world whose plane has the antimeridian as a seam
+    /// across it and the poles as lines (cylindrical and pseudocylindrical maps: World Mercator,
+    /// Plate Carrée, Robinson, Equal Earth, Mollweide and the like), by its PROJ method. A place
+    /// there may be a seam's width from its neighbour on the ground, so it isn't one tools work in
+    /// as a plane. Web Mercator is one too.
+    pub fn is_world_projection(self) -> bool {
+        const WORLD: &[&str] = &[
+            "merc",
+            "webmerc",
+            "eqc",
+            "cea",
+            "mill",
+            "gall",
+            "robin",
+            "eqearth",
+            "moll",
+            "eck1",
+            "eck2",
+            "eck3",
+            "eck4",
+            "eck5",
+            "eck6",
+            "wintri",
+            "natearth",
+            "natearth2",
+            "sinu",
+            "hammer",
+            "aitoff",
+            "kav5",
+            "kav7",
+            "wag1",
+            "wag2",
+            "wag3",
+            "wag4",
+            "wag5",
+            "wag6",
+            "wag7",
+            "loxim",
+            "lagrng",
+            "mbtfpp",
+            "mbtfps",
+            "mbt_s",
+            "goode",
+            "igh",
+            "vandg",
+            "vandg2",
+            "vandg3",
+            "vandg4",
+            "times",
+            "patterson",
+            "putp1",
+            "putp2",
+            "putp3",
+            "putp3p",
+            "putp4p",
+            "putp5",
+            "putp5p",
+            "putp6",
+            "putp6p",
+            "qua_aut",
+            "quau",
+            "gins8",
+            "collg",
+            "crast",
+            "denoy",
+            "fahey",
+            "fouc",
+            "gn_sinu",
+            "hatano",
+            "larr",
+            "lask",
+            "nell",
+            "nell_h",
+            "urmfps",
+            "weren",
+            "boggs",
+            "bonne",
+            "comill",
+            "mbtfpq",
+            "fouc_s",
+            "wink1",
+            "wink2",
+        ];
+        let proj4 = match self {
+            Crs::LonLat | Crs::Engineering => return false,
+            Crs::WebMercator => return true,
+            Crs::Epsg(c) => epsg_proj4(c).map(|d| d.to_string()),
+            Crs::Custom(_) => self.custom_def().map(|d| d.proj4.clone()),
+        };
+        // (A method may be written quoted, as PROJ reads it.)
+        proj4.is_some_and(|d| {
+            d.split_whitespace().filter_map(|t| t.strip_prefix("+proj=")).map(|m| m.trim_matches('"')).any(|m| WORLD.contains(&m))
+        })
+    }
+
+    /// How long a map unit is on the ground at `lat` degrees, in a Mercator system (Web Mercator,
+    /// World Mercator (EPSG:3395, ESRI:54004), or any custom one whose PROJ method is `merc` or
+    /// `webmerc`), as the sphere gives it:
+    /// cos(lat) over the scale on the equator, or over cos(`+lat_ts`) when the definition has one
+    /// (about right on an ellipsoid, within half a percent). `None` for any other system, or a
+    /// latitude that is no place.
+    pub fn mercator_ground_scale(self, lat: f64) -> Option<f64> {
+        let cos = lat.to_radians().cos();
+        if !lat.is_finite() || lat.abs() >= 90.0 || cos <= 0.0 {
+            return None;
+        }
+        let proj4 = match self {
+            Crs::LonLat | Crs::Engineering => return None,
+            Crs::WebMercator => return Some(cos),
+            Crs::Epsg(c) => epsg_proj4(c).map(str::to_string)?,
+            Crs::Custom(_) => self.custom_def()?.proj4.clone(),
+        };
+        let token = |key: &str| proj4.split_whitespace().find_map(|t| t.strip_prefix(key));
+        let value = |key: &str| token(key).and_then(|v| v.parse::<f64>().ok());
+        let at_origin = match token("+proj=").map(|m| m.trim_matches('"')) {
+            // terrio-crs takes `webmerc` as the sphere at scale 1, whatever `+lat_ts` or `+k_0` say.
+            Some("webmerc") => 1.0,
+            Some("merc") => match token("+lat_ts=").and_then(angle_degrees) {
+                Some(ts) if ts.abs() < 90.0 => ts.to_radians().cos(),
+                _ => value("+k_0=").or_else(|| value("+k=")).unwrap_or(1.0),
+            },
+            _ => return None,
+        };
+        (at_origin.is_finite() && at_origin > 0.0).then_some(cos / at_origin)
+    }
+
+    /// Whether this coordinate system is a Mercator projection (`WebMercator`, World Mercator
+    /// `EPSG:3395` / `ESRI:54004`, or a custom `+proj=merc` / `+proj=webmerc` with a valid
+    /// positive scale).
+    pub fn is_mercator(self) -> bool {
+        self.mercator_ground_scale(0.0).is_some()
+    }
+
     /// Whether its coordinates are geocentric (X, Y and Z from the Earth's centre), not a map's.
     pub fn is_geocentric(self) -> bool {
         match self {
-            Crs::LonLat | Crs::WebMercator => false,
+            Crs::LonLat | Crs::WebMercator | Crs::Engineering => false,
             Crs::Epsg(c) => epsg_proj4(c).is_some_and(|d| d.contains("+proj=geocent")),
             Crs::Custom(_) => self.custom_def().is_some_and(|d| d.proj4.contains("+proj=geocent")),
         }
@@ -618,7 +983,7 @@ impl Crs {
     pub(crate) fn height_unit_not_metre(self) -> Option<String> {
         let custom;
         let definition = match self {
-            Crs::LonLat | Crs::WebMercator => return None,
+            Crs::LonLat | Crs::WebMercator | Crs::Engineering => return None,
             Crs::Epsg(c) => epsg_proj4(c)?,
             Crs::Custom(_) => {
                 custom = self.custom_def()?;
@@ -634,9 +999,21 @@ impl Crs {
         stated("+vunits=", "+vto_meter=").or_else(|| if geographic { None } else { stated("+units=", "+to_meter=") }).flatten()
     }
 
+    /// The system as text a command reads back as this very system: its code for an ordinary one, and for one built from a
+    /// definition that definition ([`Crs::definition_text`]; its PROJ string has lost what its WKT says).
+    pub fn definition_or_code(self) -> String {
+        match self {
+            Crs::Custom(_) => self.definition_text(),
+            _ => self.code(),
+        }
+    }
+
     /// The system as text that [`Crs::parse`] reads back as this very system: a custom one by the
     /// WKT it was read from (or its PROJ definition, without one), else its name.
     pub fn definition_text(self) -> String {
+        if self == Crs::Engineering {
+            return "ENGINEERING".into();
+        }
         match self.custom_def() {
             Some(d) => d.wkt.clone().unwrap_or_else(|| d.proj4.clone()),
             None => self.label(),
@@ -675,7 +1052,7 @@ impl Crs {
         // places stands in for it.
         if let Some(wkt) = def.wkt.as_deref() {
             // Sampled once a run per WKT (thousands of places for a geographic system): reading
-            // and every export ask. Bounded as the custom table is.
+            // and every export ask. Bounded as the transformers kept are.
             static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = std::sync::OnceLock::new();
             let said = SAID.get_or_init(Default::default);
             if let Some(unshifted) = said.lock().unwrap_or_else(|e| e.into_inner()).get(wkt) {
@@ -683,7 +1060,7 @@ impl Crs {
             }
             let unshifted = self.sampled_unshifted(wkt);
             let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
-            if said.len() < MAX_CUSTOM {
+            if said.len() < MAX_BUILT {
                 said.insert(wkt.to_string(), unshifted);
             }
             return unshifted;
@@ -725,40 +1102,55 @@ impl Crs {
     /// semi-major axis isn't the Earth's ([`super::planetary`]). Its longitude/latitude are read as
     /// they are, on the Earth.
     pub fn is_planetary(self) -> bool {
-        self.custom_def().and_then(|d| super::planetary::proj4_axes(&d.proj4)).is_some_and(|(a, _)| super::planetary::off_earth(a))
+        self.planetary_semi_major().is_some()
+    }
+
+    /// The semi-major axis, in metres, of another body's system ([`Crs::is_planetary`]), which
+    /// tells the bodies apart; `None` for the Earth's.
+    pub fn planetary_semi_major(self) -> Option<f64> {
+        self.custom_def().and_then(|d| super::planetary::proj4_axes(&d.proj4)).map(|(a, _)| a).filter(|a| super::planetary::off_earth(*a))
     }
 
     /// A transformer between this system and WGS 84 longitude/latitude, built once a run per
     /// system and shared ([`Transformer`] is cheap to clone).
     pub fn transformer(self) -> Result<Transformer, String> {
         match self {
-            Crs::LonLat => Ok(Transformer { kind: Kind::LonLat }),
-            Crs::WebMercator => Ok(Transformer { kind: Kind::Merc }),
+            Crs::LonLat => Ok(Transformer { kind: Kind::LonLat, mark: None }),
+            // Laid on Web Mercator's plane: one unit is one Web Mercator metre, its origin at 0°, 0°.
+            Crs::WebMercator => Ok(Transformer { kind: Kind::Merc, mark: None }),
+            // Local engineering metres laid on Web Mercator's plane without the ±85.05° latitude clamp (#1971).
+            Crs::Engineering => Ok(Transformer { kind: Kind::Engineering, mark: None }),
             // From terrio-crs's EPSG catalog, as a WKT naming the same system is read: both put a
             // place at the same point, where PROJ 9.8.1 does. A code it can't build goes by its
             // bundled PROJ definition.
             Crs::Epsg(c) => match epsg_proj4(c) {
                 Some(def) => {
-                    wait_for_grids(self);
+                    wait_for_grids(GridsOf::System(self));
                     note_used(def, || format!("EPSG:{c}"));
                     let t = match epsg_transformer(c) {
                         Some(t) => t,
                         None => transformer_of(def).map_err(|e| format!("EPSG:{c}: {e}"))?,
                     };
                     probe_grid(def, || area_centre(c));
-                    Ok(t)
+                    Ok(t.marked(def, || format!("EPSG:{c}")))
                 }
                 None => Err(format!("unknown coordinate system EPSG:{c}")),
             },
             _ => {
                 let def = self.custom_def().ok_or("an unknown custom coordinate system")?;
-                wait_for_grids(self);
-                note_used(&def.grid_key(), || def.label.clone());
-                def.transformer().map_err(|e| format!("{}: {e}", def.label))
+                wait_for_grids(GridsOf::System(self));
+                let key = def.grid_key();
+                note_used(&key, || def.label.clone());
+                def.transformer().map(|t| t.marked(&key, || def.label.clone())).map_err(|e| format!("{}: {e}", def.label))
             }
         }
     }
 }
+
+/// What a coordinate system given as a PROJ definition says when it names an ellipsoid and no shift
+/// to WGS 84 ([`Crs::lacks_datum_shift`]), as a WKT's datum without one does.
+pub const NO_DATUM_SHIFT: &str =
+    "its datum has no conversion to WGS 84 in the definition, so positions may be off by up to a few hundred metres";
 
 impl CustomCrs {
     /// What its transformer's notes are kept under ([`needs_a_missing_grid`]): its WKT's key when
@@ -768,6 +1160,13 @@ impl CustomCrs {
             Some(wkt) => format!("WKT {wkt}"),
             None => self.proj4.clone(),
         }
+    }
+
+    /// Whether it is the system of the ESRI code its label names, unchanged: as [`esri_crs`] gives
+    /// it, or by its PROJ definition alone.
+    fn is_esri(&self) -> bool {
+        let code = self.label.strip_prefix("ESRI:").and_then(|n| n.parse::<u32>().ok());
+        code.is_some_and(|c| esri_proj4(c) == Some(self.proj4.as_str()) && (self.wkt.is_none() || self.wkt.as_deref() == esri_wkt(c)))
     }
 
     /// Whether its PROJ definition, which older releases read, doesn't place points as its WKT
@@ -786,14 +1185,14 @@ impl CustomCrs {
         }
         let n = !places_as_wkt(&self.proj4, wkt);
         let mut needed = needed.lock().unwrap_or_else(|e| e.into_inner());
-        if needed.len() < MAX_CUSTOM {
+        if needed.len() < MAX_BUILT {
             needed.insert(key, n);
         }
         n
     }
 
     /// Its transformer: by its WKT when it has one, else by its PROJ definition.
-    fn transformer(&self) -> Result<Transformer, String> {
+    pub(super) fn transformer(&self) -> Result<Transformer, String> {
         match &self.wkt {
             Some(wkt) => transformer_of_wkt(wkt),
             None => transformer_of(&self.proj4),
@@ -809,7 +1208,7 @@ pub(crate) fn places_as_wkt(proj4: &str, wkt: &str) -> bool {
     let (Ok(by_def), Ok(by_wkt)) = (transformer_of(proj4), transformer_of_wkt(wkt)) else { return false };
     // Where its data are: the centre of its geographic system's area of use (a datum's
     // transformations are chosen by place), else the projection's centre.
-    let area = terrio_crs::SpatialRef::from_wkt(wkt).geographic_code().and_then(|c| u16::try_from(c).ok()).and_then(area_centre);
+    let area = super::wkt::spatial_ref_of_wkt(wkt).geographic_code().and_then(|c| u16::try_from(c).ok()).and_then(area_centre);
     let centre = area.unwrap_or_else(|| by_wkt.params().map_or(Coord::new(0.0, 0.0), |p| Coord::new(p.lon_0 + p.prime_meridian, p.lat_0)));
     let mut compared = false;
     for (dx, dy) in [(0.0, 0.0), (2.0, 2.0), (-2.0, -2.0), (3.0, -1.0), (-1.0, 3.0)] {
@@ -850,7 +1249,7 @@ pub fn transformer_of_wkt(wkt: &str) -> Result<Transformer, String> {
 
 /// [`transformer_of_wkt`]'s transformer, built.
 fn build_wkt(wkt: &str) -> Result<Transformer, String> {
-    build_sr(&terrio_crs::SpatialRef::from_wkt(wkt))
+    build_sr(&super::wkt::spatial_ref_of_wkt(wkt))
 }
 
 /// The transformer of an EPSG code, from terrio-crs's EPSG catalog, which transforms the code's
@@ -916,7 +1315,8 @@ fn build_sr(sr: &terrio_crs::SpatialRef) -> Result<Transformer, String> {
     let geographic = sr.is_geographic();
     let lat_first = !geographic && axis.starts_with(['n', 's']);
     let west = axis.chars().take(2).any(|c| c == 'w');
-    let t = Transformer::of(sr, geographic, (lat_first, west))?;
+    let south = !geographic && axis.chars().take(2).any(|c| c == 's');
+    let t = Transformer::of(sr, geographic, (lat_first, west, south))?;
     let centre = t.params().map_or(Coord::new(0.0, 0.0), |p| Coord::new(p.lon_0 + p.prime_meridian, p.lat_0.clamp(-89.0, 89.0)));
     if !t.is_geographic() && t.from_lonlat_unchecked(centre).is_none() {
         return Err("it can't place its own centre".into());
@@ -946,9 +1346,246 @@ fn built() -> &'static std::sync::Mutex<Built> {
     BUILT.get_or_init(Default::default)
 }
 
-/// The most definitions [`built`] keeps: they come from files and commands, so bounded as the
-/// custom table is. One past it is built each time it is asked for.
+/// The most definitions [`built`] keeps: they come from files and commands, so bounded. One past it
+/// is built each time it is asked for.
 const MAX_BUILT: usize = 4 * MAX_CUSTOM;
+
+/// The direct operation between two systems terrio-crs computes (`cs2cs A B`, but never a
+/// ballpark): a transformation between their datums where the registry has one (DHDN to ETRS89,
+/// SAD69 to SIRGAS 2000), none between two systems on the same datum, and through a common datum
+/// otherwise. Where its best transformation needs a grid RustGIS doesn't have, terrio-crs takes the
+/// next, as PROJ does, and the pair is noted for the missing-grid notice, its grids for download
+/// ([`missing_grids_between`]). Where the datums have no transformation between them but a
+/// ballpark, it has none, and the conversion goes through WGS 84.
+pub(crate) struct DirectOperation {
+    op: terrio_crs::Transformer,
+    /// A geographic target's turn in its unit (360° in grads is 400) and whether its longitude is
+    /// the second coordinate: a longitude is put on the same turn as the one through WGS 84.
+    turn: Option<(f64, bool)>,
+    /// How far, in the target's units, its coordinates may be from those through WGS 84: 5 km
+    /// (0.05°), more than any two transformations between the same datums differ by, and far less
+    /// than a world projection's other edge, where a place on one edge may come back.
+    slack: f64,
+    /// The grids its best transformation needs at the middle of the source's area of use that
+    /// RustGIS doesn't have, those it can download.
+    missing: Vec<MissingGrid>,
+    /// Its pair's key ([`pair_key`]), what its notes are kept under.
+    key: String,
+}
+
+// What it noted and the session hasn't asked for yet is the pair's as it goes (built again when
+// grids arrive), not a system's RustGIS can't name ([`record_warning`]).
+impl Drop for DirectOperation {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+impl std::fmt::Debug for DirectOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DirectOperation")
+    }
+}
+
+impl DirectOperation {
+    /// Notes what it had to do (a missing grid) under its pair's key ([`record_warning`]).
+    fn flush(&self) {
+        let before = FLUSHING.try_with(|l| l.replace(Some(self.key.clone()))).ok().flatten();
+        self.op.flush_warnings();
+        let _ = FLUSHING.try_with(|l| l.replace(before));
+    }
+
+    /// Coordinates `c` of the source system in the target's, `via` being the place through WGS 84
+    /// (which judges whether it is one: a place past a pole or a world projection's edge, or one
+    /// the target folds, and on which edge or side of the antimeridian it lies). `None` where the
+    /// direct operation can't convert it, or puts it elsewhere than a datum shift from `via`.
+    fn point(&self, c: Coord, via: Coord) -> Option<Coord> {
+        let (x, y) = self.op.transform(c.x, c.y).ok()?;
+        let mut out = Coord::new(x, y);
+        if !out.is_finite() {
+            return None;
+        }
+        if let Some((turn, lat_first)) = self.turn {
+            let (lon, at) = if lat_first { (&mut out.y, via.y) } else { (&mut out.x, via.x) };
+            *lon += turn * ((at - *lon) / turn).round();
+        }
+        ((out.x - via.x).abs() <= self.slack && (out.y - via.y).abs() <= self.slack).then_some(out)
+    }
+}
+
+/// The direct operation between two systems, for a [`super::Reprojection`] to hold: built again
+/// when grids arrive while it is held (a long export), as each system's transformer is.
+pub(crate) struct DirectPair {
+    source: Crs,
+    target: Crs,
+    from: Transformer,
+    to: Transformer,
+    /// The operation as first built, for the grids of generation `built_for`: what every place
+    /// takes, without a lock, until grids arrive.
+    first: std::sync::Arc<DirectOperation>,
+    built_for: u64,
+    /// Built again for the grids there are since, with their generation.
+    again: std::sync::RwLock<Option<(u64, Option<std::sync::Arc<DirectOperation>>)>>,
+}
+
+impl std::fmt::Debug for DirectPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DirectPair({:?} to {:?})", self.source, self.target)
+    }
+}
+
+impl DirectPair {
+    /// The direct operation from `source` to `target`, whose transformers are `from` and `to`;
+    /// `None` when either isn't computed by terrio-crs (longitude/latitude, Web Mercator), is
+    /// another body's, or terrio-crs has no such operation. Notes the pair for the missing-grid
+    /// notice ([`note_used`]) and, on a read that may, waits for its grids first
+    /// ([`waiting_for_grids`]), as asking for a system's transformer does for the system.
+    pub(crate) fn new(source: Crs, target: Crs, from: &Transformer, to: &Transformer) -> Option<DirectPair> {
+        let key = pair_key(from, to)?;
+        wait_for_grids(GridsOf::Pair(source, target));
+        let built_for = grid_generation();
+        let first = direct_operation(source, target, from, to)?;
+        note_used(&key, || format!("{} to {}", source.label(), target.label()));
+        let again = std::sync::RwLock::new(None);
+        Some(DirectPair { source, target, from: from.clone(), to: to.clone(), first, built_for, again })
+    }
+
+    /// What its notes are kept under ([`pair_key`]), and its conversions noted ([`take_converted`]).
+    pub(crate) fn key(&self) -> &str {
+        &self.first.key
+    }
+
+    /// What a notice calls it, as [`note_used`] does.
+    pub(crate) fn label(&self) -> String {
+        format!("{} to {}", self.source.label(), self.target.label())
+    }
+
+    /// [`DirectOperation::point`], by the operation built for the grids there are now: as first
+    /// built until grids arrive (one atomic load), then as built again (a read lock).
+    pub(crate) fn point(&self, c: Coord, via: Coord) -> Option<Coord> {
+        let generation = grid_generation();
+        if generation == self.built_for {
+            return self.first.point(c, via);
+        }
+        let kept =
+            self.again.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(g, _)| *g == generation).map(|(_, op)| op.clone());
+        let op = match kept {
+            Some(op) => op,
+            None => {
+                let op = direct_operation(self.source, self.target, &self.from, &self.to);
+                *self.again.write().unwrap_or_else(|e| e.into_inner()) = Some((generation, op.clone()));
+                op
+            }
+        };
+        op?.point(c, via)
+    }
+}
+
+/// What the direct operation between two systems is noted under for the missing-grid notice
+/// ([`needs_a_missing_grid`]): both systems' keys, which no system's key is. `None` for a system
+/// terrio-crs doesn't compute.
+fn pair_key(from: &Transformer, to: &Transformer) -> Option<String> {
+    let (Kind::Terrio(a), Kind::Terrio(b)) = (&from.kind, &to.kind) else { return None };
+    let (a, b) = (a.key.as_deref()?, b.key.as_deref()?);
+    // The first key's length, so no two pairs' keys run together into the same text (a WKT's key
+    // may hold any character).
+    Some(format!("PAIR {} {a}{b}", a.len()))
+}
+
+/// A direct operation built ([`direct_operation`]).
+struct DirectBuilt {
+    /// The grid generation it was built for.
+    generation: u64,
+    /// Its source and target systems.
+    systems: (Crs, Crs),
+    /// `None` for a pair without one.
+    op: Option<std::sync::Arc<DirectOperation>>,
+}
+
+/// The direct operations built, by their pair's key ([`pair_key`]).
+type Direct = std::collections::HashMap<String, DirectBuilt>;
+
+fn direct() -> &'static std::sync::Mutex<Direct> {
+    static DIRECT: std::sync::OnceLock<std::sync::Mutex<Direct>> = std::sync::OnceLock::new();
+    DIRECT.get_or_init(Default::default)
+}
+
+/// The direct operation from `source` to `target` (their transformers `from` and `to`), built once
+/// a run per pair and again when grids arrive. Building it asks which grids its best transformation
+/// needs at the middle of the source's area of use (else, where it has none or can't hold it, the
+/// target's), as a system's own are asked where its data usually are ([`probe_grid`]): one
+/// missing notes the pair for the missing-grid notice. A place elsewhere whose best
+/// transformation's grid is missing notes it too, once the session asks
+/// ([`needs_a_missing_grid`]).
+fn direct_operation(source: Crs, target: Crs, from: &Transformer, to: &Transformer) -> Option<std::sync::Arc<DirectOperation>> {
+    let key = pair_key(from, to)?;
+    let (Kind::Terrio(a), Kind::Terrio(b)) = (&from.kind, &to.kind) else { return None };
+    let generation = grid_generation();
+    if let Some(d) = direct().lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && d.generation == generation
+    {
+        return d.op.clone();
+    }
+    let (f, t) = (a.peek(), b.peek());
+    let op = if f.sr.is_earth() && t.sr.is_earth() { build_direct(&f.sr, &t, source, target, from, &key) } else { None };
+    let mut kept = direct().lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() < MAX_BUILT || kept.contains_key(&key) {
+        kept.insert(key, DirectBuilt { generation, systems: (source, target), op: op.clone() });
+    }
+    op
+}
+
+/// [`direct_operation`]'s operation, built: from `from_sr` to the system `to` computes.
+fn build_direct(
+    from_sr: &terrio_crs::SpatialRef,
+    to: &Terrio,
+    source: Crs,
+    target: Crs,
+    from: &Transformer,
+    key: &str,
+) -> Option<std::sync::Arc<DirectOperation>> {
+    let options = terrio_crs::TransformOptions { allow_ballpark: Some(false), ..Default::default() };
+    // Its missing grids are noted where its data usually are (below), and at the places it takes
+    // as the session asks ([`needs_a_missing_grid`] flushes them under the pair's key).
+    let op = terrio_crs::Transformer::with_options(from_sr, &to.sr, &options).ok()?.with_warning_handler(record_warning);
+    let turn = to.geographic.then_some((360.0 / to.unit, to.lat_first));
+    let slack = match to.params.as_ref().filter(|_| !to.geographic) {
+        Some(p) => 5_000.0 / if p.to_meter > 0.0 { p.to_meter } else { 1.0 },
+        None if to.geographic => 0.05 / to.unit,
+        None => 5_000.0,
+    };
+    // Where to look, not a conversion of the caller's ([`take_converted`]).
+    let from = from.clone().unnoted();
+    let at = [source, target].into_iter().find_map(|crs| area_of_use(crs).and_then(|c| from.from_lonlat(c)));
+    let grids = at.and_then(|c| op.best_operation_grids_at(c.x, c.y, 0.0).ok()).unwrap_or_default();
+    if grids.iter().any(|g| !g.available && !g.optional) {
+        let mut needs = needs_grid().lock().unwrap_or_else(|e| e.into_inner());
+        if !needs.iter().any(|d| d == key) {
+            needs.push(key.to_string());
+        }
+    }
+    let missing = grids.into_iter().filter(downloadable).filter_map(|g| Some(MissingGrid { url: g.url?, name: g.name })).collect();
+    Some(std::sync::Arc::new(DirectOperation { op, turn, slack, missing, key: key.to_string() }))
+}
+
+/// The datum grids the direct operation from `source` to `target` needs where the source's data
+/// usually are that RustGIS doesn't have and can download, as [`missing_grids`] gives a system's:
+/// none where either is longitude/latitude or Web Mercator (that is the other's own), or there is
+/// no direct operation.
+pub fn missing_grids_between(source: Crs, target: Crs) -> Vec<MissingGrid> {
+    let (Ok(from), Ok(to)) = (source.transformer(), target.transformer()) else { return Vec::new() };
+    direct_operation(source, target, &from, &to).map(|op| op.missing.clone()).unwrap_or_default()
+}
+
+/// The direct operation between two systems ([`DirectPair::new`]) or the conversion of heights
+/// ([`note_heights`]) noted under `key`, for the grids it needs; `None` for a system's key, or one not
+/// kept.
+pub fn noted_under(key: &str) -> Option<GridsOf> {
+    if is_of_heights(key) {
+        return heights_noted().lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned().map(GridsOf::Heights);
+    }
+    direct().lock().unwrap_or_else(|e| e.into_inner()).get(key).map(|d| GridsOf::Pair(d.systems.0, d.systems.1))
+}
 
 /// Transformer `t`, built for `key` while the grids were those of `generation`
 /// ([`grid_generation`]), kept in [`built`] and shared: the first one built is kept, as another
@@ -1084,7 +1721,7 @@ pub fn missing_grids(crs: Crs) -> Vec<MissingGrid> {
 /// definition read from a file can name any grid PROJ knows: this keeps what it can make RustGIS
 /// fetch to PROJ's own, freely licensed grids. Only its GeoTIFF grids: the server's other files
 /// (deformation models, point lists) aren't grids RustGIS downloads.
-fn downloadable(grid: &terrio_crs::GridUse) -> bool {
+pub(super) fn downloadable(grid: &terrio_crs::GridUse) -> bool {
     !grid.available
         && grid.name.ends_with(".tif")
         && !grid.optional
@@ -1093,9 +1730,99 @@ fn downloadable(grid: &terrio_crs::GridUse) -> bool {
         && grid.url.as_deref().is_some_and(|u| u.strip_prefix("https://cdn.proj.org/").is_some_and(|n| n == grid.name))
 }
 
-/// What waits for the datum grids a system needs ([`set_grid_waiter`]): the system, and the read
-/// it waits for (a number of this thread's own), so a read's systems share one wait.
-type GridWaiter = fn(Crs, u64);
+/// What a read waits for the datum grids of ([`wait_for_grids`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridsOf {
+    /// A system's own, to and from WGS 84 ([`missing_grids`]).
+    System(Crs),
+    /// The direct operation's from one system to another ([`missing_grids_between`]).
+    Pair(Crs, Crs),
+    /// Those of a conversion of heights, at the places of a layer.
+    Heights(std::sync::Arc<super::heights::HeightNeed>),
+}
+
+impl GridsOf {
+    /// The grids it needs that RustGIS doesn't have and can download.
+    pub fn missing(&self) -> Vec<MissingGrid> {
+        match self {
+            GridsOf::System(crs) => missing_grids(*crs),
+            GridsOf::Pair(source, target) => missing_grids_between(*source, *target),
+            GridsOf::Heights(need) => need.missing(),
+        }
+    }
+}
+
+/// The conversions of heights that went on without a grid they need, by the key each is noted under
+/// ([`note_heights`]): up to [`MAX_BUILT`], as the transformers are.
+fn heights_noted() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<super::heights::HeightNeed>>> {
+    static NOTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<super::heights::HeightNeed>>>> =
+        std::sync::OnceLock::new();
+    NOTED.get_or_init(Default::default)
+}
+
+/// Notes that heights were converted by a less accurate geoid model or transformation than their
+/// best, for want of the grids of `need`, for the session to say as it does a system's
+/// ([`take_approximated`]). `said` is part of the key: each layer is said, and said again when its
+/// count changes. Past [`MAX_BUILT`] it is still said, but turning downloads on later doesn't bring
+/// its grids: converting its heights again does.
+pub(super) fn note_heights(need: &std::sync::Arc<super::heights::HeightNeed>, said: &HeightsSaid) {
+    let label = said.label();
+    let key = format!("{HEIGHTS_KEY}{label} {}", need.key());
+    {
+        let mut noted = heights_noted().lock().unwrap_or_else(|e| e.into_inner());
+        if noted.len() < MAX_BUILT || noted.contains_key(&key) {
+            noted.insert(key.clone(), need.clone());
+        }
+    }
+    {
+        let mut needs = needs_grid().lock().unwrap_or_else(|e| e.into_inner());
+        if !needs.contains(&key) {
+            needs.push(key.clone());
+        }
+    }
+    note_used(&key, || label.to_string());
+    if let Some(mark) = ConvertMark::of(&key, || label.to_string()) {
+        mark.hit();
+    }
+}
+
+/// What a notice says of heights converted by a less accurate model ([`note_heights`]): in parts,
+/// for the session to put in words.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeightsSaid {
+    /// How many of the layer's `heights` it was.
+    pub approximated: usize,
+    pub heights: usize,
+    pub layer: String,
+    /// The vertical systems they were in and are in now.
+    pub from: String,
+    pub to: String,
+}
+
+impl HeightsSaid {
+    /// It as the label a note carries ([`HeightsSaid::read`]).
+    pub fn label(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// What the label of a note of heights ([`is_of_heights`]) says.
+    pub fn read(label: &str) -> Option<Self> {
+        serde_json::from_str(label).ok()
+    }
+}
+
+/// The start of the keys conversions of heights are noted under: no system's, nor a pair's.
+pub(super) const HEIGHTS_KEY: &str = "HEIGHTS ";
+
+/// Whether `key` is that of a conversion of heights ([`grid_notes_text`] is about places).
+pub fn is_of_heights(key: &str) -> bool {
+    key.starts_with(HEIGHTS_KEY)
+}
+
+/// What waits for the datum grids a system or a pair of systems needs ([`set_grid_waiter`]): what
+/// it waits for, and the read it waits for (a number of this thread's own), so a read's systems
+/// share one wait.
+type GridWaiter = fn(&GridsOf, u64);
 
 fn grid_waiter() -> &'static std::sync::RwLock<Option<GridWaiter>> {
     static WAITER: std::sync::RwLock<Option<GridWaiter>> = std::sync::RwLock::new(None);
@@ -1105,8 +1832,8 @@ fn grid_waiter() -> &'static std::sync::RwLock<Option<GridWaiter>> {
 thread_local! {
     /// This thread may wait for datum grids before it transforms ([`waiting_for_grids`]).
     static MAY_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The systems this read has already waited for: each is asked about once.
-    static WAITED: std::cell::RefCell<Vec<Crs>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The systems and pairs this read has already waited for: each is asked about once.
+    static WAITED: std::cell::RefCell<Vec<GridsOf>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The read on this thread ([`waiting_for_grids`]), counted.
     static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1126,16 +1853,17 @@ impl Drop for MayWait {
     }
 }
 
-/// Installs what gets the datum grids a system needs before a file in it is read on a thread that
-/// may wait ([`waiting_for_grids`]): the app's download, when its user turned it on. `None` takes
+/// Installs what gets the datum grids a system needs before a file in it is read (or a conversion
+/// between two systems before it is made) on a thread that may wait ([`waiting_for_grids`]): the app's download, when its user turned it on. `None` takes
 /// it away.
 pub fn set_grid_waiter(waiter: Option<GridWaiter>) {
     *grid_waiter().write().unwrap_or_else(|e| e.into_inner()) = waiter;
 }
 
-/// Runs `f`, a read on a thread of its own (never the window's), so that a system it transforms
-/// first gets the datum grids it needs ([`set_grid_waiter`]): its features then land where those
-/// grids put them, not where the next transformation does.
+/// Runs `f`, a read on a thread of its own (never the window's), so that a system it transforms,
+/// or a pair of systems it converts between, first gets the datum grids it needs
+/// ([`set_grid_waiter`]): its features then land where those grids put them, not where the next
+/// transformation does.
 pub fn waiting_for_grids<R>(f: impl FnOnce() -> R) -> R {
     let outer = !MAY_WAIT.try_with(std::cell::Cell::get).unwrap_or(false);
     if outer {
@@ -1153,17 +1881,17 @@ pub(crate) fn not_waiting_for_grids<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Waits for the grids `crs` needs, on a thread that may ([`waiting_for_grids`]), once a read.
-fn wait_for_grids(crs: Crs) {
+/// Waits for the grids `of` needs, on a thread that may ([`waiting_for_grids`]), once a read.
+pub(super) fn wait_for_grids(of: GridsOf) {
     if !MAY_WAIT.try_with(std::cell::Cell::get).unwrap_or(false) {
         return;
     }
     let first = WAITED
         .try_with(|w| {
             let mut w = w.borrow_mut();
-            let first = !w.contains(&crs);
+            let first = !w.contains(&of);
             if first {
-                w.push(crs);
+                w.push(of.clone());
             }
             first
         })
@@ -1174,7 +1902,7 @@ fn wait_for_grids(crs: Crs) {
     let Some(waiter) = *grid_waiter().read().unwrap_or_else(|e| e.into_inner()) else { return };
     // The waiter asks for transformers itself: not again from inside it.
     let _may = MayWait::set(false);
-    waiter(crs, READ.try_with(std::cell::Cell::get).unwrap_or(0));
+    waiter(&of, READ.try_with(std::cell::Cell::get).unwrap_or(0));
 }
 
 /// The middle of the area of use of `crs`: an EPSG code's own, else that of the geographic system
@@ -1185,12 +1913,12 @@ pub fn area_of_use(crs: Crs) -> Option<Coord> {
         Crs::Custom(_) => {
             let d = crs.custom_def()?;
             let sr = match &d.wkt {
-                Some(w) => terrio_crs::SpatialRef::from_wkt(w),
+                Some(w) => super::wkt::spatial_ref_of_wkt(w),
                 None => terrio_crs::SpatialRef::from_proj4(&format!("{} +type=crs", d.proj4)).ok()?,
             };
             sr.geographic_code().and_then(|c| u16::try_from(c).ok()).and_then(area_centre)
         }
-        Crs::LonLat | Crs::WebMercator => None,
+        Crs::LonLat | Crs::WebMercator | Crs::Engineering => None,
     }
 }
 
@@ -1303,7 +2031,8 @@ fn build(def: &str) -> Result<Transformer, String> {
     let axis = def.split_whitespace().find_map(|t| t.strip_prefix("+axis=")).unwrap_or("enu");
     let lat_first = axis.starts_with(['n', 's']);
     let west = axis.chars().take(2).any(|c| c == 'w');
-    let t = Transformer::of(&sr, geographic_def(def), (lat_first, west))?;
+    let south = axis.chars().take(2).any(|c| c == 's');
+    let t = Transformer::of(&sr, geographic_def(def), (lat_first, west, south))?;
     // A definition that can't place its own centre (a unit of 0 metres) is no system.
     let centre = t.params().map_or(Coord::new(0.0, 0.0), |p| Coord::new(p.lon_0 + p.prime_meridian, p.lat_0.clamp(-89.0, 89.0)));
     if !t.is_geographic() && t.from_lonlat_unchecked(centre).is_none() {
@@ -1482,6 +2211,8 @@ fn comes_back(c: Coord, back: Coord, pole: f64) -> bool {
 enum Kind {
     LonLat,
     Merc,
+    /// Local engineering metres laid on Web Mercator's plane, reversible outside ±85.05° (#1971).
+    Engineering,
     /// Computed by terrio-crs, in both directions.
     Terrio(std::sync::Arc<Live>),
 }
@@ -1585,6 +2316,8 @@ fn rebuilt(key: &str) -> Option<std::sync::Arc<Terrio>> {
 
 /// A system terrio-crs computes: the transformers to and from longitude/latitude, built once.
 struct Terrio {
+    /// The system itself, for a direct operation to another ([`direct_operation`]).
+    sr: terrio_crs::SpatialRef,
     to_lonlat: terrio_crs::Transformer,
     from_lonlat: terrio_crs::Transformer,
     /// For a projection: WGS 84 longitude/latitude onto its own datum's, and its coordinates back
@@ -1601,6 +2334,8 @@ struct Terrio {
     lat_first: bool,
     /// Its east-west coordinate points west (`+axis=wnu`, `wsu`): -1, else 1.
     lon_sign: f64,
+    /// Its north-south coordinate points south (`+axis=wsu`, `swu`): -1, else 1.
+    lat_sign: f64,
     /// The conversion's parameters (centre, offsets, unit, prime meridian), when it has some.
     params: Option<terrio_crs::ProjParams>,
     /// A world projection whose inverse may go on past its edges ([`WRAPPING`]).
@@ -1609,12 +2344,68 @@ struct Terrio {
     eck4: bool,
 }
 
-/// The pseudo-cylindrical world projections whose inverse may go on past their edges (Natural
-/// Earth's gives 179.8°W for a place a thousandth past 180°E, and a longitude for a place past a
-/// pole), by PROJ's name: what their inverse gives is taken forward again and must land where it
-/// was. A cylindrical projection's inverse past its east or west edge is a longitude round the
-/// world, as PROJ gives it, and stays.
-const WRAPPING: [&str; 9] = ["natearth", "wintri", "eck4", "robin", "moll", "eqearth", "sinu", "wag4", "wag5"];
+/// The world projections whose inverse may go on past their edges, by PROJ's name (Natural Earth's
+/// gives 179.8°W for a place a thousandth past 180°E, and a longitude for a place past a pole).
+/// Most are pseudo-cylindrical; Two-Point Equidistant (`tpeqd`) has no meridian for an edge, but
+/// its inverse goes on past its outline too. What their inverse gives is taken forward again and
+/// must land where it was. A cylindrical projection's inverse past its east or west edge is a
+/// longitude round the world, as PROJ gives it, and stays.
+const WRAPPING: &[&str] = &[
+    "natearth",
+    "wintri",
+    "eck4",
+    "robin",
+    "moll",
+    "eqearth",
+    "sinu",
+    "wag4",
+    "wag5",
+    "natearth2",
+    "eck1",
+    "eck2",
+    "eck3",
+    "eck5",
+    "eck6",
+    "qua_aut",
+    "loxim",
+    "mbtfpq",
+    "mbtfpp",
+    "mbtfps",
+    "mbt_s",
+    "crast",
+    "times",
+    "kav5",
+    "kav7",
+    "wag1",
+    "wag2",
+    "wag3",
+    "wag6",
+    "putp1",
+    "putp2",
+    "putp3",
+    "putp3p",
+    "putp4p",
+    "putp5",
+    "putp5p",
+    "putp6",
+    "putp6p",
+    "fouc",
+    "fouc_s",
+    "weren",
+    "hammer",
+    "hatano",
+    "collg",
+    "fahey",
+    "nell",
+    "nell_h",
+    "wink1",
+    "wink2",
+    "lagrng",
+    "tpeqd",
+    "igh",
+    "bonne",
+    "vandg",
+];
 
 impl Terrio {
     /// A world projection's coordinates `c` to longitude/latitude through `inverse` (to WGS 84,
@@ -1625,14 +2416,28 @@ impl Terrio {
         let back = |c: Coord| -> Option<Coord> {
             let (x, y) = inverse.transform(c.x, c.y).ok()?;
             if let Some(p) = wraps {
-                let (fx, fy) = forward.transform(x, y).ok()?;
                 // Within 5 m (Robinson's pieces overlap by up to 2.5 m at some table rows), or a
                 // ten-millionth of the distance from the centre: a place past an edge lands
                 // kilometres or a world away.
                 let unit = if p.to_meter > 0.0 { p.to_meter } else { 1.0 };
                 let slack = 5.0 / unit + 1e-7 * c.x.abs().max(c.y.abs());
-                if (fx - c.x).abs() > slack || (fy - c.y).abs() > slack {
-                    return None;
+                // Van der Grinten's own formula loses its digits near the centre and central
+                // meridian (in PROJ too), while its map outline is the circle around the
+                // projection centre through the pole, so check that circle directly.
+                if p.method == "vandg" {
+                    let (e0, n0) = (self.lon_sign * p.x_0 / unit, self.lat_sign * p.y_0 / unit);
+                    let (cx, cy) = if self.lat_first { (n0, e0) } else { (e0, n0) };
+                    let lon0 = p.lon_0 + p.prime_meridian;
+                    let radius =
+                        forward.transform(lon0, 90.0).map_or(std::f64::consts::PI * p.a / unit, |(px, py)| (px - cx).hypot(py - cy));
+                    if (c.x - cx).hypot(c.y - cy) > radius + slack {
+                        return None;
+                    }
+                } else {
+                    let lands = |(fx, fy): (f64, f64)| (fx - c.x).abs() <= slack && (fy - c.y).abs() <= slack;
+                    if !forward.transform(x, y).is_ok_and(lands) {
+                        return None;
+                    }
                 }
             }
             Some(Coord::new(x, y))
@@ -1839,7 +2644,7 @@ pub fn definition_and_label(crs: Crs) -> Option<(String, String)> {
         Crs::Epsg(c) => Some((epsg_proj4(c)?.to_string(), format!("EPSG:{c}"))),
         // Under its transformer's key: a WKT's, else its PROJ definition ([`CustomCrs::grid_key`]).
         Crs::Custom(_) => crs.custom_def().map(|d| (d.grid_key(), d.label.clone())),
-        Crs::LonLat | Crs::WebMercator => None,
+        Crs::LonLat | Crs::WebMercator | Crs::Engineering => None,
     }
 }
 
@@ -1947,6 +2752,221 @@ pub fn take_used() -> Vec<(String, String)> {
     USED.try_with(|u| u.borrow_mut().drain().collect()).unwrap_or_default()
 }
 
+/// The systems (and direct operations between two) coordinates went through since a thread last
+/// looked ([`take_converted`]), by the key [`note_used`] notes them under, with what a notice
+/// calls them and whether they needed a missing grid when first noted: what the thread
+/// converted, and what threads it started converted by the transformers it asked for.
+#[derive(Default, Debug)]
+struct Converted {
+    /// How many times the thread has looked: a mark notes its system again after each.
+    looked: std::sync::atomic::AtomicU64,
+    keys: std::sync::Mutex<std::collections::HashMap<String, (String, bool)>>,
+}
+
+impl Converted {
+    fn note(&self, key: &str, label: &str) {
+        if self.keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(key) {
+            return;
+        }
+        // Decided as it converts, once a look: a grid arriving before the thread looks doesn't
+        // take back what the conversion went through.
+        // Heights are noted only when a grid was missing, which one that arrived since may have cleared.
+        let approximated = is_of_heights(key) || needs_a_missing_grid(key);
+        // Without a limit: one key per system converted through between two looks.
+        self.keys.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_string()).or_insert_with(|| (label.to_string(), approximated));
+    }
+}
+
+/// How many marks made on another thread a thread remembers having noted since it last looked
+/// ([`ConvertMark::hit`]): a conversion goes through a few at once (its two systems and their
+/// direct operation); past them, a key is noted again, which costs a lock, not a wrong answer.
+const NOTED_HERE: usize = 8;
+
+thread_local! {
+    static CONVERTED: std::sync::Arc<Converted> = std::sync::Arc::default();
+    /// How many times this thread noted a conversion through a marked transformer
+    /// ([`ConvertMark::hit`]), so [`converted_during`] can tell whether a synchronous call
+    /// converted any place without draining [`CONVERTED`].
+    static CONVERT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The marks made on another thread that this one has noted into its own [`CONVERTED`], by
+    /// their number and the look they were noted for.
+    static HERE: std::cell::RefCell<[(u64, u64); NOTED_HERE]> = const { std::cell::RefCell::new([(0, u64::MAX); NOTED_HERE]) };
+    /// This thread's marks, by key ([`ConvertMark::of`]): each system's made once, not each time a
+    /// transformer is asked for. Kept up to [`MAX_BUILT`], as the transformers are.
+    static MARKS: std::cell::RefCell<std::collections::HashMap<String, std::sync::Arc<ConvertMark>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The number of the next mark made ([`ConvertMark::id`]).
+static NEXT_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A transformer's note of the conversions made through it ([`take_converted`]): for the thread
+/// that asked for it, which covers the threads it starts to convert, and for the thread
+/// converting when that is another (a background tool or export converting with a layer's or a
+/// raster's transformer made where it was read). Once between two looks of each, so a place
+/// converted on the thread that asked costs two atomic loads, and on another a short scan.
+#[derive(Debug)]
+pub(crate) struct ConvertMark {
+    key: String,
+    /// What a notice calls its system.
+    label: String,
+    into: std::sync::Arc<Converted>,
+    /// The look of `into` it last noted for.
+    noted: std::sync::atomic::AtomicU64,
+    /// What tells it from other marks on a thread that converts with it ([`HERE`]).
+    id: u64,
+}
+
+impl ConvertMark {
+    /// This thread's mark for `key`, called `label`: made the first time it is asked for.
+    pub(crate) fn of(key: &str, label: impl FnOnce() -> String) -> Option<std::sync::Arc<ConvertMark>> {
+        if let Ok(Some(mark)) = MARKS.try_with(|m| m.borrow().get(key).cloned()) {
+            return Some(mark);
+        }
+        let mark = CONVERTED
+            .try_with(|into| {
+                std::sync::Arc::new(ConvertMark {
+                    key: key.to_string(),
+                    label: label(),
+                    into: into.clone(),
+                    noted: std::sync::atomic::AtomicU64::new(u64::MAX),
+                    id: NEXT_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                })
+            })
+            .ok()?;
+        let _ = MARKS.try_with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() < MAX_BUILT {
+                m.insert(key.to_string(), mark.clone());
+            }
+        });
+        Some(mark)
+    }
+
+    pub(crate) fn hit(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = CONVERT_HITS.try_with(|n| n.set(n.get().wrapping_add(1)));
+        let worker = WORKER_SET.try_with(|w| w.borrow().clone()).ok().flatten();
+        if let Some(target) = worker {
+            let looked = target.looked.load(Relaxed);
+            let noted = HERE.try_with(|seen| {
+                let Ok(mut marks) = seen.try_borrow_mut() else { return true };
+                if marks.contains(&(self.id, looked)) {
+                    return true;
+                }
+                marks.rotate_right(1);
+                if let Some(first) = marks.first_mut() {
+                    *first = (self.id, looked);
+                }
+                false
+            });
+            if noted == Ok(false) {
+                target.note(&self.key, &self.label);
+            }
+            return;
+        }
+        let looked = self.into.looked.load(Relaxed);
+        if self.noted.load(Relaxed) != looked && self.noted.swap(looked, Relaxed) != looked {
+            self.into.note(&self.key, &self.label);
+        }
+        let _ = CONVERTED.try_with(|here| {
+            if std::sync::Arc::ptr_eq(here, &self.into) {
+                return;
+            }
+            let looked = here.looked.load(Relaxed);
+            let noted = HERE.try_with(|seen| {
+                let Ok(mut marks) = seen.try_borrow_mut() else { return true };
+                if marks.contains(&(self.id, looked)) {
+                    return true;
+                }
+                marks.rotate_right(1);
+                if let Some(first) = marks.first_mut() {
+                    *first = (self.id, looked);
+                }
+                false
+            });
+            if noted == Ok(false) {
+                here.note(&self.key, &self.label);
+            }
+        });
+    }
+}
+
+thread_local! {
+    /// When set, this thread (or a helper thread it spawned) belongs to a background worker whose
+    /// conversions record into this `Converted` set rather than a UI-thread creator's `self.into`.
+    static WORKER_SET: std::cell::RefCell<Option<std::sync::Arc<Converted>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Captured background-worker conversion target for helper threads spawned from [`on_worker`].
+#[derive(Clone)]
+pub struct WorkerScope(Option<std::sync::Arc<Converted>>);
+
+/// Captures the current thread's [`WorkerScope`] so scoped helper threads can inherit it.
+pub fn worker_scope() -> WorkerScope {
+    WorkerScope(WORKER_SET.try_with(|w| w.borrow().clone()).ok().flatten())
+}
+
+/// Runs `f` with `scope` installed as the worker conversion target.
+pub fn with_worker_scope<R>(scope: &WorkerScope, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<std::sync::Arc<Converted>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = WORKER_SET.try_with(|w| *w.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = WORKER_SET.try_with(|w| std::mem::replace(&mut *w.borrow_mut(), scope.0.clone())).ok().flatten();
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Runs `f` on a background worker thread whose conversions (and those of helper threads that
+/// inherit [`worker_scope`]) belong to this thread's own [`take_approximated`] rather than the
+/// creating thread's set.
+pub fn on_worker<R>(f: impl FnOnce() -> R) -> R {
+    let here = CONVERTED.try_with(std::sync::Arc::clone).ok();
+    with_worker_scope(&WorkerScope(here), f)
+}
+
+/// Runs `f` on this thread and returns its result together with whether it converted any place
+/// through a marked system ([`take_converted`]), without draining what was already noted.
+pub fn converted_during<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let before = CONVERT_HITS.try_with(std::cell::Cell::get).unwrap_or(0);
+    let out = f();
+    let after = CONVERT_HITS.try_with(std::cell::Cell::get).unwrap_or(before);
+    (out, after != before)
+}
+
+/// The systems, by [`note_used`]'s key, that coordinates went through since this thread last
+/// looked: those this thread converted through, and those threads it started converted through
+/// by the transformers it asked for ([`Crs::transformer`], [`Crs::to`]). What a command or a
+/// background run converted, where [`take_used`] gives what it asked for (an export in its
+/// layer's own system asks for the system and converts nothing).
+pub fn take_converted() -> Vec<String> {
+    drain_converted().into_iter().map(|(key, _, _)| key).collect()
+}
+
+/// [`take_converted`]'s systems, with what a notice calls them, whose most accurate
+/// transformation needed a grid RustGIS doesn't have ([`needs_a_missing_grid`]) when they were
+/// converted, or does now (a system first converted then, whose need is noted as it converts):
+/// a grid arriving before a background run's result lands doesn't take back what it went
+/// through.
+pub fn take_approximated() -> Vec<(String, String)> {
+    drain_converted().into_iter().filter(|(key, _, then)| *then || needs_a_missing_grid(key)).map(|(key, label, _)| (key, label)).collect()
+}
+
+fn drain_converted() -> Vec<(String, String, bool)> {
+    CONVERTED
+        .try_with(|c| {
+            let keys: Vec<(String, String, bool)> =
+                c.keys.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(key, (label, then))| (key, label, then)).collect();
+            // After taking them: a conversion between the two is noted again after this look.
+            c.looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            keys
+        })
+        .unwrap_or_default()
+}
+
 /// [`grid_note`] for a PROJ definition (a map's projection), called `label`.
 pub fn grid_note_of(def: &str, label: &str) -> Option<String> {
     needs_a_missing_grid(def).then(|| grid_notes_text(1, label))
@@ -1960,7 +2980,7 @@ pub fn needs_a_missing_grid(def: &str) -> bool {
     let codes: Vec<String> = epsg_codes_of(def).into_iter().map(|c| format!("EPSG {c}")).collect();
     let map = built().lock().unwrap_or_else(|e| e.into_inner());
     for key in std::iter::once(def).chain(codes.iter().map(String::as_str)) {
-        if let Some(Ok(Transformer { kind: Kind::Terrio(live) })) = map.get(key) {
+        if let Some(Ok(Transformer { kind: Kind::Terrio(live), .. })) = map.get(key) {
             let t = live.peek();
             let _ = FLUSHING.try_with(|l| *l.borrow_mut() = Some(key.to_string()));
             t.to_lonlat.flush_warnings();
@@ -1973,6 +2993,13 @@ pub fn needs_a_missing_grid(def: &str) -> bool {
         }
     }
     drop(map);
+    // A pair's direct operation ([`pair_key`]), noted under its key.
+    if def.starts_with("PAIR ") {
+        let op = direct().lock().unwrap_or_else(|e| e.into_inner()).get(def).and_then(|d| d.op.clone());
+        if let Some(op) = op {
+            op.flush();
+        }
+    }
     needs_grid().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| d == def)
 }
 
@@ -1985,6 +3012,9 @@ const EDGE_NUDGES: [f64; 4] = [1e-9, 1e-8, 1e-7, 1e-6];
 #[derive(Clone)]
 pub struct Transformer {
     kind: Kind,
+    /// What notes a conversion through it for the thread that asked for it ([`take_converted`]):
+    /// set on those [`Crs::transformer`] gives, not on those kept for the run.
+    mark: Option<std::sync::Arc<ConvertMark>>,
 }
 
 impl std::fmt::Debug for Transformer {
@@ -1992,6 +3022,7 @@ impl std::fmt::Debug for Transformer {
         match &self.kind {
             Kind::LonLat => write!(f, "Transformer(lonlat)"),
             Kind::Merc => write!(f, "Transformer(mercator)"),
+            Kind::Engineering => write!(f, "Transformer(engineering)"),
             Kind::Terrio(live) => write!(f, "Transformer({})", live.first.params.as_ref().map_or("?", |p| p.method.as_str())),
         }
     }
@@ -2005,7 +3036,7 @@ impl Transformer {
     /// The transformer between `sr` and WGS 84 longitude/latitude; `geographic` when its
     /// coordinates are degrees. A system on another body than the Earth goes to and from its own
     /// longitude/latitude instead, which is read as it is, on the Earth ([`Crs::is_planetary`]).
-    fn of(sr: &terrio_crs::SpatialRef, geographic: bool, (lat_first, west): (bool, bool)) -> Result<Transformer, String> {
+    fn of(sr: &terrio_crs::SpatialRef, geographic: bool, (lat_first, west, south): (bool, bool, bool)) -> Result<Transformer, String> {
         grids_set_up();
         let wgs84 = terrio_crs::SpatialRef::from_epsg(4326).map_err(|e| e.to_string())?;
         let pair = |to: &terrio_crs::SpatialRef| -> Result<_, String> {
@@ -2018,7 +3049,7 @@ impl Transformer {
             Ok(p) => p,
             Err(e) if !sr.is_earth() => {
                 let own = sr.geographic_wkt().ok_or(e)?;
-                pair(&terrio_crs::SpatialRef::from_wkt(&own))?
+                pair(&super::wkt::spatial_ref_of_wkt(&own))?
             }
             Err(e) => return Err(e),
         };
@@ -2031,7 +3062,7 @@ impl Transformer {
         let own = (!geographic && !own_shift)
             .then(|| sr.geographic_wkt())
             .flatten()
-            .map(|g| own_geographic(sr).unwrap_or_else(|| terrio_crs::SpatialRef::from_wkt(&g)))
+            .map(|g| own_geographic(sr).unwrap_or_else(|| super::wkt::spatial_ref_of_wkt(&g)))
             .filter(|g| !g.same_as(&wgs84))
             .and_then(|g| {
                 let unproject = terrio_crs::Transformer::new(sr, &g).ok()?.with_warning_handler(record_warning);
@@ -2039,9 +3070,10 @@ impl Transformer {
                 Some((terrio_crs::Transformer::new(&wgs84, &g).ok()?.with_warning_handler(record_warning), unproject, project))
             });
         let method = |names: &[&str]| params.as_ref().is_some_and(|p| !geographic && names.contains(&p.method.as_str()));
-        let (wraps, eck4) = (method(&WRAPPING), method(&["eck4"]));
+        let (wraps, eck4) = (method(WRAPPING), method(&["eck4"]));
         let unit = if geographic { sr.to_wkt().map_or(1.0, |w| super::wkt::angle_unit_degrees(&w)) } else { 1.0 };
         let t = Terrio {
+            sr: sr.clone(),
             to_lonlat,
             from_lonlat,
             own,
@@ -2049,21 +3081,49 @@ impl Transformer {
             unit,
             lat_first,
             lon_sign: if west { -1.0 } else { 1.0 },
+            lat_sign: if south { -1.0 } else { 1.0 },
             params,
             wraps,
             eck4,
         };
-        Ok(Transformer { kind: Kind::Terrio(std::sync::Arc::new(Live::new(None, grid_generation(), std::sync::Arc::new(t)))) })
+        Ok(Transformer { kind: Kind::Terrio(std::sync::Arc::new(Live::new(None, grid_generation(), std::sync::Arc::new(t)))), mark: None })
     }
 
     /// This transformer, built again under `key` ([`built`]'s) when datum grids arrive after
     /// `generation`, the one it was built for.
     fn keyed(self, key: &str, generation: u64) -> Transformer {
         match self.kind {
-            Kind::Terrio(live) if live.key.is_none() => {
-                Transformer { kind: Kind::Terrio(std::sync::Arc::new(Live::new(Some(key.to_string()), generation, live.peek()))) }
-            }
-            kind => Transformer { kind },
+            Kind::Terrio(live) if live.key.is_none() => Transformer {
+                kind: Kind::Terrio(std::sync::Arc::new(Live::new(Some(key.to_string()), generation, live.peek()))),
+                mark: self.mark,
+            },
+            kind => Transformer { kind, mark: self.mark },
+        }
+    }
+
+    /// This transformer, noting each conversion through it under `key` (its system's, as
+    /// [`note_used`] notes it, called `label`) for the thread asking for it now
+    /// ([`take_converted`]).
+    /// Marks this transformer so conversions through it are noted under `key` ([`take_converted`]).
+    pub fn marked(mut self, key: &str, label: impl FnOnce() -> String) -> Transformer {
+        if matches!(self.kind, Kind::Terrio(_)) {
+            self.mark = ConvertMark::of(key, label);
+        }
+        self
+    }
+
+    /// This transformer, its conversions not noted ([`take_converted`]): for one that measures
+    /// (an extent, a count) or shows (a map's projection, which places the camera) rather than
+    /// placing the data a command makes or writes.
+    pub fn unnoted(mut self) -> Transformer {
+        self.mark = None;
+        self
+    }
+
+    /// Notes a conversion through it ([`take_converted`]).
+    pub(super) fn converted(&self) {
+        if let Some(mark) = &self.mark {
+            mark.hit();
         }
     }
 
@@ -2077,9 +3137,22 @@ impl Transformer {
 
     /// Native coordinates to longitude/latitude.
     pub fn to_lonlat(&self, c: Coord) -> Option<Coord> {
+        let out = self.to_lonlat_unnoted(c);
+        if out.is_some() {
+            self.converted();
+        }
+        out
+    }
+
+    /// [`Transformer::to_lonlat`], not noted ([`take_converted`]): for a check or a measure that keeps
+    /// none of the places (a reader's count of those it can't give in longitude/latitude, a raster's
+    /// extent, a map's scale and centre).
+    pub fn to_lonlat_unnoted(&self, c: Coord) -> Option<Coord> {
         let out = match &self.kind {
             Kind::LonLat => c,
-            Kind::Merc => merc_to_lonlat(c),
+            // An infinite northing would come out at a pole, finite.
+            Kind::Merc | Kind::Engineering if !c.is_finite() => return None,
+            Kind::Merc | Kind::Engineering => merc_to_lonlat(c),
             Kind::Terrio(live) => {
                 let t = live.now();
                 // A latitude past a pole is no place (terrio-crs would fold it back to one): past
@@ -2107,7 +3180,7 @@ impl Transformer {
     /// Extent samples keep a geographic grid's winding without losing its prime meridian or
     /// datum shift. Only whole turns change; other consumers keep `to_lonlat`'s usual branch.
     pub(super) fn to_lonlat_for_extent(&self, c: Coord) -> Option<Coord> {
-        let mut out = self.to_lonlat(c)?;
+        let mut out = self.to_lonlat_unnoted(c)?;
         if let Kind::Terrio(live) = &self.kind
             && live.first.geographic
         {
@@ -2157,9 +3230,20 @@ impl Transformer {
     /// Longitude/latitude to native coordinates as the projection gives them, without checking
     /// that they come back (a map's projection checks that itself, where it folds).
     pub fn from_lonlat_unchecked(&self, c: Coord) -> Option<Coord> {
+        let out = self.from_lonlat_unchecked_unnoted(c);
+        if out.is_some() && matches!(self.kind, Kind::Terrio(_)) {
+            self.converted();
+        }
+        out
+    }
+
+    /// [`Transformer::from_lonlat_unchecked`], not noted ([`take_converted`]): for a measure that
+    /// keeps none of the places (where a frame's centre falls on its map, its scale there).
+    pub fn from_lonlat_unchecked_unnoted(&self, c: Coord) -> Option<Coord> {
         let out = match &self.kind {
             Kind::LonLat => c,
             Kind::Merc => lonlat_to_merc(c),
+            Kind::Engineering => rustgis_geom::lonlat_to_merc_unclamped(c),
             Kind::Terrio(live) => {
                 if !c.is_finite() || c.y.abs() > 90.0 + 1e-9 {
                     return None;
@@ -2175,8 +3259,23 @@ impl Transformer {
     pub fn is_geographic(&self) -> bool {
         match &self.kind {
             Kind::LonLat => true,
-            Kind::Merc => false,
+            Kind::Merc | Kind::Engineering => false,
             Kind::Terrio(live) => live.first.geographic,
+        }
+    }
+
+    /// For a geographic coordinate system, `(lat_first, longitude_period)` where `longitude_period`
+    /// is one full turn in the CRS's native angular units (360 for degrees, 400 for grads) and
+    /// `lat_first` is true when longitude sits on the second axis (#2643).
+    pub fn geographic_longitude_turn(&self) -> Option<(bool, f64)> {
+        match &self.kind {
+            Kind::LonLat => Some((false, 360.0)),
+            Kind::Merc | Kind::Engineering => None,
+            Kind::Terrio(live) => live.first.geographic.then(|| {
+                let unit = live.first.unit;
+                let turn = if unit.is_finite() && unit > 0.0 { 360.0 / unit } else { 360.0 };
+                (live.first.lat_first, turn)
+            }),
         }
     }
 
@@ -2186,6 +3285,20 @@ impl Transformer {
         match &self.kind {
             Kind::Terrio(live) => live.now().from_lonlat.operation_at(at.x, at.y, 0.0).ok().flatten().is_some_and(|o| !o.ballpark),
             _ => false,
+        }
+    }
+
+    /// Which way its coordinates point: for x, then y, the (east, north) of a step of one along it,
+    /// by the order and direction of its axes (`+axis=wsu`: x west, y south). East, then north,
+    /// for a system without its own.
+    pub fn axis_directions(&self) -> [(f64, f64); 2] {
+        match &self.kind {
+            Kind::Terrio(live) => {
+                let t = &live.first;
+                let (east, north) = ((t.lon_sign, 0.0), (0.0, t.lat_sign));
+                if t.lat_first { [north, east] } else { [east, north] }
+            }
+            _ => [(1.0, 0.0), (0.0, 1.0)],
         }
     }
 
@@ -2200,17 +3313,18 @@ impl Transformer {
 
     /// The WGS 84 longitude of its central meridian, when its projection is a world projection
     /// whose outline's east and west edges are the meridian opposite (Natural Earth, Winkel
-    /// Tripel, Eckert IV, #1701).
+    /// Tripel, Eckert IV, #1701): a measure, not noted (#4565).
     pub(super) fn world_central_meridian(&self) -> Option<f64> {
         let p = self.params().filter(|p| WORLD_METHODS.contains(&p.method.as_str()))?;
         let unit = if p.to_meter > 0.0 { p.to_meter } else { 1.0 };
-        self.to_lonlat(Coord::new(p.x_0 / unit, p.y_0 / unit)).map(|c| c.x).filter(|lon| lon.is_finite())
+        self.to_lonlat_unnoted(Coord::new(p.x_0 / unit, p.y_0 / unit)).map(|c| c.x).filter(|lon| lon.is_finite())
     }
 
     /// Web Mercator to native coordinates (the renderer's direction).
     pub fn from_merc(&self, c: Coord) -> Option<Coord> {
         match &self.kind {
-            Kind::Merc => Some(c),
+            Kind::Merc | Kind::Engineering => Some(c),
+            _ if !c.is_finite() => None,
             _ => self.from_lonlat(merc_to_lonlat(c)),
         }
     }
@@ -2219,6 +3333,98 @@ impl Transformer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text refused for a vertical system after its own takes no room among the systems kept: that
+    /// is seen before the system is read (#4785).
+    #[test]
+    fn a_refused_vertical_system_keeps_no_custom_system() {
+        let kept = || custom_table().lock().unwrap().entries.iter().filter(|d| d.proj4.contains("123457")).count();
+        let grid = r#"PROJCS["Refused",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",123457.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",3.5],PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
+        let heights = format!(r#"{grid},VERTCS["h",VDATUM["d"],UNIT["Meter",1.0]]"#);
+        assert!(super::super::wkt::read_wkt(&heights).is_err());
+        assert_eq!(kept(), 0);
+        assert!(super::super::wkt::read_wkt_noted(&heights).is_ok());
+        assert_eq!(kept(), 1);
+    }
+
+    /// An infinite northing is no place: the Web Mercator formula alone gives it a pole's finite
+    /// latitude (#6008).
+    #[test]
+    fn a_web_mercator_place_that_is_not_finite_has_no_longitude_latitude() {
+        for crs in [Crs::WebMercator, Crs::Engineering] {
+            let t = crs.transformer().unwrap();
+            for v in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                for c in [Coord::new(1.0, v), Coord::new(v, 1.0)] {
+                    assert_eq!(t.to_lonlat_unnoted(c), None, "{crs:?} {c:?}");
+                    assert_eq!(t.to_lonlat(c), None, "{crs:?} {c:?}");
+                }
+            }
+            assert!(t.to_lonlat_unnoted(Coord::new(1.0, 1e12)).is_some(), "a finite one still converts");
+        }
+        for crs in [Crs::LonLat, Crs::Epsg(32632)] {
+            let t = crs.transformer().unwrap();
+            for v in [f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(t.from_merc(Coord::new(1_000_000.0, v)), None, "{crs:?} {v}");
+            }
+        }
+    }
+
+    /// A refusal that names the form to give doesn't use `<code>`, which the redactor reads as the
+    /// start of a body and cuts the notice at (#4220).
+    #[test]
+    fn a_refused_system_says_how_to_give_one_whole() {
+        let said = Crs::parse("Mercator").unwrap_err();
+        assert_eq!(said, "'Mercator': give a coordinate system as an EPSG code (EPSG:4326), WKT, or +proj string");
+        assert_eq!(crate::diagnostics::redact(&said), said);
+    }
+
+    /// The length of a system's unit, as PROJ 9.9.0 gives its axes' `LENGTHUNIT`
+    /// (`projinfo -o WKT2_2019 EPSG:2227`: "US survey foot",0.304800609601219; EPSG:3361: "foot",
+    /// 0.3048; EPSG:32632: "metre",1).
+    #[test]
+    fn a_systems_unit_has_its_length() {
+        assert!((Crs::Epsg(2227).metres_per_unit() - 0.304_800_609_601_219).abs() < 1e-15);
+        assert!((Crs::Epsg(3361).metres_per_unit() - 0.3048).abs() < 1e-15);
+        assert_eq!(Crs::Epsg(32632).metres_per_unit(), 1.0);
+        assert_eq!(Crs::parse("+proj=utm +zone=32 +datum=WGS84 +units=km").unwrap().metres_per_unit(), 1000.0);
+        assert_eq!(Crs::LonLat.metres_per_unit(), 1.0);
+    }
+
+    /// Which way a system's x and y point, as PROJ 9.9.0 gives its axes (`projinfo -o PROJ
+    /// EPSG:22275`: `+axis=wsu`, x west and y south; EPSG:2065: `+axis=swu`, x south and y west).
+    #[test]
+    fn a_systems_axes_have_their_directions() {
+        assert_eq!(Crs::Epsg(32632).axis_directions(), [(1.0, 0.0), (0.0, 1.0)]);
+        assert_eq!(Crs::Epsg(22275).axis_directions(), [(-1.0, 0.0), (0.0, -1.0)]);
+        assert_eq!(Crs::Epsg(2065).axis_directions(), [(0.0, -1.0), (-1.0, 0.0)]);
+        assert_eq!(Crs::parse("+proj=utm +zone=32 +datum=WGS84 +axis=neu").unwrap().axis_directions(), [(0.0, 1.0), (1.0, 0.0)]);
+    }
+
+    /// World projections, whose planes have the antimeridian as a seam, are told apart from regional
+    /// ones by their method.
+    #[test]
+    fn world_projections_are_told_apart() {
+        for c in [3395, 4087, 32662, 54030, 8857, 54009] {
+            let crs = Crs::parse(&format!("{c}")).or_else(|_| Crs::parse(&format!("ESRI:{c}"))).unwrap();
+            assert!(crs.is_world_projection(), "{c}");
+        }
+        for c in [32632, 2056, 25832, 3035, 31467, 3413] {
+            assert!(!Crs::from_epsg(c).unwrap().is_world_projection(), "{c}");
+        }
+        assert!(Crs::WebMercator.is_world_projection() && !Crs::LonLat.is_world_projection());
+        // PROJ's own spelling of Web Mercator, as a file may give it.
+        assert!(Crs::parse("+proj=webmerc +datum=WGS84 +units=m +no_defs").unwrap().is_world_projection());
+        assert!(Crs::parse("+proj=\"eqc\" +datum=WGS84 +units=m").unwrap().is_world_projection());
+    }
+
+    /// A saved code another variant stands for reads as that variant, so Web Mercator saved as
+    /// `{"Epsg": 3857}` isn't taken for a projected system of its own.
+    #[test]
+    fn a_saved_code_another_variant_stands_for_reads_as_it() {
+        for (code, crs) in [(3857, Crs::WebMercator), (3785, Crs::WebMercator), (4326, Crs::LonLat), (32632, Crs::Epsg(32632))] {
+            assert_eq!(Crs::try_from(SavedCrs::Epsg(code)), Ok(crs), "EPSG:{code}");
+        }
+    }
 
     /// An ESRI code reads as the system the picker offers for it (`ESRI:102033`, as a `.prj` and
     /// the coordinate system boxes name it); one the catalog lacks is refused with its name.
@@ -2593,6 +3799,14 @@ mod tests {
     #[test]
     fn hostile_definitions_never_panic() {
         let methods = [
+            "eck1",
+            "fouc_s +n=2",
+            "hammer +W=0 +M=0",
+            "lagrng +W=0",
+            "loxim +lat_1=90",
+            "qua_aut",
+            "tpeqd +lat_1=0 +lon_1=0 +lat_2=0 +lon_2=180",
+            "wag3 +lat_ts=90",
             "tmerc",
             "utm +zone=61",
             "lcc +lat_1=90 +lat_2=-90",
@@ -3024,7 +4238,17 @@ mod tests {
             "+proj=utm +zone=33 +gridlist=x",
             "+proj=pipeline +step +proj=utm +zone=33",
             "+PROJ=Pipeline +step +proj=utm +zone=33",
+            "+proj=merc nadgrids=foo.gsb",
+            "+proj=merc+nadgrids=foo.gsb",
+            "+proj=defmodel +model=foo.json",
+            "+proj=tinshift",
+            "+proj=hgridshift",
+            "+proj=vgridshift",
+            "+proj=xyzgridshift",
+            "+proj=gridshift",
+            "+proj=utm +zone=33 +model=foo.json",
         ] {
+            assert!(validate_proj_string(bad).is_err(), "{bad}");
             assert!(Crs::parse(bad).is_err(), "{bad}");
         }
         // A file's own definition may carry `+nadgrids=@null` (Web Mercator as GDAL writes it).
@@ -3050,7 +4274,7 @@ mod tests {
         }
         // None of them was registered (an exact check: other tests add to the table meanwhile).
         let table = custom_table().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!table.iter().any(|d| rejected.iter().any(|r| d.proj4.eq_ignore_ascii_case(r.trim()))));
+        assert!(!table.entries.iter().any(|d| rejected.iter().any(|r| d.proj4.eq_ignore_ascii_case(r.trim()))));
         drop(table);
         // VN-2000 / TM-3 103-00: its datum shift (+towgs84) is applied.
         check(9205, (103.065, 21.855), (506_521.959, 2_417_609.479), 1.0);
@@ -3124,6 +4348,65 @@ mod tests {
         }
     }
 
+    /// Every ESRI code can be used in one run, and a file's own system is still read after them.
+    #[test]
+    fn esri_systems_take_no_room_from_files() {
+        assert!(esri_codes().count() > MAX_CUSTOM);
+        let refused: Vec<u32> = esri_codes().filter(|&c| esri_crs(c).is_none()).collect();
+        assert!(refused.is_empty(), "{} refused, from ESRI:{:?}", refused.len(), refused.first());
+        let own = "+proj=tmerc +lat_0=0 +lon_0=13.4567 +k=0.9996 +x_0=500000 +y_0=0 +ellps=clrk80 +units=m +no_defs";
+        let own = Crs::custom(CustomCrs { proj4: own.into(), label: "Mine".into(), ..CustomCrs::default() });
+        assert!(own.is_ok(), "{own:?}");
+    }
+
+    /// Nor does an ESRI system given by its definition: with its WKT, as a project saves it, or
+    /// without.
+    #[test]
+    fn esri_definitions_take_no_room_from_files() {
+        let own = |proj4: &str, label: &str, wkt: Option<&str>| {
+            CustomCrs { proj4: proj4.into(), label: label.into(), wkt: wkt.map(str::to_string), ..CustomCrs::default() }.is_esri()
+        };
+        for code in esri_codes() {
+            let (proj4, label) = (esri_proj4(code).unwrap(), format!("ESRI:{code}"));
+            let saved = serde_json::json!({"Proj": {"proj4": proj4, "label": label, "wkt": esri_wkt(code)}});
+            let read = serde_json::from_value::<Crs>(saved);
+            assert!(read.is_ok(), "{label}: {read:?}");
+            // Not registered: with their transformers too, a run would keep more than `MAX_BUILT`,
+            // and other tests need theirs kept.
+            assert!(own(proj4, &label, None), "{label}");
+        }
+        // One that differs from the code's own is a file's.
+        let (proj4, wkt) = (esri_proj4(102033).unwrap(), esri_wkt(102033));
+        assert!(!own(proj4, "ESRI:102033", esri_wkt(102001)));
+        assert!(!own("+proj=robin +datum=WGS84", "ESRI:102033", None));
+        assert!(!own(proj4, "ESRI:102001", None) && !own(proj4, "Mine", wkt));
+    }
+
+    /// Files' own systems and typed ones still have their limits, whatever ESRI codes were used.
+    #[test]
+    fn files_and_typed_systems_keep_their_limits() {
+        for esri in [0, 2 * MAX_CUSTOM] {
+            let table = |n: usize, typed_wkt: usize, typed_proj: usize| CustomTable {
+                entries: vec![Default::default(); esri + n],
+                typed_wkt,
+                typed_proj,
+                esri,
+            };
+            let kinds = [(false, false), (false, true), (true, false), (true, true)];
+            let files = Err("too many coordinate systems defined by files".to_string());
+            for (typed, wkt) in kinds {
+                assert_eq!(table(MAX_CUSTOM - 1, 0, 0).room(typed, wkt), Ok(()), "{esri} {typed} {wkt}");
+                assert_eq!(table(MAX_CUSTOM, 0, 0).room(typed, wkt), files, "{esri} {typed} {wkt}");
+            }
+            let full = |what: &str| Err(format!("too many coordinate systems typed as {what}"));
+            let last = table(2 * MAX_TYPED, MAX_TYPED - 1, MAX_TYPED - 1);
+            assert_eq!((last.room(true, true), last.room(true, false)), (Ok(()), Ok(())), "{esri}");
+            let typed = table(2 * MAX_TYPED, MAX_TYPED, MAX_TYPED);
+            assert_eq!((typed.room(true, true), typed.room(true, false)), (full("WKT"), full("PROJ strings")), "{esri}");
+            assert_eq!((typed.room(false, true), typed.room(false, false)), (Ok(()), Ok(())), "{esri}");
+        }
+    }
+
     /// Codes terrio-crs's catalog doesn't compute that RustGIS read before still read, by the
     /// definitions they had, and the catalog doesn't have them now (else they'd go).
     #[test]
@@ -3153,5 +4436,145 @@ mod tests {
         assert_eq!(crs.label(), "EPSG:11476");
         let p = crs.transformer().unwrap().from_lonlat(Coord::new(-70.6, -33.45)).unwrap();
         assert!((p.x - 351290.3712547213).abs() < 1e-6 && (p.y - 6297679.510189325).abs() < 1e-6, "{p:?}");
+    }
+
+    /// Esri's world systems terrio-crs computes since opengeos/terrio#2219 (Eckert I to III, V and VI, Quartic
+    /// Authalic, Times and others) place points as PROJ 9.9.1 does (`cs2cs -d 3 EPSG:4326
+    /// ESRI:54010 <<< "50 10"`, PROJ_NETWORK=OFF), bring every place back, and give none for
+    /// coordinates past the world's outline, where their inverses go on.
+    #[test]
+    fn newly_computed_world_systems_end_at_their_outline() {
+        for (code, x, y) in [
+            (54010, 720144.023, 6104019.104),
+            (54022, 789519.746, 5391034.344),
+            (54031, 1253264.019, 1452584.451),
+            (54048, 779753.741, 5077242.395),
+        ] {
+            let p = esri_crs(code).unwrap().transformer().unwrap().from_lonlat(Coord::new(10.0, 50.0)).unwrap();
+            assert!((p.x - x).abs() < 1e-3 && (p.y - y).abs() < 1e-3, "ESRI:{code}: {p:?}");
+        }
+        for code in [54010, 54011, 54013, 54014, 54015, 54022, 54023, 54031, 54043, 54045, 54046, 54048, 54078] {
+            let crs = esri_crs(code).unwrap();
+            // (Two-Point Equidistant measures from its two points, as an azimuthal one does from its centre.)
+            assert_eq!(crs.is_world_projection(), code != 54031, "ESRI:{code}");
+            let t = crs.transformer().unwrap();
+            for (lon, lat) in [(-179.0, 0.0), (179.0, 60.0), (10.0, -88.0), (-75.0, 45.0)] {
+                let back = t.from_lonlat(Coord::new(lon, lat)).and_then(|c| t.to_lonlat(c)).unwrap();
+                assert!((back.x - lon).abs() < 1e-6 && (back.y - lat).abs() < 1e-6, "ESRI:{code}: {back:?}");
+            }
+            for (x, y) in [(2.4e7, 1.2e7), (-2.4e7, -8.9e6), (2.4e7, 0.0), (1e6, 2.2e7)] {
+                let off = t.to_lonlat(Coord::new(x, y));
+                assert!(off.is_none(), "ESRI:{code}: {x}, {y}: {off:?}");
+            }
+        }
+    }
+
+    /// Goode homolosine, Bonne and Van der Grinten give no place for coordinates past their
+    /// outlines (or between Goode's pieces), where their inverses go on, in PROJ 9.9.1 too (`invproj
+    /// +proj=igh +R=6371000 <<< "-9499000 8501000"` gives 16.9°W 85.4°N, which is 11,900 km away),
+    /// and every place inside comes back, Van der Grinten's centre and Goode's cuts included.
+    #[test]
+    fn goode_bonne_and_van_der_grinten_end_at_their_outlines() {
+        for (def, off) in [
+            ("+proj=igh", [(-9.499e6, 8.501e6), (1.9e7, 6e6), (-4.4e6, 8.6e6)]),
+            ("+proj=bonne +lat_1=60", [(-9.99e5, 2.4001e7), (1.8e7, -1e7), (0.0, 1.2e7)]),
+            ("+proj=vandg", [(1.9e7, 1.9e7), (-2.1e7, 1e6), (0.0, 2.1e7)]),
+        ] {
+            let crs = Crs::parse(&format!("{def} +R=6371000 +units=m +no_defs")).unwrap();
+            let t = crs.transformer().unwrap();
+            for (x, y) in off {
+                let p = t.to_lonlat(Coord::new(x, y));
+                assert!(p.is_none(), "{def}: {x}, {y}: {p:?}");
+            }
+            for lon in (-179..=179).step_by(2) {
+                for lat in (-89..=89).step_by(2) {
+                    let (lon, lat) = (f64::from(lon), f64::from(lat));
+                    let back =
+                        t.from_lonlat(Coord::new(lon, lat)).and_then(|c| t.to_lonlat(c)).unwrap_or_else(|| panic!("{def}: {lon}, {lat}"));
+                    assert!((back.x - lon).abs() < 1e-5 && (back.y - lat).abs() < 1e-5, "{def}: {lon}, {lat}: {back:?}");
+                }
+            }
+        }
+        let t = |def: &str| Crs::parse(def).unwrap().transformer().unwrap();
+        let vandg = t("+proj=vandg +R=6371000 +units=m +no_defs");
+        let p = vandg.to_lonlat(Coord::new(1000.0, 1000.0)).unwrap();
+        assert!((p.x - 0.008993216).abs() < 1e-8 && (p.y - 0.008993216).abs() < 1e-8, "{p:?}");
+        // Near the central meridian beyond 127 km, where Van der Grinten's forward formula still
+        // loses more than 5 m of precision, valid interior points still come back.
+        let p_mid = vandg.to_lonlat(Coord::new(-204.0, 130_000.0)).unwrap();
+        assert!((p_mid.x + 0.00183).abs() < 1e-4 && (p_mid.y - 1.16907).abs() < 1e-4, "{p_mid:?}");
+        // Reversed and north-first axes with unequal false offsets measure the outline circle in
+        // native axes.
+        let p_wsu = t("+proj=vandg +R=6371000 +units=m +axis=wsu +x_0=1000000 +y_0=2000000 +no_defs")
+            .to_lonlat(Coord::new(-1001000.0, -2001000.0))
+            .unwrap();
+        assert!((p_wsu.x - 0.008993216).abs() < 1e-8 && (p_wsu.y - 0.008993216).abs() < 1e-8, "{p_wsu:?}");
+        let p_neu = t("+proj=vandg +R=6371000 +units=m +axis=neu +x_0=1000000 +y_0=2000000 +no_defs")
+            .to_lonlat(Coord::new(2001000.0, 1001000.0))
+            .unwrap();
+        assert!((p_neu.x - 0.008993216).abs() < 1e-8 && (p_neu.y - 0.008993216).abs() < 1e-8, "{p_neu:?}");
+        // Both edges of Goode's cuts: the pieces' own coordinates there, and a centimetre inside.
+        let goode = t("+proj=igh +R=6371000 +units=m +no_defs");
+        for (cut, lats) in [(-40.0, 1..90), (-100.0, -89..0), (-20.0, -89..0), (80.0, -89..0)] {
+            for lat in lats.map(f64::from) {
+                for (side, inside) in [(-1e-12, -0.01), (1e-12, 0.01)] {
+                    let edge = goode.from_lonlat(Coord::new(cut + side, lat)).unwrap_or_else(|| panic!("{cut} {side}, {lat}"));
+                    for x in [edge.x, edge.x + inside] {
+                        let p = goode.to_lonlat(Coord::new(x, edge.y)).unwrap_or_else(|| panic!("{cut} {side}, {lat}: {x}"));
+                        assert!((p.x - cut).abs() < 1e-4 && (p.y - lat).abs() < 1e-6, "{cut} {side}, {lat}: {p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// EPSG:22323 (NATRF2022's state plane, EPSG v13.108) reads and places points as PROJ 9.9.1
+    /// does (`cs2cs -d 4 EPSG:4326 EPSG:22323 <<< "31 -86"`, PROJ_NETWORK=OFF: northing first).
+    #[test]
+    fn a_natrf2022_zone_places_points_as_proj_9_9_1() {
+        let p = Crs::from_epsg(22323).expect("EPSG:22323").transformer().unwrap().from_lonlat(Coord::new(-86.0, 31.0)).unwrap();
+        assert!((p.x - 1195219.8613).abs() < 1e-4 && (p.y - 77787.9754).abs() < 1e-4, "{p:?}");
+    }
+
+    /// A datum shift EPSG gives from WGS 84 is written with its signs turned, as GDAL 3.13.4 writes
+    /// it (`gdalsrsinfo -o proj4 ESRI:102041`, PROJ 9.9.1).
+    #[test]
+    fn an_inverted_shift_is_written_as_gdal_writes_it() {
+        let def = esri_proj4(102041).unwrap();
+        assert!(def.contains("+towgs84=-0.9956,1.9013,0.5215,0.025915,0.009426,0.011599,-0.00062"), "{def}");
+    }
+
+    /// [`Crs::needs_wkt`] matches [`saves_wkt`] without serializing.
+    #[test]
+    fn crs_needs_wkt_matches_saves_wkt() {
+        let grads = r#"GEOGCS["NTF (Paris)",DATUM["Nouvelle_Triangulation_Francaise_Paris",SPHEROID["Clarke 1880 (IGN)",6378249.2,293.466021293627,AUTHORITY["EPSG","7011"]],AUTHORITY["EPSG","6807"]],PRIMEM["Paris",2.33722917,AUTHORITY["EPSG","8903"]],UNIT["grad",0.0157079632679489,AUTHORITY["EPSG","9105"]]]"#;
+        let ntf_grads = crate::raster::wkt::crs_from_wkt(grads).unwrap();
+        let merchich = esri_crs(102144).unwrap();
+        let robinson = esri_crs(54030).unwrap();
+        let custom_proj = Crs::parse("+proj=robin +lon_0=0 +datum=WGS84 +units=m +no_defs").unwrap();
+
+        for (crs, expected) in [
+            (Crs::LonLat, false),
+            (Crs::WebMercator, false),
+            (Crs::Epsg(2056), false),
+            (Crs::Custom(u32::MAX), false),
+            (custom_proj, false),
+            (robinson, false),
+            (ntf_grads, true),
+            (merchich, true),
+        ] {
+            assert_eq!(crs.needs_wkt(), expected, "{crs:?}");
+            assert_eq!(crs.needs_wkt(), saves_wkt(&crs), "{crs:?}");
+        }
+    }
+
+    /// A note of heights is kept whether or not a grid is known to be missing as it is recorded: one
+    /// that arrives just before clears that.
+    #[test]
+    fn a_note_of_heights_is_kept_without_a_grid_known_missing() {
+        let converted = Converted::default();
+        converted.note("HEIGHTS a test's", "label");
+        let noted = converted.keys.lock().unwrap().get("HEIGHTS a test's").cloned();
+        assert_eq!(noted, Some(("label".to_string(), true)));
     }
 }

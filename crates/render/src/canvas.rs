@@ -8,6 +8,10 @@
 //! alone, cut to the path; a pixmap drawn is placed as a picture. What is drawn on the pixels
 //! gathers on a transparent pixmap of the canvas's size, placed as one picture (cropped to what
 //! was drawn) before the next thing kept, so the drawing order stays.
+//!
+//! A canvas that draws pixels can keep a layer's drawing for bands instead
+//! ([`Canvas::begin_bands`], see [`crate::bands`]): drawn band by band on several threads when the
+//! layer ends ([`Canvas::end_bands`]), or before anything else touches the pixels.
 
 use std::sync::Arc;
 
@@ -16,12 +20,23 @@ use tiny_skia::{
     BlendMode, Color, FillRule, IntRect, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Rect, Shader, Stroke, Transform,
 };
 
+use crate::bands::{Bands, PixelOp};
+use crate::line_gradient::{Cell, Made};
+use crate::shadow::Pad;
 use crate::vector::{self, Brush, Clip, Drawing, GlyphRun};
 
 /// See the module.
 pub struct Canvas {
     pm: Pixmap,
     rec: Option<Box<Recording>>,
+    /// A sub-picture failed to allocate, so this canvas is incomplete.
+    alloc_failed: bool,
+    /// The drawing kept for bands ([`Canvas::begin_bands`]); only on a canvas that draws pixels.
+    bands: Option<Box<Bands>>,
+    /// Round the map on the pixels ([`Canvas::padded`]); none on a recording.
+    pad: Pad,
+    /// It doesn't record, but is placed as a picture on a canvas that does: a masked layer's.
+    pub(crate) pictured: bool,
 }
 
 /// A recording canvas's drawing, and what its pixels hold.
@@ -29,46 +44,224 @@ struct Recording {
     drawing: Drawing,
     /// The pixmap holds what was drawn on the pixels since it was last placed.
     dirty: bool,
+    /// A picture or child recording failed to allocate, so this drawing is incomplete.
+    alloc_failed: bool,
     /// Applied to what is kept ([`Canvas::with_transform`]).
     ts: Transform,
     /// A layer is open ([`Canvas::layer`]).
     layer: bool,
     /// The glyphs kept are a halo this wide ([`Canvas::halo`]).
     halo: Option<f32>,
+    /// The glyphs kept are outlined so ([`Canvas::outlined`]).
+    outline: Option<vector::GlyphOutline>,
+    /// The glyphs kept are hatched so ([`Canvas::hatched`]).
+    hatch: Option<vector::GlyphHatch>,
     decorative: bool,
+    /// How far past the canvas a picture kept of one thing is cut ([`Canvas::keep_past`]).
+    past: Pad,
+    /// The pictures of strokes that fade along their lines not made yet, each with where it goes,
+    /// while a layer is drawn ([`Canvas::begin_bands`]): made several at a time, on threads.
+    waiting: Option<Vec<(Cell, Transform)>>,
+    /// The memory they take, and their pixels will.
+    waiting_bytes: usize,
+    /// A feature is open ([`Canvas::next_feature`]).
+    feature: bool,
+}
+
+/// The most memory the pictures waiting in a recording may take ([`Recording::waiting_bytes`]).
+const MAX_WAITING_BYTES: usize = 128 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: [`Canvas::new`], [`Canvas::try_new`], [`Canvas::try_recording`],
+    /// [`Canvas::keep_picture`] and [`Canvas::flush`] fail for this size, as when memory runs out.
+    pub(crate) static FAIL_SIDE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A transparent `width` × `height` pixmap, reserved without aborting; `None` when tiny-skia
+/// cannot hold that size or the allocation fails.
+pub(crate) fn try_alloc_pixmap(width: u32, height: u32) -> Option<Pixmap> {
+    let size = tiny_skia::IntSize::from_wh(width, height)?;
+    // Match tiny-skia's row-byte limit before reserving so invalid widths never allocate.
+    i32::try_from(width).ok()?.checked_mul(4)?;
+    let n = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(n).ok()?;
+    data.resize(n, 0);
+    Pixmap::from_vec(data, size)
+}
+
+/// Allocates a pixmap fallibly, honoring [`FAIL_SIDE`] in tests.
+fn try_canvas_pixmap(width: u32, height: u32) -> Option<Pixmap> {
+    #[cfg(test)]
+    if FAIL_SIDE.get() == Some((width, height)) {
+        return None;
+    }
+    try_alloc_pixmap(width, height)
+}
+
+/// Copies `rect` out of `pm` into a new pixmap reserved without aborting; `None` if `rect` is
+/// out of bounds or the buffer can't be allocated.
+fn try_clone_rect(pm: &Pixmap, rect: IntRect) -> Option<Pixmap> {
+    let (src_w, dst_w) = (pm.width() as usize, rect.width() as usize);
+    let (x0, y0) = (usize::try_from(rect.left()).ok()?, usize::try_from(rect.top()).ok()?);
+    let rows = rect.height() as usize;
+    if x0.checked_add(dst_w)? > src_w || y0.checked_add(rows)? > pm.height() as usize {
+        return None;
+    }
+    #[cfg(test)]
+    if FAIL_SIDE.get() == Some((rect.width(), rect.height())) {
+        return None;
+    }
+    let row_bytes = dst_w.checked_mul(4)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(row_bytes.checked_mul(rows)?).ok()?;
+    let src = pm.data();
+    for row in 0..rows {
+        let s = (y0 + row).checked_mul(src_w)?.checked_add(x0)?.checked_mul(4)?;
+        data.extend_from_slice(src.get(s..s.checked_add(row_bytes)?)?);
+    }
+    Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(rect.width(), rect.height())?)
 }
 
 impl Canvas {
     /// A transparent canvas `width` × `height` pixels; `None` for a size tiny-skia can't hold.
     pub fn new(width: u32, height: u32) -> Option<Canvas> {
+        #[cfg(test)]
+        if FAIL_SIDE.get() == Some((width, height)) {
+            return None;
+        }
         Pixmap::new(width, height).map(Canvas::from_pixmap)
+    }
+
+    /// A transparent canvas `width` × `height` pixels, reserved without aborting; `None` for a
+    /// size tiny-skia can't hold or when the pixel buffer can't be allocated.
+    pub(crate) fn try_new(width: u32, height: u32) -> Option<Canvas> {
+        try_canvas_pixmap(width, height).map(Canvas::from_pixmap)
     }
 
     /// A canvas drawing onto `pm`, keeping what it has.
     pub fn from_pixmap(pm: Pixmap) -> Canvas {
-        Canvas { pm, rec: None }
+        Canvas { pm, rec: None, alloc_failed: false, bands: None, pad: Pad::default(), pictured: false }
+    }
+
+    /// A canvas drawing onto `pm`, which holds a map with `pad` round it: what is drawn on it is
+    /// moved by the pad, so the map's drawing lands inside it, and what lies just past the map's
+    /// edges lands on the pad, for a layer's drop shadow to be cast from ([`crate::shadow`]). Its
+    /// width and height are the map's; [`Canvas::into_map`] cuts the pad off.
+    pub(crate) fn padded(pm: Pixmap, pad: Pad) -> Canvas {
+        Canvas { pad, ..Canvas::from_pixmap(pm) }
+    }
+
+    /// The pad round the map on its pixels ([`Canvas::padded`]).
+    pub(crate) fn pad(&self) -> Pad {
+        self.pad
+    }
+
+    /// How far past the map what is drawn still counts, for a layer's drop shadow: a padded
+    /// canvas's pad, or as far as a recording keeps past the canvas ([`Canvas::keep_past`]).
+    pub(crate) fn drawn_past(&self) -> Pad {
+        if self.pad.is_none() { self.rec.as_ref().map_or(Pad::default(), |r| r.past) } else { self.pad }
+    }
+
+    /// `t` followed by the move onto the map on a padded canvas ([`Canvas::padded`]).
+    fn moved(&self, t: Transform) -> Transform {
+        if self.pad.is_none() { t } else { t.post_translate(self.pad.left as f32, self.pad.top as f32) }
+    }
+
+    /// The map alone, the pad round it cut off ([`Canvas::padded`]), on the same pixels; a canvas
+    /// without a pad as it is. `None` for a map tiny-skia can't hold.
+    pub(crate) fn into_map(mut self) -> Option<Canvas> {
+        self.draw_kept();
+        // Pixels without part of the drawing are no layer's (a recording passes it on, placed).
+        if self.alloc_failed && self.rec.is_none() {
+            return None;
+        }
+        if self.pad.is_none() {
+            return Some(self);
+        }
+        let (w, h) = (self.width() as usize, self.height() as usize);
+        let size = tiny_skia::IntSize::from_wh(self.width(), self.height())?;
+        let (across, left, top) = (self.pm.width() as usize, self.pad.left as usize, self.pad.top as usize);
+        let mut data = self.pm.take();
+        // Each row moved back to where it starts on the map's pixels, which is never past where
+        // it was, so the rows before it are already moved.
+        for row in 0..h {
+            let from = ((row + top) * across + left) * 4;
+            data.copy_within(from..from + w * 4, row * w * 4);
+        }
+        data.truncate(w * h * 4);
+        Pixmap::from_vec(data, size).map(Canvas::from_pixmap)
     }
 
     /// A canvas `width` × `height` pixels that records (see the module).
     pub fn recording(width: u32, height: u32) -> Option<Canvas> {
-        let pm = Pixmap::new(width, height)?;
-        let drawing = Drawing::new(width as f32, height as f32);
-        Some(Canvas {
+        Pixmap::new(width, height).map(Canvas::recording_on)
+    }
+
+    /// A canvas `width` × `height` pixels that records, reserved without aborting; `None` for a
+    /// size tiny-skia can't hold or when the pixel buffer can't be allocated.
+    pub(crate) fn try_recording(width: u32, height: u32) -> Option<Canvas> {
+        try_canvas_pixmap(width, height).map(Canvas::recording_on)
+    }
+
+    /// A canvas that records, with the picture `pm` on it. It takes the pixels of `pm` for its own,
+    /// so a large picture isn't held twice. `None` when the picture can't be compressed, so that a
+    /// map is never lost without a word; one with nothing showing is a canvas with nothing on it.
+    pub(crate) fn recording_of(mut pm: Pixmap) -> Option<Canvas> {
+        let picture = vector::Pixels::new(pm.as_ref());
+        if picture.is_none() && pm.pixels().iter().any(|p| p.alpha() != 0) {
+            return None;
+        }
+        pm.fill(tiny_skia::Color::TRANSPARENT);
+        let mut c = Canvas::recording_on(pm);
+        if let (Some(r), Some(picture)) = (&mut c.rec, picture) {
+            r.drawing.image_compressed(picture, Transform::identity(), 1.0, false);
+        }
+        Some(c)
+    }
+
+    /// A canvas that records, the size of `pm`, which it draws onto before placing (see the
+    /// module); `pm` is transparent.
+    pub(crate) fn recording_on(pm: Pixmap) -> Canvas {
+        let drawing = Drawing::new(pm.width() as f32, pm.height() as f32);
+        Canvas {
             pm,
             rec: Some(Box::new(Recording {
                 drawing,
                 dirty: false,
+                alloc_failed: false,
                 ts: Transform::identity(),
                 layer: false,
                 halo: None,
+                outline: None,
+                hatch: None,
                 decorative: false,
+                past: Pad::default(),
+                waiting: None,
+                waiting_bytes: 0,
+                feature: false,
             })),
-        })
+            alloc_failed: false,
+            bands: None,
+            pad: Pad::default(),
+            pictured: false,
+        }
     }
 
     /// Whether it records.
     pub fn is_recording(&self) -> bool {
         self.rec.is_some()
+    }
+
+    /// Notes that a sub-picture could not be allocated, so callers must not publish this canvas.
+    pub(crate) fn mark_allocation_failed(&mut self) {
+        self.alloc_failed = true;
+    }
+
+    /// Whether a sub-picture could not be allocated.
+    pub(crate) fn allocation_failed(&self) -> bool {
+        self.alloc_failed
     }
 
     /// What a recording canvas's drawing would come to so far ([`Drawing::cost`]); 0 if it
@@ -85,38 +278,280 @@ impl Canvas {
 
     /// A canvas for a picture `width` × `height` pixels to be drawn and placed on this one: one
     /// that records if this one does.
+    /// A padded canvas ([`Canvas::padded`]) gives one with its pad for a picture of the map's size.
     pub fn sub(&self, width: u32, height: u32) -> Option<Canvas> {
-        if self.is_recording() { Canvas::recording(width, height) } else { Canvas::new(width, height) }
+        #[cfg(test)]
+        if SUB_LIMIT.with(std::cell::Cell::get).is_some_and(|n| (width as usize).saturating_mul(height as usize) > n) {
+            return None;
+        }
+        if self.is_recording() {
+            return Canvas::recording(width, height);
+        }
+        if !self.pad.is_none() && (width, height) == (self.width(), self.height()) {
+            return Canvas::new(self.pm.width(), self.pm.height()).map(|c| Canvas { pad: self.pad, pictured: self.pictured, ..c });
+        }
+        Canvas::new(width, height).map(|c| Canvas { pictured: self.pictured, ..c })
     }
 
     /// The pixels drawn (on a recording canvas, those not yet placed).
-    pub fn into_pixmap(self) -> Pixmap {
+    pub fn into_pixmap(mut self) -> Pixmap {
+        self.draw_kept();
         self.pm
     }
 
-    /// What a recording canvas kept, everything drawn placed; `None` if it doesn't record.
+    /// Keeps what is drawn from now on for bands, drawn on several threads (see [`crate::bands`]),
+    /// on a large canvas that draws pixels. On a recording only strokes that fade along their lines
+    /// wait ([`Canvas::fade`]); on a small canvas, or in the browser, nothing does. Ended by
+    /// [`Canvas::end_bands`]; anything that touches the pixels meanwhile first draws what is kept,
+    /// so the order stays.
+    pub(crate) fn begin_bands(&mut self) {
+        if self.rec.is_none() && self.bands.is_none() && crate::bands::applies(self.pm.width(), self.pm.height()) {
+            self.bands = Some(Box::default());
+        }
+        if let Some(r) = self.rec.as_mut().filter(|_| !cfg!(target_arch = "wasm32")) {
+            r.waiting.get_or_insert_default();
+        }
+    }
+
+    /// Draws what is kept for bands and keeps no more ([`Canvas::begin_bands`]).
+    pub(crate) fn end_bands(&mut self) {
+        self.draw_kept();
+        self.bands = None;
+        self.make_waiting();
+        if let Some(r) = &mut self.rec {
+            r.waiting = None;
+        }
+    }
+
+    /// Starts a feature of a layer whose features blend with each other (#2521), ending the one
+    /// before: what is drawn until the next, or [`Canvas::end_features`], is composited as one
+    /// picture with `blend`. Nothing for Normal, which drawing in order is. For a canvas of the
+    /// layer's own; ended before its bands are.
+    pub(crate) fn next_feature(&mut self, blend: Blend) {
+        if blend == Blend::Normal {
+            return;
+        }
+        if self.rec.is_some() {
+            self.end_features();
+            self.keep(|r| {
+                r.drawing.begin_feature(blend);
+                r.feature = true;
+            });
+            return;
+        }
+        // The one before is whole before what waits is measured, and drawn.
+        self.end_features();
+        self.draw_kept_if_full();
+        self.bands.get_or_insert_default().next_feature(crate::blend_mode(blend));
+    }
+
+    /// Ends the feature begun, if any ([`Canvas::next_feature`]).
+    pub(crate) fn end_features(&mut self) {
+        if self.rec.as_ref().is_some_and(|r| r.feature) {
+            self.keep(|r| {
+                r.drawing.end_group();
+                r.feature = false;
+            });
+        }
+        if let Some(b) = &mut self.bands {
+            b.end_feature();
+        }
+    }
+
+    /// Lends `f` pixels to draw on within `bounds` (in this canvas's space), and how far that space
+    /// is moved onto them: the canvas's own, or while a feature is kept ([`Canvas::next_feature`]) a
+    /// picture of that part, which goes down with the feature.
+    pub(crate) fn on_pixels(&mut self, bounds: Option<Rect>, f: impl FnOnce(&mut Pixmap, (f32, f32))) {
+        let pad = (self.pad.left as f32, self.pad.top as f32);
+        if !self.bands.as_ref().is_some_and(|b| b.in_feature()) {
+            return f(self.pixels(), pad);
+        }
+        let (w, h) = (self.pm.width() as f32, self.pm.height() as f32);
+        let Some(b) = bounds else { return };
+        let (x0, y0) = ((b.left() + pad.0 - 1.0).max(0.0).floor(), (b.top() + pad.1 - 1.0).max(0.0).floor());
+        let (x1, y1) = ((b.right() + pad.0 + 1.0).min(w).ceil(), (b.bottom() + pad.1 + 1.0).min(h).ceil());
+        if !(x1 > x0 && y1 > y0) {
+            return;
+        }
+        let Some(mut pic) = try_canvas_pixmap((x1 - x0) as u32, (y1 - y0) as u32) else {
+            return self.mark_allocation_failed();
+        };
+        f(&mut pic, (pad.0 - x0, pad.1 - y0));
+        if let Some(b) = &mut self.bands {
+            b.picture(x0 as i32, y0 as i32, pic);
+        }
+        self.draw_kept_if_full();
+    }
+
+    /// Draws what is kept for bands, if anything, keeping on.
+    fn draw_kept(&mut self) {
+        let mut faded = Made::looking(self.pictured);
+        // (What lacks a feature is no layer's picture.)
+        if let Some(b) = &mut self.bands
+            && !b.draw_faded(&mut self.pm, &mut faded)
+        {
+            self.mark_allocation_failed();
+        }
+        self.note_faded(&faded);
+    }
+
+    /// Notes what came of the pictures of strokes that fade along their lines.
+    fn note_faded(&mut self, faded: &Made) {
+        self.alloc_failed |= faded.failed;
+        if faded.drew {
+            crate::approximations::fade_pictured();
+        }
+    }
+
+    /// Draws `cell`, a picture of a stroke that fades along its line: with the rest of the layer's
+    /// where they wait ([`Canvas::begin_bands`]), at once elsewhere.
+    pub(crate) fn fade(&mut self, cell: Cell) {
+        let mut now = Some(cell);
+        if let Some(b) = &mut self.bands {
+            now = now.and_then(|cell| b.fade(cell, self.pad.left, self.pad.top));
+            self.draw_kept_if_full();
+        } else if self.rec.as_ref().is_some_and(|r| r.waiting.is_some() && r.dirty) {
+            // What the pixels hold lies beneath it.
+            self.flush();
+        }
+        let Some(cell) = now else { return };
+        if let Some(r) = &mut self.rec
+            && let Some(waiting) = &mut r.waiting
+        {
+            r.waiting_bytes += cell.bytes() + cell.width as usize * cell.height as usize * 4;
+            waiting.push((cell, r.ts));
+            if r.waiting_bytes >= MAX_WAITING_BYTES {
+                self.make_waiting();
+            }
+            return;
+        }
+        let mut came = Made::looking(self.pictured || self.is_recording());
+        if let Some(picture) = cell.picture(0..cell.height, &mut came) {
+            self.draw_pixmap(cell.x, cell.y, picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        self.note_faded(&came);
+    }
+
+    /// Makes the pictures waiting in a recording and places them, in order.
+    fn make_waiting(&mut self) {
+        let Some(r) = &mut self.rec else { return };
+        let cells = r.waiting.as_mut().map(std::mem::take).unwrap_or_default();
+        if cells.is_empty() {
+            return;
+        }
+        r.waiting_bytes = 0;
+        let mut faded = Made::looking(true);
+        for (pixels, (cell, ts)) in crate::bands::compressed(cells.iter().map(|c| &c.0), &mut faded).into_iter().zip(&cells) {
+            if let Some(pixels) = pixels {
+                r.drawing.image_compressed(pixels, ts.pre_translate(cell.x as f32, cell.y as f32), 1.0, false);
+            }
+        }
+        self.note_faded(&faded);
+    }
+
+    /// Draws what is kept once it has grown past its limit.
+    fn draw_kept_if_full(&mut self) {
+        let Some(b) = self.bands.as_mut().filter(|b| b.full()) else { return };
+        if b.in_feature() {
+            if let Some(own) = try_canvas_pixmap(self.pm.width(), self.pm.height()) {
+                let mut faded = Made::looking(self.pictured);
+                if !b.draw_within_feature(&mut self.pm, own, &mut faded) {
+                    self.mark_allocation_failed();
+                }
+                self.note_faded(&faded);
+                return;
+            }
+            self.mark_allocation_failed();
+        }
+        self.draw_kept();
+    }
+
+    /// The bytes of drawing waiting for bands.
+    #[cfg(test)]
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.bands.as_ref().map_or(0, |b| b.bytes())
+    }
+
+    /// Draws `op` straight on the pixels, or keeps it for bands.
+    pub(crate) fn pixel_op(&mut self, op: PixelOp) {
+        let op = if self.pad.is_none() { op } else { op.moved(self.pad.left, self.pad.top) };
+        if let Some(b) = &mut self.bands {
+            b.pixels(op);
+            self.draw_kept_if_full();
+            return;
+        }
+        op.apply(&mut self.pixels().as_mut(), (0, 0));
+    }
+
+    /// What a recording canvas kept, everything drawn placed; `None` if it doesn't record, if a
+    /// recorded picture failed to allocate, or if a picture drawn on it was marked as not allocated
+    /// ([`Canvas::allocation_failed`]).
     pub fn into_drawing(mut self) -> Option<Drawing> {
         self.flush();
-        self.rec.map(|r| r.drawing)
+        if self.alloc_failed {
+            return None;
+        }
+        self.rec.filter(|r| !r.alloc_failed).map(|r| r.drawing)
     }
 
-    /// Its width in pixels.
+    /// What a recording canvas kept, drawn back onto its own pixels (empty once placed) for `f`
+    /// to read, then cleared: a layer's drop shadow is cast from it ([`crate::shadow`]). `None`
+    /// on one that doesn't record, or when a group's own pixels couldn't be allocated.
+    /// With a `pad`, it is drawn instead on pixels holding the canvas with that pad round it
+    /// ([`Canvas::padded`]), reserved without aborting (`None` when they can't be, or when the
+    /// pad is past what memory allows), for what it kept just past its edges to be read too.
+    pub(crate) fn with_replayed<R>(&mut self, pad: Pad, f: impl FnOnce(&Pixmap) -> R) -> Option<R> {
+        self.flush();
+        let Some(r) = &self.rec else { return None };
+        if !pad.is_none() {
+            let mut padded = crate::shadow::try_padded(self.pm.width(), self.pm.height(), pad)?;
+            let at = Transform::from_translate(pad.left as f32, pad.top as f32);
+            return r.drawing.replay_onto(&mut padded, at).then(|| f(&padded));
+        }
+        let drawn = r.drawing.replay_onto(&mut self.pm, Transform::identity());
+        let read = drawn.then(|| f(&self.pm));
+        self.pm.fill(tiny_skia::Color::TRANSPARENT);
+        read
+    }
+
+    /// Keeps `pic`, its top left at (`x`, `y`) on the canvas's pixels, beneath everything a
+    /// recording canvas kept: a layer's drop shadow under its vectors ([`crate::shadow`]).
+    pub(crate) fn keep_beneath(&mut self, pic: PixmapRef, x: i32, y: i32) {
+        self.flush();
+        if let Some(r) = &mut self.rec {
+            r.drawing.image_beneath(pic, Transform::from_translate(x as f32, y as f32));
+        }
+    }
+
+    /// Keeps a picture of one thing drawn (a conical gradient) as far as `past` beyond the canvas on
+    /// a recording, for a layer's drop shadow to be cast from what lies just past the map's edges
+    /// ([`Canvas::with_replayed`]).
+    pub(crate) fn keep_past(&mut self, past: Pad) {
+        if let Some(r) = &mut self.rec {
+            r.past = past;
+        }
+    }
+
+    /// Its width in pixels (a padded canvas's map's, [`Canvas::padded`]).
     pub fn width(&self) -> u32 {
-        self.pm.width()
+        self.pm.width() - self.pad.left - self.pad.right
     }
 
-    /// Its height in pixels.
+    /// Its height in pixels (a padded canvas's map's).
     pub fn height(&self) -> u32 {
-        self.pm.height()
+        self.pm.height() - self.pad.top - self.pad.bottom
     }
 
-    /// The pixels, to read.
+    /// The pixels, to read (what is kept for bands not yet drawn: [`Canvas::end_bands`] first).
     pub fn pixmap(&self) -> &Pixmap {
         &self.pm
     }
 
-    /// The pixels, for drawing that is pixels by nature (see the module).
+    /// The pixels, for drawing that is pixels by nature (see the module); on a padded canvas the
+    /// map lies on them moved by its pad ([`Canvas::pad`]).
     pub fn pixels(&mut self) -> &mut Pixmap {
+        debug_assert!(!self.bands.as_ref().is_some_and(|b| b.in_feature()), "a feature's pixels are `on_pixels`");
+        self.draw_kept();
         if let Some(r) = &mut self.rec {
             r.dirty = true;
         }
@@ -125,8 +560,14 @@ impl Canvas {
 
     /// Fills `path` with `paint`, as `Pixmap::fill_path` does.
     pub fn fill_path(&mut self, path: &Path, paint: &Paint, rule: FillRule, transform: Transform, mask: Option<&Mask>) {
+        let on_pixels = self.moved(transform);
+        if mask.is_none() && self.bands.as_mut().is_some_and(|b| b.fill(path, paint, rule, on_pixels)) {
+            self.draw_kept_if_full();
+            return;
+        }
         if self.rec.is_none() || mask.is_some() || paint.blend_mode != BlendMode::SourceOver {
-            self.pixels().fill_path(path, paint, rule, transform, mask);
+            let bounds = path.bounds().transform(transform);
+            self.on_pixels(bounds, |pm, (dx, dy)| pm.fill_path(path, paint, rule, transform.post_translate(dx, dy), mask));
             return;
         }
         if let Shader::SolidColor(c) = paint.shader {
@@ -146,8 +587,19 @@ impl Canvas {
 
     /// Strokes `path` with `paint` and `stroke`, as `Pixmap::stroke_path` does.
     pub fn stroke_path(&mut self, path: &Path, paint: &Paint, stroke: &Stroke, transform: Transform, mask: Option<&Mask>) {
+        let on_pixels = self.moved(transform);
+        if mask.is_none() && self.bands.as_mut().is_some_and(|b| b.stroke(path, paint, stroke, on_pixels)) {
+            self.draw_kept_if_full();
+            return;
+        }
+        // The stroke reaches half its width past the path (a mitre further), scaled as the path.
+        let bounds = || {
+            let (sx, sy) = transform.get_scale();
+            let reach = stroke.width.max(1.0) * stroke.miter_limit.max(1.0) * sx.max(sy).max(1.0);
+            path.bounds().transform(transform)?.outset(reach, reach)
+        };
         if self.rec.is_none() || mask.is_some() || paint.blend_mode != BlendMode::SourceOver {
-            self.pixels().stroke_path(path, paint, stroke, transform, mask);
+            self.on_pixels(bounds(), |pm, (dx, dy)| pm.stroke_path(path, paint, stroke, transform.post_translate(dx, dy), mask));
             return;
         }
         if let Shader::SolidColor(c) = paint.shader {
@@ -162,21 +614,20 @@ impl Canvas {
             self.keep(|r| r.drawing.stroke(kept, c, style, r.ts.pre_concat(transform)));
             return;
         }
-        // The stroke reaches half its width past the path (a mitre further), scaled as the path.
-        let (sx, sy) = transform.get_scale();
-        let reach = stroke.width.max(1.0) * stroke.miter_limit.max(1.0) * sx.max(sy).max(1.0);
-        let Some(bounds) = path.clone().transform(transform).map(|p| p.bounds()) else { return };
-        let Some(bounds) = Rect::from_ltrb(bounds.left() - reach, bounds.top() - reach, bounds.right() + reach, bounds.bottom() + reach)
-        else {
-            return;
-        };
+        let Some(bounds) = bounds() else { return };
         self.keep_picture(bounds, None, |pm, at| pm.stroke_path(path, paint, stroke, at.pre_concat(transform), None));
     }
 
     /// Fills `rect` with `paint`, as `Pixmap::fill_rect` does.
     pub fn fill_rect(&mut self, rect: Rect, paint: &Paint, transform: Transform, mask: Option<&Mask>) {
+        let on_pixels = self.moved(transform);
+        if mask.is_none() && self.bands.as_mut().is_some_and(|b| b.rect(rect, paint, on_pixels)) {
+            self.draw_kept_if_full();
+            return;
+        }
         if self.rec.is_none() {
-            self.pm.fill_rect(rect, paint, transform, mask);
+            let bounds = rect.transform(transform);
+            self.on_pixels(bounds, |pm, (dx, dy)| pm.fill_rect(rect, paint, transform.post_translate(dx, dy), mask));
             return;
         }
         self.fill_path(&PathBuilder::from_rect(rect), paint, FillRule::Winding, transform, mask);
@@ -185,9 +636,22 @@ impl Canvas {
     /// Draws `pixmap` with its top left at (`x`, `y`) moved by `transform`, as
     /// `Pixmap::draw_pixmap` does.
     pub fn draw_pixmap(&mut self, x: i32, y: i32, pixmap: PixmapRef, paint: &PixmapPaint, transform: Transform, mask: Option<&Mask>) {
+        let on_pixels = self.moved(transform);
+        if mask.is_none() && self.bands.as_mut().is_some_and(|b| b.pixmap(x, y, pixmap, paint, on_pixels)) {
+            self.draw_kept_if_full();
+            return;
+        }
         let blend = blend_of(paint.blend_mode);
         if self.rec.is_none() || mask.is_some() || blend.is_none() {
-            self.pixels().draw_pixmap(x, y, pixmap, paint, transform, mask);
+            let bounds = Rect::from_xywh(x as f32, y as f32, pixmap.width() as f32, pixmap.height() as f32);
+            let bounds = bounds.and_then(|b| b.transform(transform));
+            let mut drew = true;
+            self.on_pixels(bounds, |pm, (dx, dy)| {
+                drew = crate::color_blend::draw_pixmap(&mut pm.as_mut(), x, y, pixmap, paint, transform.post_translate(dx, dy), mask);
+            });
+            if !drew {
+                self.mark_allocation_failed();
+            }
             return;
         }
         let at = transform.pre_translate(x as f32, y as f32);
@@ -210,11 +674,19 @@ impl Canvas {
     /// same pixels already compressed, which a writer keeps once ([`Drawing::shared_image`]).
     pub(crate) fn draw_shared(
         &mut self,
-        pixmap: PixmapRef,
+        pixmap: &Arc<Pixmap>,
         pixels: Option<&Arc<vector::Pixels>>,
         paint: &PixmapPaint,
         transform: Transform,
     ) {
+        // Kept for bands as the shared pixmap, not a copy for each place.
+        let on_pixels = self.moved(transform);
+        if let Some(b) = &mut self.bands {
+            b.shared_pixmap(pixmap, paint, on_pixels);
+            self.draw_kept_if_full();
+            return;
+        }
+        let pixmap = Pixmap::as_ref(pixmap);
         let Some(pixels) = pixels.filter(|_| self.rec.is_some() && blend_of(paint.blend_mode) == Some(Blend::Normal)) else {
             self.draw_pixmap(0, 0, pixmap, paint, transform, None);
             return;
@@ -227,7 +699,7 @@ impl Canvas {
     /// Covers the whole canvas with `color`.
     pub fn fill(&mut self, color: Color) {
         if self.rec.is_none() {
-            self.pm.fill(color);
+            self.pixels().fill(color);
             return;
         }
         let Some(r) = Rect::from_xywh(0.0, 0.0, self.width() as f32, self.height() as f32) else { return };
@@ -238,8 +710,13 @@ impl Canvas {
     /// records.
     pub fn glyphs(&mut self, mut run: GlyphRun) {
         self.keep(|r| {
+            // Level however the run leans: its own shear, before this canvas places it.
+            let lean = run.transform.kx;
             run.transform = r.ts.pre_concat(run.transform);
             run.halo = run.halo.or(r.halo);
+            // A halo's copy keeps none: see `GlyphRun::drawn_outline`.
+            run.outline = run.outline.or(r.outline);
+            run.hatch = run.hatch.or(r.hatch.map(|h| vector::GlyphHatch { slant: lean, ..h }));
             run.decorative |= r.decorative;
             r.drawing.glyphs(run);
         });
@@ -287,6 +764,28 @@ impl Canvas {
         }
     }
 
+    /// Draws with `f`, the glyphs it keeps outlined as `outline` says (#3459), so a PDF writes the
+    /// outline as the text's own stroke. Only a recording keeps outlines so; a canvas that draws
+    /// pixels runs `f`, and its caller strokes the outline itself.
+    pub fn outlined(&mut self, outline: vector::GlyphOutline, f: impl FnOnce(&mut Canvas)) {
+        let old = self.rec.as_mut().map(|r| r.outline.replace(outline));
+        f(self);
+        if let (Some(r), Some(old)) = (&mut self.rec, old) {
+            r.outline = old;
+        }
+    }
+
+    /// Draws with `f`, the glyphs it keeps hatched as `hatch` says (#3459), so a PDF writes the
+    /// lines clipped to the text. Only a recording keeps hatches so; a canvas that draws pixels
+    /// runs `f`, and its caller draws the lines itself.
+    pub fn hatched(&mut self, hatch: vector::GlyphHatch, f: impl FnOnce(&mut Canvas)) {
+        let old = self.rec.as_mut().map(|r| r.hatch.replace(hatch));
+        f(self);
+        if let (Some(r), Some(old)) = (&mut self.rec, old) {
+            r.hatch = old;
+        }
+    }
+
     /// Draws with `f` as one group composited at `opacity` (so what `f` draws overlapping shows
     /// once); a canvas that draws pixels runs `f` on itself, for callers that only group what
     /// they record.
@@ -330,22 +829,35 @@ impl Canvas {
     /// `blend`, inside `clip` (in this canvas's space). `child` comes from [`Canvas::sub`] (or
     /// draws pixels), so it records only when this canvas does: its recording is placed on this
     /// one's, its pixels on these pixels.
-    pub fn place(&mut self, child: Canvas, transform: Transform, opacity: f32, blend: Blend, clip: Option<Clip>) {
+    pub fn place(&mut self, mut child: Canvas, transform: Transform, opacity: f32, blend: Blend, clip: Option<Clip>) {
+        child.draw_kept();
+        if child.allocation_failed() {
+            self.mark_allocation_failed();
+        }
         if self.rec.is_none() || !child.is_recording() {
             let paint = PixmapPaint { opacity, blend_mode: crate::blend_mode(blend), quality: tiny_skia::FilterQuality::Bilinear };
             // Cut to `clip` as the recording is: a mask the size of these pixels.
             let mask = match &clip {
                 Some(c) => {
                     let Some(mut m) = Mask::new(self.pm.width(), self.pm.height()) else { return };
-                    m.fill_path(&c.path, c.rule, true, c.transform);
+                    m.fill_path(&c.path, c.rule, true, self.moved(c.transform));
                     Some(m)
                 }
                 None => None,
             };
-            self.pixels().draw_pixmap(0, 0, child.pm.as_ref(), &paint, transform, mask.as_ref());
+            // A padded child's pixels are moved back onto its map, then onto this one's.
+            let at = self.moved(transform).pre_translate(-(child.pad.left as f32), -(child.pad.top as f32));
+            if !crate::color_blend::draw_pixmap(&mut self.pixels().as_mut(), 0, 0, child.pm.as_ref(), &paint, at, mask.as_ref()) {
+                self.mark_allocation_failed();
+            }
             return;
         }
-        let Some(drawing) = child.into_drawing() else { return };
+        let Some(drawing) = child.into_drawing() else {
+            if let Some(r) = &mut self.rec {
+                r.alloc_failed = true;
+            }
+            return;
+        };
         self.keep(|r| {
             let clip = clip.map(|c| Clip { transform: r.ts.pre_concat(c.transform), ..c });
             r.drawing.place(drawing, r.ts.pre_concat(transform), opacity, blend, clip);
@@ -364,17 +876,26 @@ impl Canvas {
     /// `bounds` on the canvas, inside `clip`.
     fn keep_picture(&mut self, bounds: Rect, clip: Option<Clip>, draw: impl FnOnce(&mut Pixmap, Transform)) {
         let (w, h) = (self.width() as f32, self.height() as f32);
-        // Cut to the canvas, unless drawn under a transform (its space isn't the canvas's), where
-        // it is held to the canvas's size.
+        // Cut to the canvas (and as far past it as kept, `keep_past`), unless drawn under a
+        // transform (its space isn't the canvas's), where it is held to the canvas's size.
         let moved = self.rec.as_ref().is_some_and(|r| !r.ts.is_identity());
-        let (lo_x, lo_y, hi_x, hi_y) =
-            if moved { (bounds.left(), bounds.top(), bounds.left() + w, bounds.top() + h) } else { (0.0, 0.0, w, h) };
+        let past = self.rec.as_ref().map_or(Pad::default(), |r| r.past);
+        let (lo_x, lo_y, hi_x, hi_y) = if moved {
+            (bounds.left(), bounds.top(), bounds.left() + w, bounds.top() + h)
+        } else {
+            (-(past.left as f32), -(past.top as f32), w + past.right as f32, h + past.bottom as f32)
+        };
         let (x0, y0) = (bounds.left().max(lo_x).floor(), bounds.top().max(lo_y).floor());
         let (x1, y1) = (bounds.right().min(hi_x).ceil(), bounds.bottom().min(hi_y).ceil());
         if !(x0.is_finite() && y0.is_finite() && x1 > x0 && y1 > y0) {
             return;
         }
-        let Some(mut pic) = Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32) else { return };
+        let Some(mut pic) = try_canvas_pixmap((x1 - x0) as u32, (y1 - y0) as u32) else {
+            if let Some(r) = &mut self.rec {
+                r.alloc_failed = true;
+            }
+            return;
+        };
         draw(&mut pic, Transform::from_translate(-x0, -y0));
         self.keep(|r| match clip {
             Some(c) => {
@@ -389,6 +910,7 @@ impl Canvas {
 
     /// Places what the pixels hold since they were last placed, cropped to it, and clears them.
     fn flush(&mut self) {
+        self.make_waiting();
         let Some(r) = &mut self.rec else { return };
         if !r.dirty {
             return;
@@ -404,8 +926,11 @@ impl Canvas {
         }
         if x0 <= x1
             && let Some(rect) = IntRect::from_ltrb(x0 as i32, y0 as i32, x1 as i32 + 1, y1 as i32 + 1)
-            && let Some(pic) = self.pm.clone_rect(rect)
         {
+            let Some(pic) = try_clone_rect(&self.pm, rect) else {
+                r.alloc_failed = true;
+                return;
+            };
             // In the canvas's own pixels: drawing on them isn't moved by a transform.
             r.drawing.image(pic.as_ref(), Transform::from_translate(x0 as f32, y0 as f32), 1.0, true);
             // Cleared where it was drawn: everything else is still transparent.
@@ -424,7 +949,12 @@ fn blend_of(mode: BlendMode) -> Option<Blend> {
         BlendMode::SourceOver => Blend::Normal,
         BlendMode::Multiply => Blend::Multiply,
         BlendMode::Screen => Blend::Screen,
+        BlendMode::Plus => Blend::Add,
         BlendMode::Overlay => Blend::Overlay,
+        BlendMode::SoftLight => Blend::SoftLight,
+        BlendMode::HardLight => Blend::HardLight,
+        BlendMode::Color => Blend::Color,
+        BlendMode::Luminosity => Blend::Luminosity,
         BlendMode::Darken => Blend::Darken,
         BlendMode::Lighten => Blend::Lighten,
         BlendMode::Difference => Blend::Difference,
@@ -443,6 +973,31 @@ pub(crate) fn with_canvas<R>(pm: &mut Pixmap, f: impl FnOnce(&mut Canvas) -> R) 
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The pixels a sub-canvas ([`Canvas::sub`]) may hold, set for a test.
+    pub(crate) static SUB_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Caps [`Canvas::sub`] to a pixel count on this thread until dropped (tests).
+#[cfg(test)]
+pub(crate) struct SubLimit(Option<usize>);
+
+#[cfg(test)]
+impl SubLimit {
+    /// Caps [`Canvas::sub`] to at most `pixels` pixels on this thread until dropped.
+    pub(crate) fn set(pixels: usize) -> Self {
+        Self(SUB_LIMIT.with(|l| l.replace(Some(pixels))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for SubLimit {
+    fn drop(&mut self) {
+        SUB_LIMIT.with(|l| l.set(self.0));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::vector::Item;
@@ -455,6 +1010,49 @@ mod tests {
         let mut p = Paint::default();
         p.set_color_rgba8(r, 0, 0, 255);
         p
+    }
+
+    /// What a padded canvas draws (a layer casting a drop shadow, #3734), its pad cut off, is what
+    /// a plain canvas the map's size draws: paths, pictures, pixel work, a placed child cut to a
+    /// clip, and text written on its pixels, halos included.
+    #[test]
+    fn a_padded_canvas_cut_to_its_map_draws_as_a_plain_one() {
+        use crate::text::{Align, Face};
+        let black = rustgis_map::Rgba::rgb(0, 0, 0);
+        let italic = Face { bold: false, italic: true, serif: false, family: None };
+        let draw = |c: &mut Canvas| {
+            c.fill_path(&square(-5.0), &solid(200), FillRule::Winding, Transform::identity(), None);
+            let thick = Stroke { width: 3.0, ..Stroke::default() };
+            c.stroke_path(&square(30.0), &solid(90), &thick, Transform::from_translate(0.5, 0.5), None);
+            let mut pic = Pixmap::new(6, 6).unwrap();
+            pic.fill(Color::from_rgba8(10, 200, 30, 255));
+            c.draw_pixmap(50, 40, pic.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            c.pixel_op(PixelOp::Splat { cx: 70.5, cy: 12.5, color: rustgis_map::Rgba::rgb(0, 0, 255), coverage: 1.0 });
+            let mut child = c.sub(c.width(), c.height()).unwrap();
+            child.fill_path(&square(55.0), &solid(40), FillRule::Winding, Transform::identity(), None);
+            let cut = PathBuilder::from_rect(Rect::from_xywh(60.0, 10.0, 10.0, 30.0).unwrap());
+            c.place(
+                child,
+                Transform::identity(),
+                1.0,
+                Blend::Normal,
+                Some(Clip { path: cut, rule: FillRule::Winding, transform: Transform::identity() }),
+            );
+            crate::text::text_at(c, "Ag 12", 40.0, 60.0, 14.0, black, false, Align::Center, true);
+            crate::text::styled_at(c, "Italic", 4.0, 72.0, 14.0, black, italic, 0.0);
+            crate::text::styled_halo_at(c, "Halo", 60.0, 72.0, 14.0, italic, 0.0, (rustgis_map::Rgba::rgb(255, 255, 0), 1.0), 1.0);
+        };
+        let mut plain = Canvas::new(100, 80).unwrap();
+        draw(&mut plain);
+        let pad = Pad { left: 9, top: 7, right: 5, bottom: 11 };
+        let mut padded = Canvas::padded(Pixmap::new(114, 98).unwrap(), pad);
+        draw(&mut padded);
+        let cut = padded.into_map().unwrap();
+        assert_eq!((cut.width(), cut.height()), (100, 80));
+        let plain = plain.into_pixmap();
+        let differ = cut.pixmap().pixels().iter().zip(plain.pixels()).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "pixels that differ");
+        assert!(plain.pixels().iter().filter(|p| p.alpha() > 0).count() > 1000, "something was drawn");
     }
 
     #[test]
@@ -534,6 +1132,138 @@ mod tests {
         assert_eq!(alpha(27), Some(0), "the clip past the child");
     }
 
+    /// Features kept for bands are each composited whole, whatever they are drawn with: the same as
+    /// each drawn on a canvas of its own and placed, but for the edges a band cuts.
+    #[test]
+    fn features_kept_for_bands_are_composited_whole() {
+        let sprite = Arc::new({
+            let mut p = Pixmap::new(9, 9).unwrap();
+            p.fill(Color::from_rgba8(0, 90, 40, 150));
+            p
+        });
+        let see_through = |r, g, b| {
+            let mut p = solid(r);
+            p.set_color_rgba8(r, g, b, 140);
+            p
+        };
+        // Feature `n`, drawn in one of the ways the renderer has, across the edges and band 1 and 2.
+        let feature = |c: &mut Canvas, n: usize| {
+            let at = Transform::from_translate((n * 37 % 110) as f32 - 12.0, (n * 53 % 280) as f32 - 12.0);
+            let path = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, 34.0, 30.0).unwrap());
+            let (x, y) = (at.tx as i64, at.ty as i64);
+            match n % 6 {
+                0 => c.fill_path(&path, &see_through(90, 40, 20), FillRule::Winding, at, None),
+                1 => {
+                    c.fill_path(&path, &see_through(20, 70, 90), FillRule::Winding, at, None);
+                    c.stroke_path(&path, &see_through(90, 90, 0), &Stroke { width: 6.0, ..Stroke::default() }, at, None);
+                }
+                2 => c.pixel_op(PixelOp::Sprite { pixmap: sprite.clone(), x, y }),
+                3 => {
+                    let color = rustgis_map::Rgba::new(200, 100, 50, 200);
+                    c.pixel_op(PixelOp::Splat { cx: at.tx + 9.3, cy: at.ty + 9.6, color, coverage: 0.7 });
+                }
+                // A pattern can't be kept: a picture of it is.
+                4 => {
+                    let quality = tiny_skia::FilterQuality::Nearest;
+                    let tile = Pixmap::as_ref(&sprite);
+                    let shader = tiny_skia::Pattern::new(tile, tiny_skia::SpreadMode::Repeat, quality, 1.0, Transform::identity());
+                    c.fill_path(&path, &Paint { shader, ..see_through(0, 0, 0) }, FillRule::Winding, at, None);
+                    c.pixel_op(PixelOp::Sprite { pixmap: sprite.clone(), x: x + 5, y: y + 5 });
+                }
+                _ => c.on_pixels(path.bounds().transform(at), |pm, (dx, dy)| {
+                    pm.fill_path(&path, &see_through(60, 0, 80), FillRule::Winding, at.post_translate(dx, dy), None);
+                }),
+            }
+        };
+        for pad in [Pad::default(), Pad { left: 7, top: 5, right: 3, bottom: 2 }] {
+            for blend in Blend::ALL.into_iter().filter(|b| *b != Blend::Normal) {
+                let pm = || Pixmap::new(120 + pad.left + pad.right, 300 + pad.top + pad.bottom).unwrap();
+                let mut kept = Canvas::padded(pm(), pad);
+                let mut want = Canvas::padded(pm(), pad);
+                for n in 0..60 {
+                    kept.next_feature(blend);
+                    feature(&mut kept, n);
+                    let mut own = Canvas::padded(pm(), pad);
+                    feature(&mut own, n);
+                    want.place(own, Transform::identity(), 1.0, blend, None);
+                }
+                kept.end_features();
+                kept.fill_path(
+                    &PathBuilder::from_circle(50.0, 50.0, 9.0).unwrap(),
+                    &solid(9),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                want.fill_path(
+                    &PathBuilder::from_circle(50.0, 50.0, 9.0).unwrap(),
+                    &solid(9),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                kept.end_bands();
+                let (kept, want) = (kept.into_pixmap(), want.into_pixmap());
+                let worst = kept.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(worst <= Some(3), "{blend:?}, pad {pad:?}: {worst:?} apart");
+            }
+        }
+    }
+
+    /// A feature that is one thin line blends with the others, not with itself where it crosses
+    /// itself; one whose picture there is no memory for leaves no layer to composite.
+    #[test]
+    fn a_thin_line_is_one_feature_and_a_missing_picture_refuses_the_layer() {
+        let mut pb = PathBuilder::new();
+        for (from, to) in [((2.0, 10.5), (38.0, 10.5)), ((20.5, 2.0), (20.5, 28.0)), ((2.0, 10.5), (38.0, 10.5))] {
+            pb.move_to(from.0, from.1);
+            pb.line_to(to.0, to.1);
+        }
+        let (line, paint) = (pb.finish().unwrap(), solid(60));
+        let drawn = |blend| {
+            let mut c = Canvas::new(40, 30).unwrap();
+            c.next_feature(blend);
+            c.stroke_path(&line, &paint, &Stroke::default(), Transform::identity(), None);
+            c.end_bands();
+            c.into_map().unwrap().into_pixmap()
+        };
+        assert!(drawn(Blend::Add) == drawn(Blend::Normal));
+
+        let mut c = Canvas::new(40, 30).unwrap();
+        c.next_feature(Blend::Add);
+        FAIL_SIDE.set(Some((12, 12)));
+        c.on_pixels(Rect::from_xywh(5.0, 5.0, 10.0, 10.0), |_, _| panic!("no pixels to lend"));
+        FAIL_SIDE.set(None);
+        assert!(c.into_map().is_none());
+
+        // Nor for the picture its two shapes are composited as, when what waits is drawn: by the
+        // layer's end, or before it for want of room.
+        for pad in [Pad::default(), Pad { left: 7, top: 5, right: 3, bottom: 2 }] {
+            for full in [false, true] {
+                let mut c = Canvas::padded(Pixmap::new(40 + pad.left + pad.right, 30 + pad.top + pad.bottom).unwrap(), pad);
+                c.next_feature(Blend::Add);
+                c.stroke_path(&line, &paint, &Stroke::default(), Transform::identity(), None);
+                c.stroke_path(&line, &paint, &Stroke::default(), Transform::identity(), None);
+                crate::bands::NO_PICTURES.set(true);
+                if full {
+                    c.draw_kept();
+                }
+                let map = c.into_map();
+                crate::bands::NO_PICTURES.set(false);
+                assert!(map.is_none(), "pad {pad:?}, full {full}");
+            }
+        }
+    }
+
+    /// Every blend a layer can have is kept by a recording: one it couldn't would draw a picture as
+    /// if nothing were beneath it.
+    #[test]
+    fn a_recording_keeps_every_blend() {
+        for b in Blend::ALL {
+            assert_eq!(blend_of(crate::blend_mode(b)), Some(b), "{b:?}");
+        }
+    }
+
     /// A halo of no width, or of one that isn't a number, draws nothing (#1815): not a copy of
     /// the text in the halo's colour set as plain text.
     #[test]
@@ -547,6 +1277,8 @@ mod tests {
             glyphs: vec![crate::vector::Glyph { id: ab_glyph::Font::glyph_id(font, 'A'), x: 0.0, ch: 'A' }],
             halo: None,
             decorative: false,
+            outline: None,
+            hatch: None,
         };
         for width in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             let mut c = Canvas::recording(40, 20).unwrap();
@@ -600,5 +1332,92 @@ mod tests {
         crate::text::draw(&mut c, &crate::PlacedLabel { halo_width: Some(0.0), ..label }, 1.0);
         let (_, _, items) = c.into_drawing().unwrap().finish();
         assert!(matches!(items.as_slice(), [Item::Glyphs(_)]));
+    }
+
+    #[test]
+    fn impossible_canvas_allocation_returns_none_without_aborting() {
+        // 500M × 500M × 4 bytes = 1e18 < isize::MAX on 64-bit, within tiny-skia's width limit
+        // (i32::MAX / 4 = 536,870,911), so this reaches Vec::try_reserve_exact and fails cleanly.
+        assert!(Canvas::try_new(500_000_000, 500_000_000).is_none());
+        assert!(Canvas::try_recording(500_000_000, 500_000_000).is_none());
+    }
+
+    #[test]
+    fn clone_rect_refuses_a_right_or_bottom_edge_past_the_source() {
+        let pm = Pixmap::new(10, 8).unwrap();
+        let past_right = IntRect::from_xywh(8, 2, 3, 2).unwrap();
+        let past_bottom = IntRect::from_xywh(2, 7, 3, 2).unwrap();
+        assert!(try_clone_rect(&pm, past_right).is_none());
+        assert!(try_clone_rect(&pm, past_bottom).is_none());
+    }
+
+    #[test]
+    fn placing_a_marked_child_draws_it_and_marks_the_parent() {
+        let mut parent = Canvas::new(8, 8).unwrap();
+        let mut child = Canvas::new(8, 8).unwrap();
+        child.pixels().fill(Color::from_rgba8(20, 40, 80, 255));
+        child.mark_allocation_failed();
+        parent.place(child, Transform::identity(), 1.0, Blend::Normal, None);
+        assert_eq!(parent.pixmap().pixel(3, 4), Some(tiny_skia::PremultipliedColorU8::from_rgba(20, 40, 80, 255).unwrap()));
+        assert!(parent.allocation_failed());
+    }
+
+    #[test]
+    fn flush_allocation_failure_marks_recording_incomplete() {
+        let mut c = Canvas::try_recording(40, 30).unwrap();
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(20, 40, 80, 255);
+        c.pixels().fill_rect(Rect::from_xywh(5.0, 5.0, 12.0, 8.0).unwrap(), &paint, Transform::identity(), None);
+        FAIL_SIDE.set(Some((12, 8)));
+        let drawing = c.into_drawing();
+        FAIL_SIDE.set(None);
+        assert!(drawing.is_none());
+    }
+
+    #[test]
+    fn keep_picture_allocation_failure_marks_recording_incomplete() {
+        let mut pb = PathBuilder::new();
+        pb.push_rect(Rect::from_xywh(0.0, 0.0, 20.0, 15.0).unwrap());
+        let path = pb.finish().unwrap();
+        let shader = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(0.0, 0.0),
+            tiny_skia::Point::from_xy(20.0, 0.0),
+            vec![
+                tiny_skia::GradientStop::new(0.0, Color::from_rgba8(20, 40, 80, 255)),
+                tiny_skia::GradientStop::new(1.0, Color::from_rgba8(200, 180, 60, 255)),
+            ],
+            tiny_skia::SpreadMode::Pad,
+            Transform::identity(),
+        )
+        .unwrap();
+        let paint = Paint { shader, ..Paint::default() };
+
+        let mut direct = Canvas::recording(40, 30).unwrap();
+        FAIL_SIDE.set(Some((20, 15)));
+        direct.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        FAIL_SIDE.set(None);
+        assert!(direct.into_drawing().is_none());
+
+        // Failure on a child recording propagates when placed onto a parent recording.
+        let mut parent = Canvas::recording(40, 30).unwrap();
+        let mut child = Canvas::recording(40, 30).unwrap();
+        FAIL_SIDE.set(Some((20, 15)));
+        child.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        FAIL_SIDE.set(None);
+        parent.place(child, Transform::identity(), 1.0, Blend::Normal, None);
+        assert!(parent.into_drawing().is_none());
+    }
+
+    /// A pixel child marked as not allocated, placed on a recording, leaves the recording
+    /// incomplete: its drawing is refused, not returned without the child's missing part.
+    #[test]
+    fn a_recording_given_a_marked_pixel_child_is_incomplete() {
+        let mut parent = Canvas::recording(40, 30).unwrap();
+        let mut child = Canvas::new(40, 30).unwrap();
+        child.mark_allocation_failed();
+        parent.place(child, Transform::identity(), 1.0, Blend::Normal, None);
+        assert!(parent.allocation_failed());
+        assert!(parent.into_drawing().is_none());
+        assert!(Canvas::recording(40, 30).unwrap().into_drawing().is_some());
     }
 }

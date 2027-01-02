@@ -8,12 +8,13 @@
 //!
 //! - Coordinates are integers, scaled and translated by the answer's `transform`. X and Y are
 //!   zigzag differences from the vertex before, starting over at each part; Z and M are each
-//!   vertex's own. RustGIS keeps neither Z nor M, and says so.
+//!   vertex's own, and kept beside it. One without a value is sent as 0, the lowest the scale
+//!   gives ([`Dimension::value`]).
 //! - Polygon rings are clockwise when outer and counterclockwise when holes in the outer ring
 //!   before them, as Esri writes them and as [`crate::filegdb`] reads them. A ring with no area is
 //!   left out, and said.
 //! - The coordinate system is the answer's (`latestWkid`, `wkid`, else its WKT), read as
-//!   [`crate::filegdb`] reads one; geometry is turned to longitude/latitude.
+//!   [`crate::filegdb`] reads one; geometry is held in it when RustGIS converts it.
 //! - Fields: integers, object ids and dates are integers, dates in milliseconds since 1970 (UTC),
 //!   as the same query gives them as GeoJSON; single and double precision numbers are doubles;
 //!   strings, GUIDs, XML, date-only, time-only and offset timestamps are text, as the service
@@ -29,8 +30,7 @@
 //! text values (field names and the WKT included) that would take more than 512 MB. Answers are
 //! hostile input: every length is checked, and nothing is read past the end.
 
-use crate::filegdb::{crs_of_code, esri_wkt_over_code};
-use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
+use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value, Zm};
 use rustgis_geom::Coord;
 
 fn invalid(message: impl std::fmt::Display) -> DataError {
@@ -52,7 +52,10 @@ const MAX_GEOMETRY_BYTES: usize = 1 << 30;
 /// What a part takes of [`MAX_GEOMETRY_BYTES`] before its vertices: its slot in the list of parts,
 /// which grows by doubling (so up to two), and a block for its vertices, which an allocator rounds
 /// up to about 32 bytes at least.
-const PART_BYTES: usize = 2 * std::mem::size_of::<Vec<Coord>>() + 32;
+const PART_BYTES: usize = 2 * std::mem::size_of::<Part>() + BLOCK_BYTES;
+
+/// The least an allocator takes for a list, such as a part's heights.
+const BLOCK_BYTES: usize = 32;
 
 /// Most memory an answer's text values may take, whatever its size: a number of a few bytes
 /// written as text can take hundreds (1e300 is 301 digits), and bytes that aren't UTF-8 three
@@ -123,55 +126,111 @@ pub struct Page {
 pub struct Losses {
     /// Features with a geometry, in an answer naming no coordinate system.
     pub no_crs: bool,
+    /// Features with a geometry, in an answer naming one RustGIS can't use, by a code or a WKT
+    /// (read as longitude/latitude, and said in the report).
+    pub unread_code: bool,
     /// Values that don't fit their field's type.
     pub unreadable: usize,
     /// Values, field names or aliases that aren't valid UTF-8.
     pub not_utf8: usize,
     /// Polygon rings without area.
     pub flat_rings: usize,
-    /// Features whose coordinates are outside their coordinate system.
+    /// Features with a place that can't be given in longitude/latitude (coordinates outside their
+    /// coordinate system): kept as the answer gives them, but not drawn.
     pub unprojected: usize,
-    /// Features with Z or M values, dropped.
-    pub with_zm: usize,
+    /// Places that convert to beyond longitude/latitude (the answer's system may not fit them).
+    pub beyond: usize,
+    /// The coordinate system code an answer with features with a geometry names and RustGIS
+    /// can't use, without a WKT (read as longitude/latitude).
+    pub unusable_code: Option<u32>,
+    /// Pages joined after the first that named another code RustGIS can't use.
+    pub other_unusable: usize,
 }
 
 impl Losses {
     /// Adds another page's.
     pub fn add(&mut self, other: &Losses) {
         self.no_crs |= other.no_crs;
+        self.unread_code |= other.unread_code;
         self.unreadable = self.unreadable.saturating_add(other.unreadable);
         self.not_utf8 = self.not_utf8.saturating_add(other.not_utf8);
         self.flat_rings = self.flat_rings.saturating_add(other.flat_rings);
         self.unprojected = self.unprojected.saturating_add(other.unprojected);
-        self.with_zm = self.with_zm.saturating_add(other.with_zm);
+        self.beyond = self.beyond.saturating_add(other.beyond);
+        match (self.unusable_code, other.unusable_code) {
+            (Some(a), Some(b)) if a != b => self.other_unusable += 1 + other.other_unusable,
+            (None, b) => {
+                self.unusable_code = b;
+                self.other_unusable += other.other_unusable;
+            }
+            _ => self.other_unusable += other.other_unusable,
+        }
+    }
+
+    /// The pages that named another code RustGIS can't use, as the notice for the first adds them.
+    pub fn others_said(&self) -> String {
+        match self.other_unusable {
+            0 => String::new(),
+            1 => " (and another page names a code it can't use either)".to_string(),
+            n => format!(" (and {n} other pages name codes it can't use either)"),
+        }
     }
 
     /// What they say, one message per kind (as [`read`] says them).
-    pub fn messages(&self) -> Vec<String> {
-        let mut out = Vec::new();
+    pub fn messages(&self) -> crate::loss::Notes {
+        let mut out = crate::loss::Notes::new();
         if self.no_crs {
-            out.push("the answer names no coordinate system; coordinates are read as longitude/latitude".into());
+            out.push(crate::loss::Note::loss(
+                crate::loss::LossCode::AssumedCrs,
+                "the answer names no coordinate system; coordinates are read as longitude/latitude",
+            ));
+        }
+        // Said only when a geometry was read in it: assumed, then.
+        if let Some(code) = self.unusable_code {
+            out.push(crate::loss::Note::loss(
+                crate::loss::LossCode::AssumedCrs,
+                format!("coordinate system {code} can't be used{}; coordinates are read as longitude/latitude", self.others_said()),
+            ));
         }
         if self.unreadable > 0 {
-            out.push(format!("{} values don't fit their field's type and are left empty", self.unreadable));
+            out.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedValue,
+                format!("{} values don't fit their field's type and are left empty", self.unreadable),
+            ));
         }
         if self.not_utf8 > 0 {
-            out.push(format!(
-                "{} values, field names or aliases aren't valid UTF-8; the bytes that can't be read are replaced with U+FFFD",
-                self.not_utf8
+            out.push(crate::loss::Note::loss(
+                crate::loss::LossCode::ChangedEncoding,
+                format!(
+                    "{} values, field names or aliases aren't valid UTF-8; the bytes that can't be read are replaced with U+FFFD",
+                    self.not_utf8
+                ),
             ));
         }
         if self.flat_rings > 0 {
-            out.push(format!("{} polygon rings have no area and are left out", self.flat_rings));
-        }
-        if self.unprojected > 0 {
-            out.push(format!(
-                "{} features have coordinates outside their coordinate system: they are kept without geometry",
-                self.unprojected
+            out.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedRing,
+                format!("{} polygon rings have no area and are left out", self.flat_rings),
             ));
         }
-        if self.with_zm > 0 {
-            out.push(crate::zm_note(Some(self.with_zm as u64)));
+        if self.unprojected > 0 {
+            out.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedGeometry,
+                format!(
+                    "{} features have a place that can't be given in longitude/latitude (coordinates outside their coordinate system): they are kept as the answer gives them, but don't draw",
+                    self.unprojected
+                ),
+            ));
+        }
+        if self.beyond > 0 {
+            let (count, have, they) = if self.beyond == 1 {
+                ("one feature".to_string(), "has", "it")
+            } else {
+                (format!("{} features", self.beyond), "have", "they")
+            };
+            out.push(format!(
+                "{count} {have} coordinates that come out beyond longitude/latitude once converted from the answer's coordinate system: it may not be their coordinate system, and {they} may draw out of place"
+            ));
         }
         out
     }
@@ -182,11 +241,13 @@ pub fn read(bytes: &[u8], name: &str) -> Result<(Dataset, ReadReport)> {
     let mut page = read_page(bytes, name)?;
     page.report.messages.extend(page.losses.messages());
     if page.exceeded_transfer_limit {
-        page.report.messages.push(format!(
-            "the service sent {} features only (its record limit); the rest aren't in this answer",
-            page.dataset.features.len()
+        page.report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedOverLimit,
+            format!("the service sent {} features only (its record limit); the rest aren't in this answer", page.dataset.features.len()),
         ));
     }
+    // An answer doesn't say the vertical system of its heights.
+    page.dataset.record_vertical(None);
     Ok((page.dataset, page.report))
 }
 
@@ -295,39 +356,63 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
         // Only a field that's kept counts toward the UTF-8 notice: a left-out name isn't shown.
         tally.not_utf8 += usize::from(!utf8);
         columns.push(Some((fields.len(), read_as)));
-        fields.push(Field { name, ty: read_as.field_type(), alias });
+        fields.push(Field { alias, ..Field::new(name, read_as.field_type()) });
     }
+    let mut omitted = Vec::new();
     if repeated > 0 {
-        report.messages.push(format!("{repeated} fields repeat an earlier field's name and are left out"));
+        omitted.push(format!("{repeated} fields repeat an earlier field's name and are left out"));
     }
     if not_read > 0 {
-        report.messages.push(format!("{not_read} fields hold geometries, blobs or rasters, which aren't read, and are left out"));
+        omitted.push(format!("{not_read} fields hold geometries, blobs or rasters, which aren't read, and are left out"));
+    }
+    if !omitted.is_empty() {
+        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedColumn, omitted.join("; ")));
     }
     if unknown > 0 {
         report.messages.push(format!("{unknown} fields have a type RustGIS doesn't know; their values are read as text"));
     }
-    let (code, wkt, wkt_utf8) = match reference {
+    let (code, wkt, wkt_bad) = match reference {
         Some(bytes) => spatial_reference(bytes, &mut tally)?,
-        None => (None, None, true),
+        None => (None, None, 0),
     };
-    // Only when the WKT may name the system: a code RustGIS knows goes first, unless the WKT is
-    // read in its place. If the replaced bytes break the WKT, it can't be told whether the WKT
-    // would have won, so that's said too. The WKT is looked at only when it isn't UTF-8, as this
-    // runs for every page.
-    if !wkt_utf8
-        && (code.and_then(crs_of_code).is_none()
-            || esri_wkt_over_code(code, wkt.as_deref()).is_some()
-            || !wkt.as_deref().is_some_and(crate::raster::wkt::parses))
-    {
-        report.messages.push("the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD".into());
+    // Whenever there is WKT: where a code RustGIS knows places the layer, the WKT is still read
+    // for the shifts and grids it gives that the code doesn't apply, which the replaced bytes
+    // could hide, and that is said with it. If the replaced bytes break the WKT, it can't be told
+    // whether the WKT would have won. The WKT is looked at only when it isn't UTF-8, as this runs
+    // for every page.
+    // What reading the system says (its WKT's text, and what it assumes) holds only for a
+    // geometry read in it.
+    let said_before = report.messages.len();
+    if wkt_bad > 0 && wkt.is_some() {
+        // Decided as `esri_crs` places it, so the two readers agree.
+        let placed = crate::filegdb::placed_beside(code, wkt.as_deref());
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::ChangedEncoding,
+            format!(
+                "the coordinate system's WKT isn't valid UTF-8: {} replaced with U+FFFD{placed}",
+                if wkt_bad == 1 { "1 character".to_string() } else { format!("{wkt_bad} characters") }
+            ),
+        ));
     }
     let (crs, to_lonlat) = crate::filegdb::esri_crs(code, wkt.as_deref(), &mut report)?;
+    // What reading the system said, which assumes a system only for a geometry read in it.
+    let crs_said = said_before..report.messages.len();
+    // A WKT that couldn't be read (or converted) is read as longitude/latitude, and said so;
+    // a geographic one gives no system and says nothing.
+    let mut unread_code = crs.is_none()
+        && report
+            .messages
+            .get(said_before..)
+            .is_some_and(|m| m.iter().any(|m| m.ends_with("; coordinates are read as longitude/latitude")));
+    // Said with the page's losses, once it is known that a geometry was read in it.
+    let mut unusable_code = None;
     if crs.is_none()
         && wkt.is_none()
         && let Some(code) = code
         && crate::filegdb::crs_of_code(code) != Some(crate::raster::Crs::LonLat)
     {
-        report.messages.push(format!("coordinate system {code} can't be used; coordinates are read as longitude/latitude"));
+        unread_code = true;
+        unusable_code = Some(code);
     }
 
     let layer_type = match shape_kind {
@@ -336,43 +421,63 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
         POLYGON => GeometryType::Polygon,
         _ => GeometryType::None,
     };
-    let shape = Shape { kind: shape_kind, transform: &transform, has_z, has_m };
+    let shape = Reading { kind: shape_kind, transform: &transform, has_z, has_m };
     let mut ds = Dataset::new(name, GeometryType::None, fields);
     let width = ds.fields.len();
-    let (mut any_geometry, mut with_zm, mut unprojected) = (false, 0usize, 0usize);
+    let mut any_geometry = false;
+    // The datum grids the count of places began with.
+    let generation = crate::raster::crs::grid_generation();
     for (n, bytes) in features.into_iter().enumerate() {
+        crate::progress::check()?;
         let (values, geometry) = feature(bytes, &columns, width, &shape, &mut tally).map_err(|e| match e {
             DataError::Format(m) => invalid(format!("feature {}: {}", n + 1, m.strip_prefix(PREFIX).unwrap_or(&m))),
             e => e,
         })?;
         any_geometry |= geometry.is_some();
-        with_zm += usize::from(geometry.is_some() && (has_z || has_m));
-        let geometry = match (geometry, &to_lonlat) {
-            (Some(g), Some(t)) => {
-                let g = crate::io::geometry_to_lonlat(&g, t);
-                unprojected += usize::from(g.is_none());
-                g
-            }
-            (g, _) => g,
-        };
-        ds.push_next(geometry, values);
+        ds.push_next_shape(geometry, values);
     }
+    // Kept as the answer holds them, in its own system; counted when they have no place in
+    // longitude/latitude, with the layer's box there, on threads once there are many.
+    let counted = match &to_lonlat {
+        Some(t) => crate::ReadPlaces::by(&ds.features, |g| crate::io::places_lonlat(g, t))?,
+        None => crate::ReadPlaces::default(),
+    };
     if geometry_type.is_some() || any_geometry {
         ds.geometry_type = layer_type;
     }
     ds.crs = crs;
-    // What couldn't be converted can't come back by defining the projection again.
-    ds.crs_incomplete = unprojected > 0;
+    // Held as the answer gives its coordinates, in its own system, when RustGIS converts it.
+    if let Some(c) = crs.filter(|_| to_lonlat.is_some()) {
+        ds.held_in = c;
+        ds.features.keep_lonlat_extent(c, generation, counted.all);
+    }
+    // An answer without a geometry places nothing in the system it couldn't read: said, not as
+    // assumed.
+    if !any_geometry && !crs_said.is_empty() {
+        let said = std::mem::replace(&mut report.messages, crate::loss::Notes::new());
+        for (i, mut note) in said.into_iter().enumerate() {
+            if crs_said.contains(&i)
+                && matches!(note.loss, Some(crate::loss::LossCode::AssumedCrs | crate::loss::LossCode::ChangedEncoding))
+            {
+                note.loss = None;
+            }
+            report.messages.push(note);
+        }
+    }
     let losses = Losses {
         // Assumed, so said: an answer that names no coordinate system.
         no_crs: any_geometry && code.is_none() && wkt.is_none(),
+        unread_code: any_geometry && unread_code,
+        // A page without geometry places nothing in the code it names, so says nothing of it,
+        // unlike a WKT it can't read, which is said (plainly) as what the answer holds.
+        unusable_code: unusable_code.filter(|_| any_geometry),
+        other_unusable: 0,
         unreadable: tally.unreadable,
         not_utf8: tally.not_utf8,
         flat_rings: tally.flat_rings,
-        unprojected,
-        with_zm,
+        unprojected: counted.unplaced,
+        beyond: counted.beyond,
     };
-    ds.zm_dropped = with_zm > 0;
     let memory = rows
         .saturating_add(MAX_GEOMETRY_BYTES.saturating_sub(tally.geometry_room))
         .saturating_add(MAX_TEXT_BYTES.saturating_sub(tally.text_room));
@@ -658,10 +763,10 @@ fn field(bytes: &[u8], tally: &mut Tally) -> Result<Declared> {
 }
 
 /// The code of an answer's coordinate system (its `latestWkid` when RustGIS knows it, else its
-/// `wkid`), its WKT and whether that WKT was valid UTF-8. The WKT is taken from the text room
-/// before it's made.
-fn spatial_reference(bytes: &[u8], tally: &mut Tally) -> Result<(Option<u32>, Option<String>, bool)> {
-    let (mut wkid, mut latest, mut wkt, mut utf8) = (None, None, None, true);
+/// `wkid`), its WKT and how many of its characters weren't valid UTF-8 (each replaced with
+/// U+FFFD). The WKT is taken from the text room before it's made.
+fn spatial_reference(bytes: &[u8], tally: &mut Tally) -> Result<(Option<u32>, Option<String>, usize)> {
+    let (mut wkid, mut latest, mut wkt, mut bad) = (None, None, None, 0);
     let mut r = Reader::new(bytes);
     while !r.done() {
         match r.key()? {
@@ -669,15 +774,16 @@ fn spatial_reference(bytes: &[u8], tally: &mut Tally) -> Result<(Option<u32>, Op
             (2, 0) => latest = u32::try_from(r.varint()?).ok().filter(|&c| c > 0),
             (5, 2) => {
                 let raw = r.message()?;
-                utf8 = std::str::from_utf8(raw).is_ok();
                 tally.spend_text(lossy_len(raw))?;
-                wkt = Some(String::from_utf8_lossy(raw).into_owned()).filter(|w| !w.trim().is_empty());
+                let (text, replaced) = crate::filegdb::utf8_text(raw);
+                bad = replaced;
+                wkt = Some(text).filter(|w| !w.trim().is_empty());
             }
             (_, wire) => r.skip(wire)?,
         }
     }
     let code = latest.filter(|&c| crate::filegdb::crs_of_code(c).is_some()).or(wkid).or(latest);
-    Ok((code, wkt, utf8))
+    Ok((code, wkt, bad))
 }
 
 /// How a field's values are read.
@@ -721,7 +827,7 @@ fn lossy_len(bytes: &[u8]) -> usize {
 }
 
 /// What a feature's values and geometry are read with.
-struct Shape<'a> {
+struct Reading<'a> {
     kind: u64,
     transform: &'a Transform,
     has_z: bool,
@@ -774,9 +880,9 @@ fn feature(
     bytes: &[u8],
     columns: &[Option<(usize, Kind)>],
     width: usize,
-    shape: &Shape,
+    shape: &Reading,
     tally: &mut Tally,
-) -> Result<(Vec<Value>, Option<Geometry>)> {
+) -> Result<(Vec<Value>, Option<crate::Shape>)> {
     let mut values = vec![Value::Null; width];
     let mut column = 0usize;
     let mut geometry = None;
@@ -910,24 +1016,61 @@ fn value(cell: &Cell, kind: Kind) -> (Value, bool) {
     }
 }
 
+/// A part of a geometry: its vertices, and their heights and measures (empty when the answer has
+/// none), NaN for a vertex without.
+#[derive(Default)]
+struct Part {
+    vertices: Vec<Coord>,
+    z: Vec<f64>,
+    m: Vec<f64>,
+}
+
+/// How a height or measure is read.
+#[derive(Clone, Copy)]
+struct Dimension {
+    scale: f64,
+    translate: f64,
+}
+
+impl Dimension {
+    /// The value sent as `n`, NaN for none. Services send a missing value as 0 (seen on hosted
+    /// layers whose JSON gives `null` there), which is the lowest value the coordinate system can
+    /// hold (-100000 as a rule), so nobody's own; where that lowest is 0, a 0 is taken for a 0.
+    fn value(self, n: i64) -> Result<f64> {
+        if n == 0 && self.translate != 0.0 {
+            return Ok(f64::NAN);
+        }
+        let v = self.translate + self.scale * n as f64;
+        if v.is_finite() { Ok(v) } else { Err(invalid("a height or measure is not a finite number")) }
+    }
+}
+
 /// The vertices of a part: `count` of them, or those left without one. X and Y start over from
-/// zero at each part; Z and M are read and left out. The part and each vertex are taken from
+/// zero at each part. The part and each vertex, with its height and measure, are taken from
 /// `tally`'s room.
-fn part(c: &mut Reader, count: Option<usize>, shape: &Shape, tally: &mut Tally) -> Result<Vec<Coord>> {
-    const VERTEX: usize = std::mem::size_of::<Coord>();
-    tally.spend(PART_BYTES)?;
+fn part(c: &mut Reader, count: Option<usize>, shape: &Reading, tally: &mut Tally) -> Result<Part> {
     let dimensions = 2 + usize::from(shape.has_z) + usize::from(shape.has_m);
+    tally.spend(PART_BYTES + (dimensions - 2) * BLOCK_BYTES)?;
+    let each = dimensions * std::mem::size_of::<f64>();
     let t = shape.transform;
-    let ([scale_x, scale_y, ..], [translate_x, translate_y, ..]) = (t.scale, t.translate);
+    let ([scale_x, scale_y, scale_m, scale_z], [translate_x, translate_y, translate_m, translate_z]) = (t.scale, t.translate);
+    let height = Dimension { scale: scale_z, translate: translate_z };
+    let measure = Dimension { scale: scale_m, translate: translate_m };
     // No more than the coordinates left, nor than the room left, can hold.
-    let mut vertices = Vec::with_capacity(count.unwrap_or(0).min(c.remaining() / dimensions).min(tally.geometry_room / VERTEX));
+    let most = count.unwrap_or(0).min(c.remaining() / dimensions).min(tally.geometry_room / each);
+    let mut vertices = Vec::with_capacity(most);
+    let mut z = Vec::with_capacity(if shape.has_z { most } else { 0 });
+    let mut m = Vec::with_capacity(if shape.has_m { most } else { 0 });
     let (mut sum_x, mut sum_y) = (0i64, 0i64);
     while count.map_or(!c.done(), |n| vertices.len() < n) {
-        tally.spend(VERTEX)?;
+        tally.spend(each)?;
         sum_x = sum_x.checked_add(zigzag(c.varint()?)).ok_or_else(|| invalid("a coordinate is out of range"))?;
         sum_y = sum_y.checked_add(zigzag(c.varint()?)).ok_or_else(|| invalid("a coordinate is out of range"))?;
-        for _ in 2..dimensions {
-            c.varint()?;
+        if shape.has_z {
+            z.push(height.value(zigzag(c.varint()?))?);
+        }
+        if shape.has_m {
+            m.push(measure.value(zigzag(c.varint()?))?);
         }
         let x = translate_x + scale_x * sum_x as f64;
         let dy = scale_y * sum_y as f64;
@@ -937,7 +1080,7 @@ fn part(c: &mut Reader, count: Option<usize>, shape: &Shape, tally: &mut Tally) 
         }
         vertices.push(Coord::new(x, y));
     }
-    Ok(vertices)
+    Ok(Part { vertices, z, m })
 }
 
 /// Hands `found` each length of a geometry's parts, in order, as they come in its fields: packed,
@@ -959,8 +1102,32 @@ fn each_length(bytes: &[u8], mut found: impl FnMut(u64) -> Result<()>) -> Result
     Ok(())
 }
 
-/// A geometry. One without coordinates is no geometry.
-fn read_geometry(bytes: &[u8], shape: &Shape, tally: &mut Tally) -> Result<Option<Geometry>> {
+/// The heights or measures `of` the parts' vertices, in order: none when no vertex has one. Those
+/// of several parts are joined into a list taken from `tally`'s room, as the parts still hold theirs.
+fn joined(parts: &mut [Part], of: fn(&mut Part) -> &mut Vec<f64>, tally: &mut Tally) -> Result<Option<Vec<f64>>> {
+    let mut any = false;
+    let mut total = 0usize;
+    for part in &mut *parts {
+        let values = of(part);
+        any |= values.iter().any(|v| !v.is_nan());
+        total = total.saturating_add(values.len());
+    }
+    if !any {
+        return Ok(None);
+    }
+    if let [only] = parts {
+        return Ok(Some(std::mem::take(of(only))));
+    }
+    tally.spend(total.saturating_mul(std::mem::size_of::<f64>()))?;
+    let mut out = Vec::with_capacity(total);
+    for part in parts {
+        out.append(of(part));
+    }
+    Ok(Some(out))
+}
+
+/// A geometry with its heights and measures. One without coordinates is no geometry.
+fn read_geometry(bytes: &[u8], shape: &Reading, tally: &mut Tally) -> Result<Option<crate::Shape>> {
     // Whether the geometry gives its parts' lengths, and whether one of them has vertices. They
     // aren't kept: a few bytes of them would take memory of their own, so the parts are read
     // from them in a second pass.
@@ -1017,7 +1184,20 @@ fn read_geometry(bytes: &[u8], shape: &Shape, tally: &mut Tally) -> Result<Optio
     if !c.done() {
         return Err(invalid("it has more coordinates than its parts count"));
     }
-    Ok(match shape.kind {
+    // The vertices kept, in the order the geometry holds them: a part without any and a ring
+    // without area aren't, so their heights and measures aren't either.
+    parts.retain(|p| !p.vertices.is_empty());
+    if shape.kind == POLYGON {
+        let before = parts.len();
+        parts.retain(|p| {
+            let area = crate::filegdb::signed_area(&p.vertices);
+            area != 0.0 && area.is_finite()
+        });
+        tally.flat_rings += before - parts.len();
+    }
+    let (z, m) = (joined(&mut parts, |p| &mut p.z, tally)?, joined(&mut parts, |p| &mut p.m, tally)?);
+    let parts: Vec<Vec<Coord>> = parts.into_iter().map(|p| p.vertices).collect();
+    let geometry = match shape.kind {
         POINT => {
             let mut vertices = parts.into_iter().flatten();
             let point = vertices.next();
@@ -1043,30 +1223,31 @@ fn read_geometry(bytes: &[u8], shape: &Shape, tally: &mut Tally) -> Result<Optio
             };
             (!points.is_empty()).then_some(Geometry::MultiPoint(points))
         }
-        POLYLINE => {
-            let parts: Vec<Vec<Coord>> = parts.into_iter().filter(|p| !p.is_empty()).collect();
-            (!parts.is_empty()).then_some(Geometry::Line(parts))
-        }
-        POLYGON => polygon(parts, tally),
+        POLYLINE => (!parts.is_empty()).then_some(Geometry::Line(parts)),
+        POLYGON => polygon(parts),
         kind => return Err(invalid(format!("geometries of type {kind} aren't read"))),
-    })
+    };
+    let Some(geometry) = geometry else { return Ok(None) };
+    if z.is_none() && m.is_none() {
+        return Ok(Some(crate::Shape::flat(geometry)));
+    }
+    if let (Some(z), Some(m)) = (&z, &m) {
+        // `Zm::new` concatenates `m` onto `z`, allocating a combined buffer while `m` and old `z` are live.
+        tally.spend(z.len().saturating_add(m.len()).saturating_mul(std::mem::size_of::<f64>()))?;
+    }
+    let zm = Zm::new(z, m).map_err(invalid)?;
+    crate::Shape::with_zm(geometry, zm).map(Some).map_err(invalid)
 }
 
 /// Rings grouped into polygons by their orientation, as Esri writes them: each clockwise ring
-/// starts a polygon, and each counterclockwise one is a hole in the polygon before it. Rings
-/// without area are counted and left out.
-fn polygon(rings: Vec<Vec<Coord>>, tally: &mut Tally) -> Option<Geometry> {
+/// starts a polygon, and each counterclockwise one is a hole in the polygon before it. Their
+/// vertices stay in order.
+fn polygon(rings: Vec<Vec<Coord>>) -> Option<Geometry> {
     let rings: Vec<(Vec<Coord>, bool)> = rings
         .into_iter()
-        .filter(|r| !r.is_empty())
-        .filter_map(|r| {
-            let area = crate::filegdb::signed_area(&r);
-            if area != 0.0 && area.is_finite() {
-                Some((r, area < 0.0))
-            } else {
-                tally.flat_rings += 1;
-                None
-            }
+        .map(|r| {
+            let outer = crate::filegdb::signed_area(&r) < 0.0;
+            (r, outer)
         })
         .collect();
     (!rings.is_empty()).then(|| crate::io::group_rings(rings))

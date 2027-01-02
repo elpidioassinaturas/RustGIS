@@ -24,9 +24,12 @@
 //! # Adding a language
 //! Add `xx.tsv` (copy the keys of another catalog) and one row to [`LANGUAGES`].
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
+
+use rustgis_engine::data::display_marks::logical;
 
 mod rtl;
 
@@ -38,6 +41,8 @@ pub const AUTO: &str = "auto";
 pub enum Script {
     /// Latin, Cyrillic, Greek or Georgian: covered by the interface fonts.
     Alphabetic,
+    /// Latin letters outside the bundled font's coverage.
+    LatinExtended,
     Cjk(CjkFont),
     /// Arabic script (Persian): a face with Arabic and Latin letters, drawn ahead of the
     /// interface font.
@@ -68,6 +73,7 @@ pub struct LangInfo {
     pub script: Script,
     source: &'static str,
     catalog: OnceLock<Catalog>,
+    letters: OnceLock<Vec<char>>,
     /// Catalog values in display form, for a language laid out back to front.
     visual: OnceLock<Catalog>,
 }
@@ -81,6 +87,7 @@ macro_rules! lang {
             script: $script,
             source: include_str!($file),
             catalog: OnceLock::new(),
+            letters: OnceLock::new(),
             visual: OnceLock::new(),
         }
     };
@@ -95,6 +102,7 @@ pub static LANGUAGES: [LangInfo; 22] = [
         script: Script::Alphabetic,
         source: "",
         catalog: OnceLock::new(),
+        letters: OnceLock::new(),
         visual: OnceLock::new(),
     },
     lang!("de", "Deutsch", "German", Script::Alphabetic, "de.tsv"),
@@ -106,9 +114,9 @@ pub static LANGUAGES: [LangInfo; 22] = [
     lang!("pt", "Português", "Portuguese", Script::Alphabetic, "pt.tsv"),
     lang!("ru", "Русский", "Russian", Script::Alphabetic, "ru.tsv"),
     lang!("tr", "Türkçe", "Turkish", Script::Alphabetic, "tr.tsv"),
-    lang!("az", "Azərbaycanca", "Azerbaijani", Script::Alphabetic, "az.tsv"),
+    lang!("az", "Azərbaycanca", "Azerbaijani", Script::LatinExtended, "az.tsv"),
     lang!("id", "Bahasa Indonesia", "Indonesian", Script::Alphabetic, "id.tsv"),
-    lang!("vi", "Tiếng Việt", "Vietnamese", Script::Alphabetic, "vi.tsv"),
+    lang!("vi", "Tiếng Việt", "Vietnamese", Script::LatinExtended, "vi.tsv"),
     lang!("fa", "فارسی", "Persian (Farsi)", Script::Arabic, "fa.tsv"),
     lang!("zh", "简体中文", "Chinese (Simplified)", Script::Cjk(CjkFont::SimplifiedChinese), "zh.tsv"),
     // Taiwan's wording (GIS terms after the National Academy for Educational Research's
@@ -264,6 +272,36 @@ impl Lang {
     pub fn all() -> impl Iterator<Item = Lang> {
         LANGUAGES.iter().map(Lang)
     }
+    /// Catalog letters and combining accents, plus punctuation and numerals in its Arabic,
+    /// Bengali, Lao or CJK script, sorted and deduplicated. Spaces and format controls need no glyphs.
+    /// Checked against the active UI fonts before switching languages; script names alone do
+    /// not describe coverage (Vietnamese and Azerbaijani also need extra Latin letters).
+    pub(crate) fn letters(self) -> &'static [char] {
+        self.0.letters.get_or_init(|| {
+            use rustgis_engine::render::fonts::ScriptFont;
+            let mut letters: Vec<char> = self.0.catalog().values().flat_map(|entries| entries.values()).flat_map(|text| text.chars())
+                .chain(self.name().chars())
+                .filter(|c| !c.is_whitespace() && !c.is_control() && *c != '\u{feff}')
+                .filter(|c| c.is_alphabetic() || matches!(*c,
+                    '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}'
+                    // Supported scripts have combining marks outside the common mark blocks.
+                    | '\u{064b}'..='\u{065f}' | '\u{0670}'
+                    | '\u{0981}'..='\u{0983}' | '\u{09bc}' | '\u{09be}'..='\u{09c4}' | '\u{09c7}'..='\u{09c8}'
+                    | '\u{09cb}'..='\u{09cd}' | '\u{09d7}' | '\u{09e2}'..='\u{09e3}' | '\u{09fe}'
+                    | '\u{0eb1}' | '\u{0eb4}'..='\u{0ebc}' | '\u{0ec8}'..='\u{0ece}'
+                ) || matches!((self.script(), ScriptFont::of(*c)),
+                    (Script::Arabic, Some(ScriptFont::Arabic))
+                    | (Script::Bengali, Some(ScriptFont::Bengali))
+                    | (Script::Lao, Some(ScriptFont::Lao))
+                    | (Script::Cjk(_), Some(ScriptFont::Cjk(_)))
+                ))
+                .collect();
+            letters.sort_unstable();
+            letters.dedup();
+            letters
+        })
+    }
+
     /// Number of translated strings.
     pub fn len(self) -> usize {
         self.0.catalog().values().map(HashMap::len).sum()
@@ -348,6 +386,10 @@ pub fn tr(lang: Lang, s: &str) -> &str {
         return t;
     }
     if lang == Lang::EN {
+        #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+        if pseudo::on() {
+            return pseudo::pad(s);
+        }
         return s;
     }
     plugin_tr(lang, s).unwrap_or(s)
@@ -379,6 +421,10 @@ pub fn tr_raw(lang: Lang, s: &str) -> &str {
         return t;
     }
     if lang == Lang::EN {
+        #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+        if pseudo::on() {
+            return pseudo::pad(s);
+        }
         return s;
     }
     plugin_tr_raw(lang, s).unwrap_or(s)
@@ -461,9 +507,13 @@ fn plugin_tr_raw(lang: Lang, s: &str) -> Option<&'static str> {
 /// A location such as `Map › Navigate`, translated segment by segment and shown in
 /// display form as one line.
 pub fn location(loc: &str) -> String {
+    rtl::visual(&location_raw(loc))
+}
+
+/// A translated location in logical order, as typed into Command Search.
+pub(crate) fn location_raw(loc: &str) -> String {
     let lang = current();
-    let loc = loc.split(" › ").map(|s| tr_raw(lang, s)).collect::<Vec<_>>().join(" › ");
-    rtl::visual(&loc)
+    loc.split(" › ").map(|s| tr_raw(lang, s)).collect::<Vec<_>>().join(" › ")
 }
 
 /// Translates `template`, fills its `{name}` placeholders in one pass (values are never
@@ -476,6 +526,127 @@ pub fn fmt(template: &str, args: &[(&str, &str)]) -> String {
     rtl::visual(&fmt_raw(template, args))
 }
 
+/// An AI Assistant note (a transcript line, a picture refused), translated and filled in as
+/// [`fmt`] does.
+pub fn note(n: &rustgis_assistant::provider::Note) -> String {
+    rtl::visual(&note_raw(n))
+}
+
+/// [`note`] in logical order, for a value going into another message ([`fmt`] puts the whole
+/// in display form once).
+pub fn note_raw(n: &rustgis_assistant::provider::Note) -> String {
+    let args: Vec<(&str, &str)> = n.args.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    fmt_raw(n.template, &args)
+}
+
+/// `message`, made in logical order (of parts from [`fmt_raw`] and [`t_raw`]), in
+/// display form, as [`fmt`] gives its message: for a message put together from parts, which
+/// is put in display form once, as a whole.
+pub fn display(message: &str) -> String {
+    rtl::visual(message)
+}
+
+/// Text kept in logical order (a notice, a redacted error, a layer's name), as it is painted.
+/// Only a right-to-left interface lays such a line out back to front with one face, and a
+/// display form already there (a translated message around the kept text) is left as it is.
+pub fn shaped(text: &str) -> String {
+    if current().script() != Script::Arabic || logical(text).is_some() {
+        return text.to_owned();
+    }
+    display(text)
+}
+
+/// `s` as it leaves the screen: what a display form in it rewrote is put back in logical
+/// order, and its marks are gone.
+pub(crate) fn outgoing(s: &str) -> Cow<'_, str> {
+    logical(s).map_or(Cow::Borrowed(s), Cow::Owned)
+}
+
+/// Puts every display form in a command's parameters back in logical order: what a command keeps
+/// (a layer's name) is saved as typed, and [`shaped`] where it is painted.
+pub(crate) fn logical_params(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            if let Some(text) = logical(s) {
+                *s = text;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(logical_params),
+        Value::Object(fields) => fields.values_mut().for_each(logical_params),
+        _ => {}
+    }
+}
+
+/// Puts what egui itself sends out of the window (the clipboard, the window title and the
+/// accessibility tree) in logical order.
+#[derive(Default)]
+pub(crate) struct LogicalOutput;
+
+impl egui::Plugin for LogicalOutput {
+    fn debug_name(&self) -> &'static str {
+        "rustgis_logical_output"
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        use egui::{OutputCommand, ViewportCommand};
+        let restore = |s: &mut String| {
+            if let Some(text) = logical(s) {
+                *s = text;
+            }
+        };
+        for command in &mut output.platform_output.commands {
+            if let OutputCommand::CopyText(s) | OutputCommand::TextSelectionSettled(s) = command {
+                restore(s);
+            }
+        }
+        for command in output.viewport_output.values_mut().flat_map(|v| &mut v.commands) {
+            if let ViewportCommand::Title(s) = command {
+                restore(s);
+            }
+        }
+        if let Some(update) = &mut output.platform_output.accesskit_update {
+            for (_, node) in &mut update.nodes {
+                logical_names(node);
+            }
+        }
+    }
+}
+
+/// Puts the names a screen reader reads (label, description, a label's text...) in logical
+/// order: egui takes them from the painted text, which is in display form.
+///
+/// Two things stay as painted, because their character lengths and selection are measured on the
+/// painted galley and changing the text would put them out of step: the value of a text field,
+/// and the text runs (so what a caret or flat review reads in a selectable label is a known gap).
+fn logical_names(node: &mut egui::accesskit::Node) {
+    use egui::accesskit::Role;
+    macro_rules! restore {
+        ($get:ident, $set:ident) => {
+            if let Some(text) = node.$get().and_then(logical) {
+                node.$set(text);
+            }
+        };
+    }
+    let role = node.role();
+    if role == Role::TextRun {
+        return;
+    }
+    restore!(label, set_label);
+    restore!(description, set_description);
+    restore!(placeholder, set_placeholder);
+    restore!(tooltip, set_tooltip);
+    restore!(role_description, set_role_description);
+    restore!(state_description, set_state_description);
+    let editable = matches!(
+        role,
+        Role::TextInput | Role::MultilineTextInput | Role::SearchInput | Role::PasswordInput | Role::EditableComboBox | Role::SpinButton
+    );
+    if !editable {
+        restore!(value, set_value);
+    }
+}
+
 /// [`fmt`] in logical order, without the display form: for a message shown with
 /// [`paragraph`], which fits a right-to-left message to its rows and puts each row in
 /// display form itself.
@@ -483,23 +654,32 @@ pub fn fmt_raw(template: &str, args: &[(&str, &str)]) -> String {
     fill_placeholders(tr_raw(current(), template), args)
 }
 
-/// Translates a whole-file size refusal, keeping the file name and limit as literal arguments.
+/// Translates a whole-file size refusal, keeping the file name, its size and the limit as literal
+/// arguments.
 pub(crate) fn file_size_error(error: &str, format: impl FnOnce(&str, &[(&str, &str)]) -> String) -> Option<String> {
     use rustgis_engine::data::io::FileSizeAdvice;
-    let (name, limit, advice) = rustgis_engine::data::io::file_size_error_args(error)?;
-    let args = &[("name", name), ("limit", limit)];
-    let template = match advice {
-        FileSizeAdvice::Split => {
+    let (name, size, limit, advice) = rustgis_engine::data::io::file_size_error_parts(error)?;
+    let template = match (advice, size.is_some()) {
+        (FileSizeAdvice::Split, false) => {
             "{name} is too large to open (limit {limit} MiB). Split the data into smaller files and import each one separately."
         }
-        FileSizeAdvice::Vector => {
+        (FileSizeAdvice::Vector, false) => {
             "{name} is too large to open (limit {limit} MiB). Split it into smaller files, or convert vector data to FlatGeobuf or GeoPackage and open it on the desktop."
         }
-        FileSizeAdvice::Shapefile => {
+        (FileSizeAdvice::Shapefile, false) => {
             "{name} is too large to open (limit {limit} MiB). Split the whole Shapefile, or convert it to FlatGeobuf or GeoPackage and open it on the desktop."
         }
+        (FileSizeAdvice::Split, true) => {
+            "{name} is too large to open ({size}; limit {limit} MiB). Split the data into smaller files and import each one separately."
+        }
+        (FileSizeAdvice::Vector, true) => {
+            "{name} is too large to open ({size}; limit {limit} MiB). Split it into smaller files, or convert vector data to FlatGeobuf or GeoPackage and open it on the desktop."
+        }
+        (FileSizeAdvice::Shapefile, true) => {
+            "{name} is too large to open ({size}; limit {limit} MiB). Split the whole Shapefile, or convert it to FlatGeobuf or GeoPackage and open it on the desktop."
+        }
     };
-    Some(format(template, args))
+    Some(format(template, &[("name", name), ("size", size.unwrap_or_default()), ("limit", limit)]))
 }
 
 /// Translates a template in its context, then fills placeholders before RTL display conversion.
@@ -533,12 +713,74 @@ fn fill_placeholders(template: &str, args: &[(&str, &str)]) -> String {
     out
 }
 
+/// Maximum entries kept in [`FITTED`].
+const FITTED_MAX_ENTRIES: usize = 64;
+/// Maximum total string bytes (keys + fitted values) kept in [`FITTED`].
+const FITTED_MAX_BYTES: usize = 256 * 1024;
+/// Strings longer than this use the single-entry oversized slot in [`FITTED`] (up to
+/// [`FITTED_MAX_BYTES`] total bytes) instead of the main map, so repeated repaints at the same
+/// width reuse the fitted rows while window resizing never accumulates megabytes across buckets.
+const FITTED_MAX_ENTRY_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct FittedCache {
+    map: HashMap<(String, u64, u32, usize), String>,
+    bytes: usize,
+    last_oversized: Option<((String, u64, u32, usize), String)>,
+}
+
+impl FittedCache {
+    fn clear(&mut self) {
+        self.clear_map();
+        self.last_oversized = None;
+    }
+
+    fn clear_map(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+
+    fn get(&self, logical: &str, bucket: u64, font: u32, max_rows: usize) -> Option<&String> {
+        if logical.len() > FITTED_MAX_ENTRY_BYTES {
+            return self.last_oversized.as_ref().and_then(|((k_text, k_bucket, k_font, k_rows), v)| {
+                (*k_bucket == bucket && *k_font == font && *k_rows == max_rows && k_text == logical).then_some(v)
+            });
+        }
+        self.map.get(&(logical.to_owned(), bucket, font, max_rows))
+    }
+
+    fn insert(&mut self, key: (String, u64, u32, usize), value: String) {
+        let entry_bytes = key.0.len().saturating_add(value.len());
+        if entry_bytes > FITTED_MAX_BYTES {
+            return;
+        }
+        if key.0.len() > FITTED_MAX_ENTRY_BYTES {
+            self.last_oversized = Some((key, value));
+            return;
+        }
+        if let Some(prev) = self.map.get_mut(&key) {
+            let next_bytes = self.bytes.saturating_sub(prev.len()).saturating_add(value.len());
+            if next_bytes <= FITTED_MAX_BYTES {
+                *prev = value;
+                self.bytes = next_bytes;
+                return;
+            }
+            self.clear_map();
+        } else if self.map.len() >= FITTED_MAX_ENTRIES || self.bytes.saturating_add(entry_bytes) > FITTED_MAX_BYTES {
+            self.clear_map();
+        }
+        self.map.insert(key, value);
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+    }
+}
+
 thread_local! {
-    /// Paragraph rows fitted by [`paragraph`], keyed by (text, width bucket, font):
-    /// a redrawing frame hands the same text, width and font back, and measuring
-    /// every row again would be work for nothing. Bounded: a handful of long
-    /// paragraphs are on screen at a time.
-    static FITTED: std::cell::RefCell<HashMap<(String, u64, u32), String>> = Default::default();
+    /// Rows fitted by [`paragraph`], [`fit_display_cached`], [`fit_display_to`] and
+    /// [`fit_display_max_rows`], keyed by (text, width bucket, font, max_rows): a redrawing frame
+    /// hands the same text, width and font back, and measuring every row again would be work for
+    /// nothing. Bounded by both entry count and total bytes: a handful of long paragraphs and
+    /// toasts are on screen at a time.
+    static FITTED: std::cell::RefCell<FittedCache> = Default::default();
 }
 
 /// A hashable stand-in for the font a paragraph is fitted in.
@@ -553,6 +795,90 @@ fn font_key(font_id: &egui::FontId) -> u32 {
     font_id.size.to_bits() ^ family
 }
 
+/// Clears cached fitted rows after interface fonts change (e.g. a downloaded script face loads).
+pub(crate) fn clear_fitted() {
+    FITTED.with_borrow_mut(FittedCache::clear);
+}
+
+/// Whether `text` contains any right-to-left characters.
+pub(crate) fn has_rtl(text: &str) -> bool {
+    rtl::has_rtl(text)
+}
+
+/// `text`, a line in display or logical form, broken in logical order into rows no wider than
+/// `max_width` ([`rtl::fit`]) and given back in display form, for a label whose own wrapping
+/// would fill the rows from the end of the sentence. `width` measures a row. Outside an
+/// Arabic-script interface, or for text with no right-to-left characters, `text` comes back
+/// unchanged (matching [`shaped`]).
+#[cfg(test)]
+pub(crate) fn fit_display(text: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> String {
+    if current().script() != Script::Arabic || !rtl::has_rtl(text) {
+        return text.to_owned();
+    }
+    rtl::fit(&outgoing(text), max_width, width)
+}
+
+/// Fits logical right-to-left text into rows for `wrap` (and optional `max_rows`, 0 = uncapped),
+/// reusing [`FITTED`] across frames.
+fn fit_cached(ui: &egui::Ui, logical: &str, wrap: f32, max_rows: usize, font_id: &egui::FontId, color: egui::Color32) -> String {
+    if !wrap.is_finite() || wrap <= 0.0 {
+        return rtl::visual(logical);
+    }
+    // Rows are fitted to a width bucket, never to a fraction of a pixel, so the
+    // next redraw of the same width reuses them. Below the width of a single
+    // word a row overflows anyway, and the toolkit's wrapping takes over.
+    let bucket = (((wrap / 8.0).floor()).max(1.0) as u64).saturating_mul(8);
+    let limit = (bucket as f32 - 2.0).max(50.0);
+    let measure_and_fit = || {
+        let width = |t: &str| -> f32 {
+            let job = egui::text::LayoutJob::simple(t.to_owned(), font_id.clone(), color, f32::INFINITY);
+            ui.painter().layout_job(job).rect.width()
+        };
+        if max_rows > 0 { rtl::fit_max_rows(logical, limit, max_rows, &width) } else { rtl::fit(logical, limit, &width) }
+    };
+    if logical.len() > FITTED_MAX_BYTES {
+        return measure_and_fit();
+    }
+    let font = font_key(font_id);
+    FITTED.with_borrow_mut(|fitted| {
+        if let Some(rows) = fitted.get(logical, bucket, font, max_rows) {
+            return rows.clone();
+        }
+        let rows = measure_and_fit();
+        if logical.len().saturating_add(rows.len()) <= FITTED_MAX_BYTES {
+            fitted.insert((logical.to_owned(), bucket, font, max_rows), rows.clone());
+        }
+        rows
+    })
+}
+
+/// Fits `text` (in display or logical form) to `wrap` using `font_id`, reusing [`FITTED`] across
+/// redraws. Outside an Arabic-script interface, or for text with no right-to-left characters,
+/// `text` comes back unchanged.
+pub(crate) fn fit_display_to(ui: &egui::Ui, text: &str, wrap: f32, font_id: &egui::FontId) -> String {
+    if current().script() != Script::Arabic || !rtl::has_rtl(text) {
+        return text.to_owned();
+    }
+    fit_cached(ui, &outgoing(text), wrap, 0, font_id, egui::Color32::WHITE)
+}
+
+/// Fits `text` (in display or logical form) to `ui.available_width()` using `font_id`, reusing
+/// [`FITTED`] across redraws so repeated frames do not re-measure every row. Outside an
+/// Arabic-script interface, or for text with no right-to-left characters, `text` comes back
+/// unchanged.
+pub(crate) fn fit_display_cached(ui: &egui::Ui, text: &str, font_id: &egui::FontId) -> String {
+    fit_display_to(ui, text, ui.available_width(), font_id)
+}
+
+/// Like [`fit_display_cached`], capped to at most `max_rows` rows with `…` at the logical end of
+/// the last kept row when truncated.
+pub(crate) fn fit_display_max_rows(ui: &egui::Ui, text: &str, font_id: &egui::FontId, max_rows: usize) -> String {
+    if current().script() != Script::Arabic || !rtl::has_rtl(text) {
+        return text.to_owned();
+    }
+    fit_cached(ui, &outgoing(text), ui.available_width(), max_rows, font_id, egui::Color32::WHITE)
+}
+
 /// Shows `s` in the current language as a wrapped paragraph. For a language laid
 /// out back to front, the rows are broken to the width ahead of time ([`rtl::fit`]:
 /// the toolkit's own wrapping fills rows from the end of such a line), given in
@@ -565,27 +891,7 @@ pub fn paragraph(ui: &mut egui::Ui, s: &str, font_id: egui::FontId, color: egui:
     let mut halign = egui::Align::LEFT;
     let text = if rtl::has_rtl(&text) {
         halign = egui::Align::RIGHT;
-        // Rows are fitted to a width bucket, never to a fraction of a pixel, so the
-        // next redraw of the same width reuses them. Below the width of a single
-        // word a row overflows anyway, and the toolkit's wrapping takes over.
-        let bucket = (((wrap / 8.0).floor()).max(1.0) as u64) * 8;
-        let font = font_key(&font_id);
-        let key = (text.clone(), bucket, font);
-        FITTED.with_borrow_mut(|fitted| {
-            if fitted.len() > 64 {
-                fitted.clear();
-            }
-            if let Some(rows) = fitted.get(&key) {
-                return rows.clone();
-            }
-            let width = |t: &str| -> f32 {
-                let job = egui::text::LayoutJob::simple(t.to_owned(), font_id.clone(), color, f32::INFINITY);
-                ui.painter().layout_job(job).rect.width()
-            };
-            let rows = rtl::fit(&text, (bucket as f32 - 2.0).max(50.0), &width);
-            fitted.insert(key, rows.clone());
-            rows
-        })
+        fit_cached(ui, &text, wrap, 0, &font_id, color)
     } else {
         text
     };
@@ -618,5 +924,18 @@ macro_rules! tl_raw {
     };
 }
 
+#[cfg(test)]
+mod boundary_tests;
+#[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+pub(crate) mod pseudo;
+
+/// Whether the layout tests' long English is on, on this thread; never outside them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn pseudo_on() -> bool {
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    return pseudo::on();
+    #[cfg(not(all(any(test, feature = "testing"), target_os = "linux")))]
+    false
+}
 #[cfg(test)]
 mod tests;

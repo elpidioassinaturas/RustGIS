@@ -2,7 +2,7 @@
 //! the scene's contents depend on the render-time camera (extent culling, the 0.35 px
 //! decimation, label placement). Regression test for the PR #309 review (coderabbit +
 //! github-actions, both flagging the missing settle render).
-//! Planetary tile scenes also reuse uploaded images and preview layer changes immediately.
+//! Planetary tile scenes also reuse uploaded images and show a layer change at once on the globe.
 
 use rustgis_ui_egui::RustGisApp;
 use serde_json::{Value, json};
@@ -40,7 +40,9 @@ fn wait_for_frame(h: &mut egui_kittest::Harness<'_, RustGisApp>) {
         if !h.state().map.drawing() && cache::in_flight() == 0 && cache::generation() == tiles {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: legacy polling for a settled GPU frame
+        // Each pass already paints and steps 40 frames (above), so a yield between passes is
+        // enough for the tile and frame workers: no timer wait is needed.
+        std::thread::yield_now();
     }
 }
 
@@ -200,7 +202,7 @@ fn zooming_a_planet_with_raster_tiles_reuses_the_gpu_frame() {
 }
 
 #[test]
-fn planet_layer_toggles_show_in_the_next_frame_and_stale_jobs_do_not_restore_them() {
+fn planet_layer_toggles_show_and_stale_jobs_do_not_restore_them() {
     use rustgis_ui_egui::rustgis_engine::{
         data::{GeometryType, io::read_geojson},
         map::{Renderer, Rgba, Symbol, TileKind, TileLayer},
@@ -226,14 +228,20 @@ fn planet_layer_toggles_show_in_the_next_frame_and_stale_jobs_do_not_restore_the
                 h.state_mut().run("layer.visibility", json!({"layer": id, "visible": visible})).expect("toggle");
                 h.step();
                 assert!(h.state().map.drawing(), "exact drawing runs off the UI thread");
+                // The globe previews the change in the next frame. A flat map keeps its last frame
+                // until the worker's exact one lands (#4801).
+                if projection == "mercator" {
+                    wait_for_frame(&mut h);
+                }
                 let image = h.render().expect("visibility preview");
                 let center = h.state().map.view_rect.expect("map").0.center();
                 let p = image.get_pixel(center.x.round() as u32, center.y.round() as u32);
-                assert_eq!(
-                    u16::from(p[1]) > u16::from(p[0]) * 2,
-                    visible,
-                    "{projection} GPU={gpu} visibility did not update immediately: {p:?}"
-                );
+                assert_eq!(u16::from(p[1]) > u16::from(p[0]) * 2, visible, "{projection} GPU={gpu} visibility did not update: {p:?}");
+            }
+            // Switched again while the worker draws: the frame of the first change isn't kept.
+            for visible in [true, false] {
+                h.state_mut().run("layer.visibility", json!({"layer": id, "visible": visible})).expect("toggle");
+                h.step();
             }
             wait_for_frame(&mut h);
             let image = h.render().expect("settled frame");
@@ -276,57 +284,54 @@ fn tiled_camera_playback_does_not_start_settling_jobs() {
     }
 }
 
-/// A flat map with raster tiles stays sharp while it moves (#568): its tiles are placed on the
-/// GPU and move with the camera, as vector meshes do, rather than a picture of the view being
-/// shifted and stretched until the motion settles; zoomed in far enough, the tiles for the new
-/// zoom are placed mid-motion.
+/// A flat map places its live tiles for the moving camera, including across tile zooms.
 #[test]
 fn raster_tiles_move_with_the_camera_on_the_gpu() {
-    use rustgis_ui_egui::rustgis_engine::map::{TileKind, TileLayer};
+    use rustgis_ui_egui::rustgis_engine::{
+        map::{TileKind, TileLayer},
+        render::rustgis_tiles::template::zoom_for,
+    };
     let _serial = one_at_a_time();
     serve_planet_tiles();
     let Some(mut h) = harness() else { return };
     let m = h.state_mut().session.map_mut();
     m.layers.clear();
     m.graticule = false;
-    m.tiles.push(TileLayer::new("Tiles", TileKind::Raster, "https://flat.test/{z}/{x}/{y}.png"));
+    // Leave room for a small zoom within level 2 and a larger one into level 3. With 256-pixel
+    // tiles `zoom_for` gives level 2 for a resolution in (25,822, 51,644] and level 3 for
+    // (12,912, 25,822]: 30,000 / 1.05 is about 28,571 (level 2), and / 1.35 more about 21,164
+    // (level 3).
+    m.camera.res = 30_000.0;
+    let tiles = TileLayer::new("Tiles", TileKind::Raster, "https://flat.test/{z}/{x}/{y}.png");
+    let (tile_size, max_zoom) = (tiles.tile_size, tiles.max_zoom);
+    m.tiles.push(tiles);
     // The harness drew a first frame of the sample: these edits bypass commands, so draw again.
     h.state_mut().map.invalidate();
     wait_for_frame(&mut h);
-    assert!(h.state().map.moves_on_gpu(), "the tiles are placed on the GPU, not drawn into a picture of the view");
+    assert!(h.state().map.moves_on_gpu() && h.state().map.shows_live_tiles(), "the GPU scene places live tiles");
     let before = h.state().map.full_frame_camera();
-    let wheel = |h: &mut egui_kittest::Harness<'_, RustGisApp>, steps: usize| {
-        for _ in 0..steps {
-            h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(450.0, 300.0)));
-            h.input_mut().events.push(egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0.0, 0.5),
-                phase: egui::TouchPhase::Move,
-                modifiers: Default::default(),
-                source: egui::MouseWheelSource::Wheel,
-            });
-            h.step();
+
+    // A pinch (`Event::Zoom`) for its exact factor; the wheel's zoom is covered by the other
+    // tests here.
+    for (factor, level) in [(1.05, 2), (1.35, 3)] {
+        let center = h.state().map.view_rect.expect("map rectangle").0.center();
+        h.input_mut().events.extend([egui::Event::PointerMoved(center), egui::Event::Zoom(factor)]);
+        h.step();
+        let app = h.state();
+        let camera = app.session.map().camera;
+        assert!(camera.res < before.res, "the gesture zoomed in");
+        assert_eq!(zoom_for(camera.res, tile_size, max_zoom), level, "tile level after zoom");
+        assert_eq!(app.map.scene_camera(), Some(camera), "the GPU scene followed the gesture immediately");
+        assert_eq!(app.map.full_frame_camera(), before, "the gesture reused the GPU scene");
+
+        if level == 3 {
+            // The first pass can place a parent while the new tile is requested, and uploads
+            // only advance during paints. Compare pixels once the new level is ready.
+            wait_for_frame(&mut h);
+            assert_eq!(h.state().map.full_frame_camera(), before, "the new tiles arrived in the same GPU scene");
         }
-    };
-    // A little: the same tiles, moved by the camera.
-    wheel(&mut h, 1);
-    let res = h.state().session.map().camera.res;
-    assert!(res < before.res && res > before.res / 1.1, "zoomed in a little: {} to {res}", before.res);
-    assert_eq!(h.state().map.full_frame_camera(), before, "the tiles move with the camera, not drawn again");
-    assert_gpu_picture_matches_cpu(&mut h);
-    // Further: the tiles for the new zoom, before the motion settles.
-    for _ in 0..200 {
-        if h.state().session.map().camera.res < before.res / 1.3 {
-            break;
-        }
-        wheel(&mut h, 1);
+        assert_gpu_picture_matches_cpu(&mut h);
     }
-    // Live tiles take the new zoom's tiles in the same scene (#635); otherwise a new scene does.
-    if !h.state().map.shows_live_tiles() {
-        assert_ne!(h.state().map.full_frame_camera(), before, "zoomed in past the tiles' own zoom, the new zoom's tiles are placed");
-    }
-    assert!(h.state().map.moves_on_gpu());
-    assert_gpu_picture_matches_cpu(&mut h);
 }
 
 /// Waiting for a live scene must include paints: tile uploads are paced in the GPU callback,
@@ -420,4 +425,205 @@ fn live_tiles_move_with_a_scene_shown_as_a_picture() {
     }
     assert!(shifted > 0, "some steps show the picture shifted and scaled, not drawn again");
     assert!(h.state().session.map().camera.res > start.res * 2.0, "zoomed out");
+}
+
+/// A tilted map zoomed past what its GPU scene holds needs a new scene. Made on the UI thread, it
+/// stopped the window each time (tessellating every layer), so a quick zoom, turn or tilt
+/// stuttered: it is made off the UI thread, the scene on screen following the camera meanwhile,
+/// and the map at rest gets the scene for where it rests.
+#[test]
+fn a_tilted_maps_new_scene_is_made_off_the_ui_thread() {
+    let _serial = one_at_a_time();
+    let Some(mut h) = harness() else { return };
+    h.state_mut().run("map.setPitch", json!({"pitch": 45.0})).expect("tilt");
+    wait_for_frame(&mut h);
+    assert!(h.state().map.moves_on_gpu(), "the tilted sample re-projects on the GPU");
+    let before = h.state().map.full_frame_camera();
+    assert_eq!(before.pitch, h.state().session.map().camera.pitch, "the scene is the tilted view's");
+    let mut left = false;
+    // At the map's centre, the zoom keeps the camera's centre: the zoom alone outgrows the scene.
+    let center = h.state().map.view_rect.expect("map").0.center();
+    for _ in 0..400 {
+        h.input_mut().events.push(egui::Event::PointerMoved(center));
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 0.5),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.step();
+        // Zoomed in past 0.7 of the scene's resolution, the scene no longer fits the view.
+        if h.state().session.map().camera.res < 0.7 * before.res {
+            left = true;
+            break;
+        }
+    }
+    assert!(left, "the wheel zoomed the tilted map in");
+    let cam = h.state().session.map().camera;
+    assert_eq!(h.state().map.full_frame_camera(), before, "the frame that outgrew the scene shows it");
+    assert_eq!(h.state().map.scene_camera(), Some(cam), "the scene on screen follows the camera");
+    assert!(h.state().map.moves_on_gpu());
+    assert!(h.state().map.drawing(), "the scene for the new camera is being made");
+    wait_for_frame(&mut h);
+    let shown = h.state().map.full_frame_camera();
+    assert_eq!((shown.center, shown.res, shown.pitch), (cam.center, cam.res, cam.pitch), "at rest, the scene is the view's");
+    assert!(h.state().map.moves_on_gpu());
+}
+
+/// A tilted map's camera that jumps at rest (a zoom box, a bookmark) moves the scene on screen
+/// while the worker makes the scene for it; one that jumps back before that lands moves it back,
+/// though the frame's camera is then the view's again and nothing is out of date.
+#[test]
+fn a_tilted_scene_follows_a_camera_that_jumps_away_and_back() {
+    let _serial = one_at_a_time();
+    let Some(mut h) = harness() else { return };
+    h.state_mut().run("map.setPitch", json!({"pitch": 45.0})).expect("tilt");
+    wait_for_frame(&mut h);
+    assert!(h.state().map.moves_on_gpu(), "the tilted sample re-projects on the GPU");
+    let a = h.state().session.map().camera;
+    assert_eq!(h.state().map.scene_camera(), Some(a));
+    let b = rustgis_ui_egui::rustgis_engine::map::Camera { res: a.res * 0.4, ..a };
+    h.state_mut().session.map_mut().camera = b;
+    h.step();
+    assert_eq!(h.state().map.full_frame_camera(), a, "the scene for the jump is made off the UI thread");
+    assert_eq!(h.state().map.scene_camera(), Some(b), "meanwhile the scene on screen follows the jump");
+    h.state_mut().session.map_mut().camera = a;
+    h.step();
+    assert_eq!(h.state().map.scene_camera(), Some(a), "back where it was made, the scene is drawn for the view again");
+    wait_for_frame(&mut h);
+    assert_eq!(h.state().map.scene_camera(), Some(a));
+}
+
+/// One turn of the mouse wheel over the map, a fraction of a zoom step.
+fn nudge(h: &mut egui_kittest::Harness<'_, RustGisApp>) -> rustgis_ui_egui::rustgis_engine::map::Camera {
+    wheel(h, 2.0)
+}
+
+/// Turns the wheel by `points` over the map's centre for a frame: the camera then.
+fn wheel(h: &mut egui_kittest::Harness<'_, RustGisApp>, points: f32) -> rustgis_ui_egui::rustgis_engine::map::Camera {
+    let center = h.state().map.view_rect.expect("map rectangle").0.center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(center),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, points),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+            source: egui::MouseWheelSource::Wheel,
+        },
+    ]);
+    h.step();
+    h.state().session.map().camera
+}
+
+/// A selection made just after a wheel zoom waits for the map to rest, and the scene on screen
+/// follows the camera meanwhile: on, and back to where the scene was made.
+#[test]
+fn a_scene_follows_the_wheel_while_a_selection_waits() {
+    let _serial = one_at_a_time();
+    let Some(mut h) = harness() else { return };
+    wait_for_frame(&mut h);
+    assert!(h.state().map.moves_on_gpu());
+    let a = h.state().session.map().camera;
+    let b = nudge(&mut h);
+    assert_ne!(a, b);
+    h.state_mut().run("select.rows", json!({"layer": "Cities", "rows": [0]})).expect("select");
+    for i in 0..2 {
+        let c = nudge(&mut h);
+        assert_eq!(h.state().map.scene_camera(), Some(c), "{i}");
+        assert_eq!(h.state().map.full_frame_camera(), a, "{i}: drawn on the UI thread");
+    }
+    // Back, in the frame of another change.
+    h.state_mut().session.map_mut().camera = a;
+    h.state_mut().run("select.rows", json!({"layer": "Cities", "rows": [1]})).expect("select");
+    h.step();
+    let camera = h.state().session.map().camera;
+    assert_eq!(h.state().map.scene_camera(), Some(camera), "left where the wheel took it");
+    wait_for_frame(&mut h);
+    let camera = h.state().session.map().camera;
+    assert_eq!((h.state().map.scene_camera(), h.state().map.full_frame_camera()), (Some(camera), camera));
+}
+
+/// A streamed read that lands while the map moves is drawn by the worker, and shown while it
+/// still moves; the scene follows the camera in every frame.
+#[test]
+fn a_read_landing_mid_zoom_is_drawn_off_the_ui_thread() {
+    use rustgis_ui_egui::rustgis_engine::{
+        data::{
+            Dataset, Feature, Geometry, GeometryType, Result,
+            source::{Batch, FeatureSource, Request, SourceInfo},
+        },
+        geom::{Coord, Extent},
+        map::source::SourceLayer,
+    };
+    /// One point, read when the test lets it.
+    struct Late(SourceInfo, Vec<Feature>, std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+    impl FeatureSource for Late {
+        fn info(&self) -> &SourceInfo {
+            &self.0
+        }
+        fn read(&self, _: &Request) -> Result<Batch> {
+            let _ = self.2.lock().unwrap().recv();
+            Ok(Batch {
+                features: self.1.clone(),
+                matched: 1,
+                complete: true,
+                skipped: 0,
+                unread_dates: Vec::new(),
+                rounded_dates: Vec::new(),
+                null_text: Vec::new(),
+                notes: Default::default(),
+                not_utf8: Vec::new(),
+                every_row: None,
+            })
+        }
+    }
+    let _serial = one_at_a_time();
+    let Some(mut h) = harness() else { return };
+    let mut ds = Dataset::new("Late", GeometryType::Point, Vec::new());
+    ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), Vec::new());
+    let info = SourceInfo {
+        name: "Late".into(),
+        geometry_type: GeometryType::Point,
+        fields: Vec::new(),
+        crs: "EPSG:4326".into(),
+        extent: Extent::new(-1.0, -1.0, 1.0, 1.0),
+        count: Some(1),
+        format: "Late",
+        indexed: false,
+        notes: Default::default(),
+        zm_dropped: false,
+        crs_block: None,
+    };
+    let (land, landing) = std::sync::mpsc::channel();
+    let source = Late(info, ds.features.to_vec(), std::sync::Mutex::new(landing));
+    h.state_mut().session.map_mut().add_streamed("Late", SourceLayer::from_path("late.gpkg", None, Box::new(source)));
+    h.state_mut().map.invalidate();
+    wait_for_frame(&mut h);
+    assert!(h.state().map.moves_on_gpu());
+    let rested = h.state().map.full_frame_camera();
+
+    let mut last = nudge(&mut h);
+    assert_eq!(h.state().map.full_frame_camera(), rested, "the scene moves on");
+    land.send(()).expect("the read is waiting");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let read =
+        |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Late").expect("Late").dataset.features.len();
+    // Out and in by turns, and a hair to the side: a new camera each frame, which a slow worker
+    // can't push out of the zoom's range or off the scene.
+    let mut points = -2.0;
+    while h.state().map.full_frame_camera() == rested {
+        assert!(std::time::Instant::now() < end, "not shown while the map moves");
+        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the worker draws meanwhile
+        h.state_mut().session.map_mut().camera.pan_px(0.01, 0.0);
+        let camera = wheel(&mut h, points);
+        points = -points;
+        assert_ne!(camera, last, "the map moves");
+        assert_eq!(h.state().map.scene_camera(), Some(camera), "the scene follows");
+        // A frame drawn here is for this camera, the worker's for an earlier one.
+        assert_ne!(h.state().map.full_frame_camera(), camera, "drawn on the UI thread");
+        last = camera;
+    }
+    assert_eq!(read(&h), 1);
 }

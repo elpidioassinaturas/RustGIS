@@ -53,6 +53,10 @@ On macOS the command-line tool is a separate `rustgis-cli-<version>-macos-<arch>
 the other packages include it (the Windows installers and the MSIX add `rustgis-cli` to every
 new terminal). `SHA256SUMS` lists the checksum of every file.
 
+On macOS, put the extracted `rustgis-cli` in `~/.local/bin`, or install it with Homebrew as
+shown below. **Test RustGIS** in the desktop Assistant checks that folder and the formula's
+path under the standard Homebrew prefix (`/opt/homebrew` on Apple Silicon, `/usr/local` on Intel).
+
 The AppImages carry update information, so tools such as Gear Lever can update them to the
 latest release. AppImageUpdate, and AppImageLauncher through the AppImageUpdate library, download
 only the parts that changed, with the `.zsync` file published beside each AppImage.
@@ -61,8 +65,9 @@ On Windows, `setup.exe` installs for your account in `%LOCALAPPDATA%\Programs\Ru
 no admin rights; the `.msi` installs for every user in `Program Files` and suits managed
 deployment (`msiexec /i RustGIS-<version>-windows-<arch>.msi /qn`, where `<arch>` is `x86_64` or
 `aarch64`). Both add a Start menu
-entry, open `.rgis` projects, list RustGIS under **Open with** for `.geojson`, and
-uninstall from **Settings › Apps**.
+entry, open `.rgis` projects, `.rgispkg` project packages and `.rgissetup`
+[setups](user-guide/workspace.md), list RustGIS under **Open with** for `.geojson`, and uninstall
+from **Settings › Apps**.
 
 RustGIS installed with `setup.exe` (by hand or by winget, which runs it) updates itself: **Help ›
 Check for Updates** shows a newer release's version and notes, and **Download and Install**
@@ -112,7 +117,7 @@ managers shortly after it is published (winget after Microsoft's review).
 
 ## From source
 
-RustGIS builds from source with a recent stable Rust toolchain (1.92 or later), a C compiler (for
+RustGIS builds from source with a recent stable Rust toolchain (1.95 or later), a C compiler (for
 the C code some dependencies bundle; see [Architecture](architecture.md#pure-rust)) and `curl`
 (to download the sample data).
 
@@ -150,14 +155,17 @@ RustGIS also runs in the browser, compiled to WebAssembly: open
 - **Open** and **Add Data** use the browser's file picker, and you can drop files on the page.
   GeoJSON, CSV, GeoTIFF, ASCII grids, `.rgis` projects and the other formats in
   [Data formats](user-guide/data-formats.md) work; pick or drop a Shapefile's `.shp` and `.dbf`
-  together (with its `.shx` and `.prj` if it has them), or its zip.
+  together (with its `.shx` and `.prj` if it has them), or its zip. A page that
+  [hosts your own copy](#let-the-hosting-page-open-and-save-files) can supply its own file picker.
 - **Save** and **Export** download the file. **Save As**, and the first **Save** of a project,
   ask for the file name first; the browser decides which folder downloads go to (Firefox, for
   one, saves to its Downloads folder unless told to ask). A project opened from a file is named
   after it, and **Save** downloads it under that name again. The browser doesn't tell RustGIS
   whether it saved a download (its save prompt can be cancelled), so **Save** keeps any unsaved
   changes, and **Save As** to a different name makes the project unsaved. Closing or leaving
-  the tab asks first while there are unsaved changes; an unchanged project stays clean.
+  the tab may ask first while there are unsaved changes, but browsers don't promise to (mobile
+  browsers often skip it when a tab is closed from the tab switcher), so check that the saved
+  file downloaded before you leave; an unchanged project stays clean.
 - The interface uses the built-in font, because a web page can't read installed fonts. Choosing
   Chinese, Japanese, Korean or Persian downloads a font for that script.
 - Process plugins (including Python plugins), and the formats read through GDAL or DuckDB,
@@ -174,6 +182,15 @@ WebGL2. Combine them with `&`, so a self-hosted build can link to
 
 `?registry=<address>` opens the Plugin Manager's Browse tab on another plugin registry for the
 visit; installing still asks first.
+
+`?setup=<address>` starts with a [setup](user-guide/workspace.md) (`.rgissetup`), so a class opens
+RustGIS alike from one link; on a self-hosted build, an address relative to the page's will do. Add
+`&project=<address>` to open the lesson's project in it. The setup is read first, for up to 15
+seconds, while the page says that RustGIS is loading: one that doesn't come, or can't be used, is
+said in a notice and the app starts without it. It can turn RustGIS's own
+[extensions](user-guide/index.md#extensions) on or off for the visit, as a setup file does, but
+installs nothing and leaves your own settings as they are. What the link says itself, such as `?blank` or `?lang=`, comes
+before the setup, and the setup's server must allow the browser to fetch it (CORS).
 
 Links can carry data too: `?data=<address>` adds a file by its web address (any format Add Data
 reads, downloaded in the background; repeat it for up to 16, and the map zooms to the first that
@@ -195,7 +212,9 @@ builds the project on the fly. Its maps, layers, symbology and view open as save
 shares a styled map. The project replaces the start-up one, so `?data=`, `?stac=`, `?style=`,
 `?tiles=` and `?zarr=` are left out beside it (a notice says so). The data the project points to
 is read as it would be from a saved file, and its servers must allow the browser to fetch it
-(CORS), as must the project's.
+(CORS), as must the project's. A project from the internet reaches only the internet: an address
+it names on this computer or the local network isn't read, and a notice says how many and names
+the first three.
 
 `?stac=<address>` opens STAC Search on a [STAC](https://stacspec.org) item or collection: an
 item's footprint is drawn and its default asset (its true-colour `visual` image, else its first
@@ -207,7 +226,7 @@ opens a Sentinel-2 scene of Lake Geneva.
 `?embed` runs the app inside another page, as the [Python package's notebook widget](python.md)
 does: it starts blank, keeps its settings in memory rather than in the browser, and exchanges
 the project with the page that frames it through `postMessage` (the messages are described in
-`apps/rustgis-web/src/embed.rs`).
+`apps/rustgis-web/src/embed.rs`). The hosting-page hook below is not available there.
 
 ### Install the web app
 
@@ -299,6 +318,62 @@ Docker Desktop's containerd image store),
 publishes one image for both. The app itself is WebAssembly, so it is compiled once, on the
 machine that builds it, whichever platforms the image is for.
 
+### Let the hosting page open and save files
+
+A page that hosts your own copy of the web app (a JupyterHub or HPC portal, an institutional
+deployment of the Docker image) can supply the file picker and the save for the files on its
+server. Define `window.rustgisHost` in a script on the page itself, before the app's module
+starts. The members are optional and are read each time they are used; the app is unchanged
+when the object, or a member, is missing. Under `?embed` the whole object is ignored (`pick`,
+`save` and `onReady`), and a notice says so when the page's `rustgisHost` has any of them as a function.
+
+```html
+<script>
+  window.rustgisHost = {
+    // Open, Add Data and the other file pickers. Answer null to leave it to "This computer".
+    async pick({ purpose, extensions, multiple }) {
+      if (purpose !== "data" && purpose !== "project") return null;
+      return [{ name: "parcels.geojson", bytes: new Uint8Array(await (await fetch("/mnt/parcels.geojson")).arrayBuffer()) }];
+    },
+    // Save, Save As and every export. Answer true when you stored the file.
+    async save({ name, bytes }) {
+      const r = await fetch("/mnt/" + encodeURIComponent(name), { method: "PUT", body: bytes });
+      return r.ok;
+    },
+    // Once the app has started: add data or open a project in the running map.
+    onReady(api) {
+      window.rustgis = api; // api.addUrl(url, name?), api.openProjectUrl(url)
+    },
+  };
+</script>
+```
+
+- `pick` is given the app's own word for what is asked (`data`, `project`, `shapefile`, `item`,
+  `geolibre`, `qgisProject`, `ramp`, `layout`, `plugin`, `shortcuts`, `script`, `picture`,
+  `assistantPicture`, `dxf`, `text`, `marker` or `toolfile`; answer `null` for one you don't
+  know), the file extensions the app's own dialog offers for it (lowercase, no dots; empty when
+  that dialog has no filter), and whether several files may be picked. It answers a list of `{name, bytes}` (a
+  `Uint8Array` or an `ArrayBuffer`, held to the limits of the browser's own picker) and
+  `{name, url}` entries, `null` to fall through to the browser's dialog, or `[]` for the host
+  having cancelled. A `url` entry is added as data (Add Data's *From URL* path, so GeoTIFF,
+  FlatGeobuf, GeoParquet and PMTiles are still read in ranges) or, for `project`, opened as the
+  project; other pickers refuse it. A relative address is read against the page's. At most 256
+  entries are taken, and the first when only one file is asked for; each one left out is said
+  in a notice. If you answer `null` after the browser stopped counting the click as
+  the user's, the app shows its own file panel instead of the browser's chooser.
+- `save` answers `true` when it stored the file and anything else to have the browser download
+  it as usual. If it throws or its promise rejects, an error notice says so and the browser
+  downloads the file instead, so it is never lost. The project still counts as unsaved afterwards, as it does after a download.
+- `onReady(api)` is called once. `api.addUrl(url, name)` adds data by its web address and
+  `api.openProjectUrl(url)` opens a project by its address, as `?data=` and `?project=` do, but
+  into the running map; both queue the command for the next frame and throw when the address is
+  not usable or 64 are already waiting.
+- Dropping files on the page, the other file dialogs and the phone apps don't use it.
+
+Only script on the page's own origin can define the object, so it gives a page that frames
+the app from another origin nothing. The Python package's Qt widget defines a `rustgisHost` of
+its own in its host page, which is a different window from the app's, so the two never meet.
+
 ### The command line in Docker
 
 `ghcr.io/opengeos/rustgis-cli` holds the [command line](cli.md), `rustgis-cli`, on a slim Debian,
@@ -319,22 +394,25 @@ GeoLibre programs aren't in the image. To build it yourself:
 
 RustGIS uses an installed sans-serif when it finds one (Segoe UI, San Francisco, Arial, Inter,
 Noto Sans, Open Sans or DejaVu Sans) and falls back to a built-in face. Set
-`RUSTGIS_BUILTIN_FONTS=1` to always use the built-in face.
+`RUSTGIS_BUILTIN_FONTS=1` to use the built-in face and skip installed script, CJK and symbol
+fallbacks too; interactive apps can still download fallback fonts, while headless callers
+with this override cannot use installed or cached script fallbacks.
 
 ## Settings, data and cache folders
 
-The desktop app and the command line keep their files in three folders:
+The desktop app and the command line keep their files in these folders:
 
 | Folder | Holds | Windows | macOS | Linux |
 | --- | --- | --- | --- | --- |
 | Settings | preferences (`prefs.json`), the crash log, AI Assistant sign-ins and skills | `%APPDATA%\RustGIS` | `~/Library/Application Support/RustGIS` | `$XDG_CONFIG_HOME/rustgis` (`~/.config/rustgis`) |
-| Data | installed plugins and what they remember (`plugins/settings/`), the GeoLibre runner and recovery copies of unsaved work | `%LOCALAPPDATA%\RustGIS` | `~/Library/Application Support/RustGIS` | `$XDG_DATA_HOME/rustgis` (`~/.local/share/rustgis`) |
-| Cache | GDAL and DuckDB conversions | `%LOCALAPPDATA%\RustGIS\cache` | `~/Library/Caches/RustGIS` | `$XDG_CACHE_HOME/rustgis` (`~/.cache/rustgis`) |
+| Data | installed plugins and what they remember (`plugins/settings/`), the GeoLibre runner, and recovery copies and the record of unsaved changes (`recovery/`; safe to delete when RustGIS is closed) | `%LOCALAPPDATA%\RustGIS` | `~/Library/Application Support/RustGIS` | `$XDG_DATA_HOME/rustgis` (`~/.local/share/rustgis`) |
+| Cache | GDAL and DuckDB conversions, downloaded fallback fonts (`fonts/`) | `%LOCALAPPDATA%\RustGIS\cache` | `~/Library/Caches/RustGIS` | `$XDG_CACHE_HOME/rustgis` (`~/.cache/rustgis`) |
+| Packages | ArcGIS packages (`.ppkx`, `.mpkx`, `.lpkx`, `.mpk`, `.lpk`) unpacked, each to a folder of its own; a saved project can point into them, so they are yours to keep, move or delete, not a cache. **Ask Where to Unpack Packages** in the desktop app unpacks each to a folder you choose instead | `%USERPROFILE%\Documents\RustGIS\Packages` | `~/Documents/RustGIS/Packages` | `RustGIS/Packages` in your documents folder: `$XDG_DOCUMENTS_DIR`, else the one `user-dirs.dirs` in `$XDG_CONFIG_HOME` (else `~/.config`) names, else `~/Documents` |
 
-Set `RUSTGIS_CONFIG_DIR`, `RUSTGIS_APP_DATA_DIR` or `RUSTGIS_CACHE_DIR` to use another folder
+Set `RUSTGIS_CONFIG_DIR`, `RUSTGIS_APP_DATA_DIR`, `RUSTGIS_CACHE_DIR` or `RUSTGIS_PACKAGES_DIR` to use another folder
 instead, for a portable install on a USB drive, for example. The folder is used as is, and RustGIS
-keeps the same files in it (`plugins/`, `geolibre/` and `recovery/` in the data folder, `gdal/` and `duckdb/`
-in the cache folder). `RUSTGIS_PLUGINS_DIR`, `RUSTGIS_GDAL_CACHE` and `RUSTGIS_DUCKDB_CACHE` name
+keeps the same files in it (`plugins/`, `geolibre/` and `recovery/` in the data folder, `gdal/`, `duckdb/`
+and `fonts/` in the cache folder). `RUSTGIS_PLUGINS_DIR`, `RUSTGIS_GDAL_CACHE` and `RUSTGIS_DUCKDB_CACHE` name
 the plugins folder and the GDAL and DuckDB caches themselves, ahead of these.
 
 ## If RustGIS closes unexpectedly

@@ -52,6 +52,32 @@ when the next word looks like base64: it has a digit or punctuation (a sentence-
 `.,!?;:)` at its end doesn't count), has 16 characters or more, or has 8 or more with a capital
 after the first letter. So a very short Basic credential such as `YTpi` is kept.
 
+A download a server refuses has its error say what the server answered: the status, then the start of
+its answer as plain text (at most 200 characters, an HTML page as its title, without braces, brackets, parentheses or
+angle brackets), as Add From Service's details show it. A request that carried a login, token, key, user
+or password keeps only the status when the answer holds any of them: the answer is left out whole, never
+partly hidden. What is looked for is each value the request carried (a Basic header's user and password
+too, and a login's key even if the login was revoked while the request waited), raw, with its percent escapes
+read (`%2F` or `%2f`) and with a JSON string's escapes read (`\u0053`, `\/`), in the
+first 16 KiB of the body and in the headers kept for the details (not in others), each as received and as it
+would be shown (spaces collapsed, parentheses dropped, a header as its `name: value` line); an HTML page's
+character references (`&amp;`) are decoded only in the excerpt shown, not in the rest of the body. A value of
+fewer than 4 characters counts only as a word of its own (a key `abc` is repeated by `key abc` and not
+by `abcdef`), and a value another program holds, or an echo spelled any other way, isn't found. Of the
+address itself, its user, password and the values of query parameters named as secrets (`key`, `token`,
+`signature` and the like) are looked for; a key written into its path (`https://host/v1/<key>/tiles`)
+isn't, so an answer that repeats the path keeps its excerpt. Signed S3
+requests and Copernicus Data Space tokens keep only the status. On the desktop and the command line, a
+file opened by its address and read in parts (a cloud-optimized GeoTIFF, a PMTiles archive, a
+FlatGeobuf or GeoParquet file) says it for its first read, the part from its first byte (its
+header) or, for a GeoParquet file, a read of its last bytes (its footer), as does a connection's test tile; its
+later parts and a tile service's map tiles keep only the status. In the web app the browser reads these
+parts, and their errors keep only the status. An
+answer not read whole (cut short by the request's timeout, or a Cancel while it came) is still
+checked for secrets in what came; it then keeps no excerpt, its error says only the status, and its
+details keep the headers kept for them. The network diagnostic record never holds the answer; the error notice of a refused
+download can hold the excerpt, as described above.
+
 Notices and request errors redact a known address before attaching its failure reason, so a
 token or signature does not hide the HTTP status or other explanation. The complete query and
 fragment are omitted, including values with unescaped spaces. For an unknown URL embedded in
@@ -105,6 +131,9 @@ still identify private data, so review copied diagnostics before sharing them.
   **By Place or Address** and **Geocode Addresses** can also use Komoot's Photon, PDOK's Locatieserver (the
   Netherlands), the U.S. Census Bureau (U.S. addresses), or a server you specify;
   geocoding sends the address values you choose from your table or layer.
+- **Find Address Here** (the map's right-click menu) sends the clicked coordinates to
+  OpenStreetMap's Nominatim; `map.reverseGeocode` sends the coordinates you give it to Nominatim,
+  Komoot's Photon or a server you specify.
 - **Directions** sends the route's start, stops and destination to FOSSGIS's public Valhalla
   server by default. The Directions pane asks for consent before sending places and remembers
   that choice. The `map.route` command can also use a server you specify.
@@ -135,6 +164,19 @@ still identify private data, so review copied diagnostics before sharing them.
   request names the grid (such as `us_noaa_conus.tif`), which tells the server roughly which
   region's data you work with. On the desktop a grid is kept in RustGIS's app data folder
   (`datum-grids`) and not downloaded again; the web app downloads it once a session.
+- **Publish › Share As › Web Layer › To GeoLens** sends the GeoLens server you choose the layer's
+  features and fields (its definition query applied), the layer's name, the description and tags
+  you type, the project's title and file name, and RustGIS's version, with the connection's API key. **Analyze** only reads the
+  server's capabilities. Nothing goes until you pick a saved connection in the pane. When a
+  project's GeoLens items were published through a connection this computer doesn't have, the
+  pane asks before its first request to that server, once per opened project. See
+  [Publishing to GeoLens](user-guide/sharing.md#publishing-to-geolens).
+- Publishing a whole map to GeoLens (`share.publishGeoLens` with `"target": "webMap"`) sends the
+  same for every feature layer on the map, each raster's data, the
+  map's name, description, view, bookmarks, styles, groups and layer names, a small picture of the map, and a list
+  of what doesn't carry over. Hidden layers are left out unless you name them or this map's own
+  publish has sent them before. **Analyze** lists the layers and fields first and sends none of it. See
+  [Publishing a whole map](user-guide/sharing.md#publishing-a-whole-map).
 - Web data, remote rasters, cloud storage, database connections and online catalogs contact
   their configured servers. Searches may send keywords, coordinates, an area of interest,
   dates or filters; authenticated connections also send the credentials or tokens required by
@@ -181,8 +223,11 @@ you ask. It does not upload your project. On Windows, **Download and Install** t
 the release's installer and its `SHA256SUMS` from GitHub's release downloads, only when you
 choose it. The web app checks its own site for service-worker
 updates when it loads and returns to view, and fetches app icons from `assets.rustgis.app`.
-It downloads language fonts from that asset server when needed. The web GeoLibre tools
-download their runner from jsDelivr when needed; the tool list is cached between visits.
+The desktop, phone and web apps automatically download fallback fonts from `assets.rustgis.app`
+when text needs glyphs that the current fonts lack; native apps keep them in the font cache
+for offline restarts. These requests download font files, not the text or project. The web
+GeoLibre tools download their runner from jsDelivr when needed; the tool list is cached between
+visits.
 
 ## Website analytics
 
@@ -200,5 +245,5 @@ words of a site search.
 
 You can block analytics with a content blocker or your browser's tracking protection; the sites
 work normally without them. Analytics run only on the sites we host: the measurement ID is added
-when those sites are deployed, so the desktop app, the command line and any copy you build
-yourself never load them.
+when those sites are deployed, so the desktop app, the command line, the Android and iOS apps
+and any copy you build yourself never load them.

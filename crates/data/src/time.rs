@@ -3,7 +3,7 @@
 //! date a map shows); everything is UTC.
 
 use crate::date::{civil_from_days, days_from_civil, days_in_month};
-use crate::value::Value;
+use crate::value::ValueRef;
 
 /// The years an instant may fall in: far past any data, small enough that day counts can't
 /// overflow.
@@ -137,19 +137,19 @@ pub enum Kind {
 /// What kind of time a value is, if it reads as one: numbers from 1e11 are milliseconds since
 /// 1970 and from 1e8 seconds; whole numbers from 1000 to 9999 are years; text is a date, as are
 /// dates and date-times.
-pub fn kind_of(v: &Value) -> Option<Kind> {
-    match v {
-        Value::Date(_) | Value::DateTime(_) => Some(Kind::Text),
-        Value::Int(i) => number_kind(*i as f64),
-        Value::Float(x) => number_kind(*x),
-        Value::Text(s) => {
+pub fn kind_of<'a>(v: impl Into<ValueRef<'a>>) -> Option<Kind> {
+    match v.into() {
+        ValueRef::Date(_) | ValueRef::DateTime(_) => Some(Kind::Text),
+        ValueRef::Int(i) => number_kind(i as f64),
+        ValueRef::Float(x) => number_kind(x),
+        ValueRef::Text(s) => {
             let t = s.trim();
             match plain_number(t) {
                 Some(x) => number_kind(x),
                 None => parse_text(t).map(|_| Kind::Text),
             }
         }
-        Value::Null | Value::Bool(_) => None,
+        ValueRef::Null | ValueRef::Bool(_) => None,
     }
 }
 
@@ -172,16 +172,18 @@ fn number_kind(x: f64) -> Option<Kind> {
 }
 
 /// The instant a value names, read as `kind` (`None` for a value that isn't one). Dates and
-/// date-times name theirs whatever the kind, a time without a zone read as UTC.
-pub fn instant(v: &Value, kind: Kind) -> Option<f64> {
-    if let Some(us) = v.temporal_key() {
+/// date-times name theirs whatever the kind, a time without a zone read in `zone`, its field's
+/// ([`crate::Field::zone`]), or as UTC without one.
+pub fn instant<'a>(v: impl Into<ValueRef<'a>>, kind: Kind, zone: Option<crate::zone::Zone>) -> Option<f64> {
+    let v = v.into();
+    if let Some(us) = v.moment_key(zone) {
         return Some(us as f64 / 1000.0);
     }
     let x = match v {
-        Value::Int(i) => Some(*i as f64),
-        Value::Float(x) => Some(*x),
-        Value::Text(s) => plain_number(s.trim()),
-        Value::Null | Value::Bool(_) | Value::Date(_) | Value::DateTime(_) => return None,
+        ValueRef::Int(i) => Some(i as f64),
+        ValueRef::Float(x) => Some(x),
+        ValueRef::Text(s) => plain_number(s.trim()),
+        ValueRef::Null | ValueRef::Bool(_) | ValueRef::Date(_) | ValueRef::DateTime(_) => return None,
     };
     let t = match (kind, x) {
         // Epoch times only as the field's were recognised (1900 to 2100, at their scale): a stray
@@ -207,12 +209,12 @@ const LIMIT_MS: f64 = 3.0e16;
 
 /// The kind most of a field's values read as, and the share of the non-empty values that do
 /// (looking at up to `sample` rows).
-pub fn detect<'a>(values: impl Iterator<Item = &'a Value>, sample: usize) -> Option<(Kind, f64)> {
+pub fn detect<'a, V: Into<ValueRef<'a>>>(values: impl Iterator<Item = V>, sample: usize) -> Option<(Kind, f64)> {
     const KINDS: [Kind; 4] = [Kind::EpochMs, Kind::EpochS, Kind::Year, Kind::Text];
     let mut counts = [0usize; KINDS.len()];
     let count = |counts: &[usize], k: Kind| KINDS.iter().position(|x| *x == k).and_then(|i| counts.get(i)).copied().unwrap_or(0);
     let mut seen = 0usize;
-    for v in values.filter(|v| !matches!(v, Value::Null) && !text(v).is_some_and(|s| s.trim().is_empty())).take(sample) {
+    for v in values.map(Into::into).filter(|v| !v.is_null() && !text(*v).is_some_and(|s| s.trim().is_empty())).take(sample) {
         seen += 1;
         if let Some(c) = kind_of(v).and_then(|k| KINDS.iter().position(|x| *x == k)).and_then(|i| counts.get_mut(i)) {
             *c += 1;
@@ -223,7 +225,7 @@ pub fn detect<'a>(values: impl Iterator<Item = &'a Value>, sample: usize) -> Opt
     // Years and text dates mix (`1958`, `1958-03-01`): counted together as text, which reads both.
     let (text, years) = (count(&counts, Kind::Text), count(&counts, Kind::Year));
     let (kind, n) = if matches!(kind, Kind::Text | Kind::Year) && text > 0 { (Kind::Text, text + years) } else { (kind, *n) };
-    (n > 0 && seen > 0).then(|| (kind, n as f64 / seen as f64))
+    (n > 0 && seen > 0).then_some((kind, n as f64 / seen as f64))
 }
 
 /// A number written plainly (`2015`, `-12`, `1451070887.19`): text such as `1e3`, `+2015` or
@@ -238,9 +240,9 @@ fn plain_number(s: &str) -> Option<f64> {
 }
 
 /// A text value's text.
-fn text(v: &Value) -> Option<&str> {
+fn text(v: ValueRef<'_>) -> Option<&str> {
     match v {
-        Value::Text(s) => Some(s.trim()),
+        ValueRef::Text(s) => Some(s.trim()),
         _ => None,
     }
 }
@@ -451,6 +453,7 @@ impl Civil {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Value;
 
     fn d(s: &str) -> f64 {
         parse_text(s).unwrap_or(f64::NAN)
@@ -505,17 +508,17 @@ mod tests {
         let (k, share) = detect(vals.iter(), 500).unwrap_or((Kind::EpochMs, 0.0));
         assert_eq!(k, Kind::Text);
         assert!((share - 2.0 / 3.0).abs() < 1e-9, "{share}");
-        assert_eq!(instant(&Value::Int(1958), Kind::Year), Some(d("1958-01-01")));
-        assert_eq!(instant(&Value::Text("1958".into()), Kind::Text), Some(d("1958-01-01")));
-        assert_eq!(instant(&Value::Int(1_425_168_000), Kind::EpochS), Some(d("2015-03-01")));
-        assert_eq!(instant(&Value::Bool(true), Kind::Text), None);
+        assert_eq!(instant(&Value::Int(1958), Kind::Year, None), Some(d("1958-01-01")));
+        assert_eq!(instant(&Value::Text("1958".into()), Kind::Text, None), Some(d("1958-01-01")));
+        assert_eq!(instant(&Value::Int(1_425_168_000), Kind::EpochS, None), Some(d("2015-03-01")));
+        assert_eq!(instant(&Value::Bool(true), Kind::Text, None), None);
         // Outliers in a field of years or epoch times read as no date, not a far-off one.
         for v in [Value::Int(0), Value::Int(20_150_301), Value::Float(1e18)] {
-            assert_eq!(instant(&v, Kind::Year), None, "{v:?}");
+            assert_eq!(instant(&v, Kind::Year, None), None, "{v:?}");
         }
-        assert_eq!(instant(&Value::Float(1e300), Kind::EpochMs), None);
-        assert_eq!(instant(&Value::Int(42), Kind::EpochMs), None);
-        assert_eq!(instant(&Value::Int(0), Kind::EpochS), None);
+        assert_eq!(instant(&Value::Float(1e300), Kind::EpochMs, None), None);
+        assert_eq!(instant(&Value::Int(42), Kind::EpochMs, None), None);
+        assert_eq!(instant(&Value::Int(0), Kind::EpochS, None), None);
     }
 
     #[test]
@@ -523,8 +526,8 @@ mod tests {
         let vals =
             [Value::parse("2015-03-01", crate::FieldType::Date), Value::parse("2015-03-01T12:00:00+02:00", crate::FieldType::DateTime)];
         assert_eq!(detect(vals.iter(), 500), Some((Kind::Text, 1.0)));
-        assert_eq!(instant(&vals[0], Kind::Year), Some(d("2015-03-01")));
-        assert_eq!(instant(&vals[1], Kind::Text), Some(d("2015-03-01T10:00:00Z")));
+        assert_eq!(instant(&vals[0], Kind::Year, None), Some(d("2015-03-01")));
+        assert_eq!(instant(&vals[1], Kind::Text, None), Some(d("2015-03-01T10:00:00Z")));
     }
 
     #[test]
@@ -540,7 +543,9 @@ mod tests {
         assert_eq!(steps(d("2015-01-01"), d("2015-12-31"), Unit::Month, 3, 1000).len(), 4);
         assert_eq!(steps(0.0, 1e15, Unit::Hour, 1, 50).len(), 50);
         assert!(steps(f64::NAN, 1.0, Unit::Day, 1, 50).is_empty());
-        assert_eq!(add(f64::MAX, Unit::Year, i64::MAX), add(f64::MAX, Unit::Year, i64::MAX));
+        // A step that overflows the calendar stops at its last year instead of wrapping.
+        assert_eq!(Civil::of(add(f64::MAX, Unit::Year, i64::MAX)).year, MAX_YEAR);
+        assert_eq!(Civil::of(add(0.0, Unit::Year, i64::MIN)).year, -MAX_YEAR);
         assert_eq!(Unit::for_span(365.0 * DAY_MS), Unit::Month);
         assert_eq!(Unit::from_code("Months"), Some(Unit::Month));
         assert_eq!(Unit::from_code("dayss"), None);

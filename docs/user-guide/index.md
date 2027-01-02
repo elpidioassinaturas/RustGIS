@@ -8,10 +8,13 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
 | [Web Data](web-data.md) | Public web services and catalogs: STAC, Overture Maps, OpenStreetMap, NASA, open-data portals, satellite embeddings |
 | [Supported Data Formats](data-formats.md) | Every format RustGIS reads and writes, how to add it, and its limits |
 | [Maps and Basemaps](maps.md) | Basemaps and web tile layers, projections, the 3D globe, view effects and navigation |
+| [Coordinate Systems and Accuracy](coordinates.md) | How coordinates are kept, transformed and measured, what RustGIS is suited for today, and its known limits |
 | [Cartography](cartography.md) | Symbology, labeling, layer effects and graphics |
 | [Editing](editing.md) | Creating and modifying features, data design, the clipboard and pop-ups |
 | [Analysis](analysis.md) | Selection and SQL queries, geoprocessing, the GeoLibre tools, guided workflows, imagery, data cubes and time series |
 | [Expressions](expressions.md) | The expression language of queries, filters and Calculate Field: grammar, operators, functions |
+| [Data Loss Codes](loss-codes.md) | What each data loss code means, where it is said and what to do about it |
+| [Known Limitations](known-limitations.md) | The size, sampling, web app and datum grid limits in one place, with links to the full rules |
 | [Layouts and Reports](layouts.md) | Page layouts, map series, reports, presentations and notebooks |
 | [Sharing](sharing.md) | Exports, packages and open-format web maps, layers, styles and scenes |
 | [Workspace](workspace.md) | Linked views, the Browser view, animation, profiles, offline areas, customizing the ribbon |
@@ -46,6 +49,8 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
   reorders layers. A layer that isn't selectable is skipped by the Select tool's clicks and boxes
   on the map; Select By Attributes, Select Layer By Location and the attribute table still select
   in it, since they name the layer.
+  Right-click one layer for its menu: among its items, **Transparency** (0 to 100 %) sets how
+  see-through it is, one Undo step per change, as the Symbology pane's does.
   **Pick several layers** with ++ctrl++ (++cmd++ on a Mac) and click to add or drop one, or
   ++shift++ and click to take the rows from the last one clicked; the layer clicked last,
   outlined, is the one the Style and Data tabs act on. Right-click one of them to zoom to them
@@ -84,12 +89,24 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
   mask whose layer the map lacks is cleared, and said. Pasted into a group (on it, or on one of
   its layers), the copies go in it at the top, copied groups too. Scripts use `layer.copy` and
   `layer.paste`.
+  **Copy Symbology** in a layer's menu keeps how the layer is drawn (its symbology, labels,
+  transparency, layer and feature blend, drop shadow and glow, stacked strokes and fills, symbol levels, marker
+  rotation, chart, symbol-by expressions and reference scale; for a raster, its style,
+  transparency and blend), and **Paste Symbology** puts it on that layer, or on every layer picked
+  in the list at once, as one Undo step. A layer keeps its name, data, visibility, scale range,
+  definition query, display filters and layer mask. Feature layers take the symbology of a layer with the
+  same geometry and rasters that of a raster; a layer that can't draw it (another geometry, a field
+  the symbology classes by that it lacks, fewer bands than the style draws, no colour table for a
+  Colormap) is left as it is and named in a notice. A raster's custom stretch limits, class breaks,
+  class values and hidden values are kept as set, in the units of the layer they were copied from,
+  and a notice says so. Scripts use `layer.copySymbology` and
+  `layer.pasteSymbology`.
   The Style and Data tabs act on the layer selected here. The tabs at the top of the left pane
   switch it between **Layers**, **Browser** and **Data Sources** (also in **View › Windows**).
   The planet button above the list switches the map between the Earth and other celestial bodies.
 - **Map view**: one tab per map and layout. The buttons at the top right zoom in, zoom out and go
   to the full extent; the north arrow and scale bar sit in the corners (on a rotated or tilted
-  map, click the north arrow to face north and look straight down); tile credits at the bottom right.
+  map, click the north arrow to face north and look straight down); the credits of its tile layers and other layers at the bottom right.
 - **Panes** (right): Tools (geoprocessing), Symbology, Labeling, Layer Properties, History,
   Bookmarks, Editing, Workflows, Script, SQL, the AI Assistant and more. Open them from **View › Windows** or the commands that use
   them. Each pane opened gets a tab at the top, in the order opened: click a tab to show its pane,
@@ -99,10 +116,10 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
   and closes it when it is. **Pane Sets** keep the tabs open.
 - **Status bar**: the scale (type one, or pick from the list), the zoom level, bearing and pitch
   (click them to face north and look straight down again), the pointer's coordinates (click them
-  to step through decimal degrees, DMS, UTM and MGRS; see [Coordinate readouts](maps.md#coordinate-readouts)),
-  the coordinate system (click it to change the
-  projection), the selection count (with a button to clear it), the latest notice (click to open
-  **Diagnostics**), a **Diagnostics** button, the last draw time, the frame rate and a **GPU**/**CPU**
+  to step through map coordinates (the map's own system, the default), decimal degrees, DMS, UTM, MGRS and layer coordinates (the active layer's projected system); see [Coordinate readouts](maps.md#coordinate-readouts)),
+  the coordinate system (click its button to
+  change the projection), the selection count (with a button to clear it), the latest notice (click
+  to open **Messages**), a **Messages** button, the last draw time, the frame rate and a **GPU**/**CPU**
   renderer switch. While agents control the desktop app, it also shows the MCP relay or file bridge.
 
 **Command Search** (++ctrl+k++, or the box at the top right) finds commands and geoprocessing
@@ -119,29 +136,132 @@ end, by double-clicking a tab, or with ++ctrl+f1++ (++cmd+f1++ on macOS, where F
 key). Click a tab to peek at its commands while collapsed. When the window is narrower than the
 ribbon, arrows at its ends scroll it.
 
+A submenu that lists more than 12 fields, bands or colour ramps starts with a search box: type part
+of a name to keep only the rows that contain it, whatever its case. ++down++ goes from the box to
+the rows. ++esc++ clears the text, and on an empty box closes the menu.
+
 ### Messages
 
 Open **View › Windows › Messages**, click the status-bar notice or **Messages** button,
-or search for **Messages** in Command Search (`ui.pane.diagnosticLog`). This troubleshooting
-history is separate from **Help › Diagnostic Monitor**, which still shows performance metrics.
+or search for **Messages** in Command Search (`ui.pane.diagnosticLog`). The pane is separate from
+**Help › Diagnostic Monitor**, which shows performance metrics.
 
-Messages are collected even while the pane is closed. The newest entries appear first, with
-a UTC timestamp, severity, and source (such as the command id or Network). Expand **Technical
-details** for failed requests: their address, method, observed HTTP status and duration when
-available. Native connection failures and timeouts are identified when the transport knows
-them; an opaque browser failure does not claim a status or a specific DNS, CORS, or connection cause.
+#### Needs attention
 
-Use **All**, **Errors**, **Warnings**, **Info**, or **Network failures** to filter the history
-(**Network failures** also lists the notes below about omitted absences). **Copy diagnostics**
-copies the filtered entries and their technical details, including folded details, as plain
-text: oldest entry first, with UTC Unix-millisecond timestamps, where the pane shows the newest
-first and a UTC date and time. **Clear** clears all entries, not just the selected filter. Closing
-or reopening the pane does not clear it.
+**Needs attention** lists what in the project needs your attention now, such as a layer whose
+data couldn't be read. The status-bar badge (**2 need attention**) shows how many and opens this
+tab; with nothing to attend to, the badge is hidden. Each row names the layer and says why,
+with actions for that layer: **Repair Data Source…** on desktop repairs a link to a local file, and
+**Select layer** finds the layer in Contents; the browser opens uploaded data again with
+**Add Data**. Under the cause, a line says what to do (the error code's advice when there is
+one, else the entry below's), and **Learn more** opens that advice's guide entry. Expand
+**Details** for the exact text: the error code when there is one, the full source path and the
+system's message. Rows that cleared during this session appear under **Resolved**. The tab says what
+needs attention now; **History** keeps what happened, such as the failed read when the project
+opened. Scripts and agents get the same rows, with what to do, from `project.needsAttention`.
+
+##### A layer's data source can't be read { #source-unreadable }
+
+RustGIS couldn't read the file or table this layer's data comes from, so the layer stays in the
+project without its data. The file may have moved, been renamed or deleted, or not be readable
+as its format.
+
+**What to do:** Use Repair Data Source… to point the layer at a readable copy of the data, or
+restore the file and open the project again.
+
+For a layer from a database or service: Check that its database or service can be reached, then
+open the project again. If it needs a login, use Log In… on its connection in Data Sources.
+
+For data kept in the project: Add the layer's data to the map again from its original file.
+
+In the browser, which can't reach a file by its path, add the file again with **Add Data**.
+
+##### Features with invalid geometry { #geometry-invalid }
+
+Check Geometry found features in this layer whose shapes break the rules for valid geometry,
+such as a ring that crosses itself or isn't closed, or that it couldn't finish checking. Tools
+that read their shapes may give wrong results for them or leave them out.
+
+A feature flagged only as too complex to check wasn't shown to break a rule, though other problems
+listed with it were. If the check ran out of memory, run it on that feature alone; if it reached
+the work limit, which applies to each feature, simplify the feature instead.
+
+**What to do:** Use Repair Geometry on the layer, or edit the features listed, then run Check
+Geometry again to confirm they're fixed.
+
+The row appears when you run **Check Geometry** on a layer, never on its own: one row for the
+layer, with how many features it flagged and of what kinds. **Select flagged** selects them.
+**Repair Geometry…** opens that tool's form with the layer filled in: choose its settings and run
+it there. It writes a new layer and leaves the flagged one as it is, so run Check Geometry on the
+repaired layer, or edit the original features and then use **Check again**. **Check again** runs
+the check on the layer whatever is selected; its definition query and the processing extent, if
+set, still limit which features it reads.
+**Show features** lists them a page at a time, each with what is wrong in plain words and
+**Zoom to** and **Select** for that feature. When the check read only some of the layer's
+features (a selection, its definition query or the processing extent), the row says how many it
+covered; the others weren't checked. A later check of only some features updates the row for
+those features alone: the others keep what the earlier check found.
+A very large feature (more than about 500 vertices) is listed with the names of its problems
+rather than a description of where they are. An edit to the layer's shapes after the check marks
+the row **Needs rechecking**, and Undo of the edit makes it current again. Until you use **Check
+again**, the list shows what the check found, without comparing it with the features now, and
+**Select flagged**, **Zoom to** and **Select** wait for the check. A check of only some features
+then leaves the row as it was and says so: check the whole layer. Check results last for the
+session: after the project is opened again, nothing is listed until the check runs again. Scripts
+and agents list the features with `attention.features`.
+
+When a flagged feature is fine as it is (drawn that way on purpose, or checked on site), use
+**Exclude…** on the feature, or on the row for every feature it lists or for the whole layer, and
+say why in the field that appears: the reason is required and saved with the project. Excluded
+features leave the row's count and the badge; the row says how many are excluded, and goes when
+all of them are. **Show excluded**, under the rows, lists each layer's exclusions by reason, with
+how many features the latest check flagged of them and **Include** to bring them back; for a layer
+not checked whole since the project opened, it counts shapes, as features with the same shape share
+one exclusion. Undo takes
+back an Exclude or Include. A feature is matched by its shape: once you edit it, the next check
+flags it again. After the project is opened again, a layer with excluded features shows **Not
+checked** until you use **Check again**, which applies the exclusions to what it finds; it isn't
+counted in the badge. A copy of the layer (Duplicate Map, Copy and Paste) keeps its exclusions; an
+export of its features doesn't carry them. A project with exclusions needs this version of RustGIS
+or later to open. Scripts and agents use `attention.exclude`, `attention.include` and
+`attention.exclusions`. On the phone, the reason is typed in the phone's own text field, opened from
+the box under **Exclude…**.
+
+#### History
+
+Messages are collected even while the pane is closed. The newest entries appear first, one line
+each: a mark for its severity (a red disc for an error, an amber triangle for a warning, a blue
+ring for information) and what happened in plain words. A command's messages sit under a line
+with the UTC time, the command's name and what it worked on (a layer or table); a message no
+command said shows its own time. Hover over a time for its date.
+
+Click a line to open it. An entry that has a code shows **What happened** and **What to do** for
+that code (built into RustGIS, so they read offline) and **Learn more**, which opens the code's
+entry in the guide; then the [loss code](loss-codes.md) and what it did to the data (`changed.truncated`
+data changed), where the message came from, and the message exactly as it was said, with its
+error code, paths and the system's words. Failed requests also show their address, method,
+observed HTTP status and duration when available. Native connection failures and timeouts are
+identified when the transport knows them; an opaque browser failure does not claim a status or a
+specific DNS, CORS, or connection cause. **Undo to before this** takes the project back to before
+that command, and the changes after it, while Undo still reaches it.
+
+An error also shows briefly in the map's corner: the command it came from and the cause in a
+line or two. **Show in Messages** opens its entry here, and the status bar keeps the same short
+form until the next message. A message over 2 KB is cut here; **Copy whole message** beside **Show
+in Messages** copies all of it.
+
+Use **Show** at the top for **All**, **Errors**, **Warnings**, **Info**, **Network failures** or
+**Data losses** (**Network failures** also lists the notes below about omitted absences).
+**More › Copy diagnostics** copies the shown entries and their technical details, including
+folded details, as plain text: oldest entry first, with UTC Unix-millisecond timestamps, where
+the pane shows the newest first. **More › Report a Problem…** opens Report a Problem, and
+**More › Clear history** clears all entries, not just the ones shown. Closing or reopening the pane does not
+clear it.
 
 A map tile a server doesn't have (HTTP 404, or 410 where it is gone) is routine, as is a Zarr
 store's absent chunk, so each isn't listed. One **Network** note per server says that such
 absences are omitted, naming the first address. Past 64 servers one more note says that further
-servers aren't listed. A note that has left the 500 entries, or a **Clear**, lets its server be
+servers aren't listed. A note that has left the 500 entries, or **Clear history**, lets its server be
 noted again.
 
 The last 500 entries are kept in memory for this session, including across project changes;
@@ -153,6 +273,24 @@ A credential field in the middle of a line is removed when its value is one word
 a value of several words reads as prose and is kept (`… password: correct horse battery`).
 Review copied diagnostics for private layer names or file paths before sharing them.
 
+### Report a Problem
+
+**Help › Report a Problem** (also in the Messages pane, and the Help menu on macOS) shows, in
+one window, what a bug report needs from this session: the RustGIS version, the system, the
+graphics the map is drawn with, whether the last run closed normally, each bug met this session
+with its incident reference and where in RustGIS it happened, what needs attention in the
+project (each row's kind, layer, count and status, with the error code and file of a source that
+couldn't be read), the last 50 commands from the
+[session log](workspace.md#session-log) as Script pane lines that run them again, and the whole Messages history. A command that
+failed says its error; one whose parameters were cut or had a secret taken out, or that a script
+can't run, says so in a comment. Logins and secrets are removed as in Messages, with the same
+limits; file paths and layer names stay.
+
+You can edit the text: **Copy** copies it as you leave it, so delete anything you don't want to
+share. **Report on GitHub…** copies it too and opens a new bug report with the version and system
+filled in; paste the diagnostics into its logs field. Opening the form sends GitHub only the
+version and system; the diagnostics go when you paste them and submit.
+
 ## The ribbon
 
 | Tab | Groups |
@@ -160,14 +298,14 @@ Review copied diagnostics for private layer names or file paths before sharing t
 | **Home** | Project (New Map, New Layout), Navigate (Pan, Bookmarks, Full Extent, Zoom In/Out, Previous/Next, Zoom Box, Planar/First-Person, Identify, Locate [By Coordinates, By Place or Address], Directions), Add (Basemap, Add Data, Data Sources, [Web Data](web-data.md)), Selection (Select, Select By Attributes, Select By Location, Clear, Zoom To, Attributes), Inspect (Measure, Infographics) |
 | **Data** | Layer Templates, Data Source (Repair Source); for a feature layer: Definition Query, Table, Selection, Data Design, Archiving, Relationship and Export; for a raster layer: Information and Export; then Offline and Feature Cache |
 | **Style** | For the layer selected in Layers. A feature layer: Visibility Range, Effects, Drawing, Drawing Effects, Extrusion for polygons (with Faces and Light and Shadow once on) and Layer. A raster layer: Visibility Range, Effects, Compare, Raster Effects, Rendering, Enhancement and Layer. Both: Styles |
-| **Labeling** | For the feature layer selected in Layers: Labels (Label, Properties), Label Class (Class, Field), Text Symbol (Size, Color, Bold, Halo), Label Placement and Label Range. Whatever is selected: Map Labeling (Lock, Pause, View Unplaced, Convert) |
+| **Labeling** | For the feature layer selected in Layers: Labels (Label, Properties), Label Class (layer heading, Class, Field), Text Symbol (Size, Color, Bold, Halo), Label Placement and Label Range. Whatever is selected: Map Labeling (Lock, Pause, View Unplaced, Convert) |
 | **Edit** | Manage Edits (Edit, Save, Undo, Redo, Status, Save to PostGIS and Discard PostGIS Edits on the desktop while a [PostGIS layer is loaded for editing](data.md#editing-postgis-tables), Settings, Templates, Topology), Snapping, Features (Create, Delete, Edit Vertices, Modify), Tools, Elevation, Corrections, Graphics, Graphics and Text, Clipboard |
-| **Analyze** | Geoprocessing (History, Tools, Model Builder, Script, SQL, Environments), Tasks (the Tasks pane; Task: Record Task, New Task From History, Import Task, run a task), AI (AI Assistant), Portal (Feature Analysis, Raster Analysis), Workflows, Raster (Raster Functions, Function Editor), Tools (the tool gallery), Selection, Notebook |
+| **Analyze** | Geoprocessing (History, Tools, Model Designer, Script, SQL, Environments), Tasks (the Tasks pane; Task: Record Task, New Task From History, Import Task, run a task), AI (AI Assistant), Portal (Feature Analysis, Raster Analysis), Workflows, Raster (Raster Functions, Function Editor, Process), Tools (the tool gallery), Selection, Notebook |
 | **View** | Display (Graticule, GPU Rendering), View (Globe, Projection, Global; Local on the desktop), Effects, Scene, Windows, Navigation, Link, Workspace, Animation, Time (Time Slider), Profile (Profile; Time Series on the desktop) |
 | **Publish** | While a layout is open, its groups first (Page, Map Frames, Map Surrounds, Shapes, Text, Export); then Report, Presentation, Output (Export Map, Export Features, Print Map, Capture To Clipboard, Report, Presentation, Export To 3D), Package, Share As, Layout, Save As, Thumbnail |
 | **Plugins** | Plugins (Plugin Manager, Install From File, Browse Plugins), Extensions (the [Extensions](#extensions) window), plus a group for each enabled [plugin](../plugins.md) with commands or tools; a plugin with its own tab adds that tab instead |
-| **Settings** | Theme (the theme list, Follow the System, Interface Scale), Customize (Ribbon, Quick Access), Language (interface language and worldview), Start-up (Start With, Projection, Extent), Autosave on the desktop |
-| **Help** | Performance (Diagnostic Monitor), Learn (Learning Resources), Help (About, Check for Updates on the desktop, Command Search, Shortcuts) |
+| **Settings** | Theme (the theme list, Follow the System, Interface Scale), Customize (Ribbon, Quick Access), Language (interface language and worldview), Start-up (Start With, Projection, Extent, Basemap), Autosave on the desktop |
+| **Help** | Performance (Diagnostic Monitor), Learn (Learning Resources), Help (About, Report a Problem, Check for Updates on the desktop, Command Search, Shortcuts) |
 | **Imagery** | The [Imagery extension](#extensions)'s tab, after Help, while it is on (it is off until you turn it on): Ortho Mapping, Reality Mapping, Alignment, Image Analysis, Image Classification, Imagery Sharing, Mensuration, Imagery Tools |
 
 The tabs stay the same whatever is selected: Style, Labeling and Data act on the layer selected in Layers.
@@ -178,17 +316,21 @@ Extensions are optional parts of RustGIS that you turn on or off. Unlike a
 [plugin](../plugins.md), an extension ships with RustGIS: there is nothing to download or install.
 **Plugins › Extensions** opens the Extensions window, which lists each extension with a switch,
 what it adds and where it shows. An extension with a tab of its own adds that tab after Help
-(before plugins' own tabs) while it is on; one without a tab adds a group to the Plugins tab.
+(before plugins' own tabs) while it is on; one without a tab adds its buttons to RustGIS's own
+tabs, or a group to the Plugins tab.
 
 | Extension | Default | Adds |
 | --- | --- | --- |
-| **Imagery** (`imagery`) | Off | The Imagery tab: Ortho Mapping, Reality Mapping, Alignment (Georeference), Image Analysis, Image Classification (with Deep Learning Tools), Imagery Sharing, Mensuration and Imagery Tools, and their commands (`imagery.*`, `dl.*`, and the `raster.*` commands those groups run) |
+| **Imagery** (`imagery`) | Off | The Imagery tab: Ortho Mapping, Reality Mapping, Alignment (Georeference), Image Analysis, Image Classification (with Deep Learning Tools), Imagery Sharing, Mensuration and Imagery Tools (Indices, Pixel Editor), and their commands (`imagery.*`, `dl.*`, and the `raster.*` commands those groups run). Process (clip and resample a raster), Mosaic Rasters, Project Raster and Polygons to Raster aren't part of it and always run |
+| **AI Assistant** (`assistant`) | On | The [AI Assistant](assistant.md) pane, with its buttons in Analyze › AI and View › Windows (`ui.pane.assistant`). The [MCP server](../mcp.md) (`rustgis-cli mcp`, and the desktop app's MCP Relay) and `rustgis-cli ask` aren't part of it and run either way |
 
-While an extension is off, its tab, its buttons, its Workflows pane sections and its commands in
-Command Search and the AI Assistant's command search are hidden. Its commands are refused with a
-message naming the extension, whoever runs them: a script, a model, the command line, Python or
-the assistant. Hiding the extension's tab in Settings › Customize › Ribbon only hides the tab; the
-commands still run.
+While an extension is off, its tab, its pane, its buttons, its Workflows pane sections and its
+commands in Command Search, the Keyboard Shortcuts editor, the Quick Access Toolbar and the AI
+Assistant's command search are hidden. Its commands are refused with a message naming the
+extension, whoever runs them: a shortcut, a script, a model, the command line, Python or the
+assistant. Shortcuts and Quick Access buttons you gave them are kept and come back with it.
+Hiding the extension's tab in Settings › Customize › Ribbon only hides the tab; the commands still
+run.
 
 The desktop and web apps start each extension at its default and remember your choices (the
 `extensions` setting). A setting saved by a newer RustGIS that names extensions this version
@@ -207,8 +349,20 @@ rustgis-cli run --sample --cmd extension.list \
 `extension.enable` takes `"enabled": true` or `false` (default `true`) and refuses other values.
 
 Menus with checkboxes stay open while you change options: stack or show web basemaps, combine
-Visual and Camera Effects, or customize Ribbon tabs and Quick Access buttons. Click outside
-the menu to dismiss it. The time slider's Layers menu likewise stays open while binding layers.
+Visual and Camera Effects, or customize Ribbon tabs and Quick Access buttons. **View ›
+Graticule ▾**, **Publish › Page Size** and **Settings › Language › Worldview** hold several
+settings, so picking one leaves them open too; **Use System**, or a system taken from its list,
+still closes the Graticule menu. Click outside a menu, or press ++esc++, to dismiss it. The time
+slider's Layers menu likewise stays open while binding layers.
+
+**Settings › Customize › Ribbon** also hides single groups: open the arrow beside a tab and clear the
+groups you don't use. Style and Data list the groups of both vector and raster layers. Hiding only
+clears the ribbon: every command still runs, and Command Search finds it. Settings and Help always
+show whole. From a notebook showing the app ([Python](../python.md)),
+`m.run_in_app("ui.customizeRibbon", tab="Style", group="Effects")` hides a group, or shows it again;
+the Script pane doesn't run commands of the interface. A group's name there is the English one,
+whatever the interface language; a plugin's group on the Plugins tab is `plugin:` and the plugin's id,
+and on a tab of the plugin's own it is the label in its `plugin.json`.
 
 ## Projects
 
@@ -229,12 +383,16 @@ it does not follow symbolic links. Avoid `..` after a symlinked directory; choos
 data location instead.
 
 On the backstage's **Start** or **New** page, choose a blank **Map**, the **World Atlas** sample or
-**Open…**. **Save** and **Save As** write the project, named after its file; a project opened
+**Open…**. In the desktop app, **Recent Projects** below them lists the last 10 projects opened or
+saved, newest first, with each one's name and folder: click one to open it (RustGIS asks first
+about unsaved changes), or **Remove** to take it off the list. A project that has gone says so and
+leaves the list. **Save** and **Save As** write the project, named after its file; a project opened
 from a file is named after that file too. See [Project items](data.md#project-items) for the
 other files RustGIS reads and writes.
 
 Changes to the project are commands, and each can be undone (++ctrl+z++) and redone
-(++ctrl+y++). Undo keeps the last 40 changes; starting or opening another project clears it.
+(++ctrl+y++). Undo and Redo keep up to 200 changes combined, within the [memory budget](analysis.md#analysis-workflows).
+Starting or opening another project clears the history.
 A number dragged or a colour picked in a picker is one change, however far it moves. A number
 typed into a control that changes the map or a layout right away is one change too: it is set
 when you press ++enter++ or click elsewhere, and ++esc++ brings back the value from before. A value
@@ -415,8 +573,8 @@ tooltip says what to do; no notification offers Reload Data, which can't read su
 
 ### Publish to source
 
-`source.publish` writes a layer's edits back over the Shapefile or `.geojson` file it was read
-from, so the file that other people and programs read holds them. Use **Source File State** in
+`source.publish` writes a layer's edits back over the Shapefile, `.geojson` file or GeoParquet it
+was read from, so the file that other people and programs read holds them. Use **Source File State** in
 Command Search (`source.syncState`) to compare the layer and its file before publishing.
 
 #### Shapefile
@@ -429,16 +587,27 @@ refuses, with nothing written, when:
   `both`): writing would overwrite that change;
 - the layer was read otherwise than the file reads now (by an older RustGIS), so rows that
   weren't edited could change;
-- the file, read and written again, wouldn't be the same file: shapes with Z or M values, records
-  without a shape, multipatches, records marked deleted, text with spaces before it, numbers with
-  more digits than RustGIS holds exactly, columns of a type RustGIS doesn't write (memo, binary),
-  text in a code page RustGIS can't write. The message names what would change and where;
+- the file, read and written again, wouldn't be the same file: shapes of a kind with heights or
+  measures (such as PolylineZ) when none has a value, records without a shape, multipatches,
+  records marked deleted, text with spaces before it, numbers with more digits than RustGIS holds
+  exactly, columns of a type RustGIS doesn't write (memo, binary), text in a code page RustGIS
+  can't write. The message names what would change and where;
 - the file can't hold the layer as it is: a feature without a shape, a field name longer than 10
-  bytes, text in characters the file's code page lacks.
+  bytes, text in characters the file's code page lacks;
+- the layer's coordinate system was defined anew, and the new `.prj` would no longer name the
+  vertical system of its heights.
+
+Heights (Z) and measures (M) are written back with their vertices. A Shapefile has one kind of
+shape, so when a layer gets its first height, or loses its last, the file's kind changes (Point to
+PointZ, for example), and the publish says so.
 
 The file keeps its code page (its `.cpg` and the language driver in its `.dbf`), each column's
-width, decimals and type where the values still fit, and its `.prj`. A column that can't hold
-an edited value gets one that can, and a notice names it with its old and new form; a field
+width, decimals and type where the values still fit, and its `.prj`. A float (`F`) column holds
+numbers in exponent notation too (`1.50000000000e+03`, as ArcGIS writes them): values not
+edited keep their text where their record can be matched to the file's (its shape unchanged and
+found once), and are otherwise written as the same number in fixed-point text where it fits; a
+value fixed-point text can't hold exactly is written in exponent notation. A column that can't
+hold an edited value gets one that can, and a notice names it with its old and new form; a field
 deleted or renamed in the layer leaves its column out of the file, and a notice names it too. A layer read in another
 coordinate system than its `.prj` names, including one assigned with Define Projection, gets a
 `.prj` for that system, said too. A shape that wasn't edited is
@@ -465,7 +634,9 @@ should putting one back fail too, the message names the temporary file that hold
 Shapefile, so it can be renamed back by hand. Sidecars RustGIS doesn't write, such as `.shp.xml`
 metadata, are left alone. The spatial indexes that would no longer match (`.qix`, `.sbn`, `.sbx`)
 are removed where they can be; one that can't be (held open by another program) is left, and
-should be deleted before that program uses the file.
+should be deleted before that program uses the file. Once the new parts have landed, the hidden
+copies of the old ones are removed too; a copy that can't be removed is left beside the
+Shapefile, and the publish names it so it can be deleted.
 
 This rollback needs RustGIS to keep running. Replacing several Shapefile parts is not atomic:
 a process crash or power loss between renames can leave a mixed or incomplete set. Keep an
@@ -488,12 +659,16 @@ For `.geojson`, publish also checks that the source is unchanged, that it still 
 at the last sync, and that both the original and the edited layer survive a read/write. It keeps
 the document's kind (FeatureCollection, Feature or bare geometry), a collection's name, and
 feature ids. Ordinary integer coordinate text stays integer text when the value is unchanged.
-Whitespace and member order may change.
+Whitespace and member order may change. A legacy `crs` member is kept, and the layer is written
+back in the system it names (Swiss LV95 coordinates stay LV95); a layer whose coordinate system
+was defined again since is refused.
 
-Publish refuses a rewrite that would change foreign members, a legacy `crs` member, Z values,
+Publish refuses a rewrite that would change foreign members, Z values,
 a geometry the reader simplifies, nested properties it reads as text, duplicate object keys,
-or number text the writer would spell differently (such as `1.00` or `1E3`). The message says
-why; the original file stays unchanged. A file with feature ids requires the same internal row
+number text the writer would spell differently (such as `1.00`, `1E3`, or a decimal below
+0.00001 such as `0.000004`, which it writes `4e-6`), a property that mixes numbers and text
+(read as a text column, its numbers would be written as text), or a file that doesn't read whole
+(a feature the reader skips). The message says why; the original file stays unchanged. A file with feature ids requires the same internal row
 ids in the same order: adding, deleting or reordering rows is refused when their external ids
 couldn't be preserved, and the same holds for a layer without fields whose features mix absent,
 null and object `properties`. Absent or null `properties` are kept only in a layer without fields:
@@ -516,6 +691,60 @@ the layer produces a notice naming the properties left out. Afterward the
 layer takes the file's read-back values and its new sync point, without changing the project
 format. Undo changes the layer, and shows it as edited; it does not undo a write to the file.
 
+#### GeoParquet
+
+A layer copied into the project from a GeoParquet on this computer (not one read in place) can be
+published to it. One copied with chosen columns, from a geometry column other than the main one,
+or in a coordinate system given to Add Data can't, as the file couldn't be written back as it
+was: Add Data says so. The whole file is written again in the form it had: the same columns in the same
+order with the same types, each column's compression (at its default level, which a file doesn't
+record), row groups of its largest group's size, its Parquet version and its metadata, with the
+`geo` metadata's `bbox` and geometry types set for the rows written. A GeoParquet 2.0 file stays
+2.0: its geometry column keeps Parquet's `GEOMETRY` type with its coordinate system, each row
+group's statistics give its box and geometry types, and it has a bbox column only if it had one.
+A shape of one part keeps the type the file has such shapes in, `Polygon` or `MultiPolygon` for
+example; in a file with both, all take the more common one, and the publish says how many had the other.
+The rows stay in the layer's order: unlike Export, a publish doesn't sort them in space. A
+pandas range index is updated for the rows written. A row group's declared sort order isn't kept,
+and the publish says so. When the
+`geo` metadata says polygon rings wind counterclockwise, a ring wound the other way is turned, an
+outer ring to counterclockwise and a hole to clockwise (judged at its lowest, then leftmost, point,
+so a ring that crosses itself turns as its outline does), including any the file held the other
+way; the publish says how many rings in how many rows it turned. The shapes are the same, their
+points in the other order. A ring with no way round, its points in a line or touching itself at
+that lowest point, is written as it is, and the same notice counts it. In longitude and latitude, a ring that loops around a pole is
+written as it is, as its winding says which side is inside. It refuses, with nothing written, when:
+
+- the file changed since the layer was read, or reads otherwise now;
+- it has columns RustGIS doesn't read (lists, maps, structs, binary columns, another geometry
+  column), or nested columns read as JSON text: the message names them, as writing it again
+  would lose them;
+- a column has a type RustGIS doesn't write back as it was (decimals, unsigned integers, INT96
+  and time-of-day values), or its geometry column is Parquet's `GEOGRAPHY` type or holds geometry
+  collections;
+- reading it says anything (a value rounded, for example), or it splits into layers of
+  several geometry types;
+- the layer's fields aren't the file's (one added, removed, renamed or of another type), or its
+  coordinate system was changed since it was read;
+- a column is compressed differently in different row groups;
+- the layer has measures (M) and the file is a GeoParquet 1, which has a place only for heights (Z);
+- a value doesn't fit its column (a whole number past a 32-bit column, a number a single-precision
+  column rounds, no value in a column that takes none, text that isn't JSON in a JSON column): the
+  message names each column and how many values;
+- its `geo` metadata isn't JSON, so its `bbox` can't be set for the rows written;
+- a column chunk carries key-value metadata of its own, which this version of RustGIS can't keep,
+  or its footer is longer than 64 MiB to inspect safely;
+- its largest row group, read twice at once (the file, and the file written), is more than the
+  memory RustGIS can take for it now. A file written as one large group can need about four
+  times the layer's memory; write it again in smaller row groups to publish to it. The edited
+  layer then no longer matches its file: keep the edits first (Export Features, for example),
+  add the rewritten file, and make the edits again in that layer.
+
+A refused publish writes nothing; use Export Features to keep the edits in a new file. A publish
+that goes ahead writes the file beside the old one, checks it, and renames it over the old one
+under the same lock as for a Shapefile; cancellation or failure before then leaves the file
+unchanged.
+
 #### Running a publish
 
 On the desktop, make the layer active and choose **Publish to Source** in Command Search; it runs
@@ -529,21 +758,41 @@ with `{"layer":"parcels"}`.
 | ++ctrl+k++ | Command search |
 | ++ctrl+n++ / ++ctrl+o++ / ++ctrl+s++ | New / Open / Save project |
 | ++ctrl+shift+s++ | Save project as |
-| ++ctrl+z++ | Undo |
+| ++ctrl+z++ | Undo; while drawing a line, polygon or measurement, remove its last vertex |
 | ++ctrl+y++ / ++ctrl+shift+z++ | Redo |
 | ++ctrl+t++ | Attribute table |
+| ++ctrl+e++ | Export Features (the active layer) |
 | ++ctrl+f1++ | Collapse or expand the ribbon |
 | ++ctrl+equal++ / ++ctrl+minus++ | Zoom in / out |
 | ++home++ | Full extent |
 | ++esc++ | Back to Explore; cancel a sketch |
-| ++delete++ | Delete selected features; with Edit Vertices, the chosen vertex; in a layout, the selected element |
+| ++backspace++ | While drawing a line, polygon or measurement on the map, remove its last vertex (in the layer list it still removes the selected layers) |
+| ++delete++ | Delete selected features; in the attribute table, only its selected rows; with Edit Vertices, the chosen vertex; in a layout, the selected element; in the layer list, remove the selected layers (++backspace++ too) |
 | ++ctrl+d++ | Duplicate the selected layout element |
 | Arrow keys / ++shift++ + arrow keys | Nudge the selected layout element / nudge it further |
+| Arrow keys / ++enter++ | In the attribute table, move the current cell / edit it |
+| ++tab++ / ++shift+tab++ | While typing in a table cell, keep the value and edit the next / previous cell |
 | ++alt+shift+right++ / ++alt+shift+left++ | Indent the active layer into the group above it / outdent it out of its group |
 | ++alt+shift+up++ / ++alt+shift+down++ | Move the active layer up / down one step in the Layers pane |
-| ++f2++ | Rename the active layer |
-| ++ctrl+c++ / ++ctrl+x++ / ++ctrl+v++ | Copy / Cut / Paste features |
+| ++f2++ | Rename the active layer; on the map and layout tabs, and in a layout, the map or layout in view |
+| ++ctrl+a++ | Select every feature of the active layer; in the attribute table, of the layer it shows; in a text field, its text |
+| ++ctrl+c++ / ++ctrl+x++ / ++ctrl+v++ | Copy / Cut / Paste features; in the layer list, Copy and Paste the selected layers |
 
 On macOS, ++cmd++ takes the place of ++ctrl++. **Help › Shortcuts** lists them all in the app,
 from the same table the app runs them from. While you type in a text field, undo and redo take
 back its typing, not the project's last change.
+
+++delete++, ++f2++ and the arrow keys act on the part of the window you last clicked, dragged or
+scrolled in. Click a layer in the Layers pane and ++delete++ removes it (Undo brings it back),
+whatever is selected on the map; click or scroll the map and it deletes the selected features
+again. When ++delete++ has nothing to act on, a notice says why. In the
+[attribute table](analysis.md#the-attribute-table) the arrow keys move between cells (and
+++shift++ with an arrow does nothing there); on the map they pan it, and in a layout they nudge the selected element.
+
+Copy and Paste follow it too. In the Layers pane they copy and paste the selected layers, as **Copy
+Layer** and **Paste Layer** in a layer's menu do: the copies go above the active layer, or at the
+top of its group. Copying layers puts their names on the clipboard as text, and Paste adds the
+layers while the clipboard still holds those names; features or text copied after that are what
+Paste takes next, in the Layers pane as on the map. Cut does nothing in the Layers pane: copy a
+layer, then remove it with ++delete++. ++ctrl+a++ is left alone in a layout and in Model Designer,
+where there are no features to select.

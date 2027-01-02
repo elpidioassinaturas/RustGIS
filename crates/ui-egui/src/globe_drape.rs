@@ -50,6 +50,16 @@ pub(crate) struct DrapeKey {
     pub rev: u64,
     /// Streamed layers' reads finished so far.
     pub sources: u64,
+    /// Source detail is independent of the drape texture's capped pixel density (#3750).
+    tile_detail: u32,
+}
+
+impl DrapeKey {
+    /// Captures source detail inside the map view's `with_display_scale` scope. The fallback
+    /// scale of 1 is used only without that scope, where a drape draws at logical resolution.
+    pub(crate) fn new(rev: u64, sources: u64) -> Self {
+        Self { rev, sources, tile_detail: render::rustgis_tiles::template::detail(1.0).to_bits() }
+    }
 }
 
 struct Drape {
@@ -113,7 +123,18 @@ impl GlobeDrape {
             let boxes = g.drape_extents(w, h, margin);
             let max_side = ctx.input(|i| i.max_texture_side).clamp(256, 4096) as u32;
             let view = drape_view(map, w, h, drape_ppp, detail, &boxes);
-            let pictures = render::render_globe_drape(map, &view, &boxes, max_side);
+            // Sync streamed sources for the globe on the live map first (while moving, `paint_map`
+            // calls `prepare` before `settling` runs `sync_view`; the return value isn't needed
+            // here because any read still on its way bumps `DrapeKey.sources` when it lands and
+            // triggers a rebuild), then draw the flat Web Mercator drape from a clone that leaves
+            // reads alone so switching its projection doesn't reset the live map's streamed
+            // windows (#4370). Adopt the clone's caches back onto `map` (as `tilt_drape` does) so
+            // resident layers keep the projection caches built for the drape across rebuilds.
+            let _ = render::sync_view(map, &view);
+            let mut copy = map.clone();
+            copy.leave_reads();
+            let pictures = render::render_globe_drape(&mut copy, &view, &boxes, max_side);
+            map.adopt_caches(&copy);
             if pictures.is_empty() {
                 self.drape = None;
                 return false;
@@ -253,12 +274,31 @@ mod tests {
     }
 
     #[test]
+    fn changing_display_detail_rebuilds_the_drape() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::isolate_account_test("globe_drape::tests::changing_display_detail_rebuilds_the_drape") {
+            return;
+        }
+        render::rustgis_tiles::template::set_sharp(true);
+        let ctx = egui::Context::default();
+        let mut m = globe(10.0, 20_000.0);
+        let mut d = GlobeDrape::default();
+        for (display, time) in [(1.0, 0.0), (2.0, 1.0), (1.0, 2.0)] {
+            render::rustgis_tiles::template::with_display_scale(display, || {
+                let key = DrapeKey::new(0, 0);
+                assert!(d.prepare(&ctx, &mut m, key, 0, 200.0, 150.0, display, time));
+                assert_eq!(d.drape.as_ref().map(|d| d.built), Some(time), "a new source detail redraws the drape");
+            });
+        }
+    }
+
+    #[test]
     fn a_picture_behind_the_horizon_gives_no_empty_mesh() {
         // Zoomed out, facing 70°E: the drape's margin runs past the antimeridian, so its second
         // picture (180°–170°W) is all on the far side. Its empty mesh crashed egui-wgpu.
         let ctx = egui::Context::default();
         let mut m = globe(70.0, 20_000.0);
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut d = GlobeDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
         assert_eq!(d.drape.as_ref().map(|d| d.patches.len()), Some(2));
@@ -272,7 +312,7 @@ mod tests {
     fn zooming_out_draws_a_wider_drape_and_keeps_it() {
         let ctx = egui::Context::default();
         let mut m = globe(10.0, 500.0);
-        let key = DrapeKey { rev: 0, sources: 0 };
+        let key = DrapeKey::new(0, 0);
         let mut d = GlobeDrape::default();
         assert!(d.prepare(&ctx, &mut m, key, 0, 800.0, 600.0, 1.0, 0.0));
         // Out past the margin: drawn again, coarser and wider ...
@@ -313,7 +353,7 @@ mod tests {
             let mut m = globe(15.0, 20_000.0);
             m.body = "moon".into();
             m.camera.center = lonlat_to_merc(Coord::new(15.0, lat));
-            let key = DrapeKey { rev: 0, sources: 0 };
+            let key = DrapeKey::new(0, 0);
             let mut d = GlobeDrape::default();
             assert!(d.prepare(&ctx, &mut m, key, 0, 1100.0, 800.0, 2.0, 0.0));
             let mut rebuilt = 0;
@@ -323,7 +363,7 @@ mod tests {
                 let built = d.drape.as_ref().map(|d| d.built);
                 assert!(d.prepare(&ctx, &mut m, key, 0, 1100.0, 800.0, 2.0, i as f64 / 60.0));
                 let pixels: usize =
-                    d.drape.as_ref().into_iter().flat_map(|d| &d.patches).map(|p| p.2.size().iter().product::<usize>()).sum();
+                    d.drape.as_ref().into_iter().flat_map(|d| &d.patches).map(|p| p.2.resolution().iter().product::<usize>()).sum();
                 assert!(pixels <= 2_097_152, "navigation textures grew to {pixels} pixels");
                 rebuilt += usize::from(d.drape.as_ref().map(|d| d.built) != built);
                 let g = Globe::new(&m.camera, 1100.0, 800.0);
@@ -332,5 +372,20 @@ mod tests {
             }
             assert!(rebuilt <= 2, "a small pan/zoom rebuilt the drape {rebuilt} times at {lat}°");
         }
+    }
+
+    #[test]
+    fn prepare_retains_projected_caches_on_the_live_map() {
+        use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+        let ctx = egui::Context::default();
+        let mut m = globe(10.0, 20_000.0);
+        let mut ds = Dataset::new("Sites", GeometryType::Point, Vec::new());
+        ds.push(Some(Geometry::Point(Coord::new(10.0, 0.0))), Vec::new());
+        m.add_layer(rustgis_engine::map::Layer::new(0, ds));
+        let key = Projection::WebMercator.code();
+        assert!(!m.layers[0].is_cached(&key), "not projected before the first drape");
+        let mut d = GlobeDrape::default();
+        assert!(d.prepare(&ctx, &mut m, DrapeKey::new(0, 0), 0, 400.0, 300.0, 1.0, 0.0));
+        assert!(m.layers[0].is_cached(&key), "globe drape must adopt projection caches built on its clone");
     }
 }

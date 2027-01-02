@@ -5,13 +5,16 @@
 //! this computer (`earthdata.login` with `remember`). Requests go off the frame through the tile
 //! cache's downloads, and the remembered token is read off the frame too.
 
-use rustgis_engine::render::rustgis_tiles::cache;
 use rustgis_engine::render::rustgis_tiles::earthdata::{self, Collection, Granule};
+use rustgis_engine::render::rustgis_tiles::{address::Reach, cache};
 use serde_json::{Value, json};
 
+use crate::portalsui::AskedIn;
+use crate::stacui::Footprints;
 use crate::{RustGisApp, Slot};
 
-type Answer = Slot<Result<Vec<u8>, String>>;
+/// An answer, with the reach it was read at.
+type Answer = Slot<Result<(Vec<u8>, Reach), String>>;
 
 /// Granules asked for a page.
 const PAGE: usize = 25;
@@ -49,11 +52,14 @@ pub struct State {
     pub start: String,
     pub end: String,
     pub granules: Vec<Granule>,
+    /// Where the granules listed were read (the narrowest of their pages): their files and
+    /// pictures are fetched within it.
+    granules_reach: Reach,
     searched: bool,
     page: usize,
     more: bool,
     /// The footprints layer drawn for the granules listed.
-    footprints: Option<u32>,
+    footprints: Option<Footprints>,
     /// GeoTIFFs added (their addresses), so Add says Added.
     added: Vec<String>,
     /// A token being typed.
@@ -66,7 +72,7 @@ pub struct State {
     was_remembered: bool,
     /// Preview pictures, by address.
     thumbs: std::collections::HashMap<String, Thumb>,
-    waiting: Option<(Asked, Answer)>,
+    waiting: Option<(Asked, AskedIn, Answer)>,
     pub error: Option<String>,
     pub info: Option<String>,
 }
@@ -94,6 +100,7 @@ impl Default for State {
             restoring: false,
             was_remembered: false,
             thumbs: Default::default(),
+            granules_reach: Reach::Public,
             waiting: None,
             error: None,
             info: None,
@@ -101,11 +108,9 @@ impl Default for State {
     }
 }
 
+/// Fetches a search RustGIS names off the frame, landing with the reach it was read at.
 fn fetch(url: &str) -> Answer {
-    let slot: Answer = Slot::default();
-    let land = slot.clone();
-    cache::download(url, Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r)));
-    slot
+    crate::fetch_within(url, cache::MAX_DOWNLOAD, None, Reach::Local)
 }
 
 /// Lands the preview pictures fetched, as small textures.
@@ -118,7 +123,7 @@ fn poll_thumbs(app: &mut RustGisApp, ctx: &egui::Context) {
             continue;
         };
         // Browse images are up to 1000 px: kept at a card's size.
-        *thumb = match r.and_then(|b| image::load_from_memory(&b).map_err(|e| e.to_string())) {
+        *thumb = match r.and_then(|(b, _)| image::load_from_memory(&b).map_err(|e| e.to_string())) {
             Ok(img) => {
                 let small = img.thumbnail(160, 160).to_rgba8();
                 let size = [small.width() as usize, small.height() as usize];
@@ -136,12 +141,22 @@ fn poll_thumbs(app: &mut RustGisApp, ctx: &egui::Context) {
 /// Lands the answers.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     poll_thumbs(app, ctx);
-    let Some((_, slot)) = &app.ui.earthaccess.waiting else { return };
+    let Some((_, _, slot)) = &app.ui.earthaccess.waiting else { return };
     let Some(r) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         return;
     };
-    let Some((asked, _)) = app.ui.earthaccess.waiting.take() else { return };
+    let Some((asked, asked_on, _)) = app.ui.earthaccess.waiting.take() else { return };
+    // Granules are searched where their map is, and drawn on it: never on another one.
+    // A failed search still says why.
+    if matches!(asked, Asked::Granules { .. }) && r.is_ok() && (asked_on.project_replaced(app) || asked_on.other_map(app)) {
+        let left = tl!("The project or map changed while the granules were searched for: nothing was listed or drawn. Search again.");
+        app.ui.earthaccess.error = Some(left.to_string());
+        app.session.notify(left, true);
+        return;
+    }
+    let reach = r.as_ref().map_or(Reach::Public, |(_, reach)| *reach);
+    let r = r.map(|(bytes, _)| bytes);
     let done = match asked {
         Asked::Collections { more, page } => r.and_then(|b| earthdata::parse_collections(&b)).map(|found| {
             let st = &mut app.ui.earthaccess;
@@ -167,7 +182,10 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             st.searched = true;
             if !more {
                 st.granules.clear();
+                st.granules_reach = reach;
             }
+            // The granules' links came in this answer: they reach no further than it was read.
+            st.granules_reach = st.granules_reach.narrow(reach);
             st.granules.extend(found);
             draw_footprints(app)
         }),
@@ -180,10 +198,8 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
 
 /// Draws the granules listed as one footprints layer, replacing the one drawn before.
 fn draw_footprints(app: &mut RustGisApp) -> Result<(), String> {
-    if let Some(id) = app.ui.earthaccess.footprints.take()
-        && app.session.map().layer(id).is_some()
-    {
-        app.run("layer.remove", json!({"layer": id}))?;
+    if let Some(old) = app.ui.earthaccess.footprints.take() {
+        old.remove(app)?;
     }
     let st = &app.ui.earthaccess;
     let fc = earthdata::footprints_geojson(&st.granules);
@@ -192,16 +208,14 @@ fn draw_footprints(app: &mut RustGisApp) -> Result<(), String> {
     }
     let name = st.collection.as_ref().map(|c| format!("{} footprints", c.short_name)).unwrap_or_else(|| "Earthdata footprints".into());
     let v = app.run("stac.addFootprints", json!({"footprints": fc, "name": name}))?;
-    app.ui.earthaccess.footprints = v["layer"].as_u64().and_then(|id| u32::try_from(id).ok());
+    app.ui.earthaccess.footprints = Footprints::drawn(app, &v);
     Ok(())
 }
 
 /// Takes the footprints layer drawn off the map, with the granules it showed.
 fn clear_granules(app: &mut RustGisApp) {
-    if let Some(id) = app.ui.earthaccess.footprints.take()
-        && app.session.map().layer(id).is_some()
-    {
-        let _ = app.run("layer.remove", json!({"layer": id}));
+    if let Some(old) = app.ui.earthaccess.footprints.take() {
+        let _ = old.remove(app);
     }
     let st = &mut app.ui.earthaccess;
     st.granules.clear();
@@ -223,7 +237,8 @@ fn search_collections(app: &mut RustGisApp, more: bool) {
         &json!({"keyword": st.keyword, "cloudHosted": st.cloud, "limit": 20, "page": page}),
     ) {
         Ok(url) => {
-            st.waiting = Some((Asked::Collections { more, page }, fetch(&url)));
+            let on = AskedIn::now(app);
+            app.ui.earthaccess.waiting = Some((Asked::Collections { more, page }, on, fetch(&url)));
         }
         Err(e) => st.error = Some(e),
     }
@@ -236,9 +251,10 @@ fn search_granules(app: &mut RustGisApp, more: bool) {
     let p = json!({"collection": c.id, "start": st.start, "end": st.end, "limit": PAGE, "page": page});
     match rustgis_engine::cmd::earthdata::granules_query(&app.session, &p) {
         Ok(url) => {
+            let on = AskedIn::now(app);
             let st = &mut app.ui.earthaccess;
             st.error = None;
-            st.waiting = Some((Asked::Granules { more, page }, fetch(&url)));
+            st.waiting = Some((Asked::Granules { more, page }, on, fetch(&url)));
         }
         Err(e) => app.ui.earthaccess.error = Some(e),
     }
@@ -386,7 +402,8 @@ pub fn pane(app: &mut RustGisApp, ui: &mut egui::Ui) {
     if let Some(short) = preset {
         app.ui.earthaccess.error = None;
         let url = earthdata::collections_url("", Some(&short), false, 50, 1);
-        app.ui.earthaccess.waiting = Some((Asked::Preset(short), fetch(&url)));
+        let on = AskedIn::now(app);
+        app.ui.earthaccess.waiting = Some((Asked::Preset(short), on, fetch(&url)));
     }
     if go || more_sets {
         search_collections(app, more_sets);
@@ -428,9 +445,10 @@ fn auth(app: &mut RustGisApp, ui: &mut egui::Ui, w: f32) {
         (false, _) => tl!("Earthdata Login: no token"),
     };
     egui::CollapsingHeader::new(title).id_salt("ea_auth").show(ui, |ui| {
+        // In the browser, the token is sent where NASA accepts it from web pages: Harmony, not the
+        // DAACs' file servers (#3884). There is no credential store, so it lasts until the page closes.
         if cfg!(target_arch = "wasm32") {
-            ui.label(egui::RichText::new(tl!("Searching works here, but NASA's data servers don't let web pages read their files (no CORS), so GeoTIFFs and downloads of protected data need the desktop app. Download opens a file in a new tab, where Earthdata Login asks you to sign in.")).weak());
-            return;
+            ui.label(egui::RichText::new(tl!("Here the token reaches NASA's Harmony service (subsets such as a NISAR GeoTIFF of an area). The DAACs' file servers (LP DAAC, ASF, ORNL and others) don't let web pages read their files, so those GeoTIFFs and downloads need the desktop app. Download opens a file in a new tab, where Earthdata Login asks you to sign in.")).weak());
         }
         let remembered = earthdata::is_remembered();
         // The box follows whether a token is remembered (read back, saved or forgotten); a token
@@ -455,7 +473,11 @@ fn auth(app: &mut RustGisApp, ui: &mut egui::Ui, w: f32) {
         } else if earthdata::expired_forgotten() {
             ui.label(egui::RichText::new(tl!("The token expired and was forgotten. Paste a new one.")).small());
         }
-        ui.label(egui::RichText::new(tl!("Reading a granule's files needs an Earthdata Login token, which works for every NASA DAAC. It is kept until RustGIS closes unless you tick Remember, never in the project, and sent only to NASA's Earthdata data servers.")).small().weak());
+        if cfg!(target_arch = "wasm32") {
+            ui.label(egui::RichText::new(tl!("The token is kept until this page closes, not in the page's storage nor in the project, and sent only to NASA's Earthdata data servers.")).small().weak());
+        } else {
+            ui.label(egui::RichText::new(tl!("Reading a granule's files needs an Earthdata Login token, which works for every NASA DAAC. It is kept until RustGIS closes unless you tick Remember, never in the project, and sent only to NASA's Earthdata data servers.")).small().weak());
+        }
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut app.ui.earthaccess.token).password(true).hint_text(tl!("Paste a token")).desired_width(w - 80.0));
             if ui.button(tl!("Save")).clicked() && !app.ui.earthaccess.token.trim().is_empty() {
@@ -470,7 +492,8 @@ fn auth(app: &mut RustGisApp, ui: &mut egui::Ui, w: f32) {
                 "Keeps the token in the system's credential store, so it is there when RustGIS starts again. Unticked, a token remembered before is deleted when you save another."
             ));
         }
-        ui.hyperlink_to(tl!("Generate a token"), earthdata::TOKEN_PAGE);
+        // In a new tab: in the web app, leaving the page would lose the token and the project.
+        ui.add(egui::Hyperlink::from_label_and_url(tl!("Generate a token"), earthdata::TOKEN_PAGE).open_in_new_tab(true));
     });
 }
 
@@ -514,7 +537,7 @@ fn status(app: &RustGisApp, ui: &mut egui::Ui, t: &crate::theme::Tokens) {
         });
     }
     if let Some(e) = &app.ui.earthaccess.error {
-        ui.label(egui::RichText::new(e).color(t.red));
+        crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red));
     }
     if let Some(i) = &app.ui.earthaccess.info {
         ui.label(egui::RichText::new(i).weak());
@@ -588,13 +611,21 @@ fn granules(app: &mut RustGisApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, w
                                 }
                             }
                             if let Some(first) = g.data.first() {
-                                ui.hyperlink_to(egui::RichText::new(tl!("Download")).small(), first).on_hover_text(first);
+                                // In a new tab, as the Earthdata Login note says: the app's page stays open.
+                                ui.add(
+                                    egui::Hyperlink::from_label_and_url(egui::RichText::new(tl!("Download")).small(), first)
+                                        .open_in_new_tab(true),
+                                )
+                                .on_hover_text(first);
                             }
                             if g.geometry.is_some() && ui.add(egui::Button::new(tl!("Zoom")).small()).clicked() {
                                 zoom = g.geometry.as_ref().and_then(bounds);
                             }
-                            ui.hyperlink_to(egui::RichText::new(tl!("Details")).small(), g.details_url())
-                                .on_hover_text(tl!("Open this granule in Earthdata Search"));
+                            ui.add(
+                                egui::Hyperlink::from_label_and_url(egui::RichText::new(tl!("Details")).small(), g.details_url())
+                                    .open_in_new_tab(true),
+                            )
+                            .on_hover_text(tl!("Open this granule in Earthdata Search"));
                         });
                     });
                 });
@@ -614,7 +645,10 @@ fn granules(app: &mut RustGisApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, w
                                                 add = Some((url.clone(), format!("{} {name}", g.title)));
                                             }
                                         }
-                                        ui.hyperlink_to(egui::RichText::new(tl!("Download")).small(), url);
+                                        ui.add(
+                                            egui::Hyperlink::from_label_and_url(egui::RichText::new(tl!("Download")).small(), url)
+                                                .open_in_new_tab(true),
+                                        );
                                     });
                                 });
                             }
@@ -630,9 +664,7 @@ fn granules(app: &mut RustGisApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, w
         if st.thumbs.len() >= MAX_THUMBS {
             break;
         }
-        let slot: Answer = Slot::default();
-        let land = slot.clone();
-        cache::download_limited(&u, MAX_THUMB_BYTES, Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r)));
+        let slot = crate::fetch_within(&u, MAX_THUMB_BYTES, None, st.granules_reach);
         st.thumbs.insert(u, Thumb::Loading(slot));
     }
     if let Some(b) = zoom {
@@ -646,7 +678,9 @@ fn granules(app: &mut RustGisApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, w
                 Some(tl!("Add an Earthdata Login token (Earthdata Login, above) to put NASA GeoTIFFs on the map.").to_string());
             return;
         }
-        match app.run("ui.addUrl", json!({"url": url, "name": name, "zoom": true})) {
+        // A link CMR's answer gave, read from the internet, leads only there (`fromDocument`).
+        let public = app.ui.earthaccess.granules_reach == Reach::Public;
+        match app.run("ui.addUrl", json!({"url": url, "name": name, "zoom": true, "fromDocument": public})) {
             Ok(_) => app.ui.earthaccess.added.push(url),
             Err(e) => app.ui.earthaccess.error = Some(e),
         }
@@ -659,6 +693,24 @@ fn granules(app: &mut RustGisApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_draws_over_its_own_footprints_only() {
+        let granule = || Granule {
+            geometry: Some(json!({"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]})),
+            ..Granule::default()
+        };
+        crate::stacui::tests::draws_over_its_own_footprints_only("Earthdata footprints", |app| {
+            app.ui.earthaccess.granules = vec![granule()];
+            draw_footprints(app).unwrap();
+        });
+        // Choosing another dataset takes them off too.
+        crate::stacui::tests::draws_over_its_own_footprints_only("Earthdata footprints", |app| {
+            clear_granules(app);
+            app.ui.earthaccess.granules = vec![granule()];
+            draw_footprints(app).unwrap();
+        });
+    }
 
     /// The first frame reads the remembered token, only where there is a credential store.
     #[test]
@@ -684,6 +736,82 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: legacy polling for the remembered token read
         }
         earthdata::set_secret_store(None);
+    }
+
+    /// A granule's GeoTIFF that CMR's answer, read from the internet, links to is added only from
+    /// there; from an answer read on the local network (a mirror at CMR's name), one on a private
+    /// address is added as the user's own would be.
+    #[test]
+    fn granules_are_added_within_the_reach_of_the_answer_listing_them() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::render::rustgis_tiles::address::Origin;
+        for (n, observed) in [(1, Reach::Public), (2, Reach::Local)] {
+            let _turn = crate::fetching::turn();
+            let tif = if observed == Reach::Public {
+                format!("https://granules-{n}.example/a.B04.tif")
+            } else {
+                format!("http://10.0.{n}.6/a.B04.tif")
+            };
+            let answer = json!({"feed":{"entry":[{"id":"G1","title":"Scene","links":[{"rel":"http://esipfed.org/ns/fedsearch/1.1/data#","href":tif}]}]}}).to_string();
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = asked.clone();
+            cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
+                let clean = cache::split_download_limit(&url).0.to_string();
+                log.lock().unwrap().push((clean.clone(), ceiling));
+                let origin = Origin::with_observed_reach(&clean, observed.narrow(ceiling)).unwrap();
+                let body = if clean.contains(".tif") { b"not a tiff".to_vec() } else { answer.clone().into_bytes() };
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body, origin }));
+            });
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.ui.earthaccess.collection = Some(Collection { id: "C1-TEST".into(), short_name: "TEST".into(), ..Collection::default() });
+            search_granules(&mut app, false);
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 900.0)).with_max_steps(16).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    pane(app, ui);
+                },
+                app,
+            );
+            h.run_steps(2);
+            assert_eq!(h.state().ui.earthaccess.granules.len(), 1, "{:?}", h.state().ui.earthaccess.error);
+            assert_eq!(h.state().ui.earthaccess.granules_reach, observed);
+            h.get_by_label("Add").click();
+            h.run_steps(2);
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked.first().map(|(_, c)| *c), Some(Reach::Local), "CMR, which RustGIS names: {asked:?}");
+            assert!(
+                asked.iter().any(|(u, c)| u.starts_with(&tif) && *c == observed),
+                "the GeoTIFF, its answer read {observed:?}: {asked:?}"
+            );
+        }
+    }
+
+    /// Granules that answer after another project or map came into view are not drawn on it
+    /// (#6053); those of the map they were searched on are.
+    #[test]
+    fn late_granules_are_not_drawn_on_another_map() {
+        let answer = json!({"feed":{"entry":[{"id":"G1","title":"Scene","boxes":["0 0 1 1"]}]}}).to_string();
+        for change in [None, Some("project"), Some("map")] {
+            let mut app = RustGisApp::with_sample();
+            let slot: Answer = Slot::default();
+            *slot.lock().unwrap() = Some(Ok((answer.clone().into_bytes(), Reach::Public)));
+            app.ui.earthaccess.waiting = Some((Asked::Granules { more: false, page: 1 }, AskedIn::now(&app), slot));
+            match change {
+                // Another project, with the same map in view: only its generation differs.
+                Some("project") => app.session.opened += 1,
+                Some(_) => {
+                    app.run("map.new", json!({})).unwrap();
+                }
+                None => {}
+            }
+            let layers = app.session.map().layers.len();
+            poll(&mut app, &egui::Context::default());
+            let added = usize::from(change.is_none());
+            assert_eq!(app.session.map().layers.len(), layers + added, "{change:?}: {:?}", app.ui.earthaccess.error);
+            assert_eq!(app.ui.earthaccess.granules.len(), added, "{change:?}");
+            assert_eq!(app.ui.earthaccess.error.is_some(), change.is_some(), "{change:?}: {:?}", app.ui.earthaccess.error);
+        }
     }
 
     #[test]

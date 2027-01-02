@@ -11,6 +11,88 @@ fn ds() -> Dataset {
 }
 
 #[test]
+fn coded_syntax_failures_have_readable_causes_and_keep_plain_api_text() {
+    let data = ds();
+    for (input, detail, summary) in [
+        ("'open", "unterminated quote", "The expression is missing a closing quote."),
+        ("\"name", "unterminated quote", "The expression is missing a closing quote."),
+        ("", "the expression is empty", "The expression is empty."),
+        ("#", "unexpected '#'", "The expression contains an unexpected character."),
+        ("!", "unexpected '!'", "The expression contains an unexpected character."),
+        ("@", "unexpected '@'", "The expression contains an unexpected character."),
+    ] {
+        assert_eq!(parse(input, &data).unwrap_err(), detail);
+        assert_eq!(parse_fields(input, &data).unwrap_err(), detail);
+        let expected = crate::error::ErrorCode::InvalidExpression.message(format!("{summary}\n\n{detail}"));
+        assert_eq!(parse_with_diagnostics(input, &data).unwrap_err(), expected);
+        assert_eq!(parse_fields_with_diagnostics(input, &data).unwrap_err(), expected);
+    }
+}
+
+#[test]
+fn grammar_failures_keep_plain_detail_and_specific_primary() {
+    let data = ds();
+    for (input, detail, summary) in [
+        ("area(", "expected a value, found the end of the expression", "A value is missing at the end of the expression."),
+        ("pop >", "expected a value, found the end of the expression", "A value is missing at the end of the expression."),
+        ("pop > )", "expected a value, found ')'", "The expression needs a value here."),
+        ("(pop > 1", "missing ')'", "The expression is missing a closing parenthesis."),
+        ("(pop 1)", "missing ')'", "A closing parenthesis ')' is needed before the unexpected value or symbol."),
+        ("pop IN (1 2)", "expected ',' or ')', found 2", "Separate values with a comma or close the parentheses."),
+        ("pop IN 1", "expected '(' after IN, found 1", "Start the IN list with an opening parenthesis."),
+        ("pop IS 1", "expected NULL after IS", "Write NULL after IS or IS NOT."),
+        ("pop BETWEEN 1 OR 2", "expected AND after BETWEEN …", "Separate the BETWEEN bounds with AND."),
+        ("pop NOT = 1", "expected LIKE, IN or BETWEEN after NOT", "Write LIKE, IN or BETWEEN after NOT."),
+        ("CASE WHEN 1 END", "expected THEN, found 'END'", "The CASE expression is missing THEN."),
+        ("CASE 1 END", "expected WHEN, found 'END'", "The CASE expression is missing WHEN."),
+        ("CASE WHEN 1 THEN 2", "expected END, found the end of the expression", "The CASE expression is missing END."),
+        ("1 2", "unexpected 2", "The expression has an unexpected extra value, word or symbol."),
+    ] {
+        assert_eq!(parse(input, &data).unwrap_err(), detail);
+        assert_eq!(parse_fields(input, &data).unwrap_err(), detail);
+        let expected = crate::error::ErrorCode::InvalidExpression.message(format!("{summary}\n\n{detail}"));
+        assert_eq!(parse_with_diagnostics(input, &data).unwrap_err(), expected);
+        assert_eq!(parse_fields_with_diagnostics(input, &data).unwrap_err(), expected);
+    }
+    for input in ["unknown(1)", "1e999", "area()", "pop + 'x'"] {
+        assert_eq!(parse_with_diagnostics(input, &data).map(|_| ()), parse(input, &data).map(|_| ()));
+    }
+    // A field the layer doesn't have is said with its code where codes are given.
+    assert_eq!(parse("nope", &data).unwrap_err(), "no field named 'nope'");
+    assert_eq!(parse_with_diagnostics("nope", &data).unwrap_err(), "[error.field-not-found] no field named 'nope'");
+    for input in ["pop > 1", "(pop)", "pop IN (1, 2)", "CASE WHEN pop > 1 THEN 2 ELSE 3 END"] {
+        assert!(parse_with_diagnostics(input, &data).is_ok(), "{input}");
+    }
+}
+
+#[test]
+fn malformed_number_literals_keep_plain_detail_and_specific_primary() {
+    let data = ds();
+    for literal in ["1.2.3", ".", "..1"] {
+        let input = format!("pop > {literal}");
+        let detail = format!("bad number '{literal}'");
+        let expected = crate::error::ErrorCode::InvalidExpression.message(format!(
+            "A number in the expression is not written correctly. Use digits with at most one decimal point.\n\n{detail}"
+        ));
+        assert_eq!(parse(&input, &data).unwrap_err(), detail);
+        assert_eq!(parse_fields(&input, &data).unwrap_err(), detail);
+        assert_eq!(parse_with_diagnostics(&input, &data).unwrap_err(), expected);
+        assert_eq!(parse_fields_with_diagnostics(&input, &data).unwrap_err(), expected);
+    }
+    for input in ["pop > .5", "pop > 1.", "pop > 1.2e+3", "pop > 9007199254740993"] {
+        assert!(parse_with_diagnostics(input, &data).is_ok(), "{input}");
+    }
+    for input in ["9223372036854775809", "9007199254740993.0", "2.99999999999999999", "1e999"] {
+        let plain = parse(input, &data).unwrap_err();
+        assert_eq!(crate::error::ErrorCode::from_message(&plain), None);
+        assert_eq!(parse_with_diagnostics(input, &data).unwrap_err(), plain);
+        assert_eq!(parse_fields_with_diagnostics(input, &data).unwrap_err(), plain);
+    }
+    let too_long = "1".repeat(MAX_LEN + 1);
+    assert_eq!(parse_with_diagnostics(&too_long, &data).unwrap_err(), "the expression is too long");
+}
+
+#[test]
 fn clauses() {
     let d = ds();
     assert_eq!(select("pop > 300000", &d).unwrap(), vec![0, 1]);
@@ -64,6 +146,43 @@ fn hostile_input() {
 fn v(text: &str) -> Value {
     let d = ds();
     value(&parse(text, &d).unwrap_or_else(|e| panic!("{text}: {e}")), &d, 0, &Env { map_scale: Some(25_000.0), ..Env::default() })
+}
+
+#[test]
+fn number_literals_are_exact_or_refused() {
+    let d = ds();
+    assert_eq!(v("9007199254740993"), Value::Int(9_007_199_254_740_993));
+    assert_eq!(v(&i64::MAX.to_string()), Value::Int(i64::MAX));
+    assert_eq!(v("-9007199254740993"), Value::Int(-9_007_199_254_740_993));
+    assert_eq!(select("pop > 9007199254740993", &d).unwrap(), Vec::<usize>::new());
+    // 2^63, past `i64::MAX`, is a decimal that holds it exactly.
+    assert_eq!(v("9223372036854775808"), Value::Float(9_223_372_036_854_775_808.0));
+    for text in [
+        "9223372036854775809",
+        "99999999999999999999",
+        "9007199254740993.0",
+        "9007199254740993.5",
+        "12345678901234567000.0",
+        "1.2345678901234567891e19",
+        // A fraction that rounds up into the whole number changes it, at any size.
+        "1000000000000000.99",
+        "2.99999999999999999",
+        "99999999999999.99999999",
+        // Zeros written before an exponent count as digits.
+        "100000000000000000000000e1",
+    ] {
+        assert!(parse(text, &d).is_err_and(|e| e.contains("exact") || e.contains("rounded")), "{text}");
+    }
+    assert_eq!(v("0.1"), Value::Float(0.1));
+    assert_eq!(v("2.5"), Value::Float(2.5));
+    assert_eq!(v("1e3"), Value::Int(1000));
+    assert_eq!(v("1.5e3"), Value::Int(1500));
+    assert_eq!(v("1e19"), Value::Float(1e19), "a decimal holds it exactly");
+    assert_eq!(v("1e24"), Value::Float(1e24), "only its written 1 needs holding");
+    // Only whole-number digits are kept from rounding: a fraction past them reads as the nearest decimal.
+    assert_eq!(v("1000000000000000.123456789"), Value::Float(1_000_000_000_000_000.1));
+    assert_eq!(v("9007199254740992.0"), Value::Float(9_007_199_254_740_992.0));
+    assert_eq!(v("0.12345678901234567891"), Value::Float(0.123_456_789_012_345_68));
 }
 
 fn t(s: &str) -> Value {
@@ -155,16 +274,38 @@ fn functions() {
 }
 
 #[test]
+fn rounding_to_negative_places_gives_the_whole_number() {
+    // 10^-5 isn't held exactly as a float (1.0000000000000002e-5): dividing by it gave
+    // 99999.99999999999 for round(100000, -5), cut to 99999.
+    assert_eq!(v("round(100000, -5)"), Value::Int(100_000));
+    assert_eq!(v("round(pop, -5)"), Value::Int(2_100_000));
+    assert_eq!(v("round(-150000, -5)"), Value::Int(-200_000));
+    assert_eq!(v("round(1234.5, -1)"), Value::Int(1230));
+    for places in 1..=15u32 {
+        // Below 9e15, past which a whole result is kept as a float.
+        for n in (1..=40i64).map(|k| k * 10i64.pow(places)).take_while(|n| *n < 9_000_000_000_000_000) {
+            assert_eq!(v(&format!("round({n}, -{places})")), Value::Int(n), "round({n}, -{places})");
+        }
+    }
+}
+
+#[test]
 fn errors_name_what_is_wrong() {
     let d = ds();
     let err = |s: &str| parse(s, &d).err().unwrap_or_default();
     assert_eq!(err("nosuch(1)"), "unknown function 'nosuch'");
+    // A typo names the closest functions, the first as it is called.
+    let typo = err("uppr('a')");
+    assert!(typo.starts_with("unknown function 'uppr'; did you mean upper(s)"), "{typo}");
+    // A synonym: formatting a number is turning it into text (`format` and `string` are one class).
+    let synonym = err("format_number(1)");
+    assert!(synonym.starts_with("unknown function 'format_number'; did you mean to_string(x)"), "{synonym}");
     assert_eq!(err("@nosuch"), "unknown variable '@nosuch'");
     assert_eq!(err("bogus + 1"), "no field named 'bogus'");
     assert_eq!(err("round()"), "round takes 1 to 2 arguments");
     assert_eq!(err("pi(1)"), "pi takes 0 arguments");
     assert_eq!(err("abs(1, 2)"), "abs takes 1 argument");
-    assert_eq!(err("CASE WHEN TRUE THEN 1"), "expected END, found the end");
+    assert_eq!(err("CASE WHEN TRUE THEN 1"), "expected END, found the end of the expression");
     assert!(parse(&format!("max({})", vec!["1"; 40].join(",")), &d).is_err());
     assert!(parse("1 < 2 < 3", &d).is_err());
 }
@@ -550,6 +691,54 @@ fn ambiguous_polar_area_is_a_counted_expression_error() {
     assert!(value(&expression, &clean, 0, &Env::default()).as_f64().is_some_and(|area| area > 5e14));
 }
 
+/// Dates, date-times and yes/no kept typed (a layer read whole, or rows added one at a time, whose
+/// full parts are typed as they fill) select the rows they select kept as values (those rows with
+/// a row removed before them, which decodes the parts it moves rows in).
+#[test]
+fn typed_dates_and_yes_no_select_what_values_do() {
+    let fields = vec![Field::new("issued", FieldType::Date), Field::new("ts", FieldType::DateTime), Field::new("open", FieldType::Boolean)];
+    let n = crate::columns::PART + 300;
+    let row = |i: usize| {
+        if i.is_multiple_of(11) {
+            return vec![Value::Null, Value::Null, Value::Null];
+        }
+        let issued = crate::Date::from_ymd(2025, 1, 1).and_then(|d| crate::Date::from_days(i64::from(d.days()) + i as i64 % 900));
+        let micros = 1_767_225_600_000_000 + i as i64 * 3_600_000_123;
+        let ts = if i.is_multiple_of(2) { crate::DateTime::local(micros) } else { crate::DateTime::with_offset(micros, 120) };
+        vec![Value::Date(issued.unwrap()), Value::DateTime(ts.unwrap()), Value::Bool(i.is_multiple_of(3))]
+    };
+    let mut pushed = Dataset::new("t", GeometryType::None, fields.clone());
+    for i in 0..n {
+        pushed.push(None, row(i));
+    }
+    let mut values = Dataset::new("t", GeometryType::None, fields.clone());
+    values.push(None, row(0));
+    for i in 0..n {
+        values.push(None, row(i));
+    }
+    values.features.remove_row(0);
+    let mut typed = Dataset::new("t", GeometryType::None, fields);
+    typed.features = crate::Features::from((0..n).map(|i| crate::Feature::new(i as u64 + 1, None, row(i))).collect::<Vec<_>>());
+    let parts = |d: &Dataset| d.features.table.parts().iter().map(|p| p.cols.iter().all(|c| c.is_typed())).collect::<Vec<_>>();
+    assert_eq!(parts(&typed), [true, true]);
+    // The pushed layer's full part is typed; its last, still filling, is not.
+    assert_eq!(parts(&pushed), [true, false]);
+    assert!(values.features.table.parts().iter().all(|p| p.cols.iter().all(|c| !c.is_encoded())));
+    for clause in [
+        "issued >= '2026-01-01'",
+        "issued BETWEEN '2025-03-01' AND '2025-09-30' AND open",
+        "ts < '2026-03-05T08:00Z' OR ts > '2026-05-01T00:00:00+02:00'",
+        "ts > issued AND NOT open",
+        "issued IS NULL OR open = false",
+        "issued LIKE '2026-%'",
+    ] {
+        let selected = select(clause, &typed).unwrap();
+        assert!(!selected.is_empty() && selected.len() < n, "{clause} selects some rows");
+        assert_eq!(selected, select(clause, &values).unwrap(), "{clause}");
+        assert_eq!(selected, select(clause, &pushed).unwrap(), "{clause}: pushed");
+    }
+}
+
 #[test]
 fn where_clauses_compare_dates() {
     let mut d = Dataset::new("t", GeometryType::None, vec![Field::new("issued", FieldType::Date), Field::new("ts", FieldType::DateTime)]);
@@ -636,9 +825,16 @@ fn where_clauses_compare_dates() {
         "issued >= '2026/03/05'",
         "issued >= '2026-1-1'",
         "issued = '05.03.2026'",
-        "ts >= '2026/03/05 14:30'",
     ] {
         assert!(parse(e, &d).err().unwrap_or_default().contains("write the date as YYYY-MM-DD"), "{e}");
+    }
+    // With a time part, the advice is a date-time's.
+    for e in ["ts >= '2026/03/05 14:30'", "ts >= '2026-03-05 14:30:00 +02:00'", "ts < '2026-03-05T14:30:00.1234567'"] {
+        let error = parse(e, &d).err().unwrap_or_default();
+        assert!(
+            error.contains("write the date-time as ISO 8601 ('2026-03-05T14:30:00+02:00'") && !error.contains("YYYY-MM-DD"),
+            "{e}: {error}"
+        );
     }
     for e in [
         "issued > '2026'",
@@ -676,8 +872,11 @@ fn catalog_layers() -> Vec<Dataset> {
 
 /// The value `text` gives on the first layer of `layers` it parses on.
 fn catalog_value(text: &str, layers: &[Dataset]) -> Option<Value> {
-    let env =
-        Env { map_scale: Some(25_000.0), page: Some(std::sync::Arc::new(SeriesPage { feature_id: 42, name: "North".into(), number: 1 })) };
+    let env = Env {
+        map_scale: Some(25_000.0),
+        page: Some(std::sync::Arc::new(SeriesPage { feature_id: 42, name: "North".into(), number: 1 })),
+        ..Env::default()
+    };
     layers.iter().find_map(|d| parse(text, d).ok().map(|e| value(&e, d, 0, &env)))
 }
 
@@ -742,7 +941,9 @@ fn every_keyword_is_listed_once_and_read() {
 /// give the guide CRLF line endings (`core.autocrlf`), so they are read as LF.
 fn guide_section(heading: &str) -> String {
     let guide = include_str!("../../../../docs/user-guide/expressions.md").replace("\r\n", "\n");
-    let start = guide.find(&format!("\n## {heading}\n")).unwrap_or_else(|| panic!("no {heading} section"));
+    let start = guide
+        .find(&format!("\n## {heading}\n"))
+        .unwrap_or_else(|| panic!("restore the {heading} section in docs/user-guide/expressions.md"));
     let rest = guide.get(start + 1..).unwrap_or_default();
     rest.get(3..).and_then(|r| r.find("\n## ")).map_or(rest, |end| rest.get(..end + 3).unwrap_or(rest)).to_string()
 }
@@ -758,22 +959,25 @@ fn the_user_guide_lists_what_the_catalogs_hold() {
         let first = row.split('|').nth(1).unwrap_or_default();
         for call in first.split('`').skip(1).step_by(2) {
             let name = call.split('(').next().unwrap_or_default();
-            assert!(super::functions().any(|s| s.name == name), "the guide lists `{call}`, which isn't a function");
+            assert!(
+                super::functions().any(|s| s.name == name),
+                "docs/user-guide/expressions.md: remove or correct the unknown function `{call}` in Functions"
+            );
         }
     }
     // The units the measures take.
     for m in [Measure::Area, Measure::Perimeter, Measure::Length] {
         for (unit, _) in m.units() {
-            assert!(listed.contains(&format!("'{unit}'")), "Functions should name the unit '{unit}'");
+            assert!(listed.contains(&format!("'{unit}'")), "docs/user-guide/expressions.md: Functions should name the unit '{unit}'");
         }
     }
     let values = guide_section("Values");
     for name in VARS.iter().flat_map(|s| s.names) {
-        assert!(values.contains(&format!("`{name}`")), "Values should list `{name}`");
+        assert!(values.contains(&format!("`{name}`")), "docs/user-guide/expressions.md: Values should list `{name}`");
     }
     let grammar = guide_section("Grammar");
     for k in Kw::ALL {
-        assert!(grammar.contains(&format!("\"{}\"", k.word())), "the grammar should use \"{}\"", k.word());
+        assert!(grammar.contains(&format!("\"{}\"", k.word())), "docs/user-guide/expressions.md: Grammar should use \"{}\"", k.word());
     }
 }
 
@@ -781,8 +985,8 @@ fn the_user_guide_lists_what_the_catalogs_hold() {
 fn page_variables_are_typed_and_null_without_a_series() {
     let mut ds = ds();
     let id = 1_u64 << 53;
-    ds.features[0].id = id;
-    ds.features[1].id = id + 1;
+    ds.features.set_id(0, id);
+    ds.features.set_id(1, id + 1);
     let env = Env { page: Some(std::sync::Arc::new(SeriesPage { feature_id: id, name: "North".into(), number: 2 })), ..Env::default() };
     for (text, expected) in [
         ("@PAGE_FEATURE_ID", Value::Int(i64::try_from(id).unwrap())),
@@ -898,4 +1102,240 @@ fn errors_say_why_they_are_null() {
         assert_eq!(value_or_fault(&e, &odd, row, &Env::default()), (Value::Null, Some(Fault::NotANumber)), "{text}, row {row}");
     }
     assert_eq!(why("sqrt(0)", 0), (Value::Float(0.0), None));
+}
+
+#[test]
+fn min_and_max_report_non_number_faults_and_keep_i64_precision() {
+    let mut odd = Dataset::new(
+        "odd",
+        GeometryType::None,
+        vec![
+            Field::new("x", FieldType::Double),
+            Field::new("label", FieldType::Text),
+            Field::new("n", FieldType::Integer),
+            Field::new("a", FieldType::Integer),
+            Field::new("b", FieldType::Integer),
+        ],
+    );
+    odd.push(
+        None,
+        vec![
+            Value::Float(f64::NAN),
+            Value::Text("abc".into()),
+            Value::Null,
+            Value::Int(9_007_199_254_740_992),
+            Value::Int(9_007_199_254_740_993),
+        ],
+    );
+    let run = |text: &str| {
+        let e = parse(text, &odd).unwrap_or_else(|e| panic!("{text}: {e}"));
+        value_or_fault(&e, &odd, 0, &Env::default())
+    };
+    assert_eq!(run("min(label, n)"), (Value::Null, Some(Fault::Text)));
+    assert_eq!(run("max(x, n)"), (Value::Null, Some(Fault::NotANumber)));
+    assert_eq!(run("min(n, 5)"), (Value::Int(5), None));
+    assert_eq!(run("max(a, b)"), (Value::Int(9_007_199_254_740_993), None));
+    assert_eq!(run("min(b, a)"), (Value::Int(9_007_199_254_740_992), None));
+    assert_eq!(run("min('2', '10')"), (Value::Text("2".into()), None));
+    // Whole-number text above 2^53 compares exactly too.
+    assert_eq!(run("min('9007199254740993', '9007199254740992')"), (Value::Text("9007199254740992".into()), None));
+    assert_eq!(run("max('9007199254740992', '9007199254740993')"), (Value::Text("9007199254740993".into()), None));
+}
+
+#[test]
+fn text_equality_and_like_preserve_unicode_and_numeric_semantics() {
+    let mut d = Dataset::new(
+        "places",
+        GeometryType::None,
+        vec![Field::new("name", FieldType::Text), Field::new("code", FieldType::Text), Field::new("pop", FieldType::Integer)],
+    );
+    d.push(None, vec![Value::Text("California".into()), Value::Text("1".into()), Value::Int(2100)]);
+    d.push(None, vec![Value::Text("İstanbul".into()), Value::Text("1.0".into()), Value::Int(500)]);
+    d.push(None, vec![Value::Text("München".into()), Value::Text("é".into()), Value::Int(230)]);
+    d.push(None, vec![Value::Text("New York".into()), Value::Text("2026-01-01".into()), Value::Null]);
+
+    // Text-to-text equality ignores letter case and never parses numbers or dates.
+    assert_eq!(select("name = 'california'", &d).unwrap(), vec![0]);
+    assert_eq!(select("code = '1.0'", &d).unwrap(), vec![1]);
+    assert_eq!(select("code = '1'", &d).unwrap(), vec![0]);
+    assert_eq!(select("code = '2026-01-01T00:00:00Z'", &d).unwrap(), Vec::<usize>::new());
+    // Text against numeric literal still compares numerically.
+    assert_eq!(select("code = 1", &d).unwrap(), vec![0, 1]);
+
+    // LIKE handles ASCII fast-path, ASCII pattern against Unicode text, Unicode pattern, and non-text fields.
+    assert_eq!(select("name LIKE '%york%'", &d).unwrap(), vec![3]);
+    assert_eq!(select("name LIKE '%i%'", &d).unwrap(), vec![0, 1]);
+    assert_eq!(select("code LIKE '_'", &d).unwrap(), vec![0, 2]);
+    assert_eq!(select("name LIKE 'MÜ%'", &d).unwrap(), vec![2]);
+    assert_eq!(select("pop LIKE '21%'", &d).unwrap(), vec![0]);
+    assert_eq!(select("name NOT LIKE '%york%'", &d).unwrap(), vec![0, 1, 2]);
+}
+
+/// `=`, `<>` and `IN` ignore the case of every letter, as `<`, `>`, `BETWEEN` and `LIKE` do, not
+/// only of A to Z: a name kept in capitals with accents matches as it is written elsewhere.
+#[test]
+fn text_equality_ignores_the_case_of_letters_past_ascii() {
+    let mut d = Dataset::new("places", GeometryType::None, vec![Field::new("name", FieldType::Text)]);
+    for n in ["SÃO PAULO", "München", "Île-de-France", "Paris", "ΟΔΟΣ"] {
+        d.push(None, vec![Value::Text(n.into())]);
+    }
+    assert_eq!(select("name = 'São Paulo'", &d).unwrap(), vec![0]);
+    assert_eq!(select("name = 'MÜNCHEN'", &d).unwrap(), vec![1]);
+    assert_eq!(select("name IN ('île-de-france', 'paris')", &d).unwrap(), vec![2, 3]);
+    assert_eq!(select("name <> 'são paulo'", &d).unwrap(), vec![1, 2, 3, 4]);
+    // The rows the order puts neither before nor after the text.
+    assert_eq!(select("name BETWEEN 'são paulo' AND 'são paulo'", &d).unwrap(), vec![0]);
+    assert_eq!(select("name LIKE 'são paulo'", &d).unwrap(), vec![0]);
+    // A final sigma matches in either form: σ as in the middle of a word, or the usual ς.
+    assert_eq!(select("name = 'οδοσ'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name BETWEEN 'οδοσ' AND 'οδοσ'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name = 'οδος'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name IN ('οδος')", &d).unwrap(), vec![4]);
+    assert_eq!(select("name BETWEEN 'οδος' AND 'οδος'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name LIKE 'οδοσ'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name LIKE 'οδος'", &d).unwrap(), vec![4]);
+    assert_eq!(select("name LIKE '%Σ'", &d).unwrap(), vec![4]);
+    // So is a letter variant: ſ is s, as in `CaseFolding.txt`.
+    assert_eq!(select("name = 'ſão paulo'", &d).unwrap(), vec![0]);
+    assert_eq!(select("name LIKE 'ſão%'", &d).unwrap(), vec![0]);
+    // Different letters stay different.
+    assert_eq!(select("name = 'Sao Paulo'", &d).unwrap(), Vec::<usize>::new());
+}
+
+#[test]
+fn whole_digit_rounding_with_long_literals() {
+    let padding = "0".repeat(32_768);
+    assert!(!whole_digits_round(&format!("{padding}9007199254740992.0")));
+    assert!(whole_digits_round(&format!("{padding}9007199254740993.0")));
+    assert!(whole_digits_round("1000000000000000.99"));
+    assert!(!whole_digits_round("1e307"));
+    assert!(whole_digits_round("1.2345678901234567891e19"));
+}
+
+/// A field's time zone says which moment its clock times are, wherever they meet a value with
+/// a zone or a clock time of another field; without one they are UTC, as before.
+#[test]
+fn a_fields_time_zone_is_read_where_moments_are_compared() {
+    let dt = |s: &str| Value::parse(s, FieldType::DateTime);
+    let zone = |z: &str| Some(crate::Zone::find(z).unwrap());
+    let fields = [("seen", zone("America/Chicago")), ("utc", None), ("tokyo", zone("Asia/Tokyo")), ("two", zone("America/Chicago"))];
+    let fields = fields.map(|(n, zone)| Field { zone, ..Field::new(n, FieldType::DateTime) });
+    let mut ds = Dataset::new("t", GeometryType::None, fields.to_vec());
+    ds.fields.push(Field::new("day", FieldType::Date));
+    // 14:30 in Chicago in winter is 20:30 UTC, and the next day 05:30 in Tokyo.
+    ds.push(
+        None,
+        vec![
+            dt("2026-03-05T14:30:00"),
+            dt("2026-03-05T20:30:00"),
+            dt("2026-03-06T05:30:00"),
+            dt("2026-03-05T14:30:00"),
+            Value::parse("2026-03-05", FieldType::Date),
+        ],
+    );
+    for (text, want) in [
+        ("seen = '2026-03-05T20:30Z'", true),
+        ("seen < '2026-03-05T20:31Z'", true),
+        ("seen < '2026-03-05T14:31Z'", false),
+        ("'2026-03-05T20:30Z' = seen", true),
+        // A literal without a zone is the field's own clock.
+        ("seen = '2026-03-05T14:30'", true),
+        ("seen >= '2026-03-05' and seen < '2026-03-06'", true),
+        ("seen between '2026-03-05T20:30Z' and '2026-03-05T21:00Z'", true),
+        ("seen between '2026-03-05T14:00Z' and '2026-03-05T15:00Z'", false),
+        ("seen in ('2026-03-05T20:30Z')", true),
+        ("seen not in ('2026-03-05T14:30Z')", true),
+        ("seen in ('2026-03-05T14:30')", true),
+        // Fields against each other, one of them without a zone set.
+        ("seen = utc", true),
+        ("seen = tokyo", true),
+        ("seen = two", true),
+        ("utc = tokyo", true),
+        ("seen > day", true),
+        // Through what passes a value on.
+        ("coalesce(null, seen) = '2026-03-05T20:30Z'", true),
+        ("if(1 = 1, seen, utc) = '2026-03-05T20:30Z'", true),
+        ("if(1 = 2, seen, utc) = '2026-03-05T20:30Z'", true),
+        ("nullif(seen, utc) is null", true),
+        ("nullif(seen, '2026-03-05T14:30Z') = '2026-03-05T20:30Z'", true),
+        ("case seen when '2026-03-05T20:30Z' then 1 else 0 end = 1", true),
+        ("(case when 1 = 1 then seen end) = '2026-03-05T20:30Z'", true),
+        // No zone set: UTC, as always.
+        ("utc = '2026-03-05T20:30Z'", true),
+        ("utc = '2026-03-05T14:30-06:00'", true),
+    ] {
+        let q = parse(text, &ds).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(matches(&q, &ds, 0, &Env::default()), want, "{text}");
+    }
+    // The value itself is the clock time as written.
+    assert_eq!(ds.value(0, 0).to_string(), "2026-03-05T14:30:00");
+}
+
+/// Two clock times of one zone compare as they read, though clocks there skip one of them or
+/// show it twice; beside a moment, a skipped one is the later and a repeated one the earlier.
+#[test]
+fn clock_times_skipped_or_repeated_compare() {
+    let field = |n: &str| Field { zone: crate::Zone::find("America/Chicago"), ..Field::new(n, FieldType::DateTime) };
+    let mut ds = Dataset::new("t", GeometryType::None, vec![field("a"), field("b")]);
+    let dt = |s: &str| Value::parse(s, FieldType::DateTime);
+    ds.push(None, vec![dt("2026-03-08T02:30:00"), dt("2026-03-08T03:30:00")]);
+    ds.push(None, vec![dt("2026-11-01T01:30:00"), dt("2026-11-01T01:30:00")]);
+    let ask = |row: usize, text: &str| matches(&parse(text, &ds).unwrap(), &ds, row, &Env::default());
+    assert!(ask(0, "a < b"));
+    assert!(ask(0, "a = '2026-03-08T08:30Z'"));
+    assert!(ask(1, "a = '2026-11-01T06:30Z'"));
+    assert!(!ask(1, "a = '2026-11-01T07:30Z'"));
+}
+
+#[test]
+fn select_with_diagnostics_checked_matches_and_stops_on_cancel() {
+    use crate::{Geometry, progress};
+    use rustgis_geom::Coord;
+    use std::sync::Arc;
+    let mut d = Dataset::new("rows", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..600 {
+        d.push(None, vec![Value::Int(i)]);
+    }
+    assert_eq!(select_with_diagnostics_checked("n % 3 = 0", &d), select_with_diagnostics("n % 3 = 0", &d));
+    assert_eq!(select_with_diagnostics_checked("missing > 1", &d), select_with_diagnostics("missing > 1", &d));
+
+    // Cancelled before the first row and mid-loop past CHECK_ROWS.
+    for after_checks in [0, 1] {
+        let probe = Arc::new(progress::tests::Counted { after_checks: Some(after_checks), ..Default::default() });
+        let _guard = progress::install(Some(probe.clone()));
+        let err = select_with_diagnostics_checked("n % 3 = 0", &d).unwrap_err();
+        assert_eq!(err, crate::DataError::Cancelled.to_string());
+        assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), after_checks + 1);
+    }
+
+    // `$area` validates ambiguous rings with cancellation checks, and still returns the
+    // ambiguous-area diagnostic when uncancelled.
+    let mut polys = Dataset::new("polys", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+    let square = |x: f64| {
+        Geometry::Polygon(vec![vec![vec![
+            Coord::new(x, 0.0),
+            Coord::new(x + 0.1, 0.0),
+            Coord::new(x + 0.1, 0.1),
+            Coord::new(x, 0.1),
+            Coord::new(x, 0.0),
+        ]]])
+    };
+    for i in 0..600 {
+        polys.push(Some(square((i % 50) as f64)), vec![Value::Int(i)]);
+    }
+    // Cancel during the `$area` ambiguity scan (check 0 is entry, check 1 is scan start, check 2 is row 256).
+    let probe = Arc::new(progress::tests::Counted { after_checks: Some(2), ..Default::default() });
+    {
+        let _guard = progress::install(Some(probe.clone()));
+        let err = select_with_diagnostics_checked("$area > 0", &polys).unwrap_err();
+        assert_eq!(err, crate::DataError::Cancelled.to_string());
+    }
+    assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+    // An ambiguous equatorial ring still reports the same diagnostic when uncancelled.
+    let eq =
+        Geometry::Polygon(vec![vec![vec![Coord::new(-180.0, 0.0), Coord::new(-60.0, 0.0), Coord::new(60.0, 0.0), Coord::new(180.0, 0.0)]]]);
+    polys.push(Some(eq), vec![Value::Int(600)]);
+    assert_eq!(select_with_diagnostics_checked("$area > 0", &polys), select_with_diagnostics("$area > 0", &polys));
+    assert!(select_with_diagnostics_checked("$area > 0", &polys).unwrap_err().contains("ambiguous"));
 }

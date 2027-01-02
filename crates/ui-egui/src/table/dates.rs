@@ -32,6 +32,8 @@ pub(super) struct Dialog {
     result: mpsc::Receiver<Result<Vec<Choice>, String>>,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicUsize>,
+    /// Just asked for: the window comes to the front, even if it was open already.
+    forward: bool,
 }
 
 impl Drop for Dialog {
@@ -58,6 +60,7 @@ impl Dialog {
             result,
             cancel: Arc::new(AtomicBool::new(false)),
             done: Arc::new(AtomicUsize::new(0)),
+            forward: true,
         };
         dialog.start();
         dialog
@@ -118,11 +121,12 @@ fn scan(
             DateFormat::new(pattern, year).ok().map(|reader| (reader, Choice { index, examples: Vec::new() }))
         })
         .collect();
-    for (row, f) in ds.features.iter().enumerate() {
+    for (row, f) in ds.features.rows().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        if let Some(value) = f.attrs.get(field).filter(|v| !v.asks_null()) {
+        let value = f.value(field);
+        if !value.asks_null() {
             let text = value.to_string();
             candidates.retain_mut(|(reader, choice)| {
                 let (v, _) = reader.parse(&text, ty);
@@ -155,10 +159,19 @@ pub(super) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         }
     }
     let (mut open, mut convert, mut restart, mut cancel) = (true, false, false, false);
-    egui::Window::new(tl!("Convert Field to Dates")).id(egui::Id::unique("convert_dates"))
-        .open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+    let forward = std::mem::take(&mut dialog.forward);
+    let shown = egui::Window::new(tl!("Convert Field to Dates"))
+        .id(egui::Id::unique("convert_dates"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center() + vec2(0.0, -40.0))
+        .show(ctx, |ui| {
             ui.set_max_width(540.0);
-            if let Some(field) = dialog.dataset.fields.get(dialog.field) { ui.strong(&field.name); }
+            if let Some(field) = dialog.dataset.fields.get(dialog.field) {
+                ui.strong(&field.name);
+            }
             ui.label(tl!("Choose what the text means. Dates are never guessed."));
             let mut two_digit = dialog.pivot.is_some();
             if ui.checkbox(&mut two_digit, tl!("Include two-digit years")).changed() {
@@ -171,18 +184,37 @@ pub(super) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                     restart |= ui.add(egui::DragValue::new(pivot).range(1..=9900)).changed();
                 });
             }
-            if restart { dialog.start(); }
+            if restart {
+                dialog.start();
+            }
             match &dialog.choices {
                 None => {
                     ui.spinner();
-                    ui.label(crate::i18n::fmt("Checking rows: {done} of {total}", &[
-                        ("done", &dialog.done.load(Ordering::Relaxed).to_string()),
-                        ("total", &dialog.dataset.features.len().to_string()),
-                    ]));
+                    ui.label(crate::i18n::fmt(
+                        "Checking rows: {done} of {total}",
+                        &[
+                            ("done", &dialog.done.load(Ordering::Relaxed).to_string()),
+                            ("total", &dialog.dataset.features.len().to_string()),
+                        ],
+                    ));
                 }
-                Some(Err(e)) => { ui.label(e); }
+                Some(Err(e)) => {
+                    ui.label(e);
+                }
                 Some(Ok(choices)) => {
-                    if choices.is_empty() { ui.label(tl!("No preset reads every non-empty value. Use an explicit format with edit.convertField, or correct the text first.")); }
+                    if choices.is_empty() {
+                        ui.label(tl!("No preset reads every non-empty value."));
+                        if dialog.pivot.is_none() {
+                            ui.label(tl!("Tick Include two-digit years if the values use two-digit years."));
+                        }
+                        if dialog.ty == FieldType::Date {
+                            ui.label(tl!("Values that include a time need Convert to Date and Time."));
+                        }
+                        ui.label(tl!("Look for values that aren't dates or are written differently from the rest."));
+                        ui.label(tl!(
+                            "For any other numeric format, see The attribute table in the user guide and use a script in Analyze › Script."
+                        ));
+                    }
                     egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
                         for choice in choices {
                             if let Some((label, _)) = PRESETS.get(choice.index) {
@@ -197,9 +229,14 @@ pub(super) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             }
             ui.horizontal(|ui| {
                 convert = ui.add_enabled(dialog.selected.is_some(), egui::Button::new(tl!("Convert"))).clicked();
-                if ui.button(tl!("Cancel")).clicked() { cancel = true; }
+                if ui.button(tl!("Cancel")).clicked() {
+                    cancel = true;
+                }
             });
         });
+    if let Some(shown) = shown.filter(|_| forward) {
+        ctx.move_to_top(shown.response.layer_id);
+    }
     // Window::open handles its close button; Cancel uses the explicit flag below too.
     if convert {
         if let Some((_, pattern)) = dialog.selected.and_then(|i| PRESETS.get(i)) {
@@ -207,11 +244,21 @@ pub(super) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             if pattern.contains("%y") {
                 dialog.params["pivotYear"] = json!(dialog.pivot);
             }
+            let params = std::mem::take(&mut dialog.params);
+            #[cfg(not(target_arch = "wasm32"))]
+            let preview = app
+                .reads_off_frame
+                .then(|| std::mem::replace(&mut dialog.dataset, Dataset::new("", rustgis_engine::data::GeometryType::None, Vec::new())));
+            // Drop the dialog and its dataset snapshot before running the conversion inline.
+            drop(dialog);
             let mark = app.session.notice_mark();
             #[cfg(not(target_arch = "wasm32"))]
-            let result = crate::readjob::run_date_preview(app, dialog.params.clone(), dialog.dataset.clone());
+            let result = match preview {
+                Some(dataset) => crate::readjob::run_date_preview(app, params, dataset),
+                None => app.run("edit.convertField", params),
+            };
             #[cfg(target_arch = "wasm32")]
-            let result = app.run("edit.convertField", dialog.params.clone());
+            let result = app.run("edit.convertField", params);
             if let Err(e) = result
                 && app.session.notices_since(mark).is_empty()
             {
@@ -227,6 +274,7 @@ pub(super) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::data::Value as V;
 
     /// A read-in-place view is a sample, never evidence for the whole-column preview.
     #[test]
@@ -310,6 +358,59 @@ mod tests {
         assert_eq!(h.state().session.project.tables[0].dataset.value(0, 0).to_string(), "03/05/2026");
     }
 
+    /// #5436: an empty preset list offers only on-screen choices and the documented Script path,
+    /// with the two hints that depend on the dialog's current choices shown only when applicable.
+    #[test]
+    fn no_date_format_hints_follow_the_target_and_two_digit_year_choice() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let added = app.run("layer.addDataText", json!({"fileName":"dates.csv", "text":"opened\nnot a date\n"})).unwrap();
+        app.session.table_standalone = added["id"].as_u64().map(|n| n as u32);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("opened").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Convert to Date").click();
+        h.run_steps(2);
+        let d = h.state_mut().table.dates.as_mut().unwrap();
+        d.choices = Some(Ok(Vec::new()));
+        h.run_steps(2);
+        assert!(h.query_by_label("Tick Include two-digit years if the values use two-digit years.").is_some());
+        assert!(h.query_by_label("Values that include a time need Convert to Date and Time.").is_some());
+        assert!(h.query_by_label("Look for values that aren't dates or are written differently from the rest.").is_some());
+        assert!(
+            h.query_by_label(
+                "For any other numeric format, see The attribute table in the user guide and use a script in Analyze › Script."
+            )
+            .is_some()
+        );
+        assert!(h.query_by_label_contains("edit.convertField").is_none());
+
+        h.get_by_label("Include two-digit years").click();
+        h.run_steps(2);
+        let d = h.state_mut().table.dates.as_mut().unwrap();
+        d.choices = Some(Ok(Vec::new()));
+        h.run_steps(2);
+        assert!(h.query_by_label("Tick Include two-digit years if the values use two-digit years.").is_none());
+
+        h.get_by_label("Cancel").click();
+        h.run_steps(2);
+        h.get_by_label("opened").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Convert to Date and Time").click();
+        h.run_steps(2);
+        let d = h.state_mut().table.dates.as_mut().unwrap();
+        d.choices = Some(Ok(Vec::new()));
+        h.run_steps(2);
+        assert!(h.query_by_label("Values that include a time need Convert to Date and Time.").is_none());
+    }
+
     #[test]
     fn date_scan_checks_all_rows_and_cancel() {
         let mut ds = Dataset::new("dates", rustgis_engine::data::GeometryType::None, vec![Field::new("d", FieldType::Text)]);
@@ -329,5 +430,91 @@ mod tests {
         let choices = scan(&ds, 0, FieldType::DateTime, Some(1926), &AtomicBool::new(false), &done).unwrap();
         assert_eq!(choices.iter().map(|c| PRESETS[c.index].0).collect::<Vec<_>>(), ["MM/DD/YY HH:MM", "DD/MM/YY HH:MM"]);
         assert_eq!(choices[0].examples[0].1, "1926-03-05T14:30:00");
+    }
+
+    /// #5416: dates without leading zeros list both orders when ambiguous, one when not, and a
+    /// column that mixes padded and unpadded dates still finds its formats.
+    #[test]
+    fn date_scan_reads_dates_without_leading_zeros() {
+        let labels = |texts: &[&str]| {
+            let mut ds = Dataset::new("dates", rustgis_engine::data::GeometryType::None, vec![Field::new("d", FieldType::Text)]);
+            for text in texts {
+                ds.push(None, vec![V::Text((*text).into())]);
+            }
+            let choices = scan(&ds, 0, FieldType::Date, None, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap();
+            choices.iter().map(|c| PRESETS[c.index].0).collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&["6/3/2021"]), ["MM/DD/YYYY", "DD/MM/YYYY"]);
+        assert_eq!(labels(&["6/3/2021", "6/23/2021"]), ["MM/DD/YYYY"]);
+        assert_eq!(labels(&["06/03/2021", "6/3/2021"]), ["MM/DD/YYYY", "DD/MM/YYYY"]);
+        assert!(labels(&["6-3-2021"]).is_empty());
+    }
+
+    /// #5620: seven-digit ROC dates list their preset beside Spreadsheet days, and one day that
+    /// doesn't exist takes it off the list.
+    #[test]
+    fn date_scan_offers_roc_for_seven_digit_dates() {
+        let labels = |texts: &[&str]| {
+            let mut ds = Dataset::new("dates", rustgis_engine::data::GeometryType::None, vec![Field::new("d", FieldType::Text)]);
+            for text in texts {
+                ds.push(None, vec![V::Text((*text).into())]);
+            }
+            let choices = scan(&ds, 0, FieldType::Date, None, &AtomicBool::new(false), &AtomicUsize::new(0)).unwrap();
+            choices.iter().map(|c| PRESETS[c.index].0).collect::<Vec<_>>()
+        };
+        let spreadsheet = ["Spreadsheet days (1900)", "Spreadsheet days (1904)"];
+        assert_eq!(labels(&["1091123", "0900611", "1130229"]), ["YYYMMDD (ROC calendar)", spreadsheet[0], spreadsheet[1]]);
+        assert_eq!(labels(&["1091123", "1140229"]), spreadsheet);
+    }
+
+    /// Inline date conversion drops the dialog's dataset snapshot before running
+    /// `edit.convertField`, so no extra `Arc` reference pins the rows during mutation.
+    #[test]
+    fn date_dialog_drops_dataset_before_inline_convert() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let mut ds = Dataset::new("Dates", rustgis_engine::data::GeometryType::None, vec![Field::new("d", FieldType::Text)]);
+        for _ in 0..8 {
+            ds.push(None, vec![V::Text("03/05/2026".into())]);
+        }
+        let tid = app.session.project.add_table(ds);
+        app.session.table_standalone = Some(tid);
+        app.session.map_mut().editing.settings.enabled = true;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("d").click_secondary();
+        h.run_steps(2);
+        h.get_by_label("Convert to Date").click();
+        h.run_steps(2);
+        let d = h.state_mut().table.dates.as_mut().unwrap();
+        if d.choices.is_none() {
+            d.choices = Some(d.result.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        }
+        h.run_steps(2);
+        h.get_by_label("DD/MM/YYYY").click();
+        h.run_steps(2);
+        let weak = h.state().session.project.table(tid).unwrap().dataset.features.allocation_key();
+        // While the dialog is open, it owns one preview clone beside the live table.
+        assert_eq!(weak.strong_count(), 2);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_c = Arc::clone(&seen);
+        let weak_c = weak.clone();
+        h.get_by_label("Convert").click();
+        let ((), fired) = rustgis_engine::data::before_rows_copy(
+            Box::new(move || {
+                seen_c.store(weak_c.strong_count(), Ordering::SeqCst);
+            }),
+            || h.step(),
+        );
+        assert!(fired);
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "dates::show must drop dialog.dataset before running edit.convertField");
+        h.run_steps(2);
+        assert_eq!(h.state().session.project.table(tid).unwrap().dataset.value(0, 0).to_string(), "2026-05-03");
     }
 }

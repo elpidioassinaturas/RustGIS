@@ -67,6 +67,17 @@ pub struct ArcgisSource {
     page: std::sync::atomic::AtomicUsize,
     /// Whether the layer's queries take standardized SQL (`MOD`), to sample a view.
     sample: bool,
+    /// The system its features are asked for and held in: the layer's own when RustGIS reads it
+    /// ([`own_system`]), else longitude/latitude, as before.
+    held: crate::raster::Crs,
+    /// What places them in longitude/latitude, to test them against a view (none when held so).
+    to_lonlat: Option<crate::raster::Transformer>,
+    /// The code they are asked for by (`outSR`): the one the layer's description gave, or none for
+    /// longitude/latitude (4326).
+    out_sr: Option<u32>,
+    /// Unsupported vertical system from the description when `hasZ` was omitted and the first page
+    /// had no heights; reported once a read encounters heights.
+    unrecorded_vertical: Option<crate::loss::Note>,
 }
 
 impl std::fmt::Debug for ArcgisSource {
@@ -110,16 +121,20 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
         "groupByFieldsForStatistics",
         "outStatistics",
     ];
-    if WINDOWS.iter().any(|k| crate::ogc::query_value(&query, k).is_some()) {
+    if WINDOWS.iter().any(|k| {
+        // The query form sends its switches as `false`, which asks for nothing either.
+        let off = matches!(*k, "returnCountOnly" | "returnIdsOnly" | "returnExtentOnly");
+        crate::ogc::given(&query, k).is_some_and(|v| !(off && v.eq_ignore_ascii_case("false")))
+    }) {
         return Err(refuse("the query asks for a part of the layer of its own"));
     }
     // A view is read at full precision: a query rounding geometry is read as it is, downloaded.
-    if ["quantizationParameters", "maxAllowableOffset", "geometryPrecision"].iter().any(|k| crate::ogc::query_value(&query, k).is_some()) {
+    if ["quantizationParameters", "maxAllowableOffset", "geometryPrecision"].iter().any(|k| crate::ogc::given(&query, k).is_some()) {
         return Err(refuse("the query rounds the layer's geometry"));
     }
     let description = crate::ogc::arcgis_layer_url(&query);
     let counted = with(&query, &[("returnCountOnly", "true"), ("returnExtentOnly", "true"), ("outSR", "4326"), ("f", "json")]);
-    let first = with(&features_query(&query), &[("resultRecordCount", "1")]);
+    let first = with(&features_query(&query, None), &[("resultRecordCount", "1")]);
     // Asked for together: one round.
     let (d, c, f) = (remote.answer(&description)?, remote.answer(&counted)?, remote.answer(&first)?);
     let (Some(d), Some(c), Some(f)) = (d, c, f) else { return Err(remote::need()) };
@@ -139,6 +154,29 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
     // A view is chosen by geometry: a table is downloaded instead.
     let geometry_type = geometry_of(&d).ok_or_else(|| refuse("the layer names no geometry (it is a table)"))?;
     let sample = d.get("useStandardizedQueries").and_then(serde_json::Value::as_bool) == Some(true);
+    let (mut held, mut to_lonlat, mut out_sr) = match own_system(&d) {
+        Some((crs, t, code)) => (crs, Some(t), Some(code)),
+        None => (crate::raster::Crs::LonLat, None, None),
+    };
+    // Asked for in that system once first: a service that answers in another (or one read by its
+    // definition rather than its code) is asked for in longitude/latitude, as before.
+    if out_sr.is_some() {
+        let native = with(&features_query(&query, out_sr), &[("resultRecordCount", "1")]);
+        // An answer too large to take is read in longitude/latitude, as the first one was.
+        let answer = match remote.answer(&native) {
+            Ok(Some(answer)) => Some(answer),
+            Ok(None) => return Err(remote::need()),
+            Err(e) if remote::is_too_large(&e) => None,
+            Err(e) => return Err(e),
+        };
+        // In it, empty or not (a page in another system, or saying none, is read in
+        // longitude/latitude), or no bytes at all, which say nothing of it.
+        let in_it =
+            answer.is_some_and(|a| a.is_empty() || crate::esripbf::read_page(&a, "check").is_ok_and(|p| p.dataset.coord_crs() == held));
+        if !in_it {
+            (held, to_lonlat, out_sr) = (crate::raster::Crs::LonLat, None, None);
+        }
+    }
 
     let c = json(&remote, &counted, &c, MAX_COUNT_ANSWER, "count")?;
     let count = count_of(&c).ok_or_else(|| answer_error(&remote, &counted, "the count isn't a number"))?;
@@ -156,6 +194,9 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
     if oid_at.is_none() && first.as_ref().is_some_and(|p| !p.dataset.features.is_empty()) {
         return Err(refuse("its answers hold no object ids"));
     }
+    // The answers name no vertical system; `features_query` is what every page asks for (it forces
+    // `returnGeometry=true` and sets `outSR` to a horizontal code only).
+    let vertical = crate::ogc::arcgis_vertical(&d, &features_query(&query, out_sr));
     let mut info = SourceInfo {
         name,
         format: FORMAT,
@@ -163,21 +204,56 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
         fields: first.as_ref().map(|p| p.dataset.fields.clone()).unwrap_or_default(),
         extent,
         count: Some(count),
-        crs: "EPSG:4326".into(),
+        crs: held.label(),
         indexed: true,
-        notes: Vec::new(),
+        notes: Default::default(),
         zm_dropped: false,
+        crs_block: vertical.as_ref().map(|v| v.block.clone()),
     };
-    if first.as_ref().is_some_and(|p| p.losses.with_zm > 0) {
-        info.drop_zm(None);
+    // One that can't be recorded: said at open when the description or first page shows heights,
+    // otherwise kept on the source to report when a read encounters heights.
+    let first_has_z = first.as_ref().is_some_and(|p| p.dataset.features.rows().any(crate::has_height));
+    let mut unrecorded_vertical = None;
+    if let Some(vertical) = vertical
+        && let Some(dropped) = vertical.dropped
+    {
+        if vertical.has_z || first_has_z {
+            info.notes.push(dropped);
+        } else {
+            unrecorded_vertical = Some(dropped);
+        }
     }
-    // What the first answer left out of the layer's fields; Z values are said once here, as for
-    // the other sources, and each read says what its own features lost ([`Batch::notes`]).
+    // What the first answer left out of the layer's fields; each read says what its own features
+    // lost ([`Batch::notes`]).
     info.notes.extend(first.iter().flat_map(|p| p.report.messages.iter().cloned()));
     if !sample {
-        info.notes.push("its queries don't take standardized SQL, so a view holding more features than are drawn shows the first ones by object id rather than a sample of all of them".into());
+        info.notes.push("its queries don't take standardized SQL, so a view holding more features than are drawn shows the first ones by object id rather than a sample of all of them");
     }
-    Ok(ArcgisSource { remote, query, info, oid, oid_at, page: std::sync::atomic::AtomicUsize::new(page), sample })
+    Ok(ArcgisSource {
+        remote,
+        query,
+        info,
+        oid,
+        oid_at,
+        page: std::sync::atomic::AtomicUsize::new(page),
+        sample,
+        held,
+        to_lonlat,
+        out_sr,
+        unrecorded_vertical,
+    })
+}
+
+/// The layer's own coordinate system, from its description's extent (`latestWkid`, else `wkid`),
+/// with what places it in longitude/latitude and the code read: `None` when it is
+/// longitude/latitude or one RustGIS can't read, which is asked for in longitude/latitude instead.
+fn own_system(description: &serde_json::Value) -> Option<(crate::raster::Crs, crate::raster::Transformer, u32)> {
+    let reference = description.pointer("/extent/spatialReference").or_else(|| description.get("sourceSpatialReference"))?;
+    let (crs, code) = crate::filegdb::arcgis_code(reference)?;
+    if crs == crate::raster::Crs::LonLat {
+        return None;
+    }
+    Some((crs, crs.transformer().ok()?, code))
 }
 
 /// What a read says of the features a service counted but didn't send (none when it sent them
@@ -206,11 +282,16 @@ fn with(query: &str, values: &[(&str, &str)]) -> String {
     values.iter().fold(query.to_string(), |q, (k, v)| crate::ogc::with_query_value(&q, k, v))
 }
 
-/// The layer's query asking for features in protocol buffers, in longitude/latitude, with every
-/// field unless it names its own.
-fn features_query(query: &str) -> String {
+/// The layer's query asking for features in protocol buffers, in the system `out_sr` codes (none
+/// for longitude/latitude), with every field unless it names its own, and with the heights and
+/// measures the layer has unless it says not to ([`crate::ogc::with_heights`]).
+fn features_query(query: &str, out_sr: Option<u32>) -> String {
+    // By the code the layer's description gave its own system, or 4326.
+    let out_sr = out_sr.unwrap_or(4326).to_string();
     // With geometry, whatever the query said: a view is chosen by it.
-    let q = with(query, &[("outSR", "4326"), ("f", "pbf"), ("returnGeometry", "true")]);
+    let q = with(query, &[("outSR", &out_sr), ("f", "pbf"), ("returnGeometry", "true")]);
+    // A layer without them answers as it would unasked.
+    let q = crate::ogc::with_heights(&q, true, true);
     if crate::ogc::query_value(&q, "outFields").is_some_and(|f| !f.is_empty()) { q } else { with(&q, &[("outFields", "*")]) }
 }
 
@@ -289,7 +370,7 @@ fn step_for(matched: u64, limit: usize) -> u64 {
 impl ArcgisSource {
     /// The query of the features in `cell` (all of them for none), every `step`-th by object id.
     fn query_of(&self, cell: Option<&Extent>, step: u64) -> String {
-        let q = features_query(&self.query);
+        let q = features_query(&self.query, self.out_sr);
         let q = match cell {
             Some(c) => with(
                 &q,
@@ -328,26 +409,32 @@ impl ArcgisSource {
         )
     }
 
-    /// What a read's pages lost, said: Z values only when the layer didn't say it has them, and,
-    /// for a view, as counted in the pages read for it, which hold features around it (and those
-    /// crossing its cells twice).
-    fn notes(&self, mut losses: crate::esripbf::Losses, view: bool) -> Vec<String> {
-        if self.info.zm_dropped {
-            losses.with_zm = 0;
-        }
+    /// What a read's pages lost, said, and, for a view, as counted in the pages read for it, which
+    /// hold features around it (and those crossing its cells twice).
+    fn notes(&self, mut losses: crate::esripbf::Losses, view: bool) -> crate::loss::Notes {
         if !view {
             return losses.messages();
         }
         // Features without usable coordinates are left out of a view, not kept.
         let unplaced = std::mem::take(&mut losses.unprojected);
-        let mut notes: Vec<String> =
-            losses.messages().into_iter().map(|n| format!("{n}, counted in the pages read for the view")).collect();
+        let mut notes: crate::loss::Notes =
+            losses.messages().into_iter().map(|n| n.map_text(|t| format!("{t}, counted in the pages read for the view"))).collect();
         if unplaced > 0 {
-            notes.push(format!(
+            notes.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!(
                 "{unplaced} features have coordinates outside their coordinate system, so are left out of the view, counted in the pages read for it"
-            ));
+            )));
         }
         notes
+    }
+
+    /// Whether a feature, held in the layer's system, meets a view in longitude/latitude.
+    fn meets(&self, g: &crate::Geometry, view: &Extent) -> bool {
+        match &self.to_lonlat {
+            // A place that converts beyond longitude/latitude meets the view where it draws, as a
+            // whole read keeps it (#2032 C2f-4b).
+            Some(t) => crate::io::places_lonlat_extent(g, t).is_some_and(|b| b.intersects(view)),
+            None => g.extent().intersects(view),
+        }
     }
 
     /// The features a page asks for now.
@@ -370,18 +457,7 @@ impl ArcgisSource {
         Ok(())
     }
 
-    /// [`FeatureSource::read`], keeping the features read within `bytes` as they come: a read
-    /// whose page answers are too large is read again in shorter pages.
-    fn read_within(&self, req: &Request, bytes: usize) -> Result<Batch> {
-        loop {
-            match self.read_pass(req, bytes) {
-                Err(e) if remote::is_too_large(&e) => self.shorten()?,
-                done => return done,
-            }
-        }
-    }
-
-    /// One [`ArcgisSource::read_within`] at the page length of the moment.
+    /// One [`FeatureSource::read_to_fit`] at the page length of the moment.
     fn read_pass(&self, req: &Request, bytes: usize) -> Result<Batch> {
         let page_len = self.page();
         let view = match req.extent {
@@ -488,7 +564,7 @@ impl ArcgisSource {
                     received = received.saturating_add(sent as u64);
                     for f in got {
                         let inside = match (&view, &f.geometry) {
-                            (Some(v), Some(g)) => g.extent().intersects(v),
+                            (Some(v), Some(g)) => self.meets(g, v),
                             (Some(_), None) => false,
                             (None, _) => true,
                         };
@@ -500,9 +576,13 @@ impl ArcgisSource {
                         if counted % stride != 0 {
                             continue;
                         }
-                        kept_bytes = kept_bytes.saturating_add(cost(&f));
+                        let size = cost(&f);
+                        if size > bytes {
+                            return Err(super::over_view_budget());
+                        }
+                        kept_bytes = kept_bytes.saturating_add(size);
                         features.push(f);
-                        while kept_bytes > bytes && features.len() > 1 {
+                        while kept_bytes > bytes {
                             super::memory::halve(&mut features);
                             kept_bytes = features.iter().map(cost).fold(0, usize::saturating_add);
                             stride = stride.saturating_mul(2);
@@ -545,6 +625,11 @@ impl ArcgisSource {
         }
         let matched = if complete { features.len() as u64 } else { matched };
         let mut notes = self.notes(losses, view.is_some());
+        if let Some(dropped) = &self.unrecorded_vertical
+            && features.iter().any(|f| crate::has_height(f.as_row()))
+        {
+            notes.push(dropped.clone());
+        }
         notes.extend(shortfall(short));
         Ok(Batch { features, matched, complete, skipped, notes, ..Batch::default() })
     }
@@ -576,6 +661,14 @@ impl ArcgisSource {
                 "the layer's fields changed since it was added; add it again",
             )));
         }
+        // In the system asked for: a page in another can't be read as if it were.
+        if !page.dataset.features.is_empty() && page.dataset.coord_crs() != self.held {
+            self.remote.forget_answer(url);
+            return Err(DataError::Format(crate::diagnostics::message_with_address(
+                &self.query,
+                &format!("the service answered in {}, not the {} asked for", page.dataset.coord_crs().label(), self.held.label()),
+            )));
+        }
         *skipped = skipped.saturating_add(page.report.skipped);
         losses.add(&page.losses);
         let sent = page.dataset.features.len();
@@ -594,8 +687,18 @@ impl ArcgisSource {
 }
 
 impl FeatureSource for ArcgisSource {
+    /// Its pages' notes count them ([`crate::esripbf::Losses`]).
+    fn says_unplaced_at_open(&self) -> bool {
+        true
+    }
+
     fn info(&self) -> &SourceInfo {
         &self.info
+    }
+
+    /// The layer's own system when RustGIS reads it, else longitude/latitude.
+    fn coord_crs(&self) -> crate::raster::Crs {
+        self.held
     }
 
     fn remote(&self) -> Option<Arc<Remote>> {
@@ -608,17 +711,24 @@ impl FeatureSource for ArcgisSource {
     /// order (as [`FeatureSource::visit_chunks`] visits them) when they fit the limit, otherwise a
     /// sample as above. What the features read lost is said in [`Batch::notes`].
     fn read(&self, req: &Request) -> Result<Batch> {
-        self.read_within(req, usize::MAX)
+        self.read_to_fit(req, usize::MAX)
+    }
+
+    /// A read whose page answers are too large is read again in shorter pages.
+    fn read_to_fit(&self, req: &Request, bytes: usize) -> Result<Batch> {
+        loop {
+            match self.read_pass(req, bytes) {
+                Err(e) if remote::is_too_large(&e) => self.shorten()?,
+                done => return done,
+            }
+        }
     }
 
     /// A read, kept within `bytes` as it is read: a sample is asked for once, at the size the view
     /// takes, not probed first, as each size asks the service for other pages.
     fn read_budgeted(&self, req: &Request, bytes: usize) -> Result<Batch> {
-        let mut batch = self.read_within(req, bytes)?;
+        let mut batch = self.read_to_fit(req, bytes)?;
         batch.features.shrink_to_fit();
-        if batch.features.len() == 1 && super::memory::features_bytes(&batch.features) > bytes {
-            return Err(DataError::Format("one feature exceeds the view memory budget; load it explicitly for full processing".into()));
-        }
         Ok(batch)
     }
 
@@ -659,13 +769,19 @@ impl FeatureSource for ArcgisSource {
             crate::progress::begin(usize::try_from(total).unwrap_or(usize::MAX));
             let (mut offset, mut skipped, mut visited, mut received) = (0usize, 0usize, 0u64, 0u64);
             let mut losses = crate::esripbf::Losses::default();
+            let mut any_z = false;
             // Pages asked for together, then read in order: each next offset is known once the
             // page before it is full, as pages are.
             const WINDOW: usize = remote::ROUND_ANSWERS / 2;
             let forget = |urls: &[String]| urls.iter().for_each(|u| self.remote.forget_answer(u));
+            // The most features a page holds, as the service sends them: a service whose transfer
+            // limit is below its `maxRecordCount` sends shorter pages than asked for, and the
+            // window's offsets follow what it sends, so its answers are used, not fetched and
+            // thrown away (#2639).
+            let mut sends = usize::MAX;
             'pages: loop {
                 crate::progress::check()?;
-                let page_len = self.page();
+                let page_len = self.page().min(sends);
                 let urls: Vec<String> = (0..WINDOW)
                     .map(|i| offset.saturating_add(i.saturating_mul(page_len)))
                     .take_while(|o| *o == offset || (*o as u64) < total)
@@ -709,7 +825,10 @@ impl FeatureSource for ArcgisSource {
                     let (got, more, sent) = self.page_of(url, &answer, &mut skipped, &mut losses).inspect_err(|_| forget(&urls))?;
                     drop(answer);
                     for f in got {
-                        if view.as_ref().is_none_or(|v| f.geometry.as_ref().is_some_and(|g| g.extent().intersects(v))) {
+                        if view.as_ref().is_none_or(|v| f.geometry.as_ref().is_some_and(|g| self.meets(g, v))) {
+                            if !any_z && self.unrecorded_vertical.is_some() && crate::has_height(f.as_row()) {
+                                any_z = true;
+                            }
                             visited += 1;
                             chunks.push(f).inspect_err(|_| forget(&urls))?;
                         }
@@ -738,7 +857,11 @@ impl FeatureSource for ArcgisSource {
                     }
                     if sent != page_len {
                         // A page shorter or longer than asked for: the rest of the window starts
-                        // at the wrong offsets.
+                        // at the wrong offsets. Shorter, the next windows ask for pages as long as
+                        // it, which the service sends whole.
+                        if sent < page_len {
+                            sends = sent;
+                        }
                         forget(&urls);
                         continue 'pages;
                     }
@@ -746,6 +869,9 @@ impl FeatureSource for ArcgisSource {
             }
             chunks.flush()?;
             let mut notes = self.notes(losses, view.is_some());
+            if any_z && let Some(dropped) = &self.unrecorded_vertical {
+                notes.push(dropped.clone());
+            }
             let short = total.saturating_sub(received);
             notes.extend(shortfall(short));
             Ok(Batch { matched: visited, complete: short == 0, skipped, notes, ..Batch::default() })

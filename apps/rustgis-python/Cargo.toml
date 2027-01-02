@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+# `docs` links to the repository's docs/ for the sdist (pyproject.toml); the crate itself doesn't use it.
+exclude = ["docs"]
 description = "Python bindings to the RustGIS engine (the `rustgis` package on PyPI)"
 
 [lints]
@@ -19,6 +21,10 @@ doctest = false
 [dependencies]
 rustgis-engine = { workspace = true, features = ["geolibre", "pdf"] }
 rustgis-keychain = { workspace = true }
+# `rustgis-mcp`: the command line's `mcp`, the same server `rustgis-cli mcp` runs.
+rustgis-cli = { workspace = true }
+# `rustgis.connect()`: where the open app's MCP server listens and keeps its token.
+rustgis-assistant = { workspace = true }
 serde_json = { workspace = true }
 pyo3 = { version = "0.30", features = ["abi3-py312", "generate-import-lib"] }
 
@@ -29,3 +35,7 @@ pyo3-build-config = "0.30"
 # Adds an injectable credential store only for deterministic Python tests.
 # Not enabled for distributed wheels.
 test-stores = []
+
+[dev-dependencies]
+# A layer's rows as a slice, for tests written before they became columns (#2431).
+rustgis-data = { workspace = true, features = ["row-slice"] }

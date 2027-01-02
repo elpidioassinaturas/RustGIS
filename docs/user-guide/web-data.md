@@ -60,8 +60,15 @@ beside it, and other APIs with GET item search work. **Collections** lists what 
 and **Find Items** shows up to 50 items as cards
 (with "Showing 50 of 1234 items" when the API says how many match) and draws their footprints as
 a layer. Each card has the item's preview picture when it has one, its id, a collection · date ·
-cloud cover line, and **Zoom** (to the item), the asset to add, **Add** and **Details** (the item's
-properties). The asset chosen at first is `visual` (true colour) when there is one, else the first
+cloud cover line, and **Zoom** (to the item), the asset to add, **Add** and **Details**. Details
+reads the item's own document from its address and shows it in two tabs: **Formatted** (what it is,
+its properties, its assets and its links, up to 200 rows a section with
+the rest counted; each asset has **Add to map**, **Download** (a link to its web address, offered only for an
+http or https address the item may read from and that needs no signing; Planetary Computer's assets need signing, so they get no link, but an asset can still be added or copied without one) and **Copy link**, and **JSON** (the document, pretty-printed with its keys sorted, a repeated key keeping its last value, with **Copy JSON**; the first
+200,000 bytes are drawn and Copy takes all of it). When the document can't be shown (the item has no address of its own, the
+network reach it was found with doesn't allow reading, the read fails, the answer isn't JSON or isn't
+this item, or it is over 4 MB, or over 16 MB once laid out), the pane shows what RustGIS read of the item instead (the first 100
+plain properties, long text cut), with a line above the text giving the reason. The asset chosen at first is `visual` (true colour) when there is one, else the first
 GeoTIFF, else the first point cloud, else the first data asset, preferring HTTP(S) assets.
 Cloud-optimised GeoTIFF, GeoParquet and FlatGeobuf assets are read in place, and PMTiles a tile
 at a time; other assets download whole (see [Files on the web](data-formats.md#files-on-the-web)).
@@ -69,7 +76,7 @@ at a time; other assets download whole (see [Files on the web](data-formats.md#f
 Sentinel-2 and Landsat publish a file a band, so a card also has two menus (desktop) for what
 several files make. **Bands** offers the colour combinations the item's bands allow (true colour,
 colour infrared, shortwave infrared, false colour urban, agriculture, geology and bathymetric), and
-**Index** the spectral indices (NDVI, NDWI, SAVI, NBR, NDBI and EVI, the formulas of the Indices
+**Index** the spectral indices (NDVI, NDWI, SAVI, NBR, NDBI, EVI, CIgreen and GEMI, the formulas of the Indices
 section). Each reads the part of each band's file that is in view, on a thread of its own with
 progress and Cancel in the Workflows pane, with the catalog's scale and offset applied, and adds one
 layer: three bands drawn as red, green and blue, or one band of index values. A band is found by
@@ -77,8 +84,20 @@ its common name (`red`, `nir`, `swir16`…), from a file of its own before a col
 `visual` or `preview` whose bands carry the same names; bands read on a coarser grid are put on the
 finest one by nearest cell, and a cell with no value in one band is no data in all, which is said.
 Where no cell has a value in every band (the item's data doesn't reach this part of the map), it is
-an error and no layer is added. `stac.addBands` (`"item"`, `"combination"` or `"red"`, `"green"`
-and `"blue"`, `"bbox"`, `"cellSize"`, `"name"`) and `stac.addIndex` (`"item"`, `"index"`, `"bbox"`,
+an error and no layer is added. CIgreen (near infrared and green) and GEMI (near infrared and red) leave a cell
+with green 0 or below, or red 1 or above (or near infrared plus red at -0.5), without a value and say how many; GEMI needs the reflectance
+from 0 to 1 that the scale and offset give.
+
+**Index › Custom formula…** takes a name and your own formula over band names, such as
+`(nir - red) / (nir + red)`: numbers (`1e-4` too), the band names the dialog lists (a common name
+or an asset's key, such as `B8A`), `+ - * /` and brackets, up to 16 bands. It says what is wrong
+as you type (a character it can't use, a bracket left open, a band the item lacks) and adds the
+index as the built-in ones are, drawn red to blue over -1 to 1. A formula added is remembered and
+offered in the Index menu of every item that has its bands; the dialog's **Saved** list loads one,
+and **Delete** forgets it.
+
+`stac.addBands` (`"item"`, `"combination"` or `"red"`, `"green"` and `"blue"`, `"bbox"`,
+`"cellSize"`, `"name"`) and `stac.addIndex` (`"item"`, `"index"` or `"formula"`, `"bbox"`,
 `"cellSize"`, `"name"`) do the same; the web app makes neither yet.
 
 The commands do the same: `stac.collections` (`"url"`), `stac.search` (`"collections"`,
@@ -87,11 +106,155 @@ The commands do the same: `stac.collections` (`"url"`), `stac.search` (`"collect
 `"properties": true` for the scalar item properties rather than just date and cloud cover; see
 [Searching by shape](#searching-by-shape) for `"intersects"` and `"buffer"`),
 and `stac.addAsset` with an item returned by `stac.search` (`"item"`) or an item's address
-(`"url"`) and `"asset"`. API searches return one page and a `"next"` address when there is another:
+(`"url"`) and `"asset"`. API searches return one page and a `"next"` address when there is another.
+`stac.collections` lists the collections an API sends at once, at most 2,000. When the API has more
+pages of them, a notice says so, with their number if the API gives it, and the answer has
+`"truncated": true`. A search, and an asset added from an item it found:
 
 ```sh
 rustgis-cli run --cmd 'stac.search={"collections":"sentinel-2-c1-l2a","bbox":[7.4,46.9,7.5,47],"datetime":"2024-07-01/2024-07-31","maxCloud":20}' --cmd 'stac.addAsset={"url":"https://earth-search.aws.element84.com/v1/collections/sentinel-2-c1-l2a/items/S2B_T32TLS_20240727T103439_L2A","asset":"scl"}'
 ```
+
+### Downloading several items
+
+On the desktop, tick the box beside each result you want (**Select all** ticks them all), then
+choose **Download selected** and a folder. Each ticked item saves the asset chosen on its card,
+with progress by file and Cancel. Cancelling removes what that run had saved. Each file's name ends
+in a short code made from its address, so files from different places don't overwrite each other;
+a file already downloaded from the same address is kept and not fetched again, and a notice says
+how many. A very long name is cut short, and a notice says so. Up to four files arrive at once
+(fewer with a lower thread setting), and a server that asks to be left alone for up to 30 seconds
+(a 429 or 503 that says how long) is waited for once; the files, the list and the answer are those
+of one at a time. Items that fail are named in a notice and the others are saved. A file over
+16 GiB is not downloaded. Each file is written to disk as it arrives, so a large one doesn't fill
+memory, and Cancel is looked at between its chunks. A file may take 30 minutes at most, so a very
+large one needs a fast link (16 GiB in that time is about 9 MB a second). On macOS and Linux, each
+file is created readable by you alone (on Windows it inherits the folder's access rules). If the
+app is closed in the middle of one, its unfinished file stays in the folder under a name that
+starts with a dot and ends in `.tmp` or `.part`: delete it. An item on a private network that has
+no address of its own can't be ticked. The files are saved, not added to the map: add them with
+**Add Data**. When a saved connection is picked for the API, its login is sent for the items and
+files at the connection's own address, and for no other address.
+
+From the command line or Python it is `stac.download`, with `items` (as `stac.search` returns them,
+or `{"url": …}`), an optional `asset` key and a `folder`. An `id` or `collection` given beside a
+`url` is checked: the item fails when the one read at that address has another. Add `"list":
+"mosaic.json"` and it also saves a STAC ItemCollection beside the files, one item for each file it
+saved, which the next section reads; `"list": "points.vpc"` saves it as a virtual point cloud
+instead (see [Adding downloaded point clouds as one
+layer](#adding-downloaded-point-clouds-as-one-layer)). A file of that name that isn't a list is
+never replaced. `connection` is a saved connection's id: its login is sent to the items and files at
+that connection's address and to no other, and none is sent when it is left out. It can't be given
+with `anonymous`, and a connection whose login isn't open and can't be read is refused before
+anything is fetched.
+
+### Exporting a search as a script
+
+**Export script**, beside **Find Items**, saves the search the pane describes (the collection, the
+dates, the cloud limit, the sort and the search area, whether a drawn shape, a selection, a file or the map's
+view) as a script that makes the same request without RustGIS. Pick the kind:
+
+| Kind | Needs | Asks with |
+|---|---|---|
+| Python (`.py`) | `pip install pystac-client` | pystac-client, which follows the pages up to the limit |
+| Jupyter notebook (`.ipynb`) | the same, in a cell of its own | the same |
+| Bash (`.sh`) | curl | one POST |
+| Windows cmd (`.cmd`) | curl, in Windows 10 and later | one POST |
+| R (`.R`) | R 4.1 or later, httr2 | one POST |
+| Rust (`.rs`) | `cargo add ureq serde_json` | one POST |
+
+pystac-client first checks that the API's landing page advertises Item Search. On an API that answers
+`/search` without advertising it, the search works in the pane, but the Python script and the notebook stop
+with `DoesNotConformTo` before they search. Export the bash, cmd, R or Rust script there instead.
+
+The script holds the search the pane describes: its body is the one the app posts to the API's
+`/search`. A script always asks with a POST, which a STAC API takes; the pane itself asks with a GET
+for a search with no drawn area, so a server that only answers a GET won't answer the script. The bash, cmd, R and Rust scripts ask for the first page
+of the answer (the bash and Rust ones say that its `next` link is the next). A script holds no login: with a saved
+connection picked, a login saved for the address (unless `anonymous` is set), or an address with a
+password or a token in it, nothing is written and the pane
+says so. A static catalog has no search to ask (RustGIS walks its files itself), so it has no script.
+What is not part of the search (the footprints layer, the item properties, the phase of a preset)
+is left out, and a notice says so.
+
+From the command line or Python it is `stac.exportScript`, with `as` (`python`, `notebook`, `bash`,
+`cmd`, `r` or `rust`), the search as `stac.search` takes it, and `path` to write the file (its
+extension must be the kind's: `.py`, `.ipynb`, `.sh`, `.cmd` or `.bat`, `.R`, `.rs`); without `path` the answer
+holds the script as `text`:
+
+```
+rustgis-cli run --cmd 'stac.exportScript={"as":"bash","bbox":[10,45,11,46],"collections":"sentinel-2-l2a","maxCloud":20,"path":"search.sh"}'
+```
+
+### Adding downloaded tiles as one mosaic
+
+In the STAC Search pane, **Download as mosaic** next to **Download selected** does the same
+download, saves a `mosaic.json` list in the folder (`mosaic-2.json` and so on if that name is
+taken, so an earlier mosaic keeps its list) and, when the files have landed, adds them to the map as
+one raster layer named after the list. A download that fails or is cancelled adds nothing.
+
+`stac.addMosaic` (Command Search: **Add Raster Mosaic**) adds the GeoTIFF tiles of a STAC
+ItemCollection, such as the list above, as **one raster layer**. The list is small and the tiles
+aren't copied: the layer is made from each tile's own file, at the detail one screen of the whole
+needs, and the first tile listed wins where two overlap.
+
+```
+rustgis-cli run --cmd 'stac.download={"items":[…],"folder":"tiles","list":"mosaic.json"}' --cmd 'stac.addMosaic={"path":"tiles/mosaic.json"}'
+```
+
+- The tiles must be files on this computer, in one coordinate system, with the same bands,
+  colours, no-data value, cell type, bit depth, scales and band descriptions; each
+  item gives its `data` asset (or, with no `data` asset, its one GeoTIFF), or the asset named by
+  `asset`, matched exactly. An item with several GeoTIFFs and no `data` asset is left out: name
+  the one to read with `asset`. A tile that can't be read, an item with no usable file, and a tile
+  much smaller than the mosaic's cells, which no cell shows, are named in a notice and the rest
+  are shown. A tile with a world file beside it is placed by its own coordinates, and a notice says
+  when its world file places it elsewhere; a tile placed only by a world file is left out. Where
+  tiles overlap with different values, a notice says how many; a see-through cell of a tile with
+  alpha leaves its place to the next tile. The whole, gaps between tiles
+  included, holds at most 120 million values. A `crs` given for the list is ignored, as the tiles
+  give their own, and a notice says so.
+- `stac.download` saves the list only where it looked: never through a link, over a file made
+  there while the files were fetched, or over a downloaded file whose name differs in case only;
+  and only as large as `stac.addMosaic` reads back (64 MB). A file one download reused is left
+  in place when another run that made it is cancelled.
+- When the tiles hold more cells than a screen needs, the layer is an **overview**: a notice says
+  its size and the full size, and zooming in doesn't read the tiles again at full detail.
+  Statistics and built-in tools see the overview. GeoLibre suite tools refuse the mosaic because
+  its source path is the tile list rather than a raster file. For full detail, join the downloaded
+  tile GeoTIFFs in **Analyze › Workflows › Mosaic Rasters** (`raster.mosaic`) and use the joined
+  layer, or run the tool on one tile. To write every band of a joined non-colour layer, run
+  `share.exportRaster` on it with `"band": "all"`; the Mosaic Rasters `path` writes only its
+  first band. **Data › Export Raster** writes the overview when the original mosaic is held as one.
+- A saved project keeps the list's path and reads the tiles again when it is opened, so the list and
+  the tiles have to stay where they are.
+- It runs off the window, with progress by tile and Cancel. It isn't in the web app, which can't
+  read files on this computer. Undo removes the layer.
+
+### Adding downloaded point clouds as one layer
+
+For LiDAR collections (LAS, LAZ or COPC files), **Download as point cloud** next to **Download as
+mosaic** does the same download, saves a `points.vpc` list in the folder (`points-2.vpc` and so on
+if that name is taken) and, when the files have landed, adds them to the map as **one point cloud
+layer** named after the list, as Add Data adds a [virtual point cloud](data-formats.md). A download
+that fails or is cancelled adds nothing.
+
+The list is a virtual point cloud as PDAL writes it: each item names its file as its `data` asset,
+with the item's point count (`pc:count`) when the catalog gives one, so other programs that read
+`.vpc` files open it too.
+
+```
+rustgis-cli run --cmd 'stac.download={"items":[…],"folder":"lidar","list":"points.vpc"}' --cmd 'layer.addData={"path":"lidar/points.vpc"}'
+```
+
+- The tiles share the 2 million point sample of a single LAS file, by their point counts; a LAZ or
+  COPC tile is decompressed up to its last sampled point, so many large tiles take a while to add.
+- All tiles must be in one coordinate system; `crs` on `layer.addData` gives one to all of them. An
+  item whose file isn't a LAS, LAZ or COPC file is named in a notice and the rest are shown.
+- A saved project keeps the list's path and reads the tiles again when it is opened, so the list and
+  the tiles have to stay where they are.
+- The download and the reading run off the window, with progress and Cancel. It isn't in the web
+  app, which can't read files on this computer. Undo removes the layer.
 
 ### Searching by shape
 
@@ -147,11 +310,15 @@ link can't be told from one with no more.
 
 Assets can use HTTP(S) or `s3://` addresses. S3 assets use the saved connection serving their
 bucket, or anonymous AWS access when none matches; see [S3 buckets](data.md#s3-buckets).
-An item on the web can't point into the local network. A Planetary
-Computer asset (in Azure Blob Storage) is signed first: RustGIS asks the Planetary Computer's
-token service for its storage container's token and reuses it for half an hour. The token is part
-of the layer's address, so a project saved with one reads it again only while the token lasts
-(about an hour): add the asset again after that. A `?stac=` link opens the web app on an item or a
+An item on the web can't point into the local network. A Planetary Computer asset (an item read from
+its STAC API, with its files in Azure Blob Storage) is signed first: RustGIS asks the Planetary
+Computer's token service for its storage container's token and reuses it for half an hour. The token
+is part of the layer's address, so a project saved with one reads it again only while the token
+lasts (about an hour): add the asset again after that. RustGIS asks the token service for no token
+for the Azure Blob Storage assets of any other STAC API or catalog: they are read as they are, and
+an address that already carries a token keeps it. An item given whole, with no address it was read
+from, is judged by its `self` or `root` link, so one that names the Planetary Computer's API there
+is signed for it whatever catalog it came from. A `?stac=` link opens the web app on an item or a
 collection ([web app links](../installation.md)). Searches reach the network, so the [AI
 Assistant](assistant.md) asks before it runs them, and plugins need the network permission.
 
@@ -162,7 +329,9 @@ band of them as a data cube: a collection's cloud-optimised GeoTIFFs, with one f
 and band, such as INPE's [Brazil Data Cube](https://data.inpe.br/bdc/) or Sentinel-2 on Earth Search.
 
 - **Search:** the collection is searched over the area (the map's, or `"bbox"`) and the period
-  (`"start"`, `"end"`), page after page, up to 2,000 items.
+  (`"start"`, `"end"`), page after page, up to 2,000 items. In the desktop app the search, the range's
+  sample and the files' first headers are read on a thread of their own, with **Cancel**; the cube is
+  added once they are in.
 - **Grouping:** items go by the grid tile they cover (`grid:code`, `s2:mgrs_tile`, Landsat's WRS
   path and row, the Brazil Data Cube's `bdc:tiles`, else their bounding box), and by day.
 - **Layers:** each tile becomes a tile layer read in place, a file per date. The time slider shows
@@ -177,7 +346,11 @@ and band, such as INPE's [Brazil Data Cube](https://data.inpe.br/bdc/) or Sentin
   means one value throughout. It is in the band's own units: its `raster:bands` (or `eo:bands`)
   scale and offset turn it into the files' stored values. Without one, each file is stretched on
   its own, between its 2nd and 98th percentiles.
-- **Saved with the project:** each tile's dates and addresses.
+- **Saved with the project:** each tile's dates and addresses, and which dates are public where a tile
+  mixes them. A project with such a tile needs this release or a later one to open.
+- **Public and private files together:** a tile whose dates are partly public `s3://` files and partly
+  other web addresses reads the public ones without a login, and the others with yours. A file
+  that two dates name, one of them not as public, is read with your login at both.
 - **Files in public buckets:** a collection whose items give their files as `s3://` addresses
   (Digital Earth Australia, Digital Earth Africa, the Copernicus DEM on Earth Search) is read
   from AWS at the files' web addresses. Reads are anonymous unless an S3 connection explicitly
@@ -209,7 +382,11 @@ and band, such as INPE's [Brazil Data Cube](https://data.inpe.br/bdc/) or Sentin
   layers can draw in the web app when their servers allow browser requests (CORS).
 - **Its trend:** the same search, given to Trend Analysis (`cube.trend` with `collection`,
   `asset`, `bbox`, `start` and `end`), reads the values over the area and works out each cell's
-  trend: see [Trend analysis](analysis.md#trend-analysis).
+  trend: see [Trend analysis](analysis.md#trend-analysis). A summary over time (`cube.reduce`)
+  takes it too. Both run in the web app: the dates are read in the browser, with progress and
+  Cancel in the status bar, and the layers are added once read. There, items whose files need
+  signed addresses are refused, as on the desktop, and a public bucket's region isn't probed (an
+  `s3://` file is read at the region its address names, else at AWS's global endpoint).
 
 ```sh
 rustgis-cli run --cmd 'stac.addCube={"url":"https://data.inpe.br/bdc/stac/v1","collection":"S2-16D-2","asset":"NDVI","bbox":[-55.9,-12.6,-55.5,-12.35],"start":"2024-08-01","end":"2025-06-30","range":[0,0.9]}' --cmd 'time.export={"path":"ndvi.gif"}'
@@ -228,9 +405,9 @@ resolution, source and licence, with a link to the provider's page, and two butt
 - **Add to Time Slider** (desktop) adds it as `cube.open` does (below): a STAC cube where the map
   is, a Zarr cube whole. It is added over the period typed in **From** and **To**, or its last
   full calendar year when both are empty.
-- **Trend Analysis…** (desktop) opens Trend Analysis on it, with the period typed: a STAC cube is
-  read where the map is, a Zarr cube whole, and **Use layers instead** goes back to the map's
-  layers. A trend over a cube needs its period.
+- **Trend Analysis…** opens Trend Analysis on it, with the period typed: a STAC cube is read where
+  the map is, a Zarr cube whole (on the desktop; the web app works out a STAC cube's), and **Use
+  layers instead** goes back to the map's layers. A trend over a cube needs its period.
 
 The list is kept up to date between releases with the app's other assets, so a cube can be added,
 or an address fixed, without a new version: the app reads it the first time the pane opens, and
@@ -427,7 +604,9 @@ latest release (or one named with `"release"`). Two ways:
   Some themes' tiles hold their features only when zoomed in (places from zoom 14).
 
 `overture.add` does the same (`"theme"`, `"type"`, `"bbox"` or the view, `"tiles": true` for the
-tiles):
+tiles). Read in place, an address's `address_levels` (its region and town, as JSON text), a road
+segment's and a place's `names.primary` are fields too; `"columns"` names other nested columns to
+read instead (as [`layer.addData`](data-formats.md) takes them), `[]` none:
 
 ```sh
 rustgis-cli run --cmd 'map.zoomToExtent={"extent":[7.40,46.93,7.47,46.97]}' --cmd 'overture.add={"theme":"buildings"}' --cmd 'overture.add={"theme":"transportation"}' --cmd 'share.exportMap={"path":"bern.png"}'
@@ -483,16 +662,22 @@ The look is the tile layer's own style layers (`map.addTiles` takes MapLibre sty
 is from an [Overpass](https://overpass-api.de) server: a preset (buildings, roads, railways, water,
 land use, parks, points of interest or administrative boundaries) or tag filters such as
 `amenity=cafe, shop`. The answer becomes up to three layers, points, lines and polygons: closed
-ways that are areas (buildings, land use and the like, as OSM reads their tags) are polygons, and
-multipolygon and boundary relations are assembled from their members. A layer's fields are its 25
+ways that are areas (buildings, land use and the like, as OSM reads their tags, also behind a
+lifecycle prefix such as `destroyed:building`; the same reading as an `.osm.pbf` file) are
+polygons, and multipolygon and boundary relations are assembled from their members. The
+buildings preset asks for `building` only: the tag filter `destroyed:building` brings the
+buildings an earthquake or a fire took. A layer's fields are its 25
 most common tags, the rest in `other_tags` as GDAL writes them. The area can be up to 0.25 square
 degrees (about 50 × 50 km), and an answer up to 50,000 elements: the public servers are shared, so
 a larger area is better read from an extract (`.osm.pbf`). `"url"` names another Overpass server
 when the public one is busy.
 
 **Home › Add › Web Data › Boundaries…** (`boundaries.add`) adds a country's administrative boundaries from
-[geoBoundaries](https://www.geoboundaries.org) (CC BY 4.0): the country itself (`ADM0`), its states
-or provinces (`ADM1`) and finer divisions down to `ADM5` where they exist, simplified for the map.
+[geoBoundaries](https://www.geoboundaries.org) (CC BY 4.0): the country itself (`ADM0`), its first-level
+divisions (`ADM1`) and finer divisions down to `ADM5` where they exist, simplified for the map.
+Filter the country list by name or ISO code. Once a level's catalogue arrives, its unit count is
+shown and levels unavailable for the country are disabled with a reason. If a catalogue cannot be
+read, its levels remain offered and the selected level shows why its availability is unknown.
 `boundaries.countries` lists the countries.
 
 ```sh
@@ -547,17 +732,28 @@ The token is kept until RustGIS closes, unless you tick **Remember on this compu
 default; `earthdata.login` with `"remember": true`). The desktop app then keeps it in the system's
 credential store (macOS Keychain, Windows Credential Manager, or the Secret Service on Linux) and
 reads it back the next time it is needed: when the pane opens or a file is read from a data
-server. A token saved without the box ticked deletes the one remembered before. An expired token
-is forgotten, here and in the credential store, and the pane asks for a new one.
+server. A token saved without the box ticked deletes the one remembered before. A token other than
+the one kept, or given when none is kept, empties the download cache, so what was read before is
+read again when next needed. An expired token is forgotten, here and in the credential store, and the pane asks for a
+new one.
 `earthdata.status` reports whether a token is kept, its expiry, whether it is remembered and
 whether an expired one was forgotten; `earthdata.logout` (**Remove token**) forgets it, deletes
 the remembered one and empties the download cache, so files and documents read with the token
 are read again when next needed. The command line (`--use-saved-secrets`) and Python (`use_saved_secrets=True`)
 use the remembered token too; without them, and in the web app, a token lasts for the session.
 
-In the web app, searching and footprints work, but NASA's data servers don't let web pages read
-their files (they send no CORS headers), so GeoTIFFs are added in the desktop app; **Download**
-still opens a file in a new tab, where Earthdata Login asks you to sign in.
+In the web app, searching and footprints work, and the pane takes a token too (there is no
+**Remember** box: it is kept until the page closes, never in the page's storage). The browser
+sends it to the same servers as the desktop (but, unlike the desktop, not again on a redirect to
+another server, and never with a connection's login), and only
+[Harmony](https://harmony.earthdata.nasa.gov/docs) accepts it from web pages: its subsets, such as
+a NISAR GeoTIFF of an area, are read there. Harmony answers such a request with a redirect to the
+file it made, which the browser follows without the token (it drops `Authorization` on a hop to
+another server); the address it lands on is checked like any other before the file is used. The
+DAACs' file servers (LP DAAC, ASF, ORNL and the others) don't let web pages read their files, with
+the token or without it (they refuse the browser's preflight and send no CORS headers), so a file
+there says to read it in the desktop app or the command line; **Download** still opens it in a new
+tab, where Earthdata Login asks you to sign in.
 
 ```sh
 rustgis-cli run --cmd 'earthdata.collections={"keyword":"GEDI biomass","cloudHosted":true}'
@@ -575,11 +771,13 @@ Cover 100 m and 10 m, Tree Cover Density…) and the Sentinel-1 and Sentinel-2 m
 a free CDSE account. **Home › Add › Web Data › Copernicus Data Space…** signs in from a
 panel: username, password, the one-time code for an account with two-factor authentication, and
 **Remember on this computer** (`remember`, below). It shows whether a sign-in is kept, as whom and
-until when its token is renewed, and **Sign out** runs `copernicus.logout`. The panel is for the
-desktop app only for now. `copernicus.login` signs in with the account's username and password (and
-`"totp"`, the one-time code, for an account with two-factor authentication). The password is sent
-only to CDSE's sign-in server (`identity.dataspace.copernicus.eu`), and kept only if remembered
-(below). The token it
+until when its token is renewed, and **Sign out** runs `copernicus.logout`. In the web app the
+panel sends the sign-in from the browser itself: there is no **Remember** there, and the sign-in
+lasts at most as long as the page. Its token is renewed meanwhile; if CDSE refuses a renewal, the
+sign-in ends sooner and the panel says it expired. `copernicus.login` signs in with the
+account's username and password (and `"totp"`, the one-time code, for an account with two-factor
+authentication). The password is sent only to CDSE's sign-in server
+(`identity.dataspace.copernicus.eu`), and kept only if remembered (below). The token it
 gives is kept until RustGIS closes, never in the project, and renewed before it expires; once it
 can't be renewed any more (after a long pause), the sign-in ends and `copernicus.status` says so.
 The token is sent only over HTTPS to CDSE's data servers (`download.dataspace.copernicus.eu` and
@@ -588,10 +786,12 @@ without it.
 
 A collection's items list each band as an asset whose `alternate.https` address is on the data
 server: add it with `layer.addUrl` (`"cog": true`, since the address ends in `$value`, and `"bbox"`
-for a window) and it is read in place, as any COG. A plugin does the same and never sees the token. `copernicus.status` reports the sign-in (as whom, when the token
+for a window) and it is read in place, as any COG. Each of CDSE's data servers is asked for at most
+four parts at a time, the connections its quota gives a general account. A plugin does the same and
+never sees the token. `copernicus.status` reports the sign-in (as whom, when the token
 expires, until when it is renewed); `copernicus.logout` forgets it and empties the download cache.
-Signing in is for the desktop app and the command line (a password typed in a command line stays
-in the shell's history).
+The command is for the desktop app and the command line (a password typed in a command line stays
+in the shell's history); the web app signs in from the panel.
 
 With `"remember": true`, the username and password are also kept on this computer, in the system's
 credential store (Windows Credential Manager, the macOS Keychain, the Secret Service on Linux; the
@@ -650,7 +850,7 @@ Several **Home › Add › Web Data** entries open the same search on one servic
 | **ArcGIS Portal…** (`arcgis-portal`) | Public items on [ArcGIS Online](https://www.arcgis.com), or on the portal whose address is given: feature, map, image and vector tile services, and GeoJSON files | The service (Add From Service), or the file |
 | **Dynamical…** (`dynamical`) | Weather and climate datasets from [dynamical.org](https://dynamical.org) (NOAA GFS, GEFS and HRRR, ECMWF, DWD ICON…); **Add** opens the dataset's Zarr store in the pane to pick a variable and its time steps (a dataset published only as Icechunk says so) | A Zarr variable's map |
 | **Earthdata GIS…** (`earthdata-gis`) | NASA's [Earthdata GIS](https://gis.earthdata.nasa.gov/portal) portal: Earth science imagery, maps and features | The service |
-| **GeoLens…** (`geolens`) | A [GeoLens](https://getgeolens.com) server's vector datasets (`https://datasets.geolibre.app` by default) | Features, the first 1,000 |
+| **GeoLens…** (`geolens`) | A [GeoLens](https://getgeolens.com) server's vector datasets (`https://datasets.geolibre.app` by default) | Features, every page of them (`portal.add` with `"use": "features"`) |
 | **Hugging Face…** (`huggingface`) | Datasets on [Hugging Face](https://huggingface.co/datasets) by name, or one by `owner/name`; **Browse Files** (`portal.files`) lists its GeoTIFFs, GeoParquet, GeoJSON, FlatGeobuf, GeoPackage, PMTiles, LiDAR and other files (public, not gated) | The file |
 | **Ocean Data Platform…** (`ocean-data`) | [HUB Ocean](https://app.hubocean.earth)'s marine datasets, searched by words | Features, up to 10,000 |
 | **OpenAerialMap…** (`openaerialmap`) | Drone and aerial images on [OpenAerialMap](https://openaerialmap.org) where the map is, newest first | A COG, read in place |
@@ -757,7 +957,7 @@ words: **Add** draws the whole map or one layer such as Flood Hazard Zones alone
 **Features** downloads a layer's features in the view (up to the server's limit). Its flood layers are drawn only from zoom 15 (closer than about 1:36,000),
 and FEMA's server can be slow to answer.
 
-**The National Map…** lists 31 map services of the USGS
+**The National Map…** lists 30 map services of the USGS
 [The National Map](https://www.usgs.gov/programs/national-geospatial-program/national-map) and
 partners by category (basemaps, hydrography, elevation, imagery, cartography, hazards, other data,
 indexes), searched by words; **Add** adds one as a tile layer (the basemaps from their tile caches,
@@ -806,7 +1006,7 @@ their footprints drawn as a layer.
 | **AlphaEarth Foundations** (Google's Satellite Embedding; 64 values a 10 m pixel, 2017–2025) | Finds the year's UTM tiles where the map is in the dataset's GeoParquet index on [Source Cooperative](https://source.coop/tge-labs/aef), read in place (its bounding boxes, then the rows that meet the map). **Add** shows a tile as a cloud-optimised GeoTIFF read in place: three bands (**Bands**, from 1; A01, A16 and A09 by default) as red, green and blue, dequantised (`sign(v)·(v/127.5)²`) and stretched over ±**Stretch** (0.3). Only the three bands shown are read, a band at a time. **Apply to layers** shows other bands or another stretch on the tiles already added. With **All years, on the time slider**, the search finds each tile's file of every year (2017–2025, matched by place, since each year's files have names of their own) and **Add years** shows them as one tile layer that follows the time slider, a year a step (turned on over the years when it is off); a year a tile has no file for shows nothing, and is said. |
 | **Earth Index** (Earth Genome; 384 values every ~320 m, 2024) | Names the Sentinel-2 (MGRS) tiles where the map is and keeps those with a file. **Add points** reads the file's points in the view in place (every point's position, then the vectors of those in view: zoom to a few kilometres) and colours them by their vectors' first three principal components (64 colours); **Keep value** keeps one of each vector's values as the points' `value` field. |
 | **Tessera** (Cambridge; 128 values a 10 m pixel, 2017–2025) | **Add view** reads three bands (1, 2 and 3 by default) of the view from Tessera's [Zarr store](https://data.source.coop/tessera/tessera/zarr/v1.1-dclimate) in place (the shard's index, then the chunks the view needs: at most about 6 km a side, its centre when the view is larger), as a 32-bit raster in UTM. |
-| **OlmoEarth v1.3** (Ai2; 128 values a 10 m pixel, 2017–2025; the first 64 are a whole embedding on their own) | **Add view** reads three bands (1, 2 and 3 by default) of the view from OlmoEarth's [Zarr store](https://source.coop/olmoearth/olmoearth-v1-3-embeddings) in place, as for Tessera: the shard's index, then the chunks the view needs, of only the bands shown (a chunk holds 64 bands, so three of the first 64 read half the data): at most about 5 km a side, its centre when the view is larger. Values are dequantised (`sign(q)·(q/127.5)²`). Its licence, the OlmoEarth Artifact License, asks to cite Ai2 and forbids military, surveillance, policing and extractive uses (such as mining, drilling or deforestation), terms that go with what is made from it; `embeddings.add` returns them as `"license"`. |
+| **OlmoEarth v1.3** (Ai2; 128 values a 10 m pixel, 2017–2025; the first 64 are a whole embedding on their own) | **Add view** reads three bands (1, 2 and 3 by default) of the view from OlmoEarth's [Zarr store](https://source.coop/olmoearth/olmoearth-v1-3-embeddings) in place, as for Tessera: the shard's index, then the chunks the view needs, of only the bands shown (a chunk holds 64 bands, so three of the first 64 read half the data): at most about 5 km a side (about 2.5 km in the browser), its centre when the view is larger. Values are dequantised (`sign(q)·(q/127.5)²`). Its licence, the OlmoEarth Artifact License, asks to cite Ai2 and forbids military, surveillance, policing and extractive uses (such as mining, drilling or deforestation), terms that go with what is made from it; `embeddings.add` returns them as `"license"`. |
 | **Clay**, **Major TOM**, **Copernicus-Embed** | Listed with links to their data and papers; RustGIS doesn't read them. |
 
 AlphaEarth's tiles are tile layers that keep their look in their address
@@ -834,9 +1034,17 @@ extent (or `"bbox"`), reading one AlphaEarth tile's window by range, all 64 band
 no value.
 
 - `embeddings.similarity` (`"point"`: [longitude, latitude], or `"points"`: up to 1000 of them,
-  averaged; `"year"`, 2024 by default): each cell's cosine similarity to the reference's embedding,
-  from −1 to 1. 1 is a place like the reference. Reference points outside the area read, or on no
-  data, are left out and said.
+  averaged, or a point layer's name or id; `"year"`, 2024 by default): each cell's cosine similarity
+  to the reference's embedding, from −1 to 1. 1 is a place like the reference. Reference points
+  outside the area read, or on no data, are left out and said. Of a layer, the points are its
+  selected features', or all of them when none is selected, that its definition query keeps (as for
+  the geoprocessing tools; the time slider and display filters don't apply), with each point of a
+  multipoint counted: more than 1000 are refused. It says when they are only some of the layer's
+  features, and how many have no geometry, aren't points or have a place that can't be given in
+  longitude/latitude, and that a definition query it can't read isn't applied; the answer's
+  `reference` names the layer, how many features gave points and whether they were selected or filtered.
+  A layer read in place holds only the features in view: select the ones to use, or load them all
+  first. The area is the map's extent or `"bbox"`, as with a list, not the layer's extent.
 - `embeddings.change` (`"from"`, 2017 by default, and `"to"`, 2025): how far each cell's embedding
   moved between the two years, 1 − their cosine, from 0 (unchanged) to 2.
 
@@ -848,6 +1056,7 @@ saves its values as a GeoTIFF, and `share.exportMap` a PNG preview of the map:
 
 ```sh
 rustgis-cli run --cmd 'embeddings.similarity={"dataset":"alphaearth","year":2024,"point":[-42.88,-20.75],"bbox":[-42.91,-20.78,-42.85,-20.735]}' --cmd 'share.exportRaster={"layer":"AlphaEarth 2024 similarity","path":"aef_similarity.tif"}' --cmd 'share.exportMap={"path":"aef_similarity.png"}'
+rustgis-cli run --cmd 'layer.addData={"path":"samples.geojson"}' --cmd 'embeddings.similarity={"dataset":"alphaearth","year":2024,"points":"samples","bbox":[-42.91,-20.78,-42.85,-20.735]}' --cmd 'share.exportRaster={"layer":"AlphaEarth 2024 similarity","path":"aef_like_samples.tif"}'
 rustgis-cli run --cmd 'embeddings.change={"dataset":"alphaearth","from":2017,"to":2025,"bbox":[-42.91,-20.78,-42.85,-20.735]}' --cmd 'share.exportRaster={"layer":"AlphaEarth change 2017–2025","path":"aef_change.tif"}' --cmd 'share.exportMap={"path":"aef_change.png"}'
 ```
 

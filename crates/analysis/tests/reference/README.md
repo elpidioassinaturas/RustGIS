@@ -11,7 +11,11 @@ symmetric difference. Ring order, orientation and redundant vertices do not affe
 Boundary-only GEOS results and empty polygons count as absent. The comparison checks output
 validity and uses the fixed corpus's 0.1 ppm tolerance, scaled by the combined input area
 because rounding depends on the inputs even when the answer is tiny or empty. It counts
-polygon parts above that same area limit.
+polygon parts above that same area limit. If those counts differ, it also compares the interiors
+after eroding each answer by one step of the overlay grid, bounded by the combined input extent.
+Connections about two grid steps wide cannot determine the part count: each rounding moves a
+side by up to half a step, and Union's uncovered rows round twice. Area and validity still use
+the original, uneroded answers.
 
 From the repository root, build the reference test and pass the executable printed by Cargo:
 
@@ -35,5 +39,37 @@ overlay run that fails without a finding opens its own issue, which closes when 
 
 The default run also checks the inputs in `overlay-regressions/`. The Union fixture checks
 that a polygon touching the zone boundary leaves the correct number of pieces. The Clip
-fixture records a known split where individually rounded masks should meet. The default
-run permits that specific difference, and `--case` reports it as a failure.
+fixture checks that individually rounded masks leave no gap where their edges meet.
+The sub-grid neck fixture checks Erase and Union where projection leaves a connection narrower
+than one overlay grid step, which rounding collapses to a point.
+
+# Raster reference
+
+The `raster/` directory holds seeded ASCII grids (`.asc` with `.prj` sidecars), GeoJSON zone
+layers and expected answers for Zonal Statistics (`zonal_statistics` / `zonalStats`) and the
+terrain functions (`slope`, `slope_percent`, `aspect` and `hillshade`), checked by
+`crates/analysis/tests/raster_reference.rs`.
+
+The generator (`raster.py`, called from `generate.py`) computes the expected answers
+independently from published formulations with NumPy, Shapely and pyproj:
+
+- **Slope and aspect**: Horn (1981), "Hill Shading and the Reflectance Map" (*Proc. IEEE*
+  69(1), 14–47), 3×3 weighted finite-difference gradient; compass aspect in `[0, 360)` clockwise
+  from north (`-1` for flat cells).
+- **Hillshade**: Burrough & McDonnell (1998), *Principles of Geographical Information Systems*
+  (Oxford University Press), Lambertian illumination scaled to `1..255` (halves away from zero;
+  `0` reserved for NoData when derived to 8-bit).
+- **Boundaries, NoData and CRS**: missing centre cells stay NoData; out-of-bounds neighbours
+  clamp to the nearest edge cell; NoData neighbours substitute the centre elevation; projected
+  rasters use their linear cell size directly (`EPSG:32633`) and geographic rasters (`EPSG:4326`)
+  use RustGIS's documented centre-latitude scaling (`dx × 111,320 × cos(lat)`, `dy × 110,574`).
+- **Zonal statistics**: cell-centre containment via Shapely (zones projected into the raster's
+  CRS when needed), NoData excluded, population standard deviation (`ddof=0`), and count `0` with
+  `null` stats for empty or outside zones.
+
+Regenerate or check both the vector and raster corpora from this directory:
+
+```sh
+uv run generate.py
+uv run generate.py --check
+```

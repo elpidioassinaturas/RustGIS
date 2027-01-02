@@ -82,7 +82,7 @@ machine; remote features, such as web data and AI providers, send requests over 
 | **Vector analysis** | Geodesic buffer, clip, erase, intersect, dissolve, spatial join, summarize within, statistics, selection by location, A5 grids and aggregation; optional GeoLibre vector tools | Buffer, overlay, dissolve, joins, topology checks | Comprehensive | Comprehensive | Common tools |
 | **Raster analysis** | Raster functions, band math, indices, change detection, classification, viewshed, IDW and ordinary kriging; time-series summaries and trends; optional GeoLibre terrain and hydrology tools | Hillshade, slope, zonal stats, raster calculator, reclassify | Comprehensive (GDAL/GRASS/SAGA) | Comprehensive; Spatial Analyst | Limited |
 | **Query language** | SQL `WHERE` clauses for selection and definition queries; DuckDB Spatial queries over files, web addresses and databases in an SQL pane (desktop) | DuckDB Spatial, PGlite/PostGIS, Sedona, all in the browser | Virtual layers, PostGIS | SQL against geodatabases | — |
-| **Model / batch chaining** | ModelBuilder (a node canvas; models from history), tasks, scripts | Visual Model Builder, batch runner | Graphical Model Designer | ModelBuilder | — |
+| **Model / batch chaining** | Model Designer (a node canvas; models from history), tasks, scripts | Visual Model Builder, batch runner | Graphical Model Designer | ModelBuilder | — |
 | **Guided workflows** | Suitability, visibility, line of sight, IDW, shortest path on line networks, neighborhood, simulation; driving, cycling and walking directions through Valhalla | Isochrones, routing, Emerging Hot Spot Analysis | Plugins and processing providers | Extensions (Network, Spatial, Geostatistical Analyst) | Routing services (credits) |
 | **AI / ML** | Pixel classification (k-means, minimum distance, a trainable neural network) | AI Segmentation (SAM), ONNX object detection | Via plugins | Deep-learning toolset | Pretrained models (credits) |
 
@@ -90,7 +90,7 @@ machine; remote features, such as web data and AI providers, send requests over 
 
 | | **RustGIS** | **GeoLibre** | **QGIS** | **ArcGIS Pro** | **ArcGIS Online** |
 |---|---|---|---|---|---|
-| **Renderers** | Single, unique values, graduated, proportional; stacked line strokes and symbol levels; hexagon/square aggregation; blend modes and layer groups; raster stretch, RGB, classify, colormap, shaded relief | Single, categorized, graduated, rule-based, heatmap, cluster, proportional | **Richest** | Very rich | Smart-mapping styles |
+| **Renderers** | Single, unique values, graduated, proportional; stacked line strokes and symbol levels; hexagon/square aggregation, heat maps, clusters and point displacement; features merged per class; polygons filled outside; blend modes and layer groups; raster stretch, RGB, classify, colormap, shaded relief | Single, categorized, graduated, rule-based, heatmap, cluster, proportional | **Richest** | Very rich | Smart-mapping styles |
 | **Labeling** | Collision avoidance, SQL-filtered label classes, per-class placement and scale/distance ranges, annotation | Data-defined engine | Best-in-class placement | Maplex | Basic |
 | **Print layout** | Publication presets, shaped map frames, legends, colorbars, scale bars, grids, extent indicators, tables, charts and map series; PDF and PNG | Print Layout with atlas, PNG, PDF, SVG | Full composer with atlas | Full layout view with map series | Basic print |
 | **Reports** | Grouped reports with statistics, charts and subreports; PDF | — | Via atlas and plugins | Reports | — |
@@ -137,11 +137,13 @@ Stated plainly, so the tables above are worth trusting:
 
 - **Format breadth.** MySQL/MariaDB and SQL Server/Azure SQL are read only;
   PostGIS and GeoPackage support table write-back on desktop. Live database connections and
-  DuckDB files are desktop only. The web app doesn't write GeoPackages or FlatGeobufs.
+  DuckDB files are desktop only. GeoPackage export is desktop only.
   The native File Geodatabase reader is 2D and does not read compressed tables,
   raster fields or sparse row layouts; GDAL can fill these gaps on desktop. DWG and rasters
   such as JPEG 2000, NetCDF and HDF also need GDAL. SQL queries need DuckDB; both are external programs.
-- **Coordinate systems.** Vector data is stored in longitude/latitude; there is no full PROJ.
+- **Coordinate systems.** A file's vector data keeps the file's own coordinates and is drawn
+  in the map's projection on the fly; databases and point clouds are read in longitude/latitude,
+  and analysis tools still work there. There is no full PROJ.
 - **Editing depth.** Vertex move, insert and delete are supported, but not versioned multi-user
   database editing. Desktop GeoPackage and PostGIS layers loaded for editing
   can save back to their source tables with row-conflict checks; other edits stay in the project

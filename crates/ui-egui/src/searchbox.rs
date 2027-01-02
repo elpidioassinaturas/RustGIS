@@ -291,8 +291,12 @@ fn list_area(app: &mut RustGisApp, ui: &Ui, frame_r: Rect, list: &[Row], t: &Tok
                     // A grid reference that names no place says why (the band, the square letters, S
                     // that may mean south), also while places can still be searched for it.
                     let grid = st.results.grid_error.filter(|_| st.query == st.searched && st.results.hits.is_empty());
+                    // So does an easting and northing with their system that names none (#2032 C2f-8).
+                    let position = st.results.position_error.as_ref().filter(|_| st.query == st.searched && st.results.hits.is_empty());
                     if let Some(e) = grid {
                         note(ui, &grid_error_text(e), t.text_dim);
+                    } else if let Some(e) = position {
+                        note(ui, &crate::i18n::fmt_raw("No place at this position: {reason}", &[("reason", e.as_str())]), t.text_dim);
                     } else if none {
                         note(ui, tl_raw!("Nothing found"), t.text_dim);
                     }
@@ -318,7 +322,13 @@ fn list_area(app: &mut RustGisApp, ui: &Ui, frame_r: Rect, list: &[Row], t: &Tok
                     });
                 }
                 if let Some(e) = failed {
-                    note(ui, &e, t.red);
+                    // A row in the list: the cause in plain words, the whole message on hover.
+                    match crate::diagnosticlog::plain_cause(&e) {
+                        Some(cause) => {
+                            ui.scope(|ui| note(ui, &cause, t.red)).response.on_hover_text(e);
+                        }
+                        None => note(ui, &e, t.red),
+                    }
                 }
                 if matches!(&st.places, Places::Found(p) if p.is_empty()) {
                     note(ui, tl_raw!("No place found"), t.text_dim);
@@ -349,15 +359,19 @@ fn describe(st: &State, row: &Row) -> (String, &'static str, String, Option<Stri
                 crate::i18n::fmt("Go to {coordinate}", &[("coordinate", &search::format_lat_lon(*lat, *lon))]),
                 None,
             ),
-            Some(Hit::Layer { name, .. }) => (tl!("Layers").to_string(), "contents", name.clone(), None),
+            Some(Hit::Layer { name, .. }) => (tl!("Layers").to_string(), "contents", crate::i18n::shaped(name), None),
             Some(Hit::Tile { name, overlay, .. }) => {
-                (tl!("Layers").to_string(), "basemap", if *overlay { format!("{} · {}", name, tl!("overlay")) } else { name.clone() }, None)
+                let name = crate::i18n::shaped(name);
+                (tl!("Layers").to_string(), "basemap", if *overlay { format!("{name} · {}", tl!("overlay")) } else { name }, None)
             }
             Some(Hit::Bookmark { name }) => (tl!("Bookmarks").to_string(), "bookmark", name.clone(), None),
             Some(Hit::Feature { layer, layer_name, field, value, name, .. }) => {
                 let partial = st.results.partial.contains(layer);
-                let group =
-                    if partial { crate::i18n::fmt("{layer} (first rows only)", &[("layer", layer_name)]) } else { layer_name.clone() };
+                let group = if partial {
+                    crate::i18n::shaped(&crate::i18n::fmt_raw("{layer} (first rows only)", &[("layer", layer_name)]))
+                } else {
+                    crate::i18n::shaped(layer_name)
+                };
                 // A feature found by another field shows its name, with the value found under it.
                 match name {
                     Some(n) => (group, "table", n.clone(), Some(format!("{field}: {value}"))),
@@ -434,7 +448,7 @@ fn row_button(ui: &mut Ui, active: bool, icon: &str, label: &str, detail: Option
     let top = r.min.y + 4.0;
     p.galley(pos2(r.min.x + 34.0, top), g.clone(), t.text);
     if let Some(d) = detail {
-        p.text(pos2(r.min.x + 34.0, top + g.size().y + 1.0), Align2::LEFT_TOP, d, regular(10.5), t.text_dim);
+        p.text(pos2(r.min.x + 34.0, top + g.size().y + 1.0), Align2::LEFT_TOP, d, regular(10.5), t.row_dim(active));
     }
     resp
 }
@@ -445,13 +459,8 @@ fn pick(app: &mut RustGisApp, row: Row) {
         Row::SearchPlaces => {
             match Geocoder::new(None, None) {
                 Ok(g) => {
-                    let slot: Answer = crate::Slot::default();
-                    let land = slot.clone();
                     let url = g.url(&st.searched, PLACES);
-                    rustgis_engine::render::rustgis_tiles::cache::download(
-                        &url,
-                        Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r)),
-                    );
+                    let slot = crate::geocodeui::fetch(&mut app.ui.geocode.nominatim, &g, &url);
                     st.pending = Some((g, slot));
                     st.places = Places::Searching;
                     st.open = true;
@@ -549,6 +558,27 @@ mod tests {
         });
         assert!(h.query_by_role_and_label(Role::Button, "Bogota, name").is_some());
         assert!(h.query_by_role_and_label(Role::Button, "Cities").is_some());
+    }
+
+    /// #5529: the grey line under the highlighted row is hard to read on the selection's bar.
+    #[test]
+    fn a_highlighted_rows_second_line_is_in_the_normal_colour() {
+        for t in [Tokens::light(), Tokens::dark()] {
+            let mut h = egui_kittest::Harness::new_ui(move |ui| {
+                row_button(ui, true, "table", "Nairobi", Some("adm0name: Kenya"), &t);
+                row_button(ui, false, "table", "Kenya", Some("name: Kenya"), &t);
+            });
+            let detail = |h: &egui_kittest::Harness<'_>, text: &str| {
+                let inks = crate::widgets::text_inks(h.output(), egui::Rect::EVERYTHING);
+                inks.into_iter().find(|(s, _)| s == text).map(|(_, ink)| ink)
+            };
+            assert_eq!(detail(&h, "name: Kenya"), Some(t.text_dim), "not highlighted, dark: {}", t.dark);
+            assert_eq!(detail(&h, "adm0name: Kenya"), Some(t.text), "highlighted, dark: {}", t.dark);
+            // The pointer's fill is not the selection's bar.
+            h.get_by_label("Kenya, name: Kenya").hover();
+            h.run();
+            assert_eq!(detail(&h, "name: Kenya"), Some(t.text_dim), "hovered, dark: {}", t.dark);
+        }
     }
 
     /// A grid reference that names no place says why under the box, before places are searched

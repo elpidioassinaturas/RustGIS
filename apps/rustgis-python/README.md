@@ -29,6 +29,15 @@ big = s.add_geopandas(gdf, name="Big cities")     # add_* return the new Layer
 big.to_file("big-cities.gpkg")
 ```
 
+`rustgis.connect()` gives the same methods on the project open in the RustGIS desktop app, from a
+notebook or a script on the same computer
+([how](https://rustgis.app/python/#the-open-desktop-app)):
+
+```python
+app = rustgis.connect()
+app["Cities"].style("graduated", field="pop_max")  # the open map changes
+```
+
 In Jupyter, `rustgis.Map` shows the RustGIS app itself in the cell, in step with its session both
 ways (`pip install "rustgis[jupyter]"`):
 
@@ -51,6 +60,18 @@ w = MapWidget(sample=True)                        # w["Countries"].style(...) an
 w.show()
 app.exec()
 ```
+
+The package also holds RustGIS's MCP server, so an AI agent can make maps with it. The
+[`rustgis-mcp`](https://pypi.org/project/rustgis-mcp/) package starts it; with
+[uv](https://docs.astral.sh/uv/) installed, nothing else is needed:
+
+```sh
+claude mcp add rustgis -- uvx rustgis-mcp --sample
+codex mcp add rustgis -- uvx rustgis-mcp --sample
+```
+
+`rustgis-mcp` takes the options of `rustgis-cli mcp` (`--data`, `--project`, `--access`, `--save`).
+See the [MCP guide](https://rustgis.app/mcp/).
 
 Every action in RustGIS is a command with an id, the same ids the ribbon, `rustgis-cli` and the
 AI Assistant use: `Session.commands()` lists them with their parameters, `Session.describe(id)`

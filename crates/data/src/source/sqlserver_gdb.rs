@@ -88,10 +88,11 @@ pub(super) fn read_catalog(conn: &Conn, owner: &str) -> Result<Catalog> {
             Some(Srs { srid: int_of(at(r, 0))?, auth_name: text_of(at(r, 3)), auth_srid: int_of(at(r, 1)), srtext: text_of(at(r, 2)) })
         })
         .collect();
-    let release = conn.query(&q.release, &[]).ok().and_then(|rows| {
-        let r = rows.first()?;
-        Some(format!("{}.{}.{}", int_of(at(r, 0))?, int_of(at(r, 1))?, int_of(at(r, 2))?))
-    });
+    let release = match conn.query(&q.release, &[]) {
+        Ok(rows) => rows.first().and_then(|r| Some(format!("{}.{}.{}", int_of(at(r, 0))?, int_of(at(r, 1))?, int_of(at(r, 2))?))),
+        Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+        Err(_) => None,
+    };
     Ok(Catalog::from_rows(owner, release, items, registry, layers, srs))
 }
 
@@ -134,7 +135,10 @@ pub(super) struct Reading {
 /// How to read `table` when the catalog registers it; Ok(None) for an unregistered table (or a
 /// database without a geodatabase). `columns` are the base table's column names.
 pub(super) fn reading(conn: &Conn, table: &Table, columns: &[String]) -> Result<Option<Reading>> {
-    let Some(catalog) = super::geodatabase(conn) else { return Ok(None) };
+    let Some(catalog) = super::geodatabase(conn) else {
+        crate::progress::check()?;
+        return Ok(None);
+    };
     let Some(item) = registered(&catalog, table)? else { return Ok(None) };
     let native_spatial = native_spatial(table);
     let views = views_of(conn, item, &table.schema)?;
@@ -167,7 +171,10 @@ pub(super) enum Probe {
 /// kind; any other is probed through its reading (its versioned view or Default rows), not its
 /// base table, whose rows may still be in the delta tables.
 pub(super) fn probe(conn: &Conn, table: &Table) -> Result<Option<Probe>> {
-    let Some(catalog) = super::geodatabase(conn) else { return Ok(None) };
+    let Some(catalog) = super::geodatabase(conn) else {
+        crate::progress::check()?;
+        return Ok(None);
+    };
     let Some(item) = registered(&catalog, table)? else { return Ok(None) };
     if let Some(family) = known_family(item, &table.column) {
         return Ok(Some(Probe::Known(family)));
@@ -303,10 +310,21 @@ pub struct GdbListing {
     pub tables: Vec<Item>,
     /// The spatial tables the catalog doesn't register, without the geodatabase's machinery.
     pub other: Vec<Table>,
+    /// Whether the database's list of spatial columns was cut at its limit: a class past it is
+    /// listed without its column, and another spatial table past it isn't listed.
+    pub cut: bool,
+}
+
+impl GdbListing {
+    /// What to say when the list of spatial columns was cut.
+    pub fn cut_note(&self) -> Option<String> {
+        self.cut.then(super::tables_cut_note)
+    }
 }
 
 /// Groups the catalog's items with the database's spatial columns, worked out without a server.
 pub(super) fn listing_of(catalog: &Catalog, spatial: Vec<Table>) -> GdbListing {
+    let cut = super::tables_cut(&spatial);
     let same = |t: &Table, i: &Item| t.schema.eq_ignore_ascii_case(&i.schema) && t.name.eq_ignore_ascii_case(&i.table);
     let data = || catalog.items.iter().filter(|i| i.kind != ItemKind::FeatureDataset);
     let classes = data()
@@ -316,7 +334,8 @@ pub(super) fn listing_of(catalog: &Catalog, spatial: Vec<Table>) -> GdbListing {
             let table = spatial
                 .iter()
                 .find(|t| same(t, item) && shape.is_some_and(|s| t.column.eq_ignore_ascii_case(s)))
-                .or_else(|| spatial.iter().find(|t| same(t, item)))
+                // A cut list may hold another column of the table and not its shape column.
+                .or_else(|| spatial.iter().find(|t| same(t, item)).filter(|_| !(cut && shape.is_some())))
                 .map(|t| Table {
                     alias: item.alias.clone(),
                     dataset: item.dataset.clone(),
@@ -334,13 +353,16 @@ pub(super) fn listing_of(catalog: &Catalog, spatial: Vec<Table>) -> GdbListing {
     };
     let other = spatial.iter().filter(|t| !is_machinery(&t.name) && !derived(t) && !data().any(|i| same(t, i))).cloned().collect();
     let datasets = catalog.feature_datasets().iter().map(|d| d.short_name().to_string()).collect();
-    GdbListing { datasets, classes, tables, other }
+    GdbListing { datasets, classes, tables, other, cut }
 }
 
 /// The geodatabase's listing; `None` when the database holds none (or its catalog can't be read:
 /// see [`super::geodatabase_problem`]).
 pub fn geodatabase_tables(conn: &Conn) -> Result<Option<GdbListing>> {
-    let Some(catalog) = super::geodatabase(conn) else { return Ok(None) };
+    let Some(catalog) = super::geodatabase(conn) else {
+        crate::progress::check()?;
+        return Ok(None);
+    };
     Ok(Some(listing_of(&catalog, super::tables(conn)?)))
 }
 
@@ -378,21 +400,26 @@ fn table_select(reading: &Reading, columns: &[(String, String)], limit: usize) -
 }
 
 /// What to say about the columns a table read leaves out, naming the first few.
-fn left_out_note(columns: &[String]) -> Option<String> {
+fn left_out_note(columns: &[String]) -> Option<crate::loss::Note> {
     const NAMED: usize = 8;
     let names = columns.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
     let more = columns.len().saturating_sub(NAMED);
     let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-    match columns.len() {
-        0 => None,
-        1 => Some(format!("1 column of a type that isn't read (binary, row version or spatial) is left out: {names}")),
-        n => Some(format!("{n} columns of a type that isn't read (binary, row version or spatial) are left out: {names}{more}")),
-    }
+    let text = match columns.len() {
+        0 => return None,
+        1 => format!("1 column of a type that isn't read (binary, row version or spatial) is left out: {names}"),
+        n => format!("{n} columns of a type that isn't read (binary, row version or spatial) are left out: {names}{more}"),
+    };
+    Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedColumn, text))
 }
+
+/// How many rows of a table [`read_table`] makes between looks at Cancel.
+const CHECK_EVERY: u64 = 4096;
 
 /// A registered non-spatial table loaded whole (through its versioned view when versioned), at
 /// most `limit` rows, its fields carrying their geodatabase aliases. The report says when there
-/// are more rows than were read.
+/// are more rows than were read. Cancel is looked at before the rows are asked for and as they are
+/// made into features, not while the server answers a statement.
 pub fn read_table(conn: &Conn, item: &Item, limit: usize) -> Result<(Dataset, ReadReport)> {
     let limit = clamp_limit(limit);
     let columns = columns_of(conn, &item.schema, &item.table)?;
@@ -413,23 +440,34 @@ pub fn read_table(conn: &Conn, item: &Item, limit: usize) -> Result<(Dataset, Re
     };
     let reading = reading_of(plan, &base, item, None)?;
     let (fields, sql, left_out) = table_select(&reading, &columns, limit);
+    crate::progress::check()?;
     let rows = conn.query(&sql, &[])?;
     let mut unread = Vec::new();
-    let features: Features = rows
+    let features = rows
         .iter()
         .zip(1u64..)
-        .map(|(r, n)| Feature {
-            id: id_of(at(r, 0)).unwrap_or(n),
-            geometry: None,
-            attrs: fields.iter().enumerate().map(|(k, f)| attr_of(f.ty, at(r, k + 1), &mut unread, k)).collect(),
+        .map(|(r, n)| {
+            if n.is_multiple_of(CHECK_EVERY) {
+                crate::progress::check()?;
+            }
+            Ok(Feature::new(
+                id_of(at(r, 0)).unwrap_or(n),
+                None,
+                fields.iter().enumerate().map(|(k, f)| attr_of(f.ty, at(r, k + 1), &mut unread, k)).collect(),
+            ))
         })
-        .collect();
+        .collect::<Result<Features>>()?;
     let unread_dates = crate::source::unread_dates_note(&fields, &unread);
-    let mut report = ReadReport { messages: reading.notes.clone(), unread_dates: unread_dates.clone(), ..Default::default() };
+    let mut report = ReadReport { messages: reading.notes.clone().into(), unread_dates: unread_dates.clone(), ..Default::default() };
     report.messages.extend(unread_dates);
     report.messages.extend(left_out_note(&left_out));
     let count_sql = format!("SELECT COUNT_BIG(*) FROM {} t", reading.from);
-    let count = conn.query_within(&count_sql, &[], PROBE_TIMEOUT).ok().flatten().and_then(|r| first_count(&r));
+    let count = match conn.query_within(&count_sql, &[], PROBE_TIMEOUT) {
+        Ok(Some(r)) => first_count(&r),
+        Ok(None) => None,
+        Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+        Err(_) => None,
+    };
     report.messages.extend(rows_note(count, features.len(), limit));
     let mut dataset = Dataset::new(reading.alias.clone().unwrap_or_else(|| item.short_name().to_string()), GeometryType::None, fields);
     dataset.features = features;
@@ -709,6 +747,29 @@ mod tests {
     }
 
     #[test]
+    fn a_full_list_of_spatial_columns_is_a_cut_listing() {
+        let catalog = catalog();
+        let few = listing_of(&catalog, vec![spatial("SDE", "MAINS", "SHAPE")]);
+        assert!(!few.cut);
+        assert_eq!(few.cut_note(), None);
+        let full: Vec<Table> = (0..super::super::LIST_LIMIT).map(|n| spatial("dbo", &format!("T{n}"), "geom")).collect();
+        assert!(super::super::tables_cut(&full));
+        let listing = listing_of(&catalog, full);
+        assert!(listing.cut);
+        // Mains is past the cut here: listed without a column, and the note says why that may be.
+        assert!(listing.classes.iter().all(|(_, t)| t.is_none()));
+        let note = listing.cut_note().unwrap_or_default();
+        assert!(note.contains("10000 spatial columns or more") && note.contains("only the first 10000 were read"), "{note}");
+        // A cut may fall between a table's columns: another column of Mains isn't taken for its
+        // shape column, which may be past the cut.
+        let mut split: Vec<Table> = (1..super::super::LIST_LIMIT).map(|n| spatial("dbo", &format!("T{n}"), "geom")).collect();
+        split.push(spatial("SDE", "MAINS", "EXTRA"));
+        let listing = listing_of(&catalog, split);
+        assert!(listing.cut);
+        assert!(listing.classes.iter().all(|(_, t)| t.is_none()), "{:?}", listing.classes);
+    }
+
+    #[test]
     fn a_class_lists_its_shape_column_with_alias_and_dataset() {
         let mut catalog = catalog();
         if let Some(mains) = catalog.items.iter_mut().find(|i| i.table == "MAINS") {
@@ -746,9 +807,10 @@ mod tests {
         let (fields, sql, left_out) = table_select(&reading, &columns, 50);
         assert_eq!(left_out, ["SHAPE", "RAW"]);
         assert_eq!(
-            left_out_note(&left_out).as_deref(),
+            left_out_note(&left_out).as_ref().map(crate::loss::Note::as_str),
             Some("2 columns of a type that isn't read (binary, row version or spatial) are left out: SHAPE, RAW")
         );
+        assert_eq!(left_out_note(&left_out).unwrap().loss, Some(crate::loss::LossCode::DroppedColumn));
         assert_eq!(left_out_note(&[]), None, "a table read whole says nothing");
         let many: Vec<String> = (0..10).map(|n| format!("B{n}")).collect();
         assert!(left_out_note(&many).is_some_and(|note| note.starts_with("10 columns") && note.ends_with("B7 and 2 more")));

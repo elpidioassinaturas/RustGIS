@@ -3,7 +3,7 @@
 //! (Anthropic, OpenAI, a ChatGPT account, Gemini, OpenRouter, Ollama or any OpenAI-compatible
 //! server).
 //!
-//! - [`provider`]: the four wire formats, as plain request/response data.
+//! - [`provider`]: the wire formats, as plain request/response data.
 //! - [`chatgpt`]: signing in with ChatGPT, so the user's ChatGPT plan is used instead of a key.
 //! - [`tools`]: what the model may call, and which calls need the user's approval.
 //! - [`agent`]: the conversation loop, without I/O, so the desktop (a thread), the browser
@@ -15,8 +15,10 @@
 
 pub mod acp;
 pub mod agent;
+pub mod attach;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audit;
+mod bedrock;
 pub mod chatgpt;
 pub mod compact;
 pub mod docs;
@@ -28,6 +30,7 @@ pub mod framing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 pub mod mcp;
+pub mod mentions;
 pub mod provider;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod relay;
@@ -36,5 +39,6 @@ pub mod skills;
 mod tests;
 pub mod tools;
 
-pub use agent::{Agent, Entry, Step};
+pub use agent::{Agent, Asking, DECLINED, Entry, Step};
 pub use provider::{Api, Config, HttpRequest, HttpResponse, Note, PRESETS, Preset};
+pub use rustgis_engine::policy::AssistantAccess;

@@ -1,0 +1,5 @@
+# Direct uses of a `Feature`'s `id`, `geometry` and `attrs` outside rustgis-data, in the
+# workspace's libraries and programs (`cargo xtask rows`, xtask/src/rows.rs). A layer's rows are
+# kept in columns (#2431), so none are allowed: code reads and changes rows through the accessors
+# on `Features` (crates/data/src/row_access.rs).
+count = 0

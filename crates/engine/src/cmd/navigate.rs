@@ -7,11 +7,14 @@ use rustgis_map::{Basemap, Bookmark, Map, Projection};
 use serde_json::{Value, json};
 
 use super::{f, ps};
-use crate::{CmdResult, CommandSpec as C, Session};
+use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 pub fn commands() -> Vec<C> {
     vec![
-        C::new("map.zoomFull", "Full Extent", "Home › Navigate", zoom_full).roles(&[]).effects(crate::policy::Effects::NONE).view(),
+        C::new("map.zoomFull", "Full Extent", "Home › Navigate", zoom_full).roles(&[]).effects(crate::policy::Effects::NONE).view()
+            // A layer read in place measures the features its definition query shows.
+            // It takes no params: the layers are those the map shows.
+            .read_ahead("Full Extent", true, |s, _, _| Ok(super::shown::ahead(s, "map.zoomFull", &Value::Null).into())),
         C::new("map.zoomIn", "Fixed Zoom In", "Home › Navigate", |s, _| zoom(s, 2.0)).roles(&[]).effects(crate::policy::Effects::NONE).view().key("Mod+="),
         C::new("map.zoomOut", "Fixed Zoom Out", "Home › Navigate", |s, _| zoom(s, 0.5)).roles(&[]).effects(crate::policy::Effects::NONE).view().key("Mod+-"),
         C::new("map.prevExtent", "Previous Extent", "Home › Navigate", |s, _| {
@@ -25,7 +28,7 @@ pub fn commands() -> Vec<C> {
         .view()
         .when(|s| if s.can_extent_forward() { None } else { Some("no next extent") }),
         C::new("map.zoomWorld", "Zoom To World", "Home › Navigate", |s, _| {
-            s.zoom_to(&Extent::new(-170.0, -58.0, 180.0, 78.0));
+            s.zoom_to(&world());
             Ok(Value::Null)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
@@ -42,10 +45,10 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"extent": [minLon, minLat, maxLon, maxLat]}"#),
         C::new("map.goToXY", "By Coordinates…", "Home › Navigate › Locate", go_to_xy).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"lon" | "x": degrees (-74.006, or text such as 74°0′22″W), "lat" | "y": degrees (40.7128, or text such as 40°42′46″N), "position"?: text in place of lon and lat, as the search box reads it, latitude first (40.7128, -74.006; 18north 583959 4507351; 18TWL8395907350), "scale"?: number, "bearing"?: degrees clockwise from north, "pitch"?: degrees of tilt (0 to 85)}"#),
+            .params(r#"{"lon" | "x": degrees (-74.006, or text such as 74°0′22″W), or with crs the easting in that system, "lat" | "y": degrees (40.7128, or text such as 40°42′46″N), or with crs the northing, "crs"?: the system x and y are in: "map" (the map's own, as the status bar reads it), an EPSG or ESRI code or other system text (EPSG:2056), or a layer's name (the system it was read in); default degrees, "position"?: text in place of lon and lat, as the search box reads it, latitude first (40.7128, -74.006; 18north 583959 4507351; 18TWL8395907350; 2600000 mE 1200000 mN EPSG:2056, as the map's right-click menu copies it), "scale"?: number, "bearing"?: degrees clockwise from north, "pitch"?: degrees of tilt (0 to 85)}"#),
         C::new("map.convertPosition", "Convert Position", "Home › Navigate › Locate", convert_position).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"lon" | "x": degrees (-74.006, or text such as 74°0′22″W), "lat" | "y": degrees (40.7128, or text such as 40°42′46″N), "position"?: text in place of lon and lat, as the search box reads it, latitude first (40.7128, -74.006; 18north 583959 4507351; 18TWL8395907350; Z AC 77146 62481), "digits"?: MGRS digits per axis, 0 (100 km) to 5 (1 m, the default)}"#),
+            .params(r#"{"lon" | "x": degrees (-74.006, or text such as 74°0′22″W), or with crs the easting in that system, "lat" | "y": degrees (40.7128, or text such as 40°42′46″N), or with crs the northing, "crs"?: the system x and y are in: "map" (the map's own), an EPSG or ESRI code or other system text (EPSG:2056), or a layer's name (the system it was read in); default degrees, "position"?: text in place of lon and lat, as the search box reads it, latitude first (40.7128, -74.006; 18north 583959 4507351; 18TWL8395907350; Z AC 77146 62481; 2600000 mE 1200000 mN EPSG:2056), "digits"?: MGRS digits per axis, 0 (100 km) to 5 (1 m, the default)}"#),
         C::new("map.goToLink", "Go To Map Link", "Home › Navigate", go_to_link).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"url": a map link ending in #zoom/lat/lon[/bearing[/pitch]] (as MapLibre writes them; also #map=…), or just zoom/lat/lon[/bearing[/pitch]]}"#),
@@ -77,16 +80,18 @@ pub fn commands() -> Vec<C> {
         .view()
         .params(r#"{"scale": number}"#),
         C::new("map.basemap", "Basemap", "Home › Add", basemap).roles(&[]).effects(crate::policy::Effects::NONE)
-            .params(r#"{"name": "paper"|"midnight"|"ocean"|"atlas"|"blank", "keepTiles"?: bool (keeps the web tile basemaps over it)}"#),
+            .params(r##"{"name": "paper"|"midnight"|"ocean"|"atlas"|"blank" (or "none"), "keepTiles"?: bool (keeps the web tile basemaps over it), "color"?: "#RRGGBB" (blank: the paper's colour, drawn where a blank map draws white, the tilted view's sky included; null: reset to default paper; default: as it was. Another basemap takes the paper off and keeps its own colours; a color given with it is said as a warning)}"##),
         C::new("map.graticule", "Graticule", "View › Display", graticule).roles(&[]).effects(crate::policy::Effects::NONE)
-        .params(r#"{"on"?: bool (toggles when omitted, on when a type or crs is given), "type"?: "degrees"|"measured"|"utm", "crs"?: a projected system for the measured grid (EPSG:2056, WKT or a PROJ string; "" or null: the map's own when projected, else the UTM zone at the view's centre)}"#),
+        .params(r##"{"on"?: bool (toggles when omitted, on when a type or crs is given, kept as it is when only onTop or color is given), "type"?: "degrees"|"measured"|"utm"|"mgrs", "crs"?: a projected system for the measured grid (EPSG:2056, WKT or a PROJ string; "" or null: the map's own when projected, else the UTM zone at the view's centre), "onTop"?: bool (the lines over the layers, under the labels; false or null: with the basemap, under the layers), "color"?: "#RRGGBB"|"#RRGGBBAA" ("" or null: the basemap's)}"##),
         C::new("map.reloadWebLayers", "Reload Web Layers", "View › Display", |_, _| {
             // The map view draws again when the tile cache's generation moves.
             crate::render::rustgis_tiles::cache::clear();
             Ok(json!({"generation": crate::render::rustgis_tiles::cache::generation()}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view(),
-        C::new("map.projection", "Globe", "View › View", |s, p| {
+        // Named for what it changes, in Undo and errors: the Globe button and command search keep
+        // the button's name for running it without parameters.
+        C::new("map.projection", "Projection", "View › View", |s, p| {
             // A preset's parameters, over those of `type` or of the map's own preset.
             let mut given: Vec<(&str, f64)> = Vec::new();
             for k in ["lon_0", "lat_1", "lat_2"] {
@@ -95,6 +100,7 @@ pub fn commands() -> Vec<C> {
                 }
             }
             let m = s.map_mut();
+            let before = m.projection.code();
             let next = if given.is_empty() {
                 match ps(p, "type") {
                     Some(t) => Projection::from_code(t)?,
@@ -104,16 +110,35 @@ pub fn commands() -> Vec<C> {
             } else {
                 with_preset_params(&ps(p, "type").map_or_else(|| m.projection.code(), str::to_string), given)?
             };
+            if let Some(why) = projection_refused(m, &next) {
+                return Err(why);
+            }
+            // Made a local engineering drawing's map: its web basemap's tiles are places on the
+            // globe (#1971; tiles that are data refuse it, `projection_refused`).
+            let tiles = if next == Projection::Engineering && m.projection != Projection::Engineering { ready_drawing_map(m) } else { 0 };
             m.set_projection(next);
             let out = json!({"projection": m.projection.code(), "label": m.projection.label()});
+            let map = m.name.clone();
+            say_tiles_removed(s, &map, tiles);
+            // Frames on this map now centred where its projection can't show the centre (a pole
+            // on Web Mercator) are drawn centred elsewhere: one counted notice for them all (#2684).
+            // Said only when the projection changed: setting it again changes no frame.
+            if out["projection"].as_str() != Some(before.as_str()) {
+                super::layout::say_unplaced_on_active_map(s);
+            }
             if s.auto_cache {
                 super::workspace::fill_cache(s);
             }
             Ok(out)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
-        .params(r#"{"type"?: "mercator"|"globe"|preset id (with parameters: "robinson +lon_0=150")|"EPSG:<code>"|"ESRI:<code>" (toggles the globe when omitted), "lon_0"?: degrees (a preset's central meridian), "lat_1"?, "lat_2"?: degrees (a conic preset's standard parallels; these apply to the map's own preset when type is omitted)}"#),
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+        .params(r#"{"type"?: "mercator"|"globe"|"engineering" (a local engineering drawing's plane, in metres, with no basemap)|preset id (with parameters: "robinson +lon_0=150")|"EPSG:<code>"|"ESRI:<code>" (toggles the globe when omitted), "lon_0"?: degrees (a preset's central meridian), "lat_1"?, "lat_2"?: degrees (a conic preset's standard parallels; these apply to the map's own preset when type is omitted)}"#),
         C::new("map.projections", "Projections", "View › View", |_, _| {
-            let mut v = vec![json!({"id": "mercator", "label": "Web Mercator"}), json!({"id": "globe", "label": "Globe"})];
+            let mut v = vec![
+                json!({"id": "mercator", "label": "Web Mercator"}),
+                json!({"id": "globe", "label": "Globe"}),
+                json!({"id": "engineering", "label": "Engineering (local metres)"}),
+            ];
             v.extend(rustgis_map::projection::PRESETS.iter().map(|(id, label, _)| json!({"id": id, "label": label})));
             Ok(Value::Array(v))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -140,6 +165,7 @@ pub fn commands() -> Vec<C> {
             if let Some(b) = s.project.maps.get_mut(mi).and_then(|m| m.bookmarks.get_mut(bi)) {
                 b.name = name.clone();
             }
+            super::say_name_cut(s, "Rename Bookmark", "the name given", &new, &name);
             Ok(json!({"name": name}))
         }).inputs(bookmark_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"name": string, "newName": string (a number is added when another bookmark has it), "map"?: name}"#),
@@ -178,7 +204,7 @@ pub fn commands() -> Vec<C> {
             Ok(Value::Null)
         }).inputs(bookmark_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"name": string, "to": index (0: first; past the end: last), "map"?: name}"#),
-        C::new("bookmark.save", "Export Bookmarks", "Home › Navigate › Bookmarks", |s, p| super::items::save_item(s, "bookmarks", p)).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("bookmark.save", "Export Bookmarks", "Home › Navigate › Bookmarks", |s, p| super::items::save_item(s, "bookmark.save", "bookmarks", p)).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"path": "*.rgisbookmarks"}"#),
         C::new("bookmark.import", "Import Bookmarks", "Home › Navigate › Bookmarks", import_bookmarks).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
@@ -197,10 +223,12 @@ pub fn commands() -> Vec<C> {
         C::new("map.rename", "Rename Map", "Layers", |s, p| {
             let (i, name) = rename_choice(&super::InputSource::input_context(&*s), p)?;
             let old = s.project.maps.get(i).map(|m| m.name.clone()).ok_or("no map")?;
+            super::workspace::bind_offline_map_before_rename(&mut s.project, i)?;
             if let Some(m) = s.project.maps.get_mut(i) {
                 m.name = name.clone();
             }
             follow_renamed_map(s, &old, &name);
+            super::say_name_cut(s, "Rename Map", "the name given", s_name(p)?.trim(), &name);
             Ok(json!({"name": name}))
         }).transition(rename_transition).inputs(map_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"name": string (the new name; a number is added when another map has it), "map"?: name (default: the active map)}"#),
@@ -211,7 +239,9 @@ pub fn commands() -> Vec<C> {
                 return Err("a project keeps at least one map".into());
             }
             let i = required_map_at(s,p)?;
-            s.project.maps.remove(i);
+            let named = super::layout::maps_layouts_name(&s.project);
+            let gone = s.project.maps.remove(i).name;
+            detach_published(s, &gone);
             // Deleting another map keeps the one in view (a map tab's close button).
             let active = s.project.active_map;
             if i < active {
@@ -221,9 +251,19 @@ pub fn commands() -> Vec<C> {
                 s.active_layer = s.map().layers.first().map(|l| l.id);
                 s.table_layer = None;
             }
+            super::layout::say_map_texts(s, &named);
+            super::presentation::say_pages_without_their_map(s, super::presentation::PagesOf::Map(&gone));
             Ok(Value::Null)
         }).transition(unmodelled_transition).inputs(required_map_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"name": string}"#),
+        // The order of the map tabs and the Browser's maps (#2802); the map in view stays in view.
+        C::new("map.move", "Move Map", "Browser", |s, p| {
+            let from = required_map_at(s, p)?;
+            let to = super::move_item(s, |s| &mut s.project.maps, from, p)?;
+            s.project.active_map = super::after_move(s.project.active_map, from, to);
+            Ok(Value::Null)
+        }).transition(unmodelled_transition).inputs(required_map_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
+        .params(r#"{"name": string, "to": index (0: first; past the end: last)}"#),
     ]
 }
 
@@ -261,15 +301,24 @@ pub(crate) fn map_at(input: &impl super::InputSource, p: &Value) -> Result<usize
 /// map, so the copy keeps them; layouts aren't copied and keep showing the original.
 fn duplicate_map(s: &mut Session, p: &Value) -> CmdResult {
     let i = map_at(s, p)?;
+    // A name given past the limit is refused, as map.rename refuses it, not cut (#2639).
+    let given = super::name_given(p, "a map's name", super::MAX_NAME)?;
     let mut m = s.project.maps.get(i).ok_or("no map")?.clone();
-    m.name = super::copy_name(ps(p, "name"), &m.name, |n| s.project.maps.iter().any(|x| x.name.eq_ignore_ascii_case(n)));
+    let (name, cut) =
+        super::copy_name("Duplicate Map", given.as_deref(), &m.name, |n| s.project.maps.iter().any(|x| x.name.eq_ignore_ascii_case(n)));
+    m.name = name;
+    m.offline_area_id = None;
     m.label_lock = None;
     m.label_lock_line_anchors.clear();
     m.renew_instance_id();
+    let mut read_as = Vec::new();
     for l in &mut m.layers {
+        read_as.push((l.name.clone(), l.instance_id(), l.id));
         l.renew_instance_id();
         l.selection.clear();
     }
+    // Each join reads the copy of the layer it read (#4161), whatever else has that name.
+    super::join::follow_copies(&mut m, &read_as);
     let name = m.name.clone();
     let was_active = i == s.project.active_map;
     s.project.maps.insert(i + 1, m);
@@ -279,12 +328,39 @@ fn duplicate_map(s: &mut Session, p: &Value) -> CmdResult {
         s.active_layer = s.map().layers.first().map(|l| l.id);
         s.table_layer = None;
     }
+    if let Some(cut) = cut {
+        s.notify(cut, false);
+    }
     Ok(json!({"name": name}))
 }
 
-/// Points layout map frames, presentation map pages and offline areas at a renamed map (#287),
-/// so they keep finding it.
-fn follow_renamed_map(s: &mut Session, old: &str, new: &str) {
+/// Clears map `old`, renamed or removed, in the GeoLens items recorded for it and its layers: a
+/// duplicate has the same layer ids and may take its name. The layer ids stay, so a detached item
+/// still needs Analyze with the item named, even when the names match.
+pub(super) fn detach_published(s: &mut Session, old: &str) {
+    for r in s.project.shared.iter_mut().filter_map(|i| i.remote.as_mut()) {
+        if r.map == old {
+            r.map.clear();
+        }
+    }
+}
+
+/// Keeps references to a renamed map pointing to it, its published item and its layers' among them.
+pub(crate) fn follow_renamed_map(s: &mut Session, old: &str, new: &str) {
+    if old != new {
+        // With another map of the old name, an item could be either's.
+        if !s.project.maps.iter().any(|m| m.name == old) {
+            for i in &mut s.project.shared {
+                match i.remote.as_mut().filter(|r| r.map == old) {
+                    Some(_) if i.kind == super::geolens::MAP_KIND => i.bind_map(new),
+                    // A layer's item is named for its layer.
+                    Some(r) => r.map = new.to_string(),
+                    None => {}
+                }
+            }
+        }
+        detach_published(s, old);
+    }
     let renamed = |m: &mut String| {
         if m.eq_ignore_ascii_case(old) {
             *m = new.to_string();
@@ -306,9 +382,19 @@ fn follow_renamed_map(s: &mut Session, old: &str, new: &str) {
 }
 
 fn zoom_full(s: &mut Session, _: &Value) -> CmdResult {
-    let e = s.map().shown_extent();
-    let e = if e.is_empty() { Extent::new(-170.0, -58.0, 180.0, 78.0) } else { e };
-    s.zoom_to(&e);
+    super::shown::measure(s, "map.zoomFull", &Value::Null)?;
+    let ids = s.shown_layer_ids();
+    if s.zoom_to_layers(&ids, rustgis_map::ExtentOf::Shown).is_none() {
+        // Layers shown that give no extent (a definition query that picks nothing, say): said, so
+        // the world isn't taken for their extent. An empty map has nothing to say.
+        // Said only when the world is shown: a view too small to zoom leaves the camera as it was.
+        if s.zoom_to(&world()) && !ids.is_empty() {
+            s.notify(
+                "Full Extent: the shown layers have nothing to zoom to (no feature or cell they draw), so the map shows the world",
+                false,
+            );
+        }
+    }
     Ok(Value::Null)
 }
 
@@ -361,6 +447,9 @@ pub(crate) fn read_position(map: &Map, text: &str) -> Result<(Coord, PositionRea
             && digits.chars().filter(|&c| c == '.').count() <= 1
     };
     let words: Vec<&str> = text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+    if let Some(read) = read_system_position(map, text) {
+        return read.map(|c| (c, PositionRead::AsWritten));
+    }
     if words.len() == 2 && words.iter().all(plain) {
         return Err("latitude must be within ±90 and longitude within ±180".into());
     }
@@ -383,6 +472,335 @@ pub(crate) fn read_position(map: &Map, text: &str) -> Result<(Coord, PositionRea
         Err(rustgis_geom::GridError::Syntax) => Err(format!("{degrees}, UTM (18north 583959 4507351) or MGRS (18TWL8395907350)")),
         Err(e) => Err(format!("no place at this grid reference: {e}")),
     }
+}
+
+/// A coordinate system a place's coordinates are given in, ready to give the place's longitude and
+/// latitude.
+pub(crate) enum System {
+    /// A map's own (a flat projection, as the map draws it).
+    Flat(rustgis_map::projection::Flat),
+    /// A system as data names it.
+    Data(rustgis_data::raster::Transformer),
+}
+
+impl System {
+    /// The system data names `crs`: Web Mercator as the map draws it, whose unit is the metre
+    /// (its conversion gives no parameters to read one from), else by its conversion.
+    fn of_crs(crs: rustgis_data::raster::Crs) -> Result<System, String> {
+        if crs == rustgis_data::raster::Crs::Engineering {
+            return Err("a local engineering drawing has no place on the globe".into());
+        }
+        if crs == rustgis_data::raster::Crs::WebMercator {
+            return Ok(System::Flat(rustgis_map::projection::Flat::Mercator));
+        }
+        if let Some(e) = axes_refused(crs) {
+            return Err(e);
+        }
+        crs.transformer().map(System::Data)
+    }
+
+    /// The unit it counts in as the readout writes it: `m`, `ft` (international) or `ftUS`; `None`
+    /// for another (degrees, a rarer foot).
+    pub(crate) fn unit(&self) -> Option<&'static str> {
+        let to_meter = match self {
+            System::Flat(rustgis_map::projection::Flat::Mercator) => 1.0,
+            System::Flat(rustgis_map::projection::Flat::Custom(p)) => p.to_meter(),
+            System::Data(t) => {
+                // Degrees aren't a length.
+                let p = t.params()?;
+                if p.method == "longlat" || p.method == "latlong" {
+                    return None;
+                }
+                p.to_meter
+            }
+        };
+        [("m", 1.0), ("ft", 0.3048), ("ftUS", 1200.0 / 3937.0)].into_iter().find(|(_, k)| (to_meter - k).abs() < 1e-9).map(|(u, _)| u)
+    }
+
+    /// Whether it counts in degrees (a geographic system): a map's own never does.
+    fn is_geographic(&self) -> bool {
+        matches!(self, System::Data(t) if t.is_geographic())
+    }
+
+    /// The longitude and latitude of `at`, a place in this system; `None` where it names none:
+    /// where the inverse gives no place, or one that doesn't map back to `at` (to a centimetre, or
+    /// a millionth of the coordinate's size, up to two of its units) because the system's formulas don't reach so far.
+    pub(crate) fn to_lonlat(&self, at: Coord) -> Option<Coord> {
+        if !at.is_finite() {
+            return None;
+        }
+        let (c, back) = match self {
+            System::Flat(f) => {
+                let c = f.inverse(at)?;
+                (c, f.forward_checked(c))
+            }
+            System::Data(t) => {
+                let c = t.to_lonlat(at)?;
+                (c, t.from_lonlat(c))
+            }
+        };
+        let back = back?;
+        // To a hundredth of the system's unit (a centimetre in metres), or a millionth of the
+        // coordinate's size up to two units (2 m, 2 ft): an inverse that
+        // iterates (Robinson's, to about 1.5e-5°, some 1.6 m) comes back that close; a place past
+        // the formulas' reach doesn't.
+        let close = |a: f64, b: f64| (a - b).abs() <= 0.01_f64.max((a.abs() * 1e-6).min(2.0));
+        (c.is_finite() && (-180.0..=180.0).contains(&c.x) && (-90.0..=90.0).contains(&c.y) && close(back.x, at.x) && close(back.y, at.y))
+            .then_some(c)
+    }
+}
+
+/// Why a system X and Y can't be given in: they are an easting and a northing, and one counted
+/// west or south, or northing first (Lo29's westing and southing), would take them mirrored or
+/// swapped, so it is refused, as the readout refuses to write in one. `None` for one counted east,
+/// then north, and for degrees (their own branch reads them).
+fn axes_refused(crs: rustgis_data::raster::Crs) -> Option<String> {
+    let axes = crs.axis_directions();
+    (!crs.is_geographic() && axes != [(1.0, 0.0), (0.0, 1.0)]).then(|| {
+        // The direction's larger component names it (`signum` of 0 is 1, so it can't).
+        let name = |(x, y): (f64, f64)| match (x.abs() >= y.abs(), x > 0.0, y > 0.0) {
+            (true, true, _) => "an easting",
+            (true, false, _) => "a westing",
+            (false, _, true) => "a northing",
+            (false, _, false) => "a southing",
+        };
+        format!(
+            "{} counts {}, then {}, not an easting, then a northing: give the place in degrees, or in a system counted east, then north",
+            crs.label(),
+            name(axes[0]),
+            name(axes[1])
+        )
+    })
+}
+
+/// The system a layer's coordinates are given in, as Go To XY reads them: a raster's, its
+/// pixels' (also one only assumed, as its pixels are placed in it); a layer of features', the one
+/// it was read in. `None` for a layer of features that names none (longitude and latitude), and
+/// for a raster with no pixels loaded, whose system is unknown ([`system_of`] refuses it, so check
+/// that before taking `None` for degrees). Not
+/// [`super::project::layer_system`], which leaves assumed systems out as the project's own.
+pub fn layer_coordinates_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs> {
+    match &l.raster {
+        Some(r) => r.preview_ok("reading the coordinate system from metadata").map(|d| d.crs),
+        None => l.dataset.crs,
+    }
+}
+
+/// The system `name` gives: `map`, the map's own (the flat projection it draws in, not the globe
+/// or another body's map); a layer of the map by that name, the system it was read in (longitude
+/// and latitude for one that names none); else a code or other text a map's projection or data's
+/// system takes (`EPSG:2056`, `Web Mercator`, `robinson +lon_0=150`, a PROJ string), which names
+/// an Earth system, so none on another body's map (as [`read_system_position`] refuses it).
+pub(crate) fn system_of(map: &Map, name: &str) -> Result<System, String> {
+    let name = name.trim();
+    if name.eq_ignore_ascii_case("map") {
+        if !map.body().is_earth() || map.projection.is_globe() {
+            return Err("the map has no flat system of its own here (the globe, or another body's map): give degrees".into());
+        }
+        return Ok(System::Flat(map.flat()));
+    }
+    // A layer's name first, so a layer named as a system (`Albers`, `2056`) means the layer.
+    if let Some(l) = map.layer_by_name(name) {
+        // A raster with no pixels (still being read, or its file couldn't be) names no system: its
+        // system is unknown, not longitude and latitude.
+        if l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
+            return Err(format!("layer '{name}' has no pixels loaded, so its system is unknown: wait until it has opened, or reload it"));
+        }
+        // A feature layer that names no system holds longitude and latitude.
+        let crs = layer_coordinates_system(l).unwrap_or(rustgis_data::raster::Crs::LonLat);
+        // A projection of the Earth names no place on another body's map, as its code doesn't;
+        // degrees are that map's own, and another body's projection is its own.
+        if !map.body().is_earth() && !crs.is_geographic() && !crs.is_planetary() {
+            return Err(incompatible_body(
+                map,
+                &crs.label(),
+                format!("layer '{name}' is in {}, a system of the Earth, and names no place on this map", crs.label()),
+            ));
+        }
+        // Nor does another body's projection on the Earth's map: its inverse gives that body's
+        // degrees, not the Earth's. (Its degrees are read as they are, as data reads them.)
+        if map.body().is_earth() && !crs.is_geographic() && crs.is_planetary() {
+            return Err(incompatible_body(
+                map,
+                &crs.label(),
+                format!("layer '{name}' is in {}, a system of another body, and names no place on the Earth's map", crs.label()),
+            ));
+        }
+        // Nor one body's projection on another's: Mars's inverse gives no place on the Moon.
+        if let Some(body) = other_body(map, crs.planetary_semi_major()).filter(|_| !crs.is_geographic()) {
+            return Err(incompatible_body(
+                map,
+                &crs.label(),
+                format!("layer '{name}' is in {}, a system of {body}, and names no place on this map", crs.label()),
+            ));
+        }
+        return System::of_crs(crs).map_err(|e| format!("layer '{name}': {e}"));
+    }
+    if let Some(named) = named_system(name) {
+        let (system, semi_major) = named?;
+        let planetary = semi_major.is_some();
+        // An Earth system names no place on another body's map; that body's own does. Another
+        // body's projection names none on the Earth's.
+        if !map.body().is_earth() && !planetary {
+            return Err(incompatible_body(map, name, format!("{name} is a system of the Earth and names no place on this map")));
+        }
+        if map.body().is_earth() && planetary && !system.is_geographic() {
+            return Err(incompatible_body(map, name, format!("{name} is a system of another body and names no place on the Earth's map")));
+        }
+        if let Some(body) = other_body(map, semi_major).filter(|_| !system.is_geographic()) {
+            return Err(incompatible_body(map, name, format!("{name} is a system of {body} and names no place on this map")));
+        }
+        return Ok(system);
+    }
+    Err(format!("'{name}' is neither \"map\", a coordinate system (EPSG:2056), nor a layer's name"))
+}
+
+fn incompatible_body(map: &Map, system: &str, detail: String) -> String {
+    let target = map.body().name;
+    rustgis_data::error::ErrorCode::IncompatibleCoordinateBody.message(format!(
+        "The coordinate system '{system}' is for a different celestial body than this map ({target}). Choose a coordinate system for {target}.\n\n{detail}"
+    ))
+}
+
+/// The body, said for a notice, that a system of another body than the Earth's
+/// (`semi_major`, [`rustgis_data::raster::Crs::planetary_semi_major`]) is of, when the map is of
+/// yet another body: their semi-major axes differ by more than a percent (the nearest pair of
+/// bodies a map takes, Titan and Ganymede, differ by 2%). `None` on the Earth's map, for the
+/// Earth's systems, and for the map's own body's.
+fn other_body(map: &Map, semi_major: Option<f64>) -> Option<String> {
+    let body = map.body();
+    let a = semi_major.filter(|_| !body.is_earth())?;
+    if (a - body.a).abs() <= body.a * 0.01 {
+        return None;
+    }
+    let named = rustgis_geom::body::BODIES.iter().find(|b| !b.is_earth() && (a - b.a).abs() <= b.a * 0.01);
+    Some(named.map_or_else(|| format!("another body (a radius of {:.0} km)", a / 1000.0), |b| b.name.to_string()))
+}
+
+/// A system named by a map projection's code (as the readout's copy names it) or by text data's
+/// systems take, and whether it is another body's than the Earth's (a planetary PROJ string or
+/// code); `None` for text that names neither, an error for one named but refused (counted
+/// otherwise than east, then north). The globe names no flat system.
+fn named_system(name: &str) -> Option<Result<(System, Option<f64>), String>> {
+    // `map` is the map's own ([`system_of`]), not Web Mercator, which `Projection::from_code`
+    // takes it for.
+    if name.trim().eq_ignore_ascii_case("map") {
+        return None;
+    }
+    // A code a map projection takes is read as the map draws it, but counted as data names it:
+    // its axes and its body are the system's.
+    let crs = match rustgis_data::raster::Crs::parse_typed(name) {
+        Err(e) if e.starts_with("too many") => return Some(Err(e)),
+        crs => crs.ok(),
+    };
+    match Projection::from_code(name) {
+        Ok(Projection::Globe) => None,
+        Ok(Projection::Engineering) => Some(Err("ENGINEERING is a local engineering drawing's system, with no place on the globe".into())),
+        Ok(p) => Some(match crs.and_then(axes_refused) {
+            Some(e) => Err(e),
+            None => Ok((System::Flat(rustgis_map::projection::Flat::of(&p)), crs.and_then(|c| c.planetary_semi_major()))),
+        }),
+        Err(_) => {
+            let c = crs?;
+            Some(System::of_crs(c).map(|s| (s, c.planetary_semi_major())))
+        }
+    }
+}
+
+/// A place written in a named system, as the map's right-click menu copies one: an easting and a
+/// northing, each with an optional unit and axis letter (`2600000 mE`, `1200000 mN`; `ftE`,
+/// `ftUSN`, a bare `E`), then the system (`EPSG:2056`, `Web Mercator`). `None` for text not
+/// written so; an error for a system that names no flat Earth system here, or a place it names
+/// none at.
+pub(crate) fn read_system_position(map: &Map, text: &str) -> Option<Result<Coord, String>> {
+    let mut rest = text.trim();
+    let mut numbers = [0.0; 2];
+    let mut units: Vec<&str> = Vec::new();
+    for (i, axis) in ['E', 'N'].into_iter().enumerate() {
+        numbers[i] = next_word(&mut rest)?.parse::<f64>().ok().filter(|v| v.is_finite())?;
+        // An optional unit and axis letter.
+        let mut after = rest;
+        let word = next_word(&mut after).unwrap_or("");
+        if let Some(unit) =
+            ["ftUS", "ft", "m", ""].into_iter().find(|u| word.strip_prefix(u).is_some_and(|l| l.len() == 1 && l.starts_with(axis)))
+        {
+            rest = after;
+            if !unit.is_empty() {
+                units.push(unit);
+            }
+        }
+    }
+    let system = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace()).trim();
+    // Only a system's name: a letter, so a third number (a height) isn't taken for one; and no
+    // WKT, which typed text would otherwise add to the table of systems files read.
+    if !system.chars().next().is_some_and(char::is_alphabetic) || system.contains('[') {
+        return None;
+    }
+    let (found, semi_major) = if system.eq_ignore_ascii_case("map") {
+        match system_of(map, "map") {
+            Ok(s) => (s, None),
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        match named_system(system)? {
+            Ok(found) => found,
+            Err(e) => return Some(Err(e)),
+        }
+    };
+    // An Earth system names no place on another body's map; that body's own does. Another
+    // body's projection names none on the Earth's.
+    let planetary = semi_major.is_some();
+    if !map.body().is_earth() && !planetary {
+        return Some(Err(incompatible_body(map, system, format!("{system} is a system of the Earth and names no place on this map"))));
+    }
+    if map.body().is_earth() && planetary && !found.is_geographic() {
+        return Some(Err(incompatible_body(
+            map,
+            system,
+            format!("{system} is a system of another body and names no place on the Earth's map"),
+        )));
+    }
+    if let Some(body) = other_body(map, semi_major).filter(|_| !found.is_geographic()) {
+        return Some(Err(incompatible_body(map, system, format!("{system} is a system of {body} and names no place on this map"))));
+    }
+    // Degrees are written latitude first, as a position without a system reads them, while this
+    // form takes an easting first: the order would be a guess, so a system in degrees is refused.
+    if found.is_geographic() {
+        return Some(Err(format!(
+            "{system} counts in degrees: give the position without a system, latitude then longitude (or with N, S, E and W)"
+        )));
+    }
+    // A unit written must be the system's: feet aren't read as metres.
+    if let Some(unit) = units.iter().find(|u| Some(**u) != found.unit()) {
+        let theirs = found.unit().unwrap_or("another unit");
+        return Some(Err(format!("{system} counts in {theirs}, not {unit}")));
+    }
+    let at = Coord::new(numbers[0], numbers[1]);
+    // Two numbers that read as a latitude and a longitude before a projected system (`map`, or
+    // a code) are degrees typed with its name, not a place a few steps from its origin: said, not
+    // taken for its units. Only numbers without a unit: `50 mE 30 mN map` says it is metres.
+    let degrees = at.x.abs() <= 180.0 && at.y.abs() <= 180.0 && (at.x.abs() <= 90.0 || at.y.abs() <= 90.0);
+    if degrees && units.is_empty() {
+        // With a unit it counts in, how to say these are its units after all.
+        let hint =
+            found.unit().map(|u| format!(", or write its unit after each number ({} {u}E  {} {u}N)", at.x, at.y)).unwrap_or_default();
+        return Some(Err(format!(
+            "{} {} {system} reads as degrees, not as a place in {system}: give degrees without a system, latitude then longitude{hint}",
+            at.x, at.y
+        )));
+    }
+    Some(found.to_lonlat(at).ok_or_else(|| {
+        rustgis_data::error::ErrorCode::CoordinateConversionFailed.message(format!("The coordinates cannot be converted from {system} to longitude and latitude. Check the coordinate values and their coordinate system.\n\n{} {} names no place in {system}", at.x, at.y))
+    }))
+}
+
+/// The next word of `rest` (words are parted by spaces and commas), moving past it.
+fn next_word<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let t = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+    let end = t.find(|c: char| c == ',' || c.is_whitespace()).unwrap_or(t.len());
+    let (w, r) = t.split_at(end);
+    *rest = r;
+    (!w.is_empty()).then_some(w)
 }
 
 /// What reading a typed position assumed.
@@ -535,16 +953,27 @@ fn degrees_text(v: f64) -> String {
 /// number or text in degrees, minutes and seconds. With it, what the reading assumed, for a
 /// notice: two bare numbers taken in an order, or an MGRS square taken at its center (`moving`
 /// says whether the map goes there, which the notice's wording follows).
-fn typed_place(map: &Map, p: &Value, moving: bool) -> Result<(Coord, Option<crate::notice_text::NoticeText>), String> {
+pub(crate) fn typed_place(map: &Map, p: &Value, moving: bool) -> Result<(Coord, Option<crate::notice_text::NoticeText>), String> {
     let position = match p.get("position") {
         None | Some(Value::Null) => None,
         Some(Value::String(t)) => Some(t.as_str()),
         Some(_) => return Err("position must be text, such as \"40.7128, -74.006\" or \"18TWL8395907350\"".into()),
     };
     let given = |k: &str| !matches!(p.get(k), None | Some(Value::Null));
+    let crs = match p.get("crs") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if !t.trim().is_empty() => Some(t.trim()),
+        Some(_) => {
+            return Err(rustgis_data::error::ErrorCode::InvalidParameter
+                .message("crs must be \"map\", a coordinate system such as \"EPSG:2056\", or a layer's name"));
+        }
+    };
     let (lon, lat, notice) = if let Some(text) = position {
         if ["lon", "lat", "x", "y"].iter().any(|k| given(k)) {
             return Err("give a position or lon and lat, not both".into());
+        }
+        if crs.is_some() {
+            return Err("crs goes with x and y; a position names its own system (2600000 mE 1200000 mN EPSG:2056)".into());
         }
         let (c, read) = read_position(map, text)?;
         let reference = || text.trim().to_string().into();
@@ -566,19 +995,48 @@ fn typed_place(map: &Map, p: &Value, moving: bool) -> Result<(Coord, Option<crat
             }
         };
         (c.x, c.y, said)
+    } else if let Some(crs) = crs {
+        // Numbers in the named system: an easting and a northing, or whatever it counts.
+        let axis = |keys: [&str; 2]| -> Result<f64, String> {
+            let key = keys.iter().find(|k| given(k)).ok_or_else(|| {
+                let supplied = keys.iter().copied().find(|k| p.get(*k).is_some()).unwrap_or(keys[1]);
+                super::required_parameter(p, supplied, &format!("{} is required (or a position)", keys[1]))
+            })?;
+            match p.get(*key) {
+                Some(Value::String(t)) => t.trim().parse::<f64>().ok(),
+                _ => f(p, key),
+            }
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message(format!("{key} must be a number in {crs}")))
+        };
+        // Both names of one axis: one would be passed over.
+        if ["lon", "x"].iter().all(|k| given(k)) || ["lat", "y"].iter().all(|k| given(k)) {
+            return Err("give x and y, or lon and lat, not both".into());
+        }
+        let at = Coord::new(axis(["lon", "x"])?, axis(["lat", "y"])?);
+        let c = system_of(map, crs)?.to_lonlat(at).ok_or_else(|| {
+            rustgis_data::error::ErrorCode::CoordinateConversionFailed.message(format!("The coordinates cannot be converted from {crs} to longitude and latitude. Check the coordinate values and their coordinate system.\n\n{} {} names no place in {crs}", at.x, at.y))
+        })?;
+        (c.x, c.y, None)
     } else {
         // A number, or text in degrees or degrees, minutes and seconds (`74°0′22″W`).
         let axis = |keys: [&str; 2], latitude: bool| -> Result<f64, String> {
-            let key = keys.iter().find(|k| given(k)).ok_or_else(|| format!("{} is required (or a position)", keys[0]))?;
+            let key = keys.iter().find(|k| given(k)).ok_or_else(|| {
+                let supplied = keys.iter().copied().find(|k| p.get(*k).is_some()).unwrap_or(keys[0]);
+                super::required_parameter(p, supplied, &format!("{} is required (or a position)", keys[0]))
+            })?;
             match p.get(*key) {
                 Some(Value::String(t)) => t.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map_or_else(|| read_axis(t, latitude), Ok),
-                _ => f(p, key).ok_or_else(|| format!("{key} must be a number of degrees, or text such as \"74°0′22″W\"")),
+                _ => f(p, key).ok_or_else(|| {
+                    rustgis_data::error::ErrorCode::InvalidParameter
+                        .message(format!("{key} must be a number of degrees, or text such as \"74°0′22″W\""))
+                }),
             }
         };
         (axis(["lon", "x"], false)?, axis(["lat", "y"], true)?, None)
     };
     if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
-        return Err("longitude must be within ±180 and latitude within ±90".into());
+        return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("longitude must be within ±180 and latitude within ±90"));
     }
     Ok((Coord::new(lon, lat), notice))
 }
@@ -599,6 +1057,10 @@ fn convert_position(s: &mut Session, p: &Value) -> CmdResult {
             .filter(|d| d.fract() == 0.0 && (0.0..=5.0).contains(d))
             .ok_or("digits must be a whole number from 0 (100 km) to 5 (1 m)")? as u8,
     };
+    // Every form it gives is a place on the globe, where a local engineering drawing has none (#1971).
+    if s.map().projection == Projection::Engineering || ps(p, "crs").is_some_and(rustgis_data::raster::Crs::names_engineering) {
+        return Err("Convert Position gives places on the globe, where a local engineering drawing has none".into());
+    }
     let (c, notice) = typed_place(s.map(), p, false)?;
     // Degrees to 1e-9 (under a millimeter), so text in degrees, minutes and seconds doesn't come
     // back as -74.00600000000001; adding 0.0 turns a -0.0 from a tiny negative into 0. Every form
@@ -753,8 +1215,12 @@ pub(crate) fn ground_at_zoom(zoom: f64, lat: f64) -> f64 {
 /// The map's centre (lon/lat) and MapLibre zoom (512-pixel tiles), whatever its projection;
 /// None when its centre is no place on Earth.
 pub(crate) fn view_of(map: &Map) -> Option<(Coord, f64)> {
+    // A local engineering drawing's map shows no place on Earth (#1971).
+    if map.projection == Projection::Engineering {
+        return None;
+    }
     let flat = map.flat();
-    let c = flat.inverse(map.camera.center)?;
+    let c = map.to_lonlat_unnoted(map.camera.center)?;
     let ground = map.camera.res * flat.ground_per_unit(map.camera.center);
     let merc = ground / c.y.clamp(-rustgis_geom::MAX_LAT, rustgis_geom::MAX_LAT).to_radians().cos().abs().max(1e-9);
     // Within what a link is read back with (a large window shows the world below zoom 0).
@@ -783,7 +1249,8 @@ pub(crate) fn link_of(map: &Map) -> Option<String> {
 }
 
 /// Moves the map to a MapLibre-style view: a place, a zoom (512-pixel tiles), a bearing and a
-/// pitch, each kept as it is when not given.
+/// pitch, each kept as it is when not given. A place or a zoom is refused on a local engineering
+/// drawing's map, which has no place on the globe (#1971).
 pub(crate) fn go_to_view(
     s: &mut Session,
     center: Option<Coord>,
@@ -792,16 +1259,24 @@ pub(crate) fn go_to_view(
     pitch: Option<f64>,
 ) -> Result<(), String> {
     let m = s.map();
-    let flat = m.flat();
-    let lonlat = match center {
-        Some(c) => c,
-        None => flat.inverse(m.camera.center).ok_or("the view shows no part of the Earth")?,
+    let mut camera = if m.projection == Projection::Engineering {
+        if center.is_some() || zoom.is_some() {
+            return Err("a local engineering drawing's map has no place on the globe to go to".into());
+        }
+        // Only turned or tilted, where it is.
+        m.camera
+    } else {
+        let flat = m.flat().unnoted();
+        let lonlat = match center {
+            Some(c) => c,
+            None => flat.inverse(m.camera.center).ok_or("the view shows no part of the Earth")?,
+        };
+        let ground = match zoom {
+            Some(z) => ground_at_zoom(z, lonlat.y),
+            None => m.camera.res * flat.ground_per_unit(m.camera.center),
+        };
+        place_at(m, lonlat, ground).ok_or("that place is outside the map's projection")?
     };
-    let ground = match zoom {
-        Some(z) => ground_at_zoom(z, lonlat.y),
-        None => m.camera.res * flat.ground_per_unit(m.camera.center),
-    };
-    let mut camera = place_at(m, lonlat, ground).ok_or("that place is outside the map's projection")?;
     if let Some(b) = bearing {
         camera.set_bearing(b);
     }
@@ -866,9 +1341,26 @@ fn set_bearing(s: &mut Session, p: &Value) -> CmdResult {
 
 /// Shows or hides the map's graticule, and sets what it draws: a type or a coordinate system
 /// given shows it too. A coordinate system is for the measured grid, and refused (naming it) when
-/// it can't be read or isn't projected.
+/// it can't be read or isn't projected. Whether its lines go over the layers, and their color,
+/// are set without showing or hiding it.
 fn graticule(s: &mut Session, p: &Value) -> CmdResult {
     use rustgis_map::graticule::GraticuleType;
+    let on_top = match p.get("onTop") {
+        None => None,
+        // As for the color: null puts the default back (under the layers).
+        Some(Value::Null) => Some(false),
+        Some(v) => Some(super::bool_value(v).ok_or_else(|| format!("onTop must be true or false, not {v}"))?),
+    };
+    let color = match p.get("color") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(c)) if c.trim().is_empty() => Some(None),
+        Some(v) => Some(Some(
+            v.as_str()
+                .and_then(rustgis_map::Rgba::from_hex)
+                .ok_or_else(|| format!("color must be #RRGGBB or #RRGGBBAA (\"\" or null for the basemap's), not {v}"))?,
+        )),
+    };
     let kind = match p.get("type") {
         None | Some(Value::Null) => None,
         Some(Value::String(t)) => Some(GraticuleType::from_name(t).ok_or_else(|| {
@@ -888,7 +1380,11 @@ fn graticule(s: &mut Session, p: &Value) -> CmdResult {
             return Err(format!("crs: at most {} characters", rustgis_map::layout::MAX_GRID_CRS));
         }
         Some(Value::String(c)) => {
-            let read = rustgis_data::raster::Crs::parse(c.trim()).map_err(|e| format!("crs: {e}"))?;
+            let read =
+                rustgis_data::raster::Crs::parse_coded(c.trim()).map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, "crs"))?;
+            if read == rustgis_data::raster::Crs::Engineering {
+                return Err(super::ENGINEERING_GRID.into());
+            }
             if read.is_geographic() {
                 return Err(format!(
                     "crs: {} is geographic; a measured grid needs a projected system (\"degrees\" draws latitudes and longitudes)",
@@ -904,7 +1400,10 @@ fn graticule(s: &mut Session, p: &Value) -> CmdResult {
             }
             Some(Some(c.trim().to_string()))
         }
-        Some(other) => return Err(format!("crs must be a coordinate system (EPSG:2056, WKT or a PROJ string), or \"\", not {other}")),
+        Some(other) => {
+            return Err(rustgis_data::error::ErrorCode::InvalidParameter
+                .message(format!("crs must be a coordinate system (EPSG:2056, WKT or a PROJ string), or \"\", not {other}")));
+        }
     };
     let m = s.map_mut();
     let kind_after = kind.unwrap_or(m.graticule_type);
@@ -912,23 +1411,123 @@ fn graticule(s: &mut Session, p: &Value) -> CmdResult {
         return Err(format!("crs is the measured grid's; the graticule is \"{}\" (give \"type\": \"measured\")", kind_after.code()));
     }
     let set = kind.is_some() || crs.is_some();
-    m.graticule = super::b(p, "on").unwrap_or(if set { true } else { !m.graticule });
+    // Only the lines' place or color given: shown or hidden as it was.
+    let styled = on_top.is_some() || color.is_some();
+    let on = super::b(p, "on").unwrap_or(if set {
+        true
+    } else if styled {
+        m.graticule
+    } else {
+        !m.graticule
+    });
+    // A local engineering drawing's map has no latitudes, longitudes or grid zones (#1971).
+    if on && !m.graticule && m.projection == Projection::Engineering {
+        return Err("a local engineering drawing's map has no place on the globe for a graticule".into());
+    }
+    m.graticule = on;
     m.graticule_type = kind_after;
     if let Some(c) = crs {
         m.graticule_crs = c;
     }
-    Ok(json!({"on": m.graticule, "type": m.graticule_type.code(), "crs": m.graticule_crs}))
+    if let Some(t) = on_top {
+        m.graticule_on_top = t;
+    }
+    if let Some(c) = color {
+        m.graticule_color = c;
+    }
+    Ok(json!({
+        "on": m.graticule,
+        "type": m.graticule_type.code(),
+        "crs": m.graticule_crs,
+        "onTop": m.graticule_on_top,
+        "color": m.graticule_color.map(rustgis_map::Rgba::hex),
+    }))
 }
 
 fn basemap(s: &mut Session, p: &Value) -> CmdResult {
     let n = s_name(p)?;
+    let basemap = basemap_named(n).ok_or_else(|| unknown_basemap(n))?;
+    // Omit paper colour to keep it. Null restores the theme's canvas on screen and white in exports.
+    let paper = super::opaque_color(p, "color")?;
+    s.basemap_choices = s.basemap_choices.wrapping_add(1);
+    let before = super::tiles::names(s);
     let m = s.map_mut();
-    m.basemap = Basemap::from_code(n).ok_or_else(|| format!("unknown basemap '{n}'"))?;
+    m.basemap = basemap;
     // A built-in basemap takes the place of the web basemaps (tile overlays stay).
     if !super::b(p, "keepTiles").unwrap_or(false) {
         m.tiles.retain(|t| t.overlay);
+        super::tiles::legends_drop_gone(s, &before);
+    }
+    let m = s.map_mut();
+    if basemap != Basemap::Blank {
+        // Another basemap draws its own colours: the paper goes, not to be saved unseen.
+        m.paper = None;
+        if paper.is_some_and(|c| c.is_some()) {
+            let warning = format!("color is for the blank basemap only: {} keeps its own colours", basemap.label());
+            s.warn(&warning);
+            return Ok(json!({"warning": warning}));
+        }
+    } else if let Some(paper) = paper {
+        m.paper = paper;
     }
     Ok(Value::Null)
+}
+
+/// The built-in basemap called `n`, by its code or label.
+pub fn basemap_named(n: &str) -> Option<Basemap> {
+    // "none" is the word people reach for when they mean the basemap that draws only paper.
+    if n.trim().eq_ignore_ascii_case("none") { Some(Basemap::Blank) } else { Basemap::from_code(n) }
+}
+
+/// The basemap new maps get and its paper colour: the paper basemap without one chosen.
+pub(crate) fn new_look(s: &Session) -> (Basemap, Option<rustgis_map::Rgba>) {
+    (s.new_map_basemap.unwrap_or(Basemap::Paper), s.new_map_paper)
+}
+
+/// Puts `m` on the basemap new maps get, with its paper colour: only the blank one keeps one.
+pub(crate) fn set_new_look(m: &mut Map, basemap: Basemap, paper: Option<rustgis_map::Rgba>) {
+    m.basemap = basemap;
+    m.paper = paper.filter(|_| basemap == Basemap::Blank);
+}
+
+/// Said when the extent set for new maps can't be shown.
+pub(crate) const NEW_VIEW_BEYOND: &str =
+    "The extent set for new maps lies beyond what the map's projection shows, so the new map doesn't start there.";
+
+/// What a map of the world shows: the lands, without the poles.
+fn world() -> Extent {
+    Extent::new(-170.0, -58.0, 180.0, 78.0)
+}
+
+/// Puts `m` in the projection and at the extent new maps get, for a view of `size`: with a
+/// projection alone, at the world's. False when the extent asked for lies beyond what the projection
+/// shows; the world's, only a default, is never said.
+pub(crate) fn set_new_view(m: &mut Map, view: &(Option<Projection>, Option<Extent>), (w, h): (f64, f64)) -> bool {
+    if let Some(projection) = &view.0 {
+        m.set_projection(projection.clone());
+    }
+    let world = view.0.as_ref().map(|_| world());
+    let Some(e) = view.1.or(world).filter(|_| w > 1.0 && h > 1.0) else { return true };
+    if m.projection.is_globe() {
+        // The globe's camera is a Web Mercator one: near a pole it can't be centred on a small extent.
+        if !rustgis_map::Globe::fits_whole(&e) && (e.max_y > rustgis_geom::MAX_LAT || e.min_y < -rustgis_geom::MAX_LAT) {
+            return false;
+        }
+        rustgis_map::Globe::fit(&mut m.camera, &e, w, h);
+        return true;
+    }
+    m.fit_lonlat(&e, w, h) || view.1.is_none()
+}
+
+/// The refusal of an unknown basemap, naming the ones there are (#3742).
+pub fn unknown_basemap(n: &str) -> String {
+    let codes: Vec<&str> = Basemap::ALL.iter().map(|b| b.code()).collect();
+    let list = match codes.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        Some((last, _)) => (*last).to_string(),
+        None => String::new(),
+    };
+    format!("unknown basemap '{n}': {list} (\"none\" is blank)")
 }
 
 fn add_bookmark(s: &mut Session, p: &Value) -> CmdResult {
@@ -947,6 +1546,7 @@ fn add_bookmark(s: &mut Session, p: &Value) -> CmdResult {
     let name = unique_bookmark_name(s, mi, None, &base);
     let m = s.project.maps.get_mut(mi).ok_or("no map")?;
     m.bookmarks.push(Bookmark { description, ..Bookmark::new(name.clone(), m.camera) });
+    super::say_name_cut(s, "New Bookmark", "the name given", &base, &name);
     Ok(json!({"name": name}))
 }
 
@@ -978,9 +1578,13 @@ fn go_bookmark(s: &mut Session, p: &Value) -> CmdResult {
 /// Where camera `at` of map `from` is on map `to`: the same place and ground resolution; None
 /// where `to` can't show it.
 fn place_of(from: &Map, at: &rustgis_map::Camera, to: &Map) -> Option<rustgis_map::Camera> {
+    // A local engineering drawing's plane and the globe share no places (#1971).
+    if (from.projection == Projection::Engineering) != (to.projection == Projection::Engineering) {
+        return None;
+    }
     let flat = from.flat();
     let lonlat = flat.inverse(at.center)?;
-    let mut camera = place_at(to, lonlat, at.res * flat.ground_per_unit(at.center))?;
+    let mut camera = place_at(to, lonlat, at.res * from.plane_ground_per_unit(at.center))?;
     camera.set_bearing(at.bearing);
     camera.set_pitch(at.pitch);
     Some(camera)
@@ -992,11 +1596,14 @@ fn place_at(map: &Map, lonlat: Coord, ground: f64) -> Option<rustgis_map::Camera
     if !(ground.is_finite() && ground > 0.0) {
         return None;
     }
-    let flat = map.flat();
+    let flat = map.flat().unnoted();
     let center = flat.forward_checked(lonlat)?;
     let mut camera = map.camera;
     camera.center = center;
-    camera.res = ground / flat.ground_per_unit(center).max(1e-9);
+    // (By the unnoted projection, as placing the camera places no data; a local engineering
+    // drawing's map in its own metres, #1971.)
+    let per_unit = if map.projection == Projection::Engineering { 1.0 } else { flat.ground_per_unit(center) };
+    camera.res = ground / per_unit.max(1e-9);
     camera.clamp();
     Some(camera)
 }
@@ -1040,14 +1647,18 @@ pub fn new_bookmark_name(map: &Map) -> String {
 pub(crate) const MAX_BOOKMARK_NAME: usize = 120;
 const MAX_DESCRIPTION: usize = 2_000;
 
-/// Most bookmarks a map keeps.
-pub(crate) const MAX_BOOKMARKS: usize = 10_000;
+/// Most bookmarks a map keeps: as many as a QGIS project import reads.
+pub(crate) use rustgis_map::qgis::MAX_BOOKMARKS;
 
 /// The map's bookmarks as a bookmarks file. Places are lon/lat and metres per pixel, so they
 /// open in the same place on a map in any projection.
 pub(crate) fn bookmarks_file(map: &Map) -> Result<Vec<u8>, String> {
     if map.bookmarks.is_empty() {
         return Err("the map has no bookmarks; save one with New Bookmark".into());
+    }
+    // Its places are lon/lat, which a local engineering drawing's map has none of (#1971).
+    if map.projection == Projection::Engineering {
+        return Err("a local engineering drawing's map has no place on the globe for a bookmarks file".into());
     }
     let flat = map.flat();
     let marks: Vec<Value> = map
@@ -1077,8 +1688,13 @@ pub(crate) fn bookmarks_file(map: &Map) -> Result<Vec<u8>, String> {
 
 fn import_bookmarks(s: &mut Session, p: &Value) -> CmdResult {
     let text = super::items::read_text(p)?;
+    crate::project::check_format(&text, "bookmarks file")?;
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("not a RustGIS bookmarks file: {e}"))?;
     let list = v.get("bookmarks").and_then(Value::as_array).ok_or("not a RustGIS bookmarks file: no bookmarks")?;
+    // Its places are lon/lat, which a local engineering drawing's map has none of (#1971).
+    if s.map().projection == Projection::Engineering {
+        return Err("a local engineering drawing's map has no place on the globe for a bookmarks file".into());
+    }
     let m = s.map_mut();
     let mut names = Vec::new();
     // The map's bookmarks by name (the first of any that differ only in case, as found before),
@@ -1171,19 +1787,314 @@ fn import_bookmarks(s: &mut Session, p: &Value) -> CmdResult {
 
 fn new_map(s: &mut Session, p: &Value) -> CmdResult {
     let base = super::ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Map").to_string();
-    let mut name = base.clone();
+    let name = add_map(s, &base);
+    if s.project.coordinate_system.is_none() {
+        let shown = set_new_view(s.project.map_mut(), &s.new_map_view, s.view_size);
+        if !shown {
+            s.notify(NEW_VIEW_BEYOND, false);
+        }
+    }
+    Ok(json!({"name": name}))
+}
+
+/// Adds a map named `base` (or `base2`, `base3`… when taken) and makes it the active one, as New
+/// Map does: the basemap new maps get, drawn in the project's coordinate system. Its name.
+pub(crate) fn add_map(s: &mut Session, base: &str) -> String {
+    let mut name = base.to_string();
     let mut i = 1;
     while s.project.maps.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
         i += 1;
         name = format!("{base}{i}");
     }
     let mut m = Map::new(name.clone());
-    m.basemap = s.map().basemap;
+    if let Some(basemap) = s.new_map_basemap {
+        set_new_look(&mut m, basemap, s.new_map_paper);
+    } else {
+        (m.basemap, m.paper) = (s.map().basemap, s.map().paper);
+    }
+    // Drawn in the project's coordinate system, where the active map is looking; one a map can't
+    // be drawn in is said, and the map starts in Web Mercator as without one.
+    if let Some(crs) = s.project.coordinate_system {
+        match map_projection_for(crs) {
+            Ok(projection) => {
+                (m.projection, m.camera) = (s.map().projection.clone(), s.map().camera);
+                m.camera.bearing = 0.0;
+                m.camera.pitch = 0.0;
+                m.set_projection(projection);
+            }
+            Err(why) => s.notify(format!("New map '{name}' is drawn in Web Mercator: {why}"), false),
+        }
+    }
     s.project.maps.push(m);
     s.project.active_map = s.project.maps.len() - 1;
     s.active_layer = None;
     s.table_layer = None;
-    Ok(json!({"name": name}))
+    name
+}
+
+/// The system a layer's coordinates are in, when it has a place to be drawn: a vector layer with
+/// geometry, or a raster ([`raster_system`]).
+pub(crate) fn placed_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs> {
+    match &l.raster {
+        Some(r) => raster_system(r),
+        None => (l.dataset.geometry_type != rustgis_data::GeometryType::None).then(|| l.dataset.coord_crs()),
+    }
+}
+
+/// The system a raster's cells are placed in: a georeferenced one's (none for a scan); one not
+/// read yet (from a layer file, or read in place as the map draws) by the system it is to be read
+/// in when that is a local engineering drawing's (#1971): given so, or a GeoTIFF on this computer
+/// or kept in the project whose header names one (a drawing is never read in place); else as
+/// having a place on the globe.
+pub(crate) fn raster_system(r: &rustgis_map::RasterLayer) -> Option<rustgis_data::raster::Crs> {
+    use rustgis_data::raster::Crs;
+    match r.preview_ok("reading georeferencing and coordinate system metadata") {
+        Some(d) => d.georeferenced.then_some(d.crs),
+        // One that isn't shown as its file is the other kind than its map's
+        // (`Session::notice_landed_rasters`), or a scan (`placement`, read unplaced whatever its
+        // keys say), is placed nowhere; an ordinary read error keeps the layer's kind so a drawing
+        // isn't added to a map whose georeferenced raster failed to read.
+        None if r.kind_refused || r.placement.is_some() => None,
+        None if r.crs.as_deref().is_some_and(Crs::names_engineering) => Some(Crs::Engineering),
+        None if r.crs.is_none() && !r.in_place && tiff_names_engineering(r) => Some(Crs::Engineering),
+        None => Some(Crs::LonLat),
+    }
+}
+
+/// Whether an unread raster's GeoTIFF names a local engineering system, by its header alone.
+fn tiff_names_engineering(r: &rustgis_map::RasterLayer) -> bool {
+    use rustgis_data::raster::geotiff::names_engineering;
+    if let Some(bytes) = &r.embedded {
+        return r.file_name.as_deref().is_some_and(rustgis_data::raster::is_tiff_name)
+            && names_engineering(std::io::Cursor::new(&bytes[..]));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        r.path
+            .as_deref()
+            .filter(|p| rustgis_data::raster::is_tiff_name(p) && rustgis_map::paths::is_local(p))
+            // A regular file only: opening a FIFO waits for a writer.
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+            .and_then(|p| std::fs::File::open(p).ok())
+            .is_some_and(|f| names_engineering(std::io::BufReader::new(f)))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+/// Why raster `r` named `name`, as read, can't be shown on a map that is (`drawing`) or isn't a
+/// local engineering drawing's (#1971): its file holds the other kind, as a file read again may (a
+/// GeoTIFF or GeoPackage raster written since, or one an older version read as longitude/latitude).
+pub(crate) fn raster_kind_refused(drawing: bool, name: &str, r: &rustgis_map::RasterLayer) -> Option<String> {
+    let engineering = r.preview_ok("reading the coordinate system from metadata").filter(|d| d.georeferenced)?.crs
+        == rustgis_data::raster::Crs::Engineering;
+    (engineering != drawing).then(|| {
+        if engineering {
+            format!(
+                "{name}: its file is read as a local engineering drawing, with no place on the globe, which this map can't show: add it to a map of its own"
+            )
+        } else {
+            format!("{name}: its file has a place on the globe, which a local engineering drawing's map can't show: add it to a map of its own")
+        }
+    })
+}
+
+/// Whether `map` holds a layer in a local engineering system, and whether it holds one with a
+/// place on the globe (#1971), web tiles that are data counting as such.
+fn engineering_and_georeferenced(map: &Map) -> (bool, bool) {
+    map.layers.iter().filter_map(placed_system).fold((false, super::holds_tile_data(map)), |(e, g), crs| {
+        if crs == rustgis_data::raster::Crs::Engineering { (true, g) } else { (e, true) }
+    })
+}
+
+/// Why `map` can't be shown as it is: it holds a local engineering drawing and a layer with a
+/// place on the globe (#1971), which never share a map.
+pub(crate) fn kinds_mixed(map: &Map) -> Option<String> {
+    let (engineering, georeferenced) = engineering_and_georeferenced(map);
+    (engineering && georeferenced)
+        .then(|| format!("map '{}' would hold a local engineering drawing and layers with a place on the globe", map.name))
+}
+
+/// Why `map` can't take a layer in a local engineering system (`engineering`) or one with a place
+/// on the globe: it holds the other kind (#1971). `name` names the layer.
+pub(crate) fn kind_refused(map: &Map, engineering: bool, name: &str) -> Option<String> {
+    let (has_engineering, georeferenced) = engineering_and_georeferenced(map);
+    if engineering && georeferenced {
+        return Some(format!(
+            "{name} is a local engineering drawing, with no place on the globe, and map '{}' holds layers with one: put it on a map of its own",
+            map.name
+        ));
+    }
+    (!engineering && has_engineering).then(|| {
+        format!("{name} has a place on the globe, and map '{}' holds a local engineering drawing: put it on a map of its own", map.name)
+    })
+}
+
+/// Readies `map` for a local engineering drawing (#1971): on blank paper without its web basemap's
+/// tiles, which are places on the globe (a map holding tiles that are data is never readied for a
+/// drawing: [`kind_refused`]). How many tile layers it removed, for [`say_tiles_removed`].
+pub(crate) fn ready_drawing_map(m: &mut Map) -> usize {
+    m.body = "earth".into();
+    m.set_projection(Projection::Engineering);
+    m.basemap = Basemap::Blank;
+    // Latitudes and longitudes it has none of; turning them on is refused (`graticule`).
+    m.graticule = false;
+    std::mem::take(&mut m.tiles).len()
+}
+
+/// Readies `map` for layers of one kind (#1971): a drawing's (`engineering`,
+/// [`ready_drawing_map`]), else Web Mercator's on `look`, what new maps are drawn on
+/// ([`new_look`]). How many tile layers it removed.
+pub(crate) fn ready_map(m: &mut Map, engineering: bool, look: (Basemap, Option<rustgis_map::Rgba>)) -> usize {
+    if engineering {
+        ready_drawing_map(m)
+    } else {
+        m.set_projection(Projection::WebMercator);
+        set_new_look(m, look.0, look.1);
+        0
+    }
+}
+
+/// Says that `n` web basemap tile layers left map `map` as it became a local engineering
+/// drawing's ([`ready_map`]).
+pub(crate) fn say_tiles_removed(s: &mut Session, map: &str, n: usize) {
+    if n > 0 {
+        s.notify(format!("Map '{map}': {n} web tile layer(s) removed, which have no place on a local engineering drawing's map"), false);
+    }
+}
+
+/// Why `map` can't be drawn in `next`: a local engineering drawing is shown only on its own map,
+/// and that map shows nothing with a place on the globe (#1971).
+pub(crate) fn projection_refused(map: &Map, next: &Projection) -> Option<String> {
+    let (engineering, georeferenced) = engineering_and_georeferenced(map);
+    let to_engineering = *next == Projection::Engineering;
+    if to_engineering && georeferenced {
+        return Some(format!(
+            "map '{}' holds layers with a place on the globe, and an engineering map shows only local engineering drawings: add the drawing to a new map",
+            map.name
+        ));
+    }
+    (!to_engineering && engineering).then(|| {
+        format!(
+            "map '{}' holds a local engineering drawing, with no place on the globe, which only the engineering projection shows",
+            map.name
+        )
+    })
+}
+
+/// Readies the active map for a layer in `system` named `name` (#1971): a layer in a local
+/// engineering system and a georeferenced one never share a map. An empty map takes the layer's
+/// kind; one holding the other kind is left for the map this add already put that kind on, or else
+/// a new map, so a drawing and the rest of one add land on two maps whatever their order. Whether
+/// the map changed to one made ready for the layer, so the caller frames it.
+pub(crate) fn map_for_system(s: &mut Session, system: rustgis_data::raster::Crs, name: &str) -> bool {
+    let engineering = system == rustgis_data::raster::Crs::Engineering;
+    // The map in view is its kind's map for the rest of this add.
+    let shown = s.map().projection == Projection::Engineering;
+    note_landing(s, shown);
+    if engineering == shown {
+        return false;
+    }
+    // Back to the map this add already put this kind on, still of that kind; an empty map in view
+    // takes the layer first, as it does for the first layer.
+    let went = s.landing.and_then(|l| if engineering { l.drawing } else { l.globe });
+    if !super::map_is_empty(s)
+        && let Some(at) =
+            s.project.maps.iter().position(|m| Some(m.instance_id()) == went && (m.projection == Projection::Engineering) == engineering)
+    {
+        s.project.active_map = at;
+        s.active_layer = None;
+        s.table_layer = None;
+        return false;
+    }
+    let moved = map_for_kind(s, engineering, name);
+    note_landing(s, engineering);
+    moved
+}
+
+/// Records the map in view as the one the running command's drawings, or its other layers, go on.
+fn note_landing(s: &mut Session, engineering: bool) {
+    let map = Some(s.map().instance_id());
+    if let Some(landing) = &mut s.landing {
+        *(if engineering { &mut landing.drawing } else { &mut landing.globe }) = map;
+    }
+}
+
+/// Where one add's layers went when a local engineering drawing and layers with a place on the
+/// globe come in together (#1971): the map each kind is on, by its [`Map::instance_id`], as a
+/// command can move, remove or roll back maps between two layers. Each command starts with neither,
+/// and the one around it gets its own back after it (`Session::invoke`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Landing {
+    globe: Option<u64>,
+    drawing: Option<u64>,
+}
+
+impl Landing {
+    /// Whether it is on `map` that the command's layers of either kind went.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn went_to(&self, map: &Map) -> bool {
+        [self.globe, self.drawing].contains(&Some(map.instance_id()))
+    }
+}
+
+/// Makes the map in view ready for a layer of the other kind than it shows, or adds a map for it
+/// ([`map_for_system`]).
+fn map_for_kind(s: &mut Session, engineering: bool, name: &str) -> bool {
+    let look = new_look(s);
+    if super::map_is_empty(s) {
+        let n = ready_map(s.map_mut(), engineering, look);
+        let map = s.map().name.clone();
+        say_tiles_removed(s, &map, n);
+        if engineering {
+            s.notify(format!("Map '{map}' shows {name}, a local engineering drawing: no basemap, coordinates in metres"), false);
+        }
+        return true;
+    }
+    let old = s.map().name.clone();
+    let map = add_map(s, name);
+    // A map made for it, as New Map makes one (the project's system, the new-map basemap), made
+    // the drawing's, or Web Mercator's where that would have been a drawing's.
+    if engineering || s.map().projection == Projection::Engineering {
+        ready_map(s.map_mut(), engineering, look);
+    } else {
+        // Not the blank one a headless session's new map copies from the drawing's.
+        set_new_look(s.map_mut(), look.0, look.1);
+    }
+    s.notify(
+        if engineering {
+            format!("{name} is a local engineering drawing, with no place on the globe, so it was added to a new map, '{map}'")
+        } else {
+            format!("{name} has a place on the globe, so it was added to a new map, '{map}', apart from the engineering drawing in '{old}'")
+        },
+        false,
+    );
+    true
+}
+
+/// The map projection for a coordinate system, or why a map can't be drawn in it: a map is
+/// drawn in Web Mercator, a world projection or a projected system with an EPSG or ESRI code.
+pub fn map_projection_for(crs: rustgis_data::raster::Crs) -> Result<Projection, String> {
+    use rustgis_data::raster::Crs;
+    match crs {
+        Crs::Engineering => Ok(Projection::Engineering),
+        Crs::WebMercator => Ok(Projection::WebMercator),
+        c if c.is_geographic() => {
+            Err(format!("the project's coordinate system, {}, is in degrees, and a map is drawn in a projected one", c.label()))
+        }
+        // An ESRI system is a custom one named by its code.
+        c => {
+            let code = match c {
+                Crs::Epsg(_) => c.code(),
+                _ => Some(c.label()).filter(|l| l.starts_with("ESRI:")).ok_or_else(|| {
+                    format!("a map is drawn in a system with an EPSG or ESRI code, and the project's, {}, has none", c.label())
+                })?,
+            };
+            Projection::from_code(&code).map_err(|e| format!("a map can't be drawn in the project's coordinate system, {}: {e}", c.label()))
+        }
+    }
 }
 
 /// Uses the strict map selector for operations that accept map names or null.

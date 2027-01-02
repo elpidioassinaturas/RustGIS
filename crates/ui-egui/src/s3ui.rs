@@ -128,7 +128,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
 
 /// An error with what it usually means.
 fn why(e: &str) -> String {
-    if e.contains("403") {
+    if cache::http_status(e) == Some(403) {
         i18n::fmt("{e}: access denied (check the connection's keys, region and the bucket's name)", &[("e", e)])
     } else {
         e.to_string()
@@ -423,7 +423,8 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) {
         ui.colored_label(ui.visuals().warn_fg_color, w);
     }
     if let Some(e) = &app.ui.s3.error {
-        ui.colored_label(ui.visuals().error_fg_color, e);
+        let red = ui.visuals().error_fg_color;
+        crate::diagnosticlog::error_line(ui, e, |text| text.color(red));
     }
 }
 
@@ -654,6 +655,16 @@ fn size_text(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The access hint follows the status, not digits in what the server said (a request id).
+    #[test]
+    fn the_access_hint_reads_the_status_not_the_answer() {
+        assert!(why("http status: 403").contains("access denied"));
+        assert!(why("http status: 403: AccessDenied").contains("access denied"));
+        assert!(why("HTTP 403").contains("access denied"));
+        assert_eq!(why("http status: 404: RequestId 4031A"), "http status: 404: RequestId 4031A");
+        assert_eq!(why("not an S3 listing"), "not an S3 listing");
+    }
 
     /// Keeps S3 mutations out of parallel tests' process-wide account snapshots.
     #[cfg(not(target_arch = "wasm32"))]

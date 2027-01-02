@@ -1,4 +1,5 @@
 //! Service logins belong to a session/connection, never an origin-global request context.
+#![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 use super::*;
 use crate::{render::rustgis_tiles::logins, service_logins as web};
 use rustgis_data::secrets::{MemorySecrets, Secret, SecretError, SecretStore};
@@ -347,7 +348,7 @@ fn a_reopened_http_raster_recovers_its_pixels_after_login_without_reloading_unch
     }
     let layer = &reopened.map().layers[0];
     let raster = layer.raster.as_ref().unwrap();
-    let pixels = raster.data.as_ref().expect("login must restart the failed raster read");
+    let pixels = raster.preview_ok("test fixture").expect("login must restart the failed raster read");
     assert_eq!((pixels.width, pixels.height), (256, 256));
     assert!(raster.error.is_none(), "{:?}", raster.error);
     assert_eq!(layer.transparency, 0.25);
@@ -362,7 +363,7 @@ fn a_reopened_http_raster_recovers_its_pixels_after_login_without_reloading_unch
         web::resolve(&mut reopened, None);
         assert!(!reopened.map_mut().sync_sources(&view, scale, false));
     }
-    assert!(Arc::ptr_eq(&pixels, reopened.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap()));
+    assert!(Arc::ptr_eq(&pixels, reopened.map().layers[0].raster.as_ref().unwrap().preview_ok("test fixture").unwrap()));
     assert_eq!(server.requests.lock().unwrap().len(), count);
 }
 
@@ -396,6 +397,34 @@ fn a_reopened_dated_tile_authenticates_its_recorded_origin_not_the_displayed_for
     reopened.run("time.set", &json!({"date":"2024-01-02"})).unwrap();
     assert!(header(&reopened.map().tiles[0].url).is_none());
     assert_eq!(reopened.map().tiles[0].connection, a);
+}
+
+/// A public date's file (#5922) takes no login, though the layer's connection is for its origin and
+/// the other date's file takes it, whichever date shows as the project opens.
+#[test]
+fn a_public_date_takes_no_login_beside_one_that_does() {
+    let origin = "https://dates-c5922.example.org";
+    let mut seed = session(None);
+    let a = new(&mut seed, json!({"kind":"wmts","address":origin,"auth":"header","keyName":"X-Key"}));
+    let mut tile = rustgis_map::TileLayer::new("Dates", rustgis_map::TileKind::Raster, format!("{origin}/public/{{z}}/{{x}}/{{y}}.png"));
+    tile.connection = a.clone();
+    tile.time_urls = vec![(1704067200000.0, tile.url.clone()), (1704153600000.0, format!("{origin}/private/{{z}}/{{x}}/{{y}}.png"))];
+    tile.time_public = vec![1704067200000.0];
+    seed.map_mut().tiles.push(tile);
+    seed.run("time.set", &json!({"dates":["2024-01-01","2024-01-02"],"date":"2024-01-01"})).unwrap();
+    let text = seed.project.saved_text(None).unwrap().0;
+    let mut reopened = session(None);
+    reopened.connections = crate::connections::Connections::from_json(&seed.connections.to_json());
+    reopened.run("project.openText", &json!({"text":text})).unwrap();
+    let pending = requests(&mut reopened);
+    assert_eq!((pending[0]["origin"].as_str(), pending[0]["connections"].clone()), (Some(origin), json!([a])), "the other date needs it");
+    reopened.run("connection.login", &json!({"id":a,"apiKey":"dated-c-5922"})).unwrap();
+    for (date, login) in [("2024-01-01", false), ("2024-01-02", true), ("2024-01-01", false)] {
+        reopened.run("time.set", &json!({"date": date})).unwrap();
+        let tile = &reopened.map().tiles[0];
+        assert_eq!(header(&tile.url).is_some(), login, "{date}");
+        assert_eq!(tile.reads_anonymously(&tile.url), !login, "{date}");
+    }
 }
 
 #[test]
@@ -653,6 +682,14 @@ impl SecretStore for CountingStore {
         self.inner.save(account, value)
     }
 
+    fn save_new_connection(&self, account: &str, value: &Secret) -> Result<bool, SecretError> {
+        self.saves.fetch_add(1, Ordering::SeqCst);
+        if self.refuse_save.load(Ordering::SeqCst) {
+            return Err(SecretError::Denied);
+        }
+        self.inner.save_new_connection(account, value)
+    }
+
     fn delete(&self, account: &str) -> Result<(), SecretError> {
         self.deletes.fetch_add(1, Ordering::SeqCst);
         if self.compete_on_delete.load(Ordering::SeqCst) {
@@ -662,6 +699,202 @@ impl SecretStore for CountingStore {
             return Err(SecretError::Denied);
         }
         self.inner.delete(account)
+    }
+}
+
+#[test]
+fn move_token_requires_one_reusable_credential_and_an_explicit_empty_matching_connection() {
+    let store = Arc::new(CountingStore::default());
+    let mut s = session(Some(store.clone()));
+    let origin = "https://move757.example";
+    let url = format!("{origin}/layer?token=RGSYNTH_move757");
+    let id = new(&mut s, json!({"kind":"wms","address":format!("{origin}/wms")}));
+    let second = new(&mut s, json!({"kind":"service","address":format!("{origin}/other")}));
+    let existing = new(&mut s, json!({"kind":"wmts","address":origin,"auth":"header","keyName":"X-Key"}));
+    let before = s.connections.clone();
+    for bad in [
+        "http://move757.example/layer?token=RGSYNTH_a",
+        "https://move757.example:8443/layer?token=RGSYNTH_a",
+        "https://move757.example.evil.invalid/layer?token=RGSYNTH_a",
+        "https://user:pass@move757.example/layer?token=RGSYNTH_a",
+        "https://move757.example/layer?token=RGSYNTH_a&%74oken=RGSYNTH_b",
+        "https://move757.example/layer?token=RGSYNTH_a&key=RGSYNTH_b",
+        "https://move757.example/layer?token=RGSYNTH_a;layer=roads",
+        "https://move757.example/layer?token=RGSYNTH_a&sig=RGSYNTH_b&sv=2020",
+        "https://move757.example/layer?X-Amz-Signature=RGSYNTH_a",
+        "https://move757.example/layer?api_key=RGSYNTH_a&X-Goog-Expires=60",
+        "https://move757.example/layer?token=RGSYNTH_a&%65xpiresAt=1234",
+        "https://move757.example/layer?token=eyJabc.RGSYNTH_a.xyz",
+        "https://move757.example/layer?token=exp=1700000000~acl=/*~hmac=0123456789abcdef",
+        "https://move757.example/layer?token=exp%3D1700000000%7Eacl%3D%2F%2A%7Ehmac%3D0123456789abcdef",
+        "https://move757.example/layer?token=RGSYNTH_a~EXP=1700000000",
+        "https://move757.example/layer?token=RGSYNTH_a%7Eacl%3D%2Ftiles%2F%2A",
+        "https://move757.example/layer?token=hmac=RGSYNTH_a~id=757",
+        "https://move757.example/layer?refresh_token=RGSYNTH_a",
+        "https://move757.example/layer?token=RGSYNTH_a#fragment",
+        "https://move757.example/layer?token=RGSYNTH_a&echo=RGSYNTH_a",
+        "https://move757.example/layer?token=RGSYNTH_%ff",
+        "https://move757.example/layer?token=RGSYNTH_%0d",
+        "https://move757.example/layer?token=RGSYNTH_%zz",
+        "https://move757.example/layer?token=",
+        "https://move757.example/layer?layer=roads",
+    ] {
+        let e = s.run("connection.login", &json!({"id":id,"moveToken":bad,"remember":true,"allowInsecure":true})).unwrap_err();
+        assert!(!e.contains("RGSYNTH"), "{e}");
+    }
+    for p in [
+        json!({"id":id,"moveToken":null}),
+        json!({"id":id,"moveToken":[url]}),
+        json!({"id":id,"moveToken":url,"apiKey":"RGSYNTH_conflict"}),
+        json!({"id":id,"moveToken":url,"remember":"yes"}),
+        json!({"id":id,"moveToken":url,"allowInsecure":1}),
+        json!({"id":existing,"moveToken":url}),
+        json!({"moveToken":url}),
+    ] {
+        assert!(s.run("connection.login", &p).is_err());
+    }
+    assert_eq!(s.connections, before);
+    assert_eq!(s.database_logins.selection(crate::connections::WEB, origin), None);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert!(!format!("{:?}", s.notices).contains("RGSYNTH"));
+    s.run("connection.login", &json!({"id":second,"moveToken":url})).unwrap();
+    assert!(s.connections.find(&id).unwrap().auth.is_empty());
+    assert_eq!(s.connections.find(&existing).unwrap().auth, "header");
+    assert_eq!(s.database_logins.selection(crate::connections::WEB, origin), Some(second.as_str()));
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    let active = bound(&mut s, &second, origin);
+    assert!(s.run("connection.login", &json!({"id":second,"moveToken":format!("{origin}?key=RGSYNTH_other")})).is_err());
+    assert_eq!(logins::apply(&active).unwrap().unwrap().url, format!("{origin}?token=RGSYNTH_move757"));
+    s.run("connection.logout", &json!({"id":second})).unwrap();
+    assert!(s.run("connection.login", &json!({"id":second,"moveToken":url})).is_err());
+}
+
+#[test]
+fn move_token_allows_a_host_label_but_not_a_second_copy_in_the_layer_address() {
+    use crate::cmd::connections::token_offer;
+    let mut s = session(None);
+    let id = new(&mut s, json!({"kind":"service","address":"https://tiles.example/wms"}));
+    for url in [
+        "https://tiles.example/pretilespost/a?key=tiles",
+        "https://tiles.example/pret%69lespost/a?key=tiles",
+        "https://tiles.example/a?key=tiles&style=pretilespost",
+        "https://tiles.example/a?style=pre%74ilespost&key=t%69les",
+        "https://tiles.example/prea+%62post/a?key=a%2Bb",
+        "https://tiles.example/a?key=https",
+        "https://tiles.example:443/a?key=443",
+        "https://tiles.example/a?key=iles",
+        "https://tiles.example/a?key=example%2Fa",
+        "https://tiles@tiles.example/a?key=tiles",
+        "https://tiles.example:bad/a?key=tiles",
+    ] {
+        assert!(token_offer(url).is_none());
+        let err = s.run("connection.login", &json!({"id":id,"moveToken":url})).unwrap_err();
+        assert!(!err.contains("tiles") && !err.contains("a%2Bb"));
+    }
+    assert!(s.connections.find(&id).unwrap().auth.is_empty());
+    let clean = "https://tiles.example/{z}/{x}/{y}.png";
+    let url = format!("{clean}?key=tiles");
+    assert_eq!(token_offer(&url).unwrap().address, clean);
+    assert_eq!(token_offer(&format!("{clean}?key=%74iles")).unwrap().address, clean);
+    s.run("connection.login", &json!({"id":id,"moveToken":url})).unwrap();
+    s.run("map.addTiles", &json!({"url":clean,"connection":id})).unwrap();
+    let tile = &s.map().tiles[0];
+    assert_eq!(rustgis_data::login_address::inner(&tile.url), clean);
+    assert_eq!(logins::apply(&tile.url).unwrap().unwrap().url, url);
+    let project = s.project.saved_text(None).unwrap().0;
+    assert!(project.contains(clean));
+    assert!(!project.contains("key=tiles"));
+}
+
+#[test]
+fn move_token_keeps_public_options_and_reopens_a_remembered_layer_without_recording_the_key() {
+    use rustgis_data::diagnostics::{Filter, History};
+    let history = History::default();
+    let _scope = history.enter();
+    let store = Arc::new(MemorySecrets::new());
+    let mut s = session(Some(store.clone()));
+    let id = new(&mut s, json!({"kind":"service","address":"https://tiles757.example/service"}));
+    let url = "https://TILES757.example:443/{z}/{x}/{y}.png?style=a%20b&%61pi_key=RGSYNTH_move%2B%2F%3D&v=1";
+    let offer = crate::cmd::connections::token_offer(url).unwrap();
+    assert_eq!(offer.address, "https://TILES757.example:443/{z}/{x}/{y}.png?style=a%20b&v=1");
+    let login = json!({"id":id,"moveToken":url,"remember":true});
+    assert!(crate::sources::holds_secret(&login));
+    let result = s.run("connection.login", &login).unwrap();
+    assert_eq!(result["remembered"], true);
+    assert_eq!(s.connections.find(&id).unwrap().key_name, "api_key");
+    s.run("map.addTiles", &json!({"url":offer.address,"connection":id})).unwrap();
+    let tile = &s.map().tiles[0];
+    assert_eq!(tile.connection, id);
+    assert!(!tile.url.contains("RGSYNTH"));
+    let expected = format!("{}&api_key=RGSYNTH_move%2B%2F%3D", offer.address);
+    assert_eq!(logins::apply(&tile.url).unwrap().unwrap().url, expected);
+    let project = s.project.saved_text(None).unwrap().0;
+    let prefs = s.connections.to_json();
+    let mut recording = Vec::new();
+    s.log.write(&mut recording, false).unwrap();
+    let visible = format!(
+        "{result}{prefs}{project}{}{}{}{:?}{:?}",
+        s.sources.to_json(),
+        String::from_utf8(recording).unwrap(),
+        history.report(Filter::All),
+        history.records(),
+        s.notices
+    );
+    assert!(!visible.contains("RGSYNTH_move"), "key reached saved or diagnostic output");
+    drop(s);
+    let mut later = session(Some(store));
+    later.load_connections(&prefs);
+    later.run("project.openText", &json!({"text":project})).unwrap();
+    assert_eq!(logins::apply(&later.map().tiles[0].url).unwrap().unwrap().url, expected);
+    assert!(logins::apply(&bound(&mut later, &id, "https://tiles757.example:444/a")).unwrap().is_none());
+}
+
+#[test]
+fn move_token_needs_http_consent_and_keeps_arcgis_logins_session_only_without_a_store() {
+    let mut s = session(None);
+    let origin = "http://arc757.example";
+    let id = new(&mut s, json!({"kind":"arcgis","address":format!("{origin}/arcgis/rest/services")}));
+    let mut login = json!({"id":id,"moveToken":format!("{origin}/MapServer?token=RGSYNTH_arc757")});
+    assert_eq!(s.run("connection.login", &login).unwrap_err(), web::INSECURE);
+    assert!(s.connections.find(&id).unwrap().auth.is_empty());
+    assert!(!s.database_logins.has_session_password(&id));
+    login["allowInsecure"] = json!(true);
+    let result = s.run("connection.login", &login).unwrap();
+    assert_eq!(result["remembered"], false);
+    assert_eq!(s.connections.find(&id).unwrap().auth, "arcgis");
+    let applied = logins::apply(&bound(&mut s, &id, origin)).unwrap().unwrap();
+    assert!(applied.arcgis);
+    assert_eq!(applied.url, format!("{origin}?token=RGSYNTH_arc757"));
+    let mut fresh = session(None);
+    fresh.load_connections(&s.connections.to_json());
+    assert_eq!(web::request(&mut fresh, Some(&id), origin).unwrap_err(), web::REQUIRED);
+}
+
+#[test]
+fn move_token_never_overwrites_a_store_entry_and_reports_session_fallback() {
+    for occupied in [true, false] {
+        let store = Arc::new(CountingStore::default());
+        let mut s = session(Some(store.clone()));
+        let origin = "https://store757.example";
+        let id = new(&mut s, json!({"kind":"wms","address":origin}));
+        let account = format!("connection/{id}");
+        if occupied {
+            let mut other = session(Some(store.clone()));
+            let other_id = new(&mut other, json!({"kind":"wms","address":origin,"auth":"query","keyName":"token"}));
+            assert_eq!(other_id, id);
+            other.run("connection.login", &json!({"id":id,"apiKey":"RGSYNTH_stored757","remember":true})).unwrap();
+        } else {
+            store.refuse_save.store(true, Ordering::SeqCst);
+        }
+        let before = store.inner.load(&account).unwrap();
+        assert_eq!(before.is_some(), occupied);
+        let result = s
+            .run("connection.login", &json!({"id":id,"moveToken":format!("{origin}/map?token=RGSYNTH_session757"),"remember":true}))
+            .unwrap();
+        assert_eq!(result["warning"], web::NOT_REMEMBERED);
+        assert_eq!(result["remembered"], false);
+        assert_eq!(store.inner.load(&account).unwrap(), before);
+        assert_eq!(logins::apply(&bound(&mut s, &id, origin)).unwrap().unwrap().url, format!("{origin}?token=RGSYNTH_session757"));
     }
 }
 
@@ -969,6 +1202,90 @@ fn a_full_query_name_registry_refuses_an_identity_edit_before_deleting_the_saved
     later.load_connections(&s.connections.to_json());
     let applied = logins::apply(&bound(&mut later, &id, &format!("{origin}/wmts"))).unwrap().unwrap();
     assert!(applied.url.ends_with("api_key=full-registry-1979"), "{}", applied.url);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn move_token_failed_activation_leaves_the_connection_and_store_untouched() {
+    if super::isolate_process_test("tests::service_logins::move_token_failed_activation_leaves_the_connection_and_store_untouched") {
+        return;
+    }
+    let store = Arc::new(CountingStore::default());
+    let mut s = session(Some(store.clone()));
+    let id = new(&mut s, json!({"kind":"wms","address":"https://full757.example/wms"}));
+    let before = s.connections.clone();
+    let mut filler = 0;
+    while rustgis_data::address::note_login_query_name(&format!("movefull{filler}")) {
+        filler += 1;
+    }
+    let err = s
+        .run(
+            "connection.login",
+            &json!({
+                "id":id, "moveToken":"https://full757.example/a?api_key=RGSYNTH_full757", "remember":true
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err, logins::TOO_MANY_QUERY_NAMES);
+    assert_eq!(s.connections, before);
+    assert_eq!(s.connections.generation, before.generation);
+    assert!(s.database_logins.session_password(&id).is_none());
+    assert_eq!(store.inner.load(&format!("connection/{id}")).unwrap(), None);
+}
+
+#[test]
+fn remember_checks_the_owner_that_claimed_the_account_just_before_the_write() {
+    // The competing process claims an empty account just before our writer gets in.
+    // A separate load before acquiring the writer would still see an empty account.
+    struct Competing {
+        store: MemorySecrets,
+        claim: Secret,
+    }
+    impl Competing {
+        fn writer(&self, account: &str) -> &MemorySecrets {
+            assert!(self.store.save_new_connection(account, &self.claim).unwrap());
+            &self.store
+        }
+    }
+    impl SecretStore for Competing {
+        fn load(&self, account: &str) -> Result<Option<Secret>, SecretError> {
+            self.store.load(account)
+        }
+        fn save(&self, account: &str, value: &Secret) -> Result<(), SecretError> {
+            self.writer(account).save(account, value)
+        }
+        fn remember_connection(&self, account: &str, value: &Secret, replace: &dyn Fn(&Secret) -> bool) -> Result<bool, SecretError> {
+            self.writer(account).remember_connection(account, value, replace)
+        }
+        fn delete(&self, account: &str) -> Result<(), SecretError> {
+            self.store.delete(account)
+        }
+    }
+
+    let origin = "https://remember6223.example";
+    for claimant in ["https://other6223.example", origin] {
+        let claim = Secret::new(
+            json!({"version":1,"origin":claimant,"auth":"header","user":"","keyName":"X-Key","secret":"RGSYNTH_claim6223"}).to_string(),
+        );
+        let competing = Competing { store: MemorySecrets::new(), claim: claim.clone() };
+        let store = Arc::new(rustgis_data::secrets::Reporting::new(competing, |e| panic!("{e}")));
+        let mut s = session(Some(store.clone()));
+        let id = new(&mut s, json!({"kind":"wms","address":origin,"auth":"header","keyName":"X-Key"}));
+        let result = s.run("connection.login", &json!({"id":id,"apiKey":"RGSYNTH_typed6223","remember":true})).unwrap();
+        assert_eq!(header(&bound(&mut s, &id, origin)).unwrap().1, "RGSYNTH_typed6223");
+        let account = format!("connection/{id}");
+        if claimant != origin {
+            assert_eq!(result["warning"], web::NOT_REMEMBERED);
+            assert!(!s.connections.find(&id).unwrap().remembered);
+            assert_eq!(store.load(&account).unwrap(), Some(claim));
+        } else {
+            assert!(result["warning"].is_null());
+            assert!(s.connections.find(&id).unwrap().remembered);
+            let mut later = session(Some(store));
+            later.load_connections(&s.connections.to_json());
+            assert_eq!(header(&bound(&mut later, &id, origin)).unwrap().1, "RGSYNTH_typed6223");
+        }
+    }
 }
 
 #[test]
@@ -1410,6 +1727,61 @@ fn public_connections_at_one_origin_never_ask_which_to_use() {
     assert_eq!(requests(&mut s), json!([]));
 }
 
+/// The address's only saved connection, when public, is recorded only on the tile layers that
+/// name it: not on one the project already reads from its address, nor on one added later without
+/// naming it, nor carried into the add and download commands a bare address leads to. Removing
+/// it, or opening the project without it, asks only for the layer that named it. Chosen with
+/// `connection.login`, it is the user's choice for the address, and recorded as before.
+#[test]
+fn a_public_connection_is_recorded_only_on_the_layers_that_name_it() {
+    let origin = "https://public4085.example.org";
+    let template = |path: &str| format!("{origin}/{path}/{{z}}/{{x}}/{{y}}.png");
+    let mut s = session(None);
+    s.run("map.addTiles", &json!({"url":template("a"),"name":"Before"})).unwrap();
+    let id = new(&mut s, json!({"kind":"xyz","address":template("a"),"name":"k"}));
+    s.run("map.addTiles", &json!({"url":template("b"),"name":"After"})).unwrap();
+    s.run("map.addTiles", &json!({"url":template("d"),"name":"Named","connection":id})).unwrap();
+    // By name: a tile layer added goes on top of the others.
+    let recorded: std::collections::BTreeMap<&str, &str> = s.map().tiles.iter().map(|t| (t.name.as_str(), t.connection.as_str())).collect();
+    let expected = std::collections::BTreeMap::from([("Before", ""), ("After", ""), ("Named", id.as_str())]);
+    assert_eq!(recorded, expected);
+    assert_eq!(requests(&mut s), json!([]));
+    let bare = json!({"url":format!("{origin}/data.geojson")});
+    assert_eq!(web::request_params(&mut s, &bare).unwrap().get("connection"), None);
+    let (saved, _) = s.project.saved_text(None).unwrap();
+    let asked = format!(
+        "1 layer(s) read {origin} with a saved connection this computer doesn't have: add a connection for it (connection.new) and log in."
+    );
+    let mark = s.notice_mark();
+    s.run("connection.remove", &json!({"id":id})).unwrap();
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said, [asked.as_str()]);
+    let mut other = session(None);
+    let mark = other.notice_mark();
+    other.run("project.openText", &json!({"text":saved})).unwrap();
+    let said: Vec<&str> = other.notices_since(mark).iter().map(|n| n.text.as_str()).filter(|t| t.contains("saved connection")).collect();
+    assert_eq!(said, [asked.as_str()]);
+    let r = requests(&mut other);
+    assert_eq!((r[0]["reason"].as_str(), r[0]["layers"].as_u64(), r.as_array().map(Vec::len)), (Some("connection"), Some(1), Some(1)));
+
+    // Chosen, it is recorded on the layers that record none, and carried as before.
+    let mut chosen = session(None);
+    chosen.run("map.addTiles", &json!({"url":template("a"),"name":"Before"})).unwrap();
+    let id = new(&mut chosen, json!({"kind":"xyz","address":template("a"),"name":"k"}));
+    assert_eq!(chosen.map().tiles[0].connection, "");
+    chosen.run("connection.login", &json!({"id":id})).unwrap();
+    assert_eq!(chosen.map().tiles[0].connection, id);
+    assert_eq!(web::request_params(&mut chosen, &bare).unwrap().get("connection"), Some(&json!(id)));
+
+    // The only connection with a login, neither named nor chosen, is still taken for it, and its
+    // login asked for.
+    let mut login = session(None);
+    login.run("map.addTiles", &json!({"url":template("a"),"name":"Before"})).unwrap();
+    let id = new(&mut login, json!({"kind":"xyz","address":template("a"),"name":"k","auth":"header","keyName":"X-Key"}));
+    assert_eq!(login.map().tiles[0].connection, id);
+    assert_eq!(requests(&mut login)[0]["reason"], "password");
+}
+
 #[test]
 fn test_refuses_changed_endpoint_and_missing_login_instead_of_testing_anonymously() {
     let mut s = session(None);
@@ -1431,6 +1803,22 @@ fn test_refuses_changed_endpoint_and_missing_login_instead_of_testing_anonymousl
     assert!(!s.database_logins.has_session_password(&id));
 }
 
+/// `map.addTiles` with `"anonymous": true` adds its tile layer unbound and marked anonymous, though
+/// a login for its origin is active.
+#[test]
+fn map_add_tiles_asked_anonymous_takes_no_login() {
+    let mut s = session(None);
+    let a = new(&mut s, json!({"kind":"service","address":"https://anon-tiles757.example.org","auth":"header","keyName":"X-Key"}));
+    s.run("connection.login", &json!({"id":a,"apiKey":"RGSYNTH_anon_tiles"})).unwrap();
+    s.run("map.addTiles", &json!({"url":"https://anon-tiles757.example.org/{z}/{x}/{y}.png","anonymous":true})).unwrap();
+    let tile = &s.map().tiles[0];
+    assert!(tile.anonymous && tile.connection.is_empty() && header(&tile.url).is_none(), "{}", tile.url);
+    // Without it, the tile layer takes the origin's login as before.
+    s.run("map.addTiles", &json!({"url":"https://anon-tiles757.example.org/b/{z}/{x}/{y}.png","name":"Signed"})).unwrap();
+    let signed = s.map().tiles.iter().find(|t| t.name == "Signed").unwrap();
+    assert!(!signed.anonymous && signed.connection == a, "{}", signed.url);
+}
+
 #[test]
 fn junk_login_parameters_never_panic() {
     let mut s = session(Some(Arc::new(MemorySecrets::new())));
@@ -1443,6 +1831,7 @@ fn junk_login_parameters_never_panic() {
         json!({"id":id,"apiKey":"\u{7f}","allowInsecure":true}),
         json!({"id":[id],"connection":{"id":id}}),
     ];
+    let mut panics = Panics::new();
     for cmd in [
         "connection.new",
         "connection.edit",
@@ -1454,9 +1843,10 @@ fn junk_login_parameters_never_panic() {
         "service.add",
     ] {
         for p in &junk {
-            let _ = s.run(cmd, p);
+            let _ = run_seeing_panics(&mut s, cmd, p, &mut panics, || format!("with {p}"));
         }
     }
+    assert_no_panics(&panics);
 }
 
 #[test]
@@ -1633,7 +2023,8 @@ fn a_recorded_connection_that_is_gone_is_asked_about_not_replaced_by_the_only_ot
 
     // Nor does an unrecorded layer's use of it become the choice for a layer that recorded a gone one.
     let mut mixed = session(None);
-    let sole = new(&mut mixed, json!({"kind":"wms","address":format!("{origin}/wms")}));
+    let sole = new(&mut mixed, json!({"kind":"wms","address":format!("{origin}/wms"),"auth":"header","keyName":"X-Key"}));
+    mixed.run("connection.login", &json!({"id":sole,"apiKey":"mixed-sentinel-757"})).unwrap();
     let mut p = Project::default();
     for (name, recorded) in [("Unrecorded", ""), ("Gone", "deleted")] {
         let mut t = rustgis_map::TileLayer::new(name, rustgis_map::TileKind::Raster, format!("{origin}/{name}/{{z}}/{{x}}/{{y}}.png"));
@@ -2409,6 +2800,23 @@ fn delayed_head_refusal_keeps_secrets_out_of_history_across_login_lifecycle() {
     }
 }
 
+/// A service layer added with `"anonymous": true` outside an anonymous scope comes out unbound and
+/// marked anonymous, though a login for its origin is active, now and after reopening.
+pub(super) fn explicit_anonymous_add_stays_unbound(kind: &str, source: &str, layer: &str, text: &str) {
+    let mut s = session(None);
+    let a = new(&mut s, json!({"kind":kind,"address":source,"auth":"header","keyName":"X-Key"}));
+    s.run("connection.login", &json!({"id":a,"apiKey":"RGSYNTH_explicit_anonymous"})).unwrap();
+    s.run("service.add", &json!({"url":source,"layer":layer,"text":text,"time":"default","anonymous":true})).unwrap();
+    for reopened in [false, true] {
+        if reopened {
+            let saved = s.project.saved_text(None).unwrap().0;
+            s.run("project.openText", &json!({"text":saved})).unwrap();
+        }
+        let tile = &s.map().tiles[0];
+        assert!(tile.anonymous && tile.connection.is_empty() && header(&tile.url).is_none(), "reopened {reopened}: {}", tile.url);
+    }
+}
+
 /// A foreign capability fallback cannot select a destination login now or after reopening.
 pub(super) fn foreign_service_fallback_stays_anonymous(kind: &str, source: &str, layer: &str, clean: &str, foreign: &str) {
     let mut results = Vec::new();
@@ -2865,11 +3273,13 @@ fn query_login_parameters_never_panic() {
         json!({"id":id,"apiKey":"x".repeat(5000)}),
         json!({"kind":"wms","address":"https://junkquery757.example.org/?;;&&=%zz#","auth":"query","keyName":"junk_key_757"}),
     ];
+    let mut panics = Panics::new();
     for cmd in ["connection.new", "connection.edit", "connection.login", "connection.logout", "connection.test", "map.addTiles"] {
         for p in &junk {
-            let _ = s.run(cmd, p);
+            let _ = run_seeing_panics(&mut s, cmd, p, &mut panics, || format!("with {p}"));
         }
     }
+    assert_no_panics(&panics);
 }
 
 #[test]
@@ -3727,4 +4137,68 @@ mod arcgis_tokens {
         assert_eq!(s.run("connection.tokenStatus", &json!({"id":id})).unwrap_err(), arcgis_token::NO_WORKER);
         assert!(s.web_logins.pending.is_empty());
     }
+}
+
+/// `"anonymous"` given as text reads as the engine reads any true/false parameter: a read asked
+/// anonymously sheds a login binding on its address whichever way it says so.
+#[test]
+fn anonymous_text_sheds_a_login_binding_as_true_does() {
+    let plain = "https://example.com/points.fgb";
+    let bound = rustgis_data::login_address::bind("0123456789abcdef", "https://example.com", plain).unwrap();
+    let mut s = Session::new(Project::default());
+    for asked in [json!(true), json!("true"), json!("yes"), json!(1)] {
+        let p = json!({"url": bound, "anonymous": asked});
+        let prepared = web::request_params(&mut s, &p).unwrap();
+        assert_eq!(prepared["url"], plain, "{asked}");
+    }
+    for asked in [json!(false), json!("false"), json!("auto")] {
+        assert!(!crate::cmd::asks_anonymous(&json!({"anonymous": asked})), "{asked}");
+    }
+}
+
+/// A download left to the app keeps its read flags as the booleans the app forwards, so text such
+/// as `"true"` completes as `true` does instead of reading as a changed request.
+#[test]
+fn queued_download_keeps_text_flags_as_booleans() {
+    let mut s = Session::new(Project::default());
+    let p = json!({"url": "https://example.com/points.geojson", "anonymous": "true"});
+    assert_eq!(s.run_leaving_downloads("layer.addUrl", &p).unwrap()["pending"], true);
+    let request = s.take_url_requests().pop().unwrap();
+    assert_eq!(request.params()["anonymous"], true);
+}
+
+/// `Carried::bind` (what a thread without the session carries of a login) binds an address at the
+/// connection's origin, leaves another origin's and an already bound address alone, and refuses an
+/// address at its origin that can't carry it. An ended login is said to be ended, not blamed on
+/// the address.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_carried_login_binds_its_own_origin_and_says_why_it_cannot() {
+    let origin = "https://carried4662.example.org";
+    let mut s = session(None);
+    let id = new(&mut s, json!({"kind":"stac","address":format!("{origin}/stac"),"auth":"header","keyName":"X-Key"}));
+    assert!(web::carried(&s, &id).err().unwrap().contains("log in first"), "no login is open yet");
+    s.run("connection.login", &json!({"id":id,"apiKey":"fixture"})).unwrap();
+    let carried = web::carried(&s, &id).unwrap().unwrap();
+    let plain = format!("{origin}/a/b.tif");
+    let bound = carried.bind(&plain).unwrap();
+    assert!(bound.starts_with(rustgis_data::login_address::PREFIX), "{bound}");
+    assert_eq!(header(&bound).map(|(name, _)| name), Some("X-Key".to_string()));
+    // Another origin gets nothing, and what is bound already is left as it is.
+    for same in ["https://elsewhere4662.example.org/a.tif", "s3://bucket/a.tif", bound.as_str()] {
+        assert_eq!(carried.bind(same).unwrap(), same);
+    }
+    // At the origin but unable to carry it: said so.
+    for bad in [format!("{origin}/my file.tif"), format!("{origin}/a\\b.tif"), format!("{origin}/a\nb.tif")] {
+        let why = carried.bind(&bad).unwrap_err();
+        assert!(why.contains("can't carry the connection's login"), "{bad:?}: {why}");
+    }
+    // A login that ended after it was taken fails the next address with its own sentence.
+    s.run("connection.logout", &json!({"id":id})).unwrap();
+    let why = carried.bind(&plain).unwrap_err();
+    assert!(why.contains("no longer active") && !why.contains("can't carry"), "{why}");
+    // A connection with nothing to log in with carries nothing; one that doesn't exist is refused.
+    let open = new(&mut s, json!({"kind":"stac","address":format!("{origin}/open"),"auth":"none"}));
+    assert!(web::carried(&s, &open).unwrap().is_none());
+    assert_eq!(web::carried(&s, "nope").err().as_deref(), Some(web::NO_SUCH_CONNECTION));
 }

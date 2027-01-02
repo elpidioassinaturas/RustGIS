@@ -13,12 +13,18 @@
 //! archive information or directories, and reload epochs reject pre-reload completions.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::io::Write as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rustgis_data::capped::{Buffer, Limit};
 use serde_json::Value;
 use web_time::{Duration, Instant};
 
-use crate::cache::{Done, MAX_BYTES, caller_callback};
+use crate::cache::{Done, MAX_BYTES, Validators, caller_callback};
+
+mod extract;
+pub use extract::{Extract, Extracted};
 
 /// The scheme of a tile address read from a PMTiles archive.
 pub const SCHEME: &str = "pmtiles:";
@@ -31,6 +37,8 @@ const MAX_ENTRIES: usize = 1 << 20;
 const MAX_DEPTH: usize = 4;
 /// Leaf directories kept.
 const MAX_LEAVES: usize = 256;
+/// The most memory they take together: one of [`MAX_ENTRIES`] is 32 MB.
+const MAX_LEAF_BYTES: usize = 128 << 20;
 /// Fresh validation bounds the entire reachable index, including the root.
 #[cfg(not(target_arch = "wasm32"))]
 const INDEX_BUDGET: IndexBudget =
@@ -75,9 +83,24 @@ pub struct Info {
     internal: Compression,
     tile: Compression,
     epoch: u64,
+    /// The HTTP response containing the header and root directory.
+    validators: Arc<Validators>,
+    /// Whether the metadata came with the header's validators. Drawing goes on without it; an
+    /// extract doesn't.
+    metadata_matches: bool,
 }
 
 impl Info {
+    /// The bytes of a range, refused for an extract (`strict`) when its validators aren't the
+    /// header's. Drawing takes them: servers whose ETag or Last-Modified varies between answers
+    /// would leave the map blank.
+    fn checked_range(&self, strict: bool, (bytes, validators): (Vec<u8>, Validators)) -> Result<Vec<u8>, String> {
+        if strict && !self.validators.same_file(&validators) {
+            return Err(ARCHIVE_CHANGED.into());
+        }
+        Ok(bytes)
+    }
+
     /// The names of the metadata's vector layers, as
     /// [`source_layers::of_metadata`](rustgis_data::source_layers::of_metadata) keeps them.
     pub fn vector_layers(&self) -> &[String] {
@@ -106,6 +129,14 @@ enum Compression {
 }
 
 impl Compression {
+    /// A valid prefix (even a complete empty directory) isn't a complete range.
+    fn decode_leaf(self, bytes: Vec<u8>, expected: u64) -> Result<Vec<u8>, String> {
+        if bytes.len() as u64 != expected {
+            return Err("a truncated PMTiles leaf directory".into());
+        }
+        self.decode(bytes)
+    }
+
     /// Decompresses bytes (bounded, as gzip is).
     fn decode(self, b: Vec<u8>) -> Result<Vec<u8>, String> {
         use std::io::Read;
@@ -180,13 +211,12 @@ pub fn is_tile(url: &str) -> bool {
 }
 
 /// Whether an archive address is a file on this computer rather than a web address.
-/// (As `rustgis_map::tiles::is_local_archive` decides it, which a layer's address went through.)
-/// An address read through a saved S3 connection is never a file, well formed or not.
+/// Addresses wrapped for a saved login, saved S3 connection or anonymous read are never files.
 pub fn is_local(archive: &str) -> bool {
-    if rustgis_data::login_address::is_wrapper(archive) {
-        return false;
-    }
-    if rustgis_data::s3_address::is_wrapper(archive) {
+    if rustgis_data::login_address::is_wrapper(archive)
+        || rustgis_data::s3_address::is_wrapper(archive)
+        || crate::s3::split_anonymous(archive).1
+    {
         return false;
     }
     let lower = archive.get(..8).unwrap_or(archive).to_ascii_lowercase();
@@ -196,16 +226,57 @@ pub fn is_local(archive: &str) -> bool {
 /// Whether a local archive may be read: an absolute path to a `.pmtiles` file (checked again
 /// here, whatever route the address came by).
 pub fn check_local(archive: &str) -> Result<(), String> {
-    let p = archive.strip_prefix("file://").unwrap_or(archive);
-    let drive = p.as_bytes().get(1) == Some(&b':') && p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
-    // A path on this computer: not a network share (\\server\share, or file://server/…), which a
-    // project could use to make Windows connect to another machine.
-    let share = p.starts_with("\\\\") || p.starts_with("//") || (archive.starts_with("file://") && !p.starts_with('/'));
+    check_local_path(archive, "a PMTiles file", &["pmtiles"])
+}
+
+fn is_path_sep(b: u8) -> bool {
+    b == b'/' || b == b'\\'
+}
+
+fn has_leading_double_sep(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.first().copied().is_some_and(is_path_sep) && b.get(1).copied().is_some_and(is_path_sep)
+}
+
+fn is_drive_abs(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':') && b.get(2).copied().is_some_and(is_path_sep)
+}
+
+fn is_drive_rel(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':') && !b.get(2).copied().is_some_and(is_path_sep)
+}
+
+/// Checks that `archive` is an absolute path on this computer (not a network share, mixed-slash
+/// UNC prefix, or Windows drive-relative path) and returns the path with any `file://` prefix
+/// removed. `kind` names the file in the refusal.
+pub(crate) fn check_local_prefix<'a>(archive: &'a str, kind: &str) -> Result<&'a str, String> {
+    let (is_file_url, p) = match archive.strip_prefix("file://") {
+        Some(p) => (true, p),
+        None => (false, archive),
+    };
+    let drive = is_drive_abs(p);
+    // A path on this computer: not a network share (\\server\share, //server/share, /\server\share,
+    // \/server/share, or file://server/…), which a project could use to make Windows connect to
+    // another machine.
+    let share = has_leading_double_sep(p)
+        || (is_file_url && (!p.starts_with('/') || p.strip_prefix('/').is_some_and(|r| has_leading_double_sep(r) || is_drive_rel(r))));
     if share || !(p.starts_with('/') || drive) || p.chars().any(char::is_control) || p.len() > 4096 {
-        return Err(format!("'{p}': a PMTiles file is given by its full path on this computer"));
+        return Err(format!("'{p}': {kind} is given by its full path on this computer"));
     }
-    if !p.to_ascii_lowercase().ends_with(".pmtiles") {
-        return Err(format!("'{p}' isn't a .pmtiles file"));
+    Ok(p)
+}
+
+/// Whether a local file may be read by range: an absolute path on this computer (not a network
+/// share) whose extension is one of `extensions` (lowercase, without the dot). `kind` names the
+/// file in the refusal.
+pub(crate) fn check_local_path(archive: &str, kind: &str, extensions: &[&str]) -> Result<(), String> {
+    let p = check_local_prefix(archive, kind)?;
+    let lower = p.to_ascii_lowercase();
+    if !extensions.iter().any(|e| lower.rsplit_once('.').is_some_and(|(_, ext)| ext == *e)) {
+        let named: Vec<String> = extensions.iter().map(|e| format!(".{e}")).collect();
+        return Err(format!("'{p}' isn't a {} file", named.join(" or ")));
     }
     Ok(())
 }
@@ -251,116 +322,264 @@ pub struct NewArchive {
 }
 
 /// Writes a PMTiles (v3) archive of `tiles` (zoom, x, y, bytes): clustered, identical tiles
-/// stored once, its directories uncompressed, in leaf directories when the root would pass the
-/// first 16 KB. Tiles given twice keep the last.
+/// stored once, its directories and metadata gzipped (some readers take no others), in leaf
+/// directories when the root would pass the first 16 KB. Tiles given twice keep the last.
 pub fn write(tiles: Vec<(u8, u32, u32, Vec<u8>)>, a: &NewArchive) -> Result<Vec<u8>, String> {
-    if !a.metadata.is_object() {
-        return Err("PMTiles metadata must be a JSON object".into());
+    // Metadata that can't be written is said before anything about the tiles.
+    let limit = Limit::none();
+    let meta = metadata_bytes(a, &limit, 0)?;
+    if let Some((z, x, y, _)) = tiles.iter().find(|(z, x, y, _)| !is_address(*z, *x, *y)) {
+        return Err(not_a_tile(*z, *x, *y));
     }
-    let meta = serde_json::to_vec(&a.metadata).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_BYTES {
-        return Err("PMTiles metadata exceeds the 16 MiB limit".into());
-    }
-    // A tile outside its zoom would take the id of another zoom's; readers stop at zoom 30.
-    if let Some((z, x, y, _)) = tiles.iter().find(|(z, x, y, _)| *z > 30 || u64::from(*x) >= 1u64 << z || u64::from(*y) >= 1u64 << z) {
-        return Err(format!("{z}/{x}/{y} isn't a tile (zoom 0–30, x and y below 2^zoom)"));
-    }
-    let mut tiles: Vec<(u64, u8, Vec<u8>)> = tiles.into_iter().map(|(z, x, y, b)| (tile_id(z, x, y), z, b)).collect();
+    let mut tiles: Vec<(u64, (u8, u32, u32, Vec<u8>))> = tiles.into_iter().map(|t| (tile_id(t.0, t.1, t.2), t)).collect();
     tiles.sort_by_key(|t| t.0);
     // The last of each id (a stable sort keeps them in the order given).
-    let mut unique: Vec<(u64, u8, Vec<u8>)> = Vec::with_capacity(tiles.len());
+    let mut unique: Vec<(u64, (u8, u32, u32, Vec<u8>))> = Vec::with_capacity(tiles.len());
     for t in tiles {
         match unique.last_mut() {
             Some(last) if last.0 == t.0 => *last = t,
             _ => unique.push(t),
         }
     }
-    let (Some(first), Some(last)) = (unique.first(), unique.last()) else { return Err("an archive needs at least one tile".into()) };
-    let (min_zoom, max_zoom) = (first.1, last.1);
-    let mut data: Vec<u8> = Vec::new();
-    let mut stored: HashMap<&[u8], (u64, u64)> = HashMap::new();
-    let mut entries: Vec<Entry> = Vec::new();
-    for (id, _, b) in &unique {
-        let (offset, length) = *stored.entry(b.as_slice()).or_insert_with(|| {
-            let at = data.len() as u64;
-            data.extend_from_slice(b);
-            (at, b.len() as u64)
+    let mut archive = Builder::new(&limit);
+    // Each tile's bytes are given back as soon as the archive holds them.
+    for (_, (z, x, y, bytes)) in unique {
+        archive.push(z, x, y, &bytes)?;
+    }
+    archive.finish_with(meta, a)
+}
+
+/// Whether there is a tile at this address: one outside its zoom would take the id of another
+/// zoom's, and readers stop at zoom 30.
+fn is_address(z: u8, x: u32, y: u32) -> bool {
+    z <= 30 && u64::from(x) < 1u64 << z && u64::from(y) < 1u64 << z
+}
+
+fn not_a_tile(z: u8, x: u32, y: u32) -> String {
+    format!("{z}/{x}/{y} isn't a tile (zoom 0–30, x and y below 2^zoom)")
+}
+
+/// The most entries of a root directory without leaves in an archive written.
+const MAX_ROOT_ENTRIES: usize = 16_384;
+
+/// The bytes of an archive's header.
+const HEADER: usize = 127;
+
+/// The bytes `v` takes as a varint, seven bits to each.
+fn varint_length(v: u64) -> usize {
+    ((v | 1).ilog2() / 7 + 1) as usize
+}
+
+/// How many bytes were written to it.
+struct Length(usize);
+
+impl std::io::Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `a`'s metadata as the archive holds it: measured before it is made, and refused when it and the
+/// `data` bytes of tiles come to more than `limit`, or it alone to more than a reader takes.
+fn metadata_bytes(a: &NewArchive, limit: &Limit, data: usize) -> Result<Vec<u8>, String> {
+    if !a.metadata.is_object() {
+        return Err("PMTiles metadata must be a JSON object".into());
+    }
+    let mut length = Length(0);
+    serde_json::to_writer(&mut length, &a.metadata).map_err(|e| e.to_string())?;
+    if length.0 > MAX_BYTES {
+        return Err("PMTiles metadata exceeds the 16 MiB limit".into());
+    }
+    limit.fits(data.saturating_add(length.0)).map_err(|e| e.to_string())?;
+    serde_json::to_vec(&a.metadata).map_err(|e| e.to_string())
+}
+
+/// An archive made a tile at a time, in the order of their ids ([`tile_id`]), as [`write`] makes
+/// one: each tile goes straight into the file, so none is held beside it, and the file is held to
+/// a limit as it grows.
+pub struct Builder<'a> {
+    /// The tile data so far; the header and directories go before it at the end.
+    data: Buffer<'a>,
+    limit: &'a Limit,
+    entries: Vec<Entry>,
+    /// The least the directories come to before they are gzipped, for the entries so far.
+    directory: usize,
+    /// Where each tile stored lies in the data (offset, length), by the hash of its bytes.
+    stored: HashMap<u64, Vec<(u64, u64)>>,
+    hasher: RandomState,
+    contents: u64,
+    /// The first tile's zoom and the last's: the least and the most, as ids run by zoom.
+    zooms: Option<(u8, u8)>,
+    last: Option<u64>,
+}
+
+impl<'a> Builder<'a> {
+    /// An archive with no tiles yet, held to `limit`.
+    pub fn new(limit: &'a Limit) -> Self {
+        Builder {
+            data: limit.buffer(),
+            limit,
+            entries: Vec::new(),
+            directory: 0,
+            stored: HashMap::new(),
+            hasher: RandomState::new(),
+            contents: 0,
+            zooms: None,
+            last: None,
+        }
+    }
+
+    /// Whether no tile has been added.
+    pub fn is_empty(&self) -> bool {
+        self.last.is_none()
+    }
+
+    /// Adds a tile, which comes after those added in the order of their ids. Refused once the
+    /// data passes the limit ([`Limit::passed`] then says so).
+    pub fn push(&mut self, z: u8, x: u32, y: u32, bytes: &[u8]) -> Result<(), String> {
+        if !is_address(z, x, y) {
+            return Err(not_a_tile(z, x, y));
+        }
+        let id = tile_id(z, x, y);
+        if self.last.is_some_and(|last| id <= last) {
+            return Err(format!("{z}/{x}/{y}: an archive's tiles are added once each, in the order of their ids"));
+        }
+        let same = self.stored.entry(self.hasher.hash_one(bytes)).or_default();
+        let found = same.iter().copied().find(|&(at, length)| {
+            let range = usize::try_from(at).ok().zip(usize::try_from(at + length).ok());
+            range.and_then(|(from, to)| self.data.written().get(from..to)) == Some(bytes)
         });
-        // The same tile right after the previous one: a longer run.
-        if let Some(e) = entries.last_mut()
+        let (offset, length) = match found {
+            Some(place) => place,
+            None => {
+                let place = (self.data.written().len() as u64, bytes.len() as u64);
+                self.data.write_all(bytes).map_err(|e| e.to_string())?;
+                same.push(place);
+                self.contents += 1;
+                place
+            }
+        };
+        self.last = Some(id);
+        let same_zoom = self.zooms.is_some_and(|zooms| zooms.1 == z);
+        self.zooms = Some((self.zooms.map_or(z, |zooms| zooms.0), z));
+        // The same tile right after the previous one: a longer run. It ends with its zoom, as
+        // `pmtiles verify` takes the archive's last zoom from where the last run starts.
+        if same_zoom
+            && let Some(e) = self.entries.last_mut()
             && e.offset == offset
             && e.length == length
-            && e.tile_id + e.run_length == *id
+            && e.tile_id + e.run_length == id
         {
             e.run_length += 1;
-            continue;
+            return Ok(());
         }
-        entries.push(Entry { tile_id: *id, offset, length, run_length: 1 });
+        // What it takes of the directories, as [`write_dir`] writes it: leaves take no less, so many
+        // of one tile's bytes are refused here, before the directories are made. They are gzipped
+        // only once made, so this holds the memory they take to the limit, not the file's size.
+        let after = self.entries.last();
+        let next = after.is_some_and(|e| e.offset + e.length == offset);
+        let parts = [id - after.map_or(0, |e| e.tile_id), 1, length, if next { 0 } else { offset + 1 }];
+        self.directory = parts.into_iter().map(varint_length).fold(self.directory, usize::saturating_add);
+        let least = self.directory.saturating_add(HEADER);
+        self.limit.fits(self.data.written().len().saturating_add(least)).map_err(|e| e.to_string())?;
+        self.entries.push(Entry { tile_id: id, offset, length, run_length: 1 });
+        Ok(())
     }
-    let contents = stored.len() as u64;
-    let addressed: u64 = entries.iter().map(|e| e.run_length).sum();
-    // The root directory, or leaves of more entries each until the root fits.
-    let mut root = write_dir(&entries);
-    let mut leaves = Vec::new();
-    let mut per_leaf = 4096usize;
-    while 127 + root.len() > HEAD as usize {
-        leaves.clear();
-        let mut index = Vec::new();
-        for chunk in entries.chunks(per_leaf) {
-            let Some(first) = chunk.first() else { continue };
-            let leaf = write_dir(chunk);
-            index.push(Entry { tile_id: first.tile_id, offset: leaves.len() as u64, length: leaf.len() as u64, run_length: 0 });
-            leaves.extend(leaf);
+
+    /// The archive of the tiles added, said of as `a` says. Refused when its header and
+    /// directories, with the data, pass the limit.
+    pub fn finish(self, a: &NewArchive) -> Result<Vec<u8>, String> {
+        let meta = metadata_bytes(a, self.limit, self.data.written().len())?;
+        self.finish_with(meta, a)
+    }
+
+    /// [`Builder::finish`] with `a`'s metadata as [`metadata_bytes`] gave it.
+    fn finish_with(mut self, meta: Vec<u8>, a: &NewArchive) -> Result<Vec<u8>, String> {
+        let Some((min_zoom, max_zoom)) = self.zooms else { return Err("an archive needs at least one tile".into()) };
+        let entries = std::mem::take(&mut self.entries);
+        let addressed: u64 = entries.iter().map(|e| e.run_length).sum();
+        let meta = gzip(&meta)?;
+        if meta.len() > MAX_BYTES {
+            return Err("PMTiles metadata exceeds the 16 MiB limit".into());
         }
-        root = write_dir(&index);
-        per_leaf = per_leaf.checked_mul(2).ok_or("too many tiles")?;
+        // The root directory, or leaves of more entries each until the root fits, gzipped. Entries in
+        // step gzip to almost nothing, so a root is held to a number of them too: a reader reads it whole.
+        let mut root = if entries.len() <= MAX_ROOT_ENTRIES { gzip(&write_dir(&entries))? } else { Vec::new() };
+        let mut leaves = Vec::new();
+        let mut per_leaf = 4096usize;
+        while root.is_empty() || HEADER + root.len() > HEAD as usize {
+            leaves.clear();
+            let mut index = Vec::new();
+            for chunk in entries.chunks(per_leaf) {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                let Some(first) = chunk.first() else { continue };
+                let leaf = gzip(&write_dir(chunk))?;
+                index.push(Entry { tile_id: first.tile_id, offset: leaves.len() as u64, length: leaf.len() as u64, run_length: 0 });
+                leaves.extend(leaf);
+            }
+            root = gzip(&write_dir(&index))?;
+            per_leaf = per_leaf.checked_mul(2).ok_or("too many tiles")?;
+        }
+        let root_at = HEADER as u64;
+        let meta_at = root_at + root.len() as u64;
+        let leaf_at = meta_at + meta.len() as u64;
+        let data_at = leaf_at + leaves.len() as u64;
+        let mut h = b"PMTiles".to_vec();
+        h.push(3);
+        for v in [
+            root_at,
+            root.len() as u64,
+            meta_at,
+            meta.len() as u64,
+            leaf_at,
+            leaves.len() as u64,
+            data_at,
+            self.data.written().len() as u64,
+            addressed,
+            entries.len() as u64,
+            self.contents,
+        ] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        let tile_type = match a.tile_type {
+            TileType::Unknown => 0,
+            TileType::Mvt => 1,
+            TileType::Png => 2,
+            TileType::Jpeg => 3,
+            TileType::Webp => 4,
+            TileType::Avif => 5,
+        };
+        // Clustered; directories and metadata gzipped; tiles as given.
+        h.extend_from_slice(&[1, 2, if a.gzipped_tiles { 2 } else { 1 }, tile_type, min_zoom, max_zoom]);
+        let e7 = |v: f64, max: f64| ((v.clamp(-max, max) * 1e7).round() as i32).to_le_bytes();
+        let [w, so, e, n] = a.bounds;
+        for (v, max) in [(w, 180.0), (so, 90.0), (e, 180.0), (n, 90.0)] {
+            h.extend_from_slice(&e7(v, max));
+        }
+        h.push(min_zoom);
+        h.extend_from_slice(&e7((w + e) / 2.0, 180.0));
+        h.extend_from_slice(&e7((so + n) / 2.0, 90.0));
+        // Refused before the parts are put together, not once they are.
+        let parts = [self.data.written().len(), root.len(), meta.len(), leaves.len()];
+        self.limit.fits(parts.into_iter().fold(h.len(), usize::saturating_add)).map_err(|e| e.to_string())?;
+        let mut head = h;
+        for part in [root, meta, leaves] {
+            head.extend_from_slice(&part);
+        }
+        self.data.prepend(&head).map_err(|e| e.to_string())?;
+        Ok(self.data.into_inner())
     }
-    let root_at = 127u64;
-    let meta_at = root_at + root.len() as u64;
-    let leaf_at = meta_at + meta.len() as u64;
-    let data_at = leaf_at + leaves.len() as u64;
-    let mut h = b"PMTiles".to_vec();
-    h.push(3);
-    for v in [
-        root_at,
-        root.len() as u64,
-        meta_at,
-        meta.len() as u64,
-        leaf_at,
-        leaves.len() as u64,
-        data_at,
-        data.len() as u64,
-        addressed,
-        entries.len() as u64,
-        contents,
-    ] {
-        h.extend_from_slice(&v.to_le_bytes());
-    }
-    let tile_type = match a.tile_type {
-        TileType::Unknown => 0,
-        TileType::Mvt => 1,
-        TileType::Png => 2,
-        TileType::Jpeg => 3,
-        TileType::Webp => 4,
-        TileType::Avif => 5,
-    };
-    // Clustered; directories uncompressed; tiles as given.
-    h.extend_from_slice(&[1, 1, if a.gzipped_tiles { 2 } else { 1 }, tile_type, min_zoom, max_zoom]);
-    let e7 = |v: f64, max: f64| ((v.clamp(-max, max) * 1e7).round() as i32).to_le_bytes();
-    let [w, so, e, n] = a.bounds;
-    for (v, max) in [(w, 180.0), (so, 90.0), (e, 180.0), (n, 90.0)] {
-        h.extend_from_slice(&e7(v, max));
-    }
-    h.push(min_zoom);
-    h.extend_from_slice(&e7((w + e) / 2.0, 180.0));
-    h.extend_from_slice(&e7((so + n) / 2.0, 90.0));
-    let mut out = h;
-    out.reserve_exact(root.len() + meta.len() + leaves.len() + data.len());
-    for part in [root, meta, leaves] {
-        out.extend_from_slice(&part);
-    }
-    out.extend_from_slice(&data);
-    Ok(out)
+}
+
+/// `bytes` gzipped, with no time, so the same tiles make the same file.
+fn gzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    out.write_all(bytes).and_then(|()| out.finish()).map_err(|e| e.to_string())
 }
 
 /// A directory: delta-coded tile ids, then run lengths, lengths and offsets (0 for "right after
@@ -406,9 +625,17 @@ enum Leaf {
     Loading(Vec<Box<dyn FnOnce(Result<Arc<Vec<Entry>>, String>) + Send>>),
 }
 
-fn leaves() -> &'static Mutex<HashMap<(String, u64), Leaf>> {
-    static L: OnceLock<Mutex<HashMap<(String, u64), Leaf>>> = OnceLock::new();
-    L.get_or_init(Mutex::default)
+/// A leaf's archive and exact span, as two directory entries can point at the same offset, with
+/// the header's validators when an extract checked them. An extract never takes a leaf that
+/// drawing read unchecked.
+type LeafKey = (String, u64, u64, Option<Arc<Validators>>);
+
+/// Why an extract stops on a range whose validators aren't the header's.
+const ARCHIVE_CHANGED: &str = "the remote PMTiles archive changed, or its server identifies it differently from one answer to the next. Reload the layer and try again";
+
+fn leaves() -> &'static Mutex<HashMap<LeafKey, Leaf>> {
+    static L: std::sync::LazyLock<Mutex<HashMap<LeafKey, Leaf>>> = std::sync::LazyLock::new(Mutex::default);
+    &L
 }
 
 /// Forgets the archives read (with the tile cache).
@@ -419,14 +646,22 @@ pub(crate) fn forget() {
 }
 
 /// Forgets what was read of one archive (its header, and its directories), but not a read under
-/// way: a failed read is made again with whatever login now signs the archive's address.
+/// way: a failed read is made again with whatever login now signs the archive's address. The
+/// app forgets them together ([`forget_archives`]).
+#[cfg(test)]
 pub(crate) fn forget_archive(archive: &str) {
-    let mut all = archives().lock().unwrap_or_else(|e| e.into_inner());
-    if all.get(archive).is_some_and(|s| !matches!(s, State::Loading(_))) {
-        all.remove(archive);
+    forget_archives(&std::collections::HashSet::from([archive.to_string()]));
+}
+
+/// Forgets what was read of each archive of `archives_of` (its header, and its directories), but
+/// not a read under way, going through each cache once for them all: a failed read is made again
+/// with whatever login now signs the archive's address.
+pub(crate) fn forget_archives(archives_of: &std::collections::HashSet<String>) {
+    if archives_of.is_empty() {
+        return;
     }
-    drop(all);
-    leaves().lock().unwrap_or_else(|e| e.into_inner()).retain(|(a, _), l| a != archive || matches!(l, Leaf::Loading(_)));
+    archives().lock().unwrap_or_else(|e| e.into_inner()).retain(|a, s| !archives_of.contains(a) || matches!(s, State::Loading(_)));
+    leaves().lock().unwrap_or_else(|e| e.into_inner()).retain(|(a, ..), l| !archives_of.contains(a) || matches!(l, Leaf::Loading(_)));
 }
 
 /// Pending callbacks are returned for disposal outside the revision lock: dropping a tile's
@@ -434,14 +669,70 @@ pub(crate) fn forget_archive(archive: &str) {
 pub(crate) fn reload_archive(archive: &str) -> impl Sized {
     let state = archives().lock().unwrap_or_else(|e| e.into_inner()).remove(archive);
     let mut all = leaves().lock().unwrap_or_else(|e| e.into_inner());
-    let keys: Vec<_> = all.keys().filter(|(a, _)| a == archive).cloned().collect();
+    let keys: Vec<_> = all.keys().filter(|(a, ..)| a == archive).cloned().collect();
     let removed: Vec<_> = keys.into_iter().filter_map(|key| all.remove(&key)).collect();
     (state, removed)
+}
+
+/// Drops archive and leaf entries (`Loading`, `Ready`, and `Failed`) whose archive is not
+/// explicitly tracked in `tracked` when `ArchiveEpochs` advances its floor, returning any
+/// abandoned waiters to drop outside locks. Dropping `Ready` entries forces a fresh header read
+/// under the new floor epoch rather than rejecting future tile reads with `DROPPED` (#2642).
+pub(crate) fn forget_untracked(tracked: &HashMap<String, u64>) -> impl Sized + use<> {
+    let mut all_archives = archives().lock().unwrap_or_else(|e| e.into_inner());
+    let archive_keys: Vec<String> = all_archives.keys().filter(|a| !tracked.contains_key(a.as_str())).cloned().collect();
+    let removed_archives: Vec<_> = archive_keys.into_iter().filter_map(|k| all_archives.remove(&k)).collect();
+    drop(all_archives);
+    let mut all_leaves = leaves().lock().unwrap_or_else(|e| e.into_inner());
+    let leaf_keys: Vec<_> = all_leaves.keys().filter(|(a, ..)| !tracked.contains_key(a.as_str())).cloned().collect();
+    let removed_leaves: Vec<_> = leaf_keys.into_iter().filter_map(|k| all_leaves.remove(&k)).collect();
+    (removed_archives, removed_leaves)
+}
+
+/// Diagnostic/test snapshot of what the archive header cache holds, without starting a read.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum CachedInfo {
+    /// No entry is cached for this archive.
+    Absent,
+    /// A header read is currently in flight.
+    Loading,
+    /// A cached header is ready.
+    Ready(Arc<Info>),
+    /// The last read failed, or the login covering the archive is no longer valid.
+    Failed(String),
+}
+
+/// Diagnostic/test inspection of what the archive header cache holds for `archive`, without
+/// starting a read. Unlike [`info`], this skips [`crate::cache::check_still`] and the
+/// `archive_epoch` / `if_archive_current` gates, so it must not drive loading or production
+/// behaviour.
+#[doc(hidden)]
+pub fn peek_info(archive: &str) -> CachedInfo {
+    if let Err(e) = crate::logins::check(archive) {
+        return CachedInfo::Failed(e.to_string());
+    }
+    match archives().lock().unwrap_or_else(|e| e.into_inner()).get(archive) {
+        None => CachedInfo::Absent,
+        Some(State::Loading(_)) => CachedInfo::Loading,
+        Some(State::Ready(i)) => CachedInfo::Ready(Arc::clone(i)),
+        Some(State::Failed(e, _)) => CachedInfo::Failed(e.clone()),
+    }
 }
 
 /// An archive's header and metadata: `Ok(None)` while they are read (the map draws again once
 /// they arrive).
 pub fn info(archive: &str) -> Result<Option<Arc<Info>>, String> {
+    info_with_load(archive, true)
+}
+
+/// An already available header, subject to the same lifetime and login checks
+/// as `info`. Command validation must not start a request before Add succeeds.
+pub fn loaded_info(archive: &str) -> Result<Option<Arc<Info>>, String> {
+    info_with_load(archive, false)
+}
+
+fn info_with_load(archive: &str, load_missing: bool) -> Result<Option<Arc<Info>>, String> {
     crate::cache::check_still(&crate::cache::current_still())?;
     crate::logins::check(archive).map_err(str::to_string)?;
     let epoch = crate::cache::archive_epoch(archive);
@@ -458,8 +749,10 @@ pub fn info(archive: &str) -> Result<Option<Arc<Info>>, String> {
             }
             _ => {}
         }
-        all.insert(archive.to_string(), State::Loading(Vec::new()));
-        (Ok(None), true, None)
+        if load_missing {
+            all.insert(archive.to_string(), State::Loading(Vec::new()));
+        }
+        (Ok(None), load_missing, None)
     });
     match result {
         Some((result, start, retry_at)) => {
@@ -544,18 +837,23 @@ fn with_info_at_epoch(archive: &str, epoch: u64, f: Box<dyn FnOnce(Result<Arc<In
 /// Reads an archive's header, root directory and metadata, then answers whoever waits.
 fn load(archive: String, epoch: u64) {
     let a = archive.clone();
+    let asked_at = crate::mbtiles::epoch();
     read(
         &archive,
         0,
         HEAD,
         Box::new(move |head| {
-            let parsed = head.and_then(|b| parse_head(&b));
+            let parsed = head.and_then(|(b, validators)| {
+                let (mut info, at, len) = parse_head(&b)?;
+                info.validators = Arc::new(validators);
+                Ok((info, at, len))
+            });
             match parsed {
-                Err(e) => finish(&a, Err(e), epoch),
+                Err(e) => finish(&a, Err(e), epoch, asked_at),
                 Ok((mut info, meta_at, meta_len)) => {
                     info.epoch = epoch;
                     if meta_len == 0 {
-                        finish(&a, Ok(info), epoch);
+                        finish(&a, Ok(info), epoch, asked_at);
                         return;
                     }
                     let a2 = a.clone();
@@ -564,8 +862,13 @@ fn load(archive: String, epoch: u64) {
                         meta_at,
                         meta_len,
                         Box::new(move |m| {
-                            let result = m.and_then(|m| metadata(&mut info, m, meta_len)).map(|()| info);
-                            finish(&a2, result, epoch);
+                            let result = m
+                                .and_then(|(m, validators)| {
+                                    info.metadata_matches = info.validators.same_file(&validators);
+                                    metadata(&mut info, m, meta_len)
+                                })
+                                .map(|()| info);
+                            finish(&a2, result, epoch, asked_at);
                         }),
                     );
                 }
@@ -574,18 +877,39 @@ fn load(archive: String, epoch: u64) {
     );
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Records a sign-out at this thread's next [`lock_point`].
+    static SIGN_OUT_AT_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Just before a completion takes the cache's lock: where a test puts a sign-out.
+fn lock_point() {
+    #[cfg(test)]
+    if SIGN_OUT_AT_LOCK.take() {
+        crate::cache::record_sign_out();
+    }
+}
+
 /// Settles archive waiters with live results, forgetting dropped or retired reads.
-fn finish(archive: &str, r: Result<Info, String>, epoch: u64) {
+fn finish(archive: &str, r: Result<Info, String>, epoch: u64, asked_at: u64) {
     let still = crate::cache::current_still();
     let r = crate::cache::check_still(&still).and(r);
-    let r = crate::logins::check(archive)
+    let mut r = crate::logins::check(archive)
         .map_err(str::to_string)
         .and(r)
         .map(Arc::new)
         .map_err(|e| if rustgis_data::login_address::is_wrapper(archive) { crate::logins::scrub_error(&e) } else { e });
-    let transient = r.as_ref().err().is_some_and(|e| !crate::cache::keep_failure(e, &still));
+    let mut transient = r.as_ref().err().is_some_and(|e| !crate::cache::keep_failure(e, &still));
     let (waiting, retry_at) = crate::cache::if_archive_current(archive, epoch, || {
+        lock_point();
         let mut all = archives().lock().unwrap_or_else(|e| e.into_inner());
+        // Read with a login that has ended since ([`finish_leaf`] too). Checked under the lock:
+        // the sign-out is recorded before its clear takes it.
+        if crate::cache::signed_out_since(asked_at) {
+            r = Err(crate::cache::DROPPED.into());
+            transient = true;
+        }
         let mut retry_at = None;
         let old = match &r {
             Ok(i) => all.insert(archive.to_string(), State::Ready(i.clone())),
@@ -646,14 +970,15 @@ pub(crate) fn fetch(url: &str, done: Done) {
                 }
                 let id = tile_id(z, x, y);
                 let root = info.root.clone();
-                find(a, info, id, root, 0, done);
+                find(a, info, id, root, 0, false, done);
             }
         }),
     );
 }
 
-/// Looks `id` up in a directory, reading leaf directories as needed, then reads the tile.
-fn find(archive: String, info: Arc<Info>, id: u64, dir: Arc<Vec<Entry>>, depth: usize, done: Done) {
+/// Looks `id` up in a directory, reading leaf directories as needed, then reads the tile. An
+/// extract (`strict`) takes only ranges with the header's validators ([`Info::checked_range`]).
+fn find(archive: String, info: Arc<Info>, id: u64, dir: Arc<Vec<Entry>>, depth: usize, strict: bool, done: Done) {
     if let Err(e) = crate::cache::check_still(&crate::cache::current_still()) {
         done(Err(e));
         return;
@@ -670,12 +995,30 @@ fn find(archive: String, info: Arc<Info>, id: u64, dir: Arc<Vec<Entry>>, depth: 
     if e.run_length > 0 {
         let tile = info.tile;
         // Within the tile data section (when the header gives its length).
-        let inside = info.data_length == 0 || e.offset.saturating_add(e.length) <= info.data_length;
+        let inside = info.data_length == 0 || e.offset.checked_add(e.length).is_some_and(|end| end <= info.data_length);
         let Some(at) = info.data_offset.checked_add(e.offset).filter(|_| inside) else {
             done(Err("a tile outside the archive".into()));
             return;
         };
-        read(&archive, at, e.length, Box::new(move |b| done(b.and_then(|b| tile.decode(b)))));
+        // No HTTP response to validate for an empty tile. Still apply the
+        // declared compression, as a missing compressed stream is malformed.
+        if e.length == 0 {
+            done(tile.decode(Vec::new()));
+            return;
+        }
+        read(
+            &archive,
+            at,
+            e.length,
+            Box::new(move |b| {
+                done(b.and_then(|r| info.checked_range(strict, r)).and_then(|b| {
+                    if b.len() as u64 != e.length {
+                        return Err("incomplete PMTiles tile range".into());
+                    }
+                    tile.decode(b)
+                }))
+            }),
+        );
         return;
     }
     // A leaf directory.
@@ -683,17 +1026,17 @@ fn find(archive: String, info: Arc<Info>, id: u64, dir: Arc<Vec<Entry>>, depth: 
         done(Err("PMTiles directories nested too deep".into()));
         return;
     }
-    if e.offset.saturating_add(e.length) > info.leaf_length {
+    let inside = e.offset.checked_add(e.length).is_some_and(|end| end <= info.leaf_length);
+    let Some(at) = info.leaf_offset.checked_add(e.offset).filter(|_| inside) else {
         done(Err("a leaf directory outside the archive".into()));
         return;
-    }
-    let at = info.leaf_offset.saturating_add(e.offset);
-    let key = (archive.clone(), at);
+    };
+    let key = (archive.clone(), at, e.length, strict.then(|| info.validators.clone()));
     // Continues the lookup once the leaf is there.
     let next: Box<dyn FnOnce(Result<Arc<Vec<Entry>>, String>) + Send> = {
         let (archive, info) = (archive.clone(), info.clone());
         Box::new(move |leaf| match leaf {
-            Ok(leaf) => find(archive, info, id, leaf, depth + 1, done),
+            Ok(leaf) => find(archive, info, id, leaf, depth + 1, strict, done),
             Err(e) => done(Err(e)),
         })
     };
@@ -732,23 +1075,54 @@ fn find(archive: String, info: Arc<Info>, id: u64, dir: Arc<Vec<Entry>>, depth: 
         Some((None, false)) => return,
         Some((None, true)) => {}
     }
+    let asked_at = crate::mbtiles::epoch();
     read(
         &archive,
         at,
         e.length,
         Box::new(move |b| {
-            let leaf = b.and_then(|b| info.internal.decode(b)).and_then(|b| parse_dir(&b)).map(Arc::new);
-            finish_leaf(key, leaf, epoch);
+            let leaf = b
+                .and_then(|r| info.checked_range(strict, r))
+                .and_then(|b| info.internal.decode_leaf(b, e.length))
+                .and_then(|b| parse_dir(&b))
+                .map(Arc::new);
+            finish_leaf(key, leaf, epoch, asked_at);
         }),
     );
 }
 
-fn finish_leaf(key: (String, u64), leaf: Result<Arc<Vec<Entry>>, String>, epoch: u64) {
-    let leaf = crate::cache::check_still(&crate::cache::current_still()).and(leaf);
+/// Lets go of ready leaves, but not `kept`, until the rest are at most `most` and `most_bytes`
+/// together. Those on their way stay: tiles wait for them.
+fn make_room(all: &mut HashMap<LeafKey, Leaf>, kept: &LeafKey, most: usize, most_bytes: usize) {
+    let size = |l: &Leaf| match l {
+        Leaf::Ready(leaf) => std::mem::size_of_val(leaf.as_slice()),
+        Leaf::Loading(_) => 0,
+    };
+    let (mut count, mut bytes) = (all.len(), all.values().map(size).sum::<usize>());
+    all.retain(|key, leaf| {
+        if (count <= most && bytes <= most_bytes) || key == kept || matches!(leaf, Leaf::Loading(_)) {
+            return true;
+        }
+        count -= 1;
+        bytes -= size(leaf);
+        false
+    });
+}
+
+fn finish_leaf(key: LeafKey, leaf: Result<Arc<Vec<Entry>>, String>, epoch: u64, asked_at: u64) {
+    let mut leaf = crate::cache::check_still(&crate::cache::current_still()).and(leaf);
     let waiting = crate::cache::if_archive_current(&key.0, epoch, || {
+        lock_point();
         let mut all = leaves().lock().unwrap_or_else(|e| e.into_inner());
+        if crate::cache::signed_out_since(asked_at) {
+            leaf = Err(crate::cache::DROPPED.into());
+        }
         let old = match &leaf {
-            Ok(leaf) => all.insert(key.clone(), Leaf::Ready(leaf.clone())),
+            Ok(leaf) => {
+                let old = all.insert(key.clone(), Leaf::Ready(leaf.clone()));
+                make_room(&mut all, &key, MAX_LEAVES, MAX_LEAF_BYTES);
+                old
+            }
             Err(_) => all.remove(&key),
         };
         match old {
@@ -781,21 +1155,26 @@ fn parse_url(url: &str) -> Option<(u8, u32, u32, String)> {
     (z <= 30 && !archive.is_empty()).then(|| (z, x, y, archive.to_string()))
 }
 
+type RangeDone = Box<dyn FnOnce(Result<(Vec<u8>, Validators), String>) + Send>;
+
 /// Reads `len` bytes at `at` of an archive.
-fn read(archive: &str, at: u64, len: u64, done: Done) {
+fn read(archive: &str, at: u64, len: u64, done: RangeDone) {
     if let Err(e) = crate::cache::check_still(&crate::cache::current_still()) {
         done(Err(e));
         return;
     }
     if len == 0 {
-        done(Ok(Vec::new()));
+        done(Err("empty PMTiles directory range".into()));
         return;
     }
     if len > MAX_BYTES as u64 {
         done(Err(format!("{len} bytes is too large to read from an archive")));
         return;
     }
-    let end = at.saturating_add(len) - 1;
+    let Some(end) = at.checked_add(len).and_then(|e| e.checked_sub(1)) else {
+        done(Err("byte range overflows archive offset".into()));
+        return;
+    };
     let url = format!("{archive}{}{at}-{end}", crate::cache::RANGE);
     if is_local(archive) {
         if let Err(e) = check_local(archive) {
@@ -803,10 +1182,11 @@ fn read(archive: &str, at: u64, len: u64, done: Done) {
             return;
         }
         // Read on the fetch workers, as web archives are, never on the frame.
-        crate::cache::fetch_local(url, done);
+        crate::cache::fetch_local(url, Box::new(move |r| done(r.map(|b| (b, Validators::default())))));
         return;
     }
-    crate::cache::fetch_counted(url, done);
+    let ceiling = crate::cache::ceiling_for(&url);
+    crate::cache::fetch_counted_fetched(url, ceiling, Box::new(move |r| done(r.map(|f| (f.bytes, f.validators)))));
 }
 
 /// Reads a range of a local archive (on a fetch worker).
@@ -907,6 +1287,10 @@ struct DirectorySummary {
 }
 
 /// An unfinished range encountered again is a cycle; completed ranges cost no further I/O or budget.
+///
+/// Reload and repair validate more strictly than an ordinary open: a tile run past
+/// `data_length` is refused even when the header gives 0 (where [`find`] reads it), and so is any
+/// entry over [`MAX_BYTES`], where the reader fails only that tile.
 #[cfg(not(target_arch = "wasm32"))]
 fn validate_directories(
     archive: &str,
@@ -955,11 +1339,7 @@ fn validate_directories(
                 return Err("PMTiles index exceeds validation budget".into());
             }
             seen.insert(key, None);
-            let bytes = read_file(archive, at, e.length)?;
-            if bytes.len() as u64 != e.length {
-                return Err("a truncated PMTiles leaf directory".into());
-            }
-            let bytes = info.internal.decode(bytes)?;
+            let bytes = info.internal.decode_leaf(read_file(archive, at, e.length)?, e.length)?;
             if bytes.len() as u64 > budget.decoded {
                 return Err("PMTiles index exceeds validation budget".into());
             }
@@ -1055,6 +1435,8 @@ fn parse_head_detail(b: &[u8]) -> Result<(Info, u64, u64, u64), String> {
         internal,
         tile,
         epoch: 0,
+        validators: Arc::default(),
+        metadata_matches: true,
     };
     if meta_len > MAX_BYTES as u64 || meta_at.checked_add(meta_len).is_none() {
         return Err("PMTiles metadata is too large or has an invalid range".into());
@@ -1134,6 +1516,84 @@ fn gunzip(b: &[u8]) -> Result<Vec<u8>, String> {
 pub(crate) mod tests {
     use super::*;
 
+    /// Many tiles of two payloads take two bytes of data and a large directory: refused as the
+    /// tiles are added, before the directories are made and gzipped. The limit is of what they take
+    /// before that, so the archive fits it though the file is smaller.
+    #[test]
+    fn an_archives_directories_are_held_to_its_limit_as_tiles_are_added() {
+        let about = NewArchive {
+            tile_type: TileType::Png,
+            gzipped_tiles: false,
+            bounds: [-180.0, -85.0, 180.0, 85.0],
+            metadata: serde_json::json!({}),
+        };
+        let build = |limit: &Limit| {
+            let mut archive = Builder::new(limit);
+            let mut ids: Vec<(u64, u32, u32)> = (0..64).flat_map(|y| (0..64).map(move |x| (tile_id(12, x, y), x, y))).collect();
+            ids.sort_unstable();
+            for (n, (_, x, y)) in ids.into_iter().enumerate() {
+                archive.push(12, x, y, &[(n % 2) as u8]).map_err(|_| n)?;
+            }
+            archive.finish(&about).map_err(|_| usize::MAX)
+        };
+        let whole = build(&Limit::none()).unwrap();
+        let info = parse_head(&whole).unwrap().0;
+        let directory = write_dir(&info.root).len();
+        assert!(whole.len() < directory / 4, "{} of {directory}", whole.len());
+        assert_eq!(build(&Limit::new(HEADER + directory)).unwrap(), whole);
+        // Half the room: stopped at about half the tiles.
+        let half = build(&Limit::new((HEADER + directory) / 2)).unwrap_err();
+        assert!((1500..2500).contains(&half), "{half}");
+    }
+
+    /// What other readers need of an archive: gzipped directories and metadata (#6316), and a run
+    /// that ends with its zoom (#6317).
+    #[test]
+    fn archives_are_written_for_readers_that_take_less_than_the_spec() {
+        let about = NewArchive {
+            tile_type: TileType::Png,
+            gzipped_tiles: false,
+            bounds: [-180.0, -85.0, 180.0, 85.0],
+            metadata: serde_json::json!({"name": "flat"}),
+        };
+        let section = |bytes: &[u8], at: usize| {
+            let (from, length) = (u64_at(bytes, at).unwrap() as usize, u64_at(bytes, at + 8).unwrap() as usize);
+            bytes[from..from + length].to_vec()
+        };
+        let all = |max: u8| (0..=max).flat_map(|z| (0..1u32 << z).flat_map(move |x| (0..1u32 << z).map(move |y| (z, x, y))));
+        let flat = write(all(2).map(|(z, x, y)| (z, x, y, vec![7])).collect(), &about).unwrap();
+        assert_eq!(flat[97], 2, "gzip");
+        for at in [8, 24] {
+            // Gzip, with no time.
+            assert_eq!(section(&flat, at)[..8], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0]);
+        }
+        assert_eq!(gunzip(&section(&flat, 24)).unwrap(), br#"{"name":"flat"}"#);
+        let entries = parse_dir(&gunzip(&section(&flat, 8)).unwrap()).unwrap();
+        assert_eq!(entries.iter().map(|e| (e.tile_id, e.offset, e.run_length)).collect::<Vec<_>>(), [(0, 0, 1), (1, 0, 4), (5, 0, 16)]);
+        // Tiles addressed, entries and contents.
+        assert_eq!([72, 80, 88].map(|at| u64_at(&flat, at).unwrap()), [21, 3, 1]);
+
+        // Tiles in step would fit in the root however many they are: past its most entries, in
+        // leaves, each gzipped by itself.
+        let first = |count: u64| {
+            let tiles = all(7).filter(|&(z, x, y)| tile_id(z, x, y) < count);
+            write(tiles.map(|(z, x, y)| (z, x, y, vec![(tile_id(z, x, y) % 2) as u8])).collect(), &about).unwrap()
+        };
+        let most = MAX_ROOT_ENTRIES as u64;
+        assert_eq!([most, most + 1].map(|count| u64_at(&first(count), 48).unwrap() > 0), [false, true]);
+        let many = first(21_845);
+        let root = parse_dir(&gunzip(&section(&many, 8)).unwrap()).unwrap();
+        let leaves = section(&many, 40);
+        let mut ids = Vec::new();
+        for leaf in &root {
+            assert_eq!(leaf.run_length, 0);
+            let leaf = &leaves[leaf.offset as usize..(leaf.offset + leaf.length) as usize];
+            assert!(leaf.starts_with(&[0x1f, 0x8b]));
+            ids.extend(parse_dir(&gunzip(leaf).unwrap()).unwrap().iter().map(|e| (e.tile_id, e.offset)));
+        }
+        assert_eq!(ids, (0..21_845).map(|id| (id, id % 2)).collect::<Vec<_>>());
+    }
+
     #[test]
     fn retired_context_cannot_start_or_join_archive_reads() {
         let _turn = crate::cache::turn();
@@ -1152,6 +1612,7 @@ pub(crate) mod tests {
             }
             crate::cache::with_still(Arc::new(|| false), || {
                 assert!(info(url).is_err());
+                assert!(loaded_info(url).is_err());
                 let (tx, rx) = std::sync::mpsc::channel();
                 with_info(url, Box::new(move |result| tx.send(result).unwrap()));
                 assert!(rx.recv().unwrap().is_err());
@@ -1242,7 +1703,7 @@ pub(crate) mod tests {
         let (asked, done) = held.lock().unwrap().pop().unwrap();
         answer(asked, done);
         assert!(result.recv().unwrap().is_err());
-        if leaves().lock().unwrap().keys().any(|(a, _)| a == url) {
+        if leaves().lock().unwrap().keys().any(|(a, ..)| a == url) {
             failures.push("a retired reader cached a successful leaf directory".into());
             forget_archive(url);
         }
@@ -1308,6 +1769,62 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "{failures:?}");
     }
 
+    /// A header or directory read under way at a sign-out was asked for with the login that
+    /// ended: what it answers isn't kept (#5701).
+    #[test]
+    fn a_header_or_directory_read_across_a_sign_out_is_not_kept() {
+        let _turn = crate::cache::turn();
+        let bytes = archive(&[(0, 0, 0, b"tile".to_vec())], 1, true, "{}");
+        let held = Arc::new(Mutex::new(Vec::<(String, Done)>::new()));
+        let hold = held.clone();
+        crate::cache::set_fetcher(move |url, done| hold.lock().unwrap().push((url, done)));
+        let answer = || loop {
+            let pending = std::mem::take(&mut *held.lock().unwrap());
+            if pending.is_empty() {
+                return;
+            }
+            for (url, done) in pending {
+                let (a, b) = crate::cache::split_range(&url).1.unwrap();
+                done(Ok(bytes[a as usize..((b + 1) as usize).min(bytes.len())].to_vec()));
+            }
+        };
+        for leaf in [false, true] {
+            let url = format!("https://signed-out-pmtiles.invalid/{leaf}.pmtiles");
+            if leaf {
+                assert!(info(&url).unwrap().is_none());
+                answer();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            fetch(&format!("pmtiles:0/0/0@{url}"), Box::new(move |r| tx.send(r).unwrap()));
+            crate::cache::sign_out();
+            answer();
+            assert!(rx.recv().unwrap().is_err(), "leaf={leaf}");
+            if leaf {
+                assert!(!leaves().lock().unwrap().keys().any(|k| k.0 == url), "the directory was kept");
+            } else {
+                assert!(!archives().lock().unwrap().contains_key(&url), "the header was kept");
+            }
+        }
+    }
+
+    /// A sign-out recorded just before a completion takes the cache's lock is seen once it has
+    /// it: a check made any earlier would keep the old answer, past the clear (#5701).
+    #[test]
+    fn a_sign_out_as_a_completion_takes_the_cache_lock_is_seen() {
+        let _turn = crate::cache::turn();
+        let source = "/pmtiles-sign-out-at-the-lock.pmtiles";
+        let epoch = crate::cache::archive_epoch(source);
+        let bytes = archive(&[(0, 0, 0, vec![1])], 1, true, "{}");
+        let (info, _, _) = parse_head(&bytes).unwrap();
+        let key: LeafKey = (source.to_string(), HEAD, 1, None);
+        SIGN_OUT_AT_LOCK.set(true);
+        finish(source, Ok(info), epoch, crate::mbtiles::epoch());
+        assert!(!archives().lock().unwrap().contains_key(source), "the header was kept");
+        SIGN_OUT_AT_LOCK.set(true);
+        finish_leaf(key.clone(), Ok(Arc::new(Vec::new())), epoch, crate::mbtiles::epoch());
+        assert!(!leaves().lock().unwrap().contains_key(&key), "the directory was kept");
+    }
+
     #[test]
     fn a_reload_before_metadata_admission_answers_the_old_caller() {
         let _turn = crate::cache::turn();
@@ -1330,6 +1847,25 @@ pub(crate) mod tests {
         archives().lock().unwrap().remove(source);
     }
 
+    /// Leaves are kept within a count and a size, the one just read and those on their way always.
+    #[test]
+    fn leaves_are_kept_within_their_count_and_memory() {
+        let key = |i: usize| -> LeafKey { ("a".to_string(), i as u64, 1, None) };
+        let leaf = |entries: usize| Leaf::Ready(Arc::new(vec![Entry { tile_id: 0, offset: 0, length: 1, run_length: 1 }; entries]));
+        let bytes = 20 * std::mem::size_of::<Entry>();
+        let mut all: HashMap<_, _> = (0..5).map(|i| (key(i), leaf(10))).collect();
+        all.insert(key(5), Leaf::Loading(Vec::new()));
+        make_room(&mut all, &key(3), 9, bytes);
+        assert_eq!(all.values().filter(|l| matches!(l, Leaf::Ready(_))).count(), 2);
+        assert!(all.contains_key(&key(3)) && all.contains_key(&key(5)));
+        // More than the count, as after many were on their way at once.
+        let mut all: HashMap<_, _> = (0..15).map(|i| (key(i), leaf(1))).collect();
+        make_room(&mut all, &key(0), 9, bytes);
+        assert!(all.len() == 9 && all.contains_key(&key(0)));
+        make_room(&mut all, &key(0), 9, bytes);
+        assert_eq!(all.len(), 9, "within them, all are kept");
+    }
+
     #[test]
     fn reloaded_archive_rejects_old_metadata_and_leaf_answers() {
         let _turn = crate::cache::turn();
@@ -1343,14 +1879,14 @@ pub(crate) mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(source.into(), State::Loading(vec![Box::new(move |result| tx.send(result.map(|info| info.attribution())).unwrap())]));
-        let key = (source.to_string(), HEAD);
+        let key: LeafKey = (source.to_string(), HEAD, 1, None);
         let (leaf_tx, leaf_rx) = std::sync::mpsc::channel();
         leaves()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone(), Leaf::Loading(vec![Box::new(move |result| leaf_tx.send(result.map(|leaf| leaf.len())).unwrap())]));
-        finish(source, Ok(old_info), old_epoch);
-        finish_leaf(key.clone(), Ok(Arc::new(Vec::new())), old_epoch);
+        finish(source, Ok(old_info), old_epoch, crate::mbtiles::epoch());
+        finish_leaf(key.clone(), Ok(Arc::new(Vec::new())), old_epoch, crate::mbtiles::epoch());
         assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         assert!(matches!(leaf_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         // Global clears retain pending reads, so this regression is independent of other tests.
@@ -1359,8 +1895,8 @@ pub(crate) mod tests {
         let (mut current, _, _) = parse_head(&bytes).unwrap();
         current.set_metadata(serde_json::json!({"attribution": "fresh credits"}));
         let epoch = crate::cache::archive_epoch(source);
-        finish(source, Ok(current), epoch);
-        finish_leaf(key, Ok(Arc::new(vec![Entry { tile_id: 0, offset: 0, length: 1, run_length: 1 }])), epoch);
+        finish(source, Ok(current), epoch, crate::mbtiles::epoch());
+        finish_leaf(key, Ok(Arc::new(vec![Entry { tile_id: 0, offset: 0, length: 1, run_length: 1 }])), epoch, crate::mbtiles::epoch());
         assert_eq!(rx.recv().unwrap().unwrap(), "fresh credits");
         assert_eq!(leaf_rx.recv().unwrap().unwrap(), 1);
     }
@@ -1907,8 +2443,9 @@ pub(crate) mod tests {
                 let written = write(vec![(0, 0, 0, b"tile".to_vec())], &bounded);
                 if len == MAX_BYTES {
                     let bytes = written.unwrap();
-                    let (_, _, meta_len) = parse_head(&bytes).unwrap();
-                    assert_eq!(meta_len, MAX_BYTES as u64);
+                    let (_, meta_at, meta_len) = parse_head(&bytes).unwrap();
+                    let stored = &bytes[meta_at as usize..(meta_at + meta_len) as usize];
+                    assert_eq!(gunzip(stored).unwrap().len(), MAX_BYTES);
                     let p = dir.join("metadata-limit.pmtiles");
                     std::fs::write(&p, &bytes).unwrap();
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1960,6 +2497,103 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pmtiles_extract_checks_metadata_leaves_and_tiles_against_the_cached_header() {
+        let _turn = crate::cache::turn();
+        for (case, change) in ["metadata", "leaf", "tile", "modified", "missing", "stable"].into_iter().enumerate() {
+            let url = format!("https://example.invalid/version-{case}.pmtiles");
+            // An empty tile precedes a real range at the very same offset.
+            let bytes = archive(&[(0, 0, 0, vec![]), (1, 1, 0, vec![1, 2, 3])], 1, true, "{}");
+            let change_at = u64_at(
+                &bytes,
+                match change {
+                    "metadata" => 24,
+                    "leaf" => 40,
+                    _ => 56,
+                },
+            )
+            .unwrap();
+            crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {
+                let (source, range) = crate::cache::split_range(&address);
+                let (a, b) = range.unwrap();
+                let changed = a == change_at && change != "stable";
+                let mut part = bytes[a as usize..((b + 1) as usize).min(bytes.len())].to_vec();
+                if changed && change == "tile" {
+                    part.fill(9); // same size and offset, different file
+                }
+                let validators = match change {
+                    "modified" => Validators::from_headers(None, Some(if changed { "later" } else { "earlier" })),
+                    "missing" if changed => Validators::default(),
+                    _ => Validators::from_headers(Some(if changed { "\"two\"" } else { "\"one\"" }), None),
+                };
+                done(Ok(crate::cache::Fetched {
+                    bytes: part,
+                    validators,
+                    origin: crate::address::Origin::named(source).narrow_reach(ceiling),
+                }));
+            });
+            // Drawing takes every range, whatever its validators, and leaves its header and leaf
+            // cached: the extract still refuses the one that changed.
+            let drawn = get(&format!("pmtiles:1/1/0@{url}")).unwrap();
+            assert_eq!(drawn, if change == "tile" { [9; 3] } else { [1, 2, 3] }, "{change}");
+            let got = Extract::new(url, [0., 0., 1., 1.], 0, 1, 4096).unwrap().run();
+            if change == "stable" {
+                let got = got.unwrap();
+                assert_eq!((got.tiles, got.min_zoom, got.max_zoom), (1, 1, 1));
+            } else {
+                assert!(matches!(got, Err(e) if e.contains("changed")), "{change}");
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cached_leaf_does_not_mask_a_shorter_pointer_at_the_same_offset() {
+        let _turn = crate::cache::turn();
+        let leaf = write_dir(&[Entry { tile_id: 0, offset: 0, length: 3, run_length: 2 }]);
+        let root = [
+            Entry { tile_id: 0, offset: 0, length: leaf.len() as u64, run_length: 0 },
+            Entry { tile_id: 1, offset: 0, length: 1, run_length: 0 },
+        ];
+        let bytes = indexed_archive(&root, leaf);
+        crate::cache::set_fetcher(move |address, done| {
+            let (a, b) = crate::cache::split_range(&address).1.unwrap();
+            done(Ok(bytes[a as usize..((b + 1) as usize).min(bytes.len())].to_vec()));
+        });
+        let file = "https://example.invalid/shorter-pointer.pmtiles";
+        assert_eq!(get(&format!("pmtiles:0/0/0@{file}")).unwrap(), [1, 2, 3]);
+        assert!(get(&format!("pmtiles:1/0/0@{file}")).unwrap_err().contains("directory"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn extract_reads_compressed_leaves_and_preserves_only_the_requested_tiles() {
+        let _turn = crate::cache::turn();
+        let file = std::env::temp_dir().join(format!("rustgis-extract-{}.pmtiles", std::process::id()));
+        let source = archive_with(
+            &[(0, 0, 0, vec![1]), (1, 0, 0, vec![2]), (1, 1, 0, vec![3]), (2, 2, 1, vec![4])],
+            1,
+            true,
+            r#"{"vector_layers":[{"id":"parks"}],"attribution":"Survey","minzoom":0,"bounds":[-180,-85,180,85]}"#,
+            2,
+        );
+        std::fs::write(&file, source).unwrap();
+        let run = |bounds, min, max, room| Extract::new(file.display().to_string(), bounds, min, max, room)?.run().map(|done| done.bytes);
+        let bounds = [0.0, 0.0, 180.0, 85.0];
+        let got = run(bounds, 1, 2, 4096).unwrap();
+        let output = NewArchive {
+            tile_type: TileType::Mvt,
+            gzipped_tiles: false,
+            bounds,
+            metadata: serde_json::json!({"attribution":"Survey","vector_layers":[{"id":"parks"}]}),
+        };
+        assert_eq!(got, write(vec![(1, 1, 0, vec![3]), (2, 2, 1, vec![4])], &output).unwrap());
+        assert!(run(bounds, 1, 2, got.len() - 1).unwrap_err().contains("smaller"));
+        assert!(run([0.0, -85.0, 180.0, 0.0], 1, 2, 4096).unwrap_err().contains("no tiles"));
+        std::fs::remove_file(file).unwrap();
+    }
+
     #[test]
     fn reads_tiles_from_root_and_leaf_directories() {
         let _turn = crate::cache::turn();
@@ -1994,6 +2628,14 @@ pub(crate) mod tests {
             assert!(get(&format!("pmtiles:1/2/0@{a}")).unwrap().is_empty());
             assert!(get(&format!("pmtiles:9/0/0@{a}")).unwrap().is_empty());
         }
+        // A short leaf that would parse as empty must not silently lose a tile.
+        let mut cut = archive(&tiles, 1, true, "{}");
+        let leaf = u64_at(&cut, 40).unwrap() as usize;
+        cut[leaf] = 0;
+        cut.truncate(leaf + 1);
+        let short = dir.join("short-leaf.pmtiles");
+        std::fs::write(&short, cut).unwrap();
+        assert!(get(&format!("pmtiles:0/0/0@{}", short.display())).unwrap_err().contains("truncated PMTiles leaf"));
         // Not an archive.
         let bad = dir.join("bad.pmtiles");
         std::fs::write(&bad, b"not one").unwrap();
@@ -2026,6 +2668,7 @@ pub(crate) mod tests {
             layers: Vec::new(),
             style_layers: String::new(),
             hidden_layers: Vec::new(),
+            nearest: false,
         };
         let mut resolved = crate::source::resolve(&spec);
         for _ in 0..200 {
@@ -2061,5 +2704,114 @@ pub(crate) mod tests {
             let _ = get(&format!("pmtiles:0/0/0@{}", t.display()));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overflowing_byte_range_returns_error() {
+        let _turn = crate::cache::turn();
+        crate::cache::set_fetcher(|url, _done| panic!("unexpected fetch for overflowing range: {url}"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        read("https://example.invalid/a.pmtiles", u64::MAX, 16, Box::new(move |r| tx.send(r).unwrap()));
+        let err = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap_err();
+        assert!(err.contains("overflows"), "{err}");
+    }
+
+    #[test]
+    fn check_local_path_rejects_mixed_separators_and_drive_relative() {
+        for good in [
+            "/data/a.pmtiles",
+            "C:\\data\\a.pmtiles",
+            "C:/data/a.pmtiles",
+            "file:///data/a.pmtiles",
+            "file:///C:/data/a.pmtiles",
+            "file:///C:\\data\\a.pmtiles",
+        ] {
+            assert!(check_local(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "\\\\server\\share\\a.pmtiles",
+            "//server/share/a.pmtiles",
+            "/\\server\\share\\a.pmtiles",
+            "\\/server/share/a.pmtiles",
+            "file://server/share/a.pmtiles",
+            "file:////server/share/a.pmtiles",
+            "file:///\\\\server\\share\\a.pmtiles",
+            "file:///\\server\\share\\a.pmtiles",
+            "file://\\/server/share/a.pmtiles",
+            "C:map.pmtiles",
+            "file:///C:map.pmtiles",
+            "relative.pmtiles",
+        ] {
+            assert!(check_local(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn untracked_ready_archive_reloads_after_epoch_floor_reclaim() {
+        let _turn = crate::cache::turn();
+        crate::cache::clear();
+        let dir = std::env::temp_dir().join(format!("rustgis-pmtiles-floor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = archive(&[(0, 0, 0, b"tile-payload".to_vec())], 2, false, "{}");
+        let path = dir.join("ready.pmtiles");
+        std::fs::write(&path, &bytes).unwrap();
+        let tile = format!("pmtiles:0/0/0@{}", path.display());
+        assert_eq!(get(&tile).unwrap(), b"tile-payload");
+        // Advance ArchiveEpochs past reclaim so floor increases for untracked archives.
+        for i in 0..=(crate::cache::MAX_ARCHIVE_EPOCHS + 8) {
+            crate::cache::reload_archive(&format!("https://example.test/reloaded-floor-{i}.pmtiles"));
+        }
+        // The previously Ready archive must reload cleanly under the new floor instead of DROPPED.
+        assert_eq!(get(&tile).unwrap(), b"tile-payload");
+        crate::cache::clear();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn peek_info_reports_cache_state_without_starting_a_read() {
+        struct Remove(&'static str);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                archives().lock().unwrap_or_else(|e| e.into_inner()).remove(self.0);
+            }
+        }
+        let _turn = crate::cache::turn();
+        crate::cache::clear();
+        crate::cache::set_fetcher(|url, _done| panic!("peek_info must not fetch {url}"));
+        let url = "https://example.invalid/peek-info-test.pmtiles";
+        let _cleanup = Remove(url);
+        assert!(loaded_info(url).unwrap().is_none());
+        assert!(matches!(peek_info(url), CachedInfo::Absent));
+        assert!(!archives().lock().unwrap().contains_key(url), "peek_info must not insert Loading");
+        archives().lock().unwrap().insert(url.into(), State::Loading(Vec::new()));
+        assert!(matches!(peek_info(url), CachedInfo::Loading));
+        let ready = Arc::new(Info {
+            tile_type: TileType::Mvt,
+            min_zoom: 0,
+            max_zoom: 0,
+            bounds: [-180.0, -85.0, 180.0, 85.0],
+            metadata: Value::Null,
+            vector_layers: Vec::new(),
+            root: Arc::new(Vec::new()),
+            leaf_offset: 0,
+            leaf_length: 0,
+            data_offset: 0,
+            data_length: 0,
+            internal: Compression::None,
+            tile: Compression::None,
+            epoch: 0,
+            validators: Arc::default(),
+            metadata_matches: true,
+        });
+        archives().lock().unwrap().insert(url.into(), State::Ready(Arc::clone(&ready)));
+        match peek_info(url) {
+            CachedInfo::Ready(got) => assert!(Arc::ptr_eq(&ready, &got)),
+            other => panic!("expected Ready, got {other:?}"),
+        }
+        archives().lock().unwrap().insert(url.into(), State::Failed("boom".into(), Instant::now()));
+        match peek_info(url) {
+            CachedInfo::Failed(msg) => assert_eq!(msg, "boom"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

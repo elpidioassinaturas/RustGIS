@@ -59,7 +59,7 @@ pub(crate) struct Snapped {
 
 /// The row of layer `id` holding the feature `feature`, if it is still there.
 pub(crate) fn row_of(app: &RustGisApp, id: u32, feature: u64) -> Option<usize> {
-    app.session.map().layer(id)?.dataset.features.iter().position(|f| f.id == feature)
+    app.session.map().layer(id)?.dataset.features.rows().position(|f| f.id() == feature)
 }
 
 /// The shape of the feature in row `row` of layer `id`, in longitude/latitude, as edits give it.
@@ -67,12 +67,34 @@ pub(crate) fn shape(app: &RustGisApp, id: u32, row: usize) -> Option<Geometry> {
     shape_ref(app, id, row).map(std::borrow::Cow::into_owned)
 }
 
-/// [`shape`], borrowed while the layer's coordinates are longitude/latitude (as every layer's are
-/// today): what is drawn and checked each frame isn't copied for it. Converted from the layer's
-/// own coordinates otherwise; `None` when it can't be.
+/// [`shape`], borrowed while the layer's coordinates are longitude/latitude: what is drawn and
+/// checked each frame isn't copied for it. Converted from the layer's own coordinates otherwise;
+/// `None` when it can't be (for a feature whose place can't be given in longitude/latitude,
+/// [`unplaced`] says why).
 pub(crate) fn shape_ref(app: &RustGisApp, id: u32, row: usize) -> Option<std::borrow::Cow<'_, Geometry>> {
     let l = app.session.map().layer(id)?;
-    l.dataset.geometry_to_lonlat(l.dataset.features.get(row)?.geometry.as_ref()?).ok()
+    match l.dataset.features.geometry(row)? {
+        std::borrow::Cow::Borrowed(g) => l.dataset.geometry_to_lonlat(g).ok(),
+        // A row built for this call: kept as it is when it is already in longitude/latitude.
+        std::borrow::Cow::Owned(g) => {
+            let converted = match l.dataset.geometry_to_lonlat(&g).ok()? {
+                std::borrow::Cow::Owned(converted) => Some(converted),
+                std::borrow::Cow::Borrowed(_) => None,
+            };
+            Some(std::borrow::Cow::Owned(converted.unwrap_or(g)))
+        }
+    }
+}
+
+/// Why the shape of the feature in row `row` of layer `id` can't be edited here ([`shape_ref`] is
+/// `None`): one of its places can't be given in longitude/latitude, said naming the layer and the
+/// feature. `None` when it can be, or the row is gone.
+pub(crate) fn unplaced(app: &RustGisApp, id: u32, row: usize) -> Option<String> {
+    let l = app.session.map().layer(id)?;
+    let f = l.dataset.features.row(row)?;
+    let g = f.geometry()?;
+    l.dataset.feature_to_lonlat(f.id(), &g).err()?;
+    Some(rustgis_ui_egui::unplaced_feature_notice(&l.name, f.id(), &l.dataset.coord_crs().label()))
 }
 
 /// Whether putting vertex `v` of `shape` at `at` (`move`), or a new one there after it
@@ -100,7 +122,7 @@ pub(crate) fn feature_at_cross(app: &mut RustGisApp, id: u32) -> Option<u64> {
     let (at, tolerance) = (map.camera.center, f64::from(REACH) * map.camera.res);
     let scale = app.session.scale();
     let (layer, row) = app.session.map_mut().hit(at, tolerance, scale, |l| l.id == id)?;
-    app.session.map().layer(layer)?.dataset.features.get(row).map(|f| f.id)
+    app.session.map().layer(layer)?.dataset.features.row(row).map(|f| f.id())
 }
 
 /// The vertex of `shape` nearest the screen point `cross`, within [`REACH`].
@@ -135,6 +157,11 @@ pub(crate) fn snapped_to(kind: &str) -> &'static str {
     match kind {
         "vertex" => tl!("snapped to a vertex"),
         "end" => tl!("snapped to a line's end"),
+        "midpoint" => tl!("snapped to a midpoint"),
+        "intersection" => tl!("snapped to an intersection"),
+        "center" => tl!("snapped to a circle's center"),
+        "quadrant" => tl!("snapped to a circle's quadrant point"),
+        "geometricCenter" => tl!("snapped to a polygon's centroid"),
         _ => tl!("snapped to an edge"),
     }
 }
@@ -252,5 +279,32 @@ pub(crate) fn status(kind: GeometryType, shape: &Geometry, picked: Option<Vertex
             &[("n", &(n + 1).to_string()), ("all", &vertices.len().to_string())],
         ),
         None => tl!("Put the cross on a vertex and pick it.").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod snapped_to_tests {
+    use super::snapped_to;
+
+    /// The sheet says what each kind of snap target is, and an edge by default.
+    #[test]
+    fn the_sheet_names_every_kind_of_snap_target() {
+        let said: Vec<&str> = ["vertex", "end", "midpoint", "intersection", "center", "quadrant", "geometricCenter", "edge"]
+            .iter()
+            .map(|kind| snapped_to(kind))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "snapped to a vertex",
+                "snapped to a line's end",
+                "snapped to a midpoint",
+                "snapped to an intersection",
+                "snapped to a circle's center",
+                "snapped to a circle's quadrant point",
+                "snapped to a polygon's centroid",
+                "snapped to an edge",
+            ]
+        );
     }
 }

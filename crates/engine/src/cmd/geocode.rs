@@ -1,6 +1,6 @@
 //! Geocoding: finding a place by name, and turning a table's addresses into points.
 
-use rustgis_data::{Feature, Field, FieldType, Geometry, GeometryType, Value as Attr};
+use rustgis_data::{Field, FieldType, Geometry, GeometryType, Value as Attr};
 use rustgis_geom::{Coord, Extent};
 use serde_json::{Value, json};
 
@@ -10,13 +10,45 @@ use crate::{CmdResult, CommandSpec as C, Session};
 
 pub fn commands() -> Vec<C> {
     vec![
-        C::new("map.findPlace", "By Place or Address…", "Home › Navigate › Locate", find_place).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
+        C::new("map.findPlace", "By Place or Address…", "Home › Navigate › Locate", find_place).on_a_copy(crate::OnACopy::Yes).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
             r#"{"query": "a place or an address", "provider"?: "nominatim" (OpenStreetMap, default) | "photon" | "census" (U.S. street addresses, current address ranges) | "locatieserver" (PDOK, the Netherlands' addresses and places), "url"?: "a geocoding server of your own", "limit"?: 1–20, "go"?: bool (zooms to the first, default true)}"#,
         ),
+        C::new("map.reverseGeocode", "Address at a Point", "Home › Navigate › Locate", reverse_geocode).view().on_a_copy(crate::OnACopy::Yes).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
+            r#"{"lon": number, "lat": number, "provider"?: "nominatim" (OpenStreetMap, default) | "photon", "url"?: "a geocoding server of your own"}"#,
+        ),
         C::new("layer.geocode", "Geocode Addresses", "Home › Add › Add Data", geocode).inputs(source_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"table"?: name|id (a standalone table, such as a CSV of addresses), "layer"?: name|id (or the active layer), "address": field | [fields] (joined with commas, such as street, city, country), "provider"?: "nominatim" | "photon" | "census" (U.S. street addresses, current address ranges) | "locatieserver" (PDOK, Dutch addresses; up to 10,000 a run), "url"?: "a geocoding server of your own (more than 100 addresses with nominatim or photon)", "name"?: text, "places"?: "answers already looked up, {address: {lon, lat, name} | null} (the app's background run; nothing is fetched)"}"#,
+            r#"{"table"?: name|id (a standalone table, such as a CSV of addresses), "layer"?: name|id (or the active layer), "address": field | [fields] (joined with commas, such as street, city, country), "provider"?: "nominatim" | "photon" | "census" (U.S. street addresses, current address ranges; up to 10,000 a run) | "locatieserver" (PDOK, Dutch addresses; up to 10,000 a run), "url"?: "a geocoding server of your own (more than 100 addresses with nominatim or photon)", "name"?: text, "places"?: "answers already looked up, {address: {lon, lat, name} | null} (the app's background run; nothing is fetched, and an address left out is one whose lookup failed)"}"#,
         ),
     ]
+}
+
+/// The answers a script's worker fetched for its lines, by request, for the run that lands to take
+/// instead of asking again on the window thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum Ahead {
+    Recording(Vec<Answered>),
+    Taking(std::collections::VecDeque<Answered>),
+}
+
+/// A request and what it answered.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type Answered = (String, Result<Vec<u8>, String>);
+
+/// What `url` answers: the worker's answer when there is one, else asked here and now.
+#[cfg(not(target_arch = "wasm32"))]
+fn fetched(s: &mut Session, url: &str) -> Result<Vec<u8>, String> {
+    use crate::render::rustgis_tiles::cache::{BLOCKING_TIMEOUT, MAX_DOWNLOAD, download_blocking_within};
+    if let Some(Ahead::Taking(answers)) = &mut s.geocodes_ahead
+        && answers.front().is_some_and(|(asked, _)| asked == url)
+        && let Some((_, answer)) = answers.pop_front()
+    {
+        return answer;
+    }
+    let answer = download_blocking_within(url, MAX_DOWNLOAD, BLOCKING_TIMEOUT);
+    if let Some(Ahead::Recording(answers)) = &mut s.geocodes_ahead {
+        answers.push((url.to_string(), answer.clone()));
+    }
+    answer
 }
 
 /// The geocoder a command names.
@@ -31,12 +63,20 @@ pub fn place_json(p: &Place) -> Value {
 
 /// Zooms to a place: its extent, or around its point.
 pub fn go_to_place(s: &mut Session, p: &Place) {
-    let e = match p.bbox {
+    match p.bbox {
         // A city's extent, not a country's whole territory with its islands: no wider than 40°.
-        Some([w, south, e, n]) if e > w && n > south && e - w < 40.0 && n - south < 40.0 => Extent::new(w, south, e, n),
-        _ => Extent::new(p.lon - 0.01, p.lat - 0.01, p.lon + 0.01, p.lat + 0.01),
-    };
-    s.zoom_to(&e);
+        Some([w, south, e, n]) if e > w && n > south && e - w < 40.0 && n - south < 40.0 => {
+            s.zoom_to(&Extent::new(w, south, e, n));
+        }
+        // No extent: a point, at the point scale when there is one.
+        None => {
+            s.zoom_to_point(Coord::new(p.lon, p.lat), &Extent::new(p.lon - 0.01, p.lat - 0.01, p.lon + 0.01, p.lat + 0.01));
+        }
+        // An extent too wide (or not one): around its point, as before; it isn't a point.
+        Some(_) => {
+            s.zoom_to(&Extent::new(p.lon - 0.01, p.lat - 0.01, p.lon + 0.01, p.lat + 0.01));
+        }
+    }
 }
 
 fn find_place(s: &mut Session, p: &Value) -> CmdResult {
@@ -50,9 +90,12 @@ fn find_place(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let found = crate::render::rustgis_tiles::geocode::search_blocking(&g, query, limit)?;
+        g.check_query(query)?;
+        let mut found = g.read(&fetched(s, &g.url(query, limit))?)?;
+        // Census has no result-limit parameter; honour the command's limit locally too.
+        found.limit(limit);
         if found.skipped > 0 {
-            s.warn(skipped_notice(found.skipped));
+            s.say(skipped_notice(found.skipped));
         }
         if found.limited > 0 {
             s.notify(format!("Search candidates not shown: {} (limit {limit}).", found.limited), false);
@@ -64,6 +107,32 @@ fn find_place(s: &mut Session, p: &Value) -> CmdResult {
             go_to_place(s, first);
         }
         Ok(json!({"count": places.len(), "places": places.iter().map(place_json).collect::<Vec<_>>()}))
+    }
+}
+
+/// The address at a point. `distanceMeters` says how far from the point the place found is: a
+/// geocoder answers with the nearest thing it knows, which may not be there.
+fn reverse_geocode(s: &mut Session, p: &Value) -> CmdResult {
+    let at = f(p, "lon").zip(f(p, "lat")).filter(|(lon, lat)| (-180.0..=180.0).contains(lon) && (-90.0..=90.0).contains(lat));
+    let Some((lon, lat)) = at else {
+        return Err("lon and lat are required, within ±180 and ±90 (in the app, right-click the map and pick Find Address Here)".into());
+    };
+    if !s.map().body().is_earth() {
+        return Err("addresses are found on maps of the Earth only".into());
+    }
+    let g = geocoder(p)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (lon, lat, g);
+        Err("in the web app, find an address from the map's right-click menu".into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(place) = g.read_reverse(&fetched(s, &g.reverse_url(lon, lat)?)?)? else {
+            return Ok(json!({"found": false}));
+        };
+        let distance = rustgis_geom::wgs84_distance_m(Coord::new(lon, lat), Coord::new(place.lon, place.lat)).round();
+        Ok(json!({"found": true, "place": place_json(&place), "distanceMeters": distance}))
     }
 }
 
@@ -137,8 +206,11 @@ pub fn addresses(s: &Session, p: &Value) -> Result<(Vec<String>, Vec<String>), S
 
 /// What a run says of the places the geocoder answered with but gave no usable position for
 /// (they are left out, so an address may be "not found" because of them).
-pub fn skipped_notice(n: usize) -> String {
-    format!("{n} of the geocoder's places had no usable position (no coordinate, or an unreadable one) and were left out")
+pub fn skipped_notice(n: usize) -> rustgis_data::loss::Note {
+    rustgis_data::loss::Note::loss(
+        rustgis_data::loss::LossCode::DroppedFeature,
+        format!("{n} of the geocoder's places had no usable position (no coordinate, or an unreadable one) and were left out"),
+    )
 }
 
 /// The addresses past what a run may send.
@@ -184,7 +256,8 @@ fn rustgis_tiles_max() -> usize {
 }
 
 /// Turns addresses into points; desktop dialogs fetch off-frame and supply `places`.
-/// Keeps every source row and appends its returned name and whether it has a usable point.
+/// Keeps every source row and appends its returned name and whether it has a usable point, or its
+/// lookup failed.
 /// Without `places`, native lookup is synchronous, including the existing Script pane
 /// fallback, with no progress or Cancel. Moving that path off-frame needs cached network
 /// answers for script replay, so requests and later row-dependent commands are not repeated.
@@ -200,7 +273,7 @@ fn geocode(s: &mut Session, p: &Value) -> CmdResult {
             check_batch(&g, distinct.len())?;
             let l = lookup(&g, &distinct)?;
             if l.skipped > 0 {
-                s.warn(skipped_notice(l.skipped));
+                s.say(skipped_notice(l.skipped));
             }
             if l.limited > 0 {
                 s.notify(
@@ -237,29 +310,46 @@ fn geocode(s: &mut Session, p: &Value) -> CmdResult {
     }
     fields.push(Field::new(status_col, FieldType::Text));
     let mut ds = rustgis_data::Dataset::new(name, GeometryType::Point, fields);
-    let (mut matched, mut unmatched) = (0usize, 0usize);
-    for (i, (feat, address)) in src.features.iter().zip(&rows).enumerate() {
-        let place = if address.is_empty() { None } else { found.get(address).and_then(Option::as_ref) };
-        let mut attrs = feat.attrs.clone();
+    let (mut matched, mut unmatched, mut failed) = (0usize, 0usize, 0usize);
+    for (i, (feat, address)) in src.features.rows().zip(&rows).enumerate() {
+        // An address without an answer is one whose lookup failed, not one that wasn't found.
+        let answer = if address.is_empty() { Some(&None) } else { found.get(address) };
+        let place = answer.and_then(Option::as_ref);
+        let mut attrs: Vec<_> = feat.values().map(|v| v.to_value()).collect();
         attrs.resize(src.fields.len(), Attr::Null);
         attrs.push(place.map(|pl| Attr::Text(pl.name.clone())).unwrap_or(Attr::Null));
-        attrs.push(Attr::Text(if place.is_some() { "matched" } else { "unmatched" }.into()));
-        if place.is_some() {
-            matched += 1;
-        } else {
-            unmatched += 1;
-        }
+        let (status, count) = match answer {
+            Some(Some(_)) => ("matched", &mut matched),
+            Some(None) => ("unmatched", &mut unmatched),
+            None => ("failed", &mut failed),
+        };
+        attrs.push(Attr::Text(status.into()));
+        *count += 1;
         // Rows not found stay in the table, without a point.
-        ds.features.push(Feature { id: i as u64, geometry: place.map(|pl| Geometry::Point(Coord::new(pl.lon, pl.lat))), attrs });
+        ds.features.push_parts(i as u64, place.map(|pl| Geometry::Point(Coord::new(pl.lon, pl.lat))), attrs);
     }
+    // With answers given, nothing was asked here to say why a row has none.
+    let missing = (failed > 0 && p.get("places").is_some()).then(|| {
+        format!(
+            "{failed} of {} rows have no answer for their address (its lookup failed, or the address changed after it was sent)",
+            rows.len()
+        )
+    });
     if matched == 0 {
-        return Err("none of the addresses was found".into());
+        return Err(match missing {
+            Some(missing) => format!("none of the addresses was found: {missing}"),
+            None => "none of the addresses was found".into(),
+        });
     }
     let new = super::layer::add_dataset(s, ds);
+    if let Some(missing) = missing {
+        let kept = format!("{missing}; they are in the table without a point, as \"failed\": run again for them");
+        s.say_warning(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedGeometry, kept));
+    }
     if unmatched > 0 {
         s.notify(format!("{unmatched} of {} rows weren't found; they are in the table without a point", rows.len()), false);
     }
-    Ok(json!({"layer": new, "matched": matched, "unmatched": unmatched}))
+    Ok(json!({"layer": new, "matched": matched, "unmatched": unmatched, "failed": failed}))
 }
 
 /// What a run found: each address's place (or none), and the addresses whose requests failed.
@@ -277,6 +367,7 @@ struct Lookup {
 /// Geocodes each address, waiting between requests as the server asks.
 #[cfg(not(target_arch = "wasm32"))]
 fn lookup(g: &Geocoder, distinct: &[String]) -> Result<Lookup, String> {
+    use crate::render::rustgis_tiles::geocode::short_address;
     let mut out = Lookup::default();
     let (mut succeeded, mut in_a_row) = (0usize, 0usize);
     let mut sent = false;
@@ -285,7 +376,7 @@ fn lookup(g: &Geocoder, distinct: &[String]) -> Result<Lookup, String> {
         // isn't a refusal by the server (which would stop the run).
         if let Err(e) = g.check_query(a) {
             out.failed += 1;
-            out.error = Some(e);
+            out.error = Some(format!("{}: {e}", short_address(a)));
             continue;
         }
         if sent {
@@ -303,6 +394,7 @@ fn lookup(g: &Geocoder, distinct: &[String]) -> Result<Lookup, String> {
             // A failed request isn't "not found": it is counted apart, and a server that refuses
             // every request (or starts to, as a rate limit does) stops the run.
             Err(e) => {
+                let e = format!("{}: {e}", short_address(a));
                 in_a_row += 1;
                 out.failed += 1;
                 if in_a_row >= 3 && succeeded == 0 {

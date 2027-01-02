@@ -13,7 +13,7 @@
 
 # The app is WebAssembly, the same on every platform, so it is built once on the build machine's
 # own platform, also when the image is for another (`--platform linux/amd64,linux/arm64`).
-FROM --platform=$BUILDPLATFORM rust:1.99.1-slim@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS build
+FROM --platform=$BUILDPLATFORM rust:1.101.0-slim@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS build
 
 # clang compiles the Zstandard decoder in rustgis-data to WebAssembly; curl downloads Trunk, and
 # crates/render/build.rs uses curl to fetch the Natural Earth sample data it embeds.
@@ -31,7 +31,7 @@ RUN case "$BUILDARCH" in \
       arm64) arch=aarch64; sum=b1d8e60e454f7fc182d9a4d95d1506ffbae947d8ba90f8f6f02da93b60f980f9 ;; \
       *) echo "no Trunk release for BUILDARCH='$BUILDARCH' (BuildKit sets it)" >&2; exit 1 ;; \
     esac \
-    && curl -sSfL -o /tmp/trunk.tar.gz "https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-${arch}-unknown-linux-gnu.tar.gz" \
+    && curl -sSfL --retry 5 --retry-all-errors -o /tmp/trunk.tar.gz "https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-${arch}-unknown-linux-gnu.tar.gz" \
     && echo "${sum}  /tmp/trunk.tar.gz" > /tmp/trunk.sha256 \
     && sha256sum -c /tmp/trunk.sha256 \
     && tar xzf /tmp/trunk.tar.gz -C /usr/local/bin trunk \

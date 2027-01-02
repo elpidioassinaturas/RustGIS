@@ -1,4 +1,5 @@
 //! `table.statistics`: a column's numbers, without an output table or an undo step.
+#![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 use super::*;
 use rustgis_data::{Dataset, Date, Field, FieldType, Geometry, Value as V};
 
@@ -47,6 +48,7 @@ fn a_numeric_column_gives_its_numbers_over_all_rows() {
     assert!((v["stdDev"].as_f64().unwrap() - (8.0f64 / 3.0).sqrt()).abs() < 1e-12, "{v}");
     let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
     assert_eq!(said, ["parcels: 1 value(s) in 'area' that aren't finite numbers (NaN, infinity or other text) left out of the statistics"]);
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedValue)), "each with its code");
     // Without a layer, the active one (the added layer).
     s.active_layer = s.map().layer_by_name("parcels").map(|l| l.id);
     assert_eq!(stats(&mut s, json!({"field": "N"}))["sum"], 100.0);
@@ -140,6 +142,43 @@ fn whole_numbers_added_with_decimals_past_2_53_say_how_many_are_rounded() {
     stats(&mut s, json!({"layer": "w", "field": "x"}));
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert_eq!(said, ["w: 2 whole number(s) in 'x' past 2^53 are rounded in the statistics, because the column also holds decimals"]);
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedRounded)), "each with its code");
+    // Past 2^53 but held exactly (2^54): a sum with decimals that comes out rounded is said
+    // (2^54 + 5.5 is 2^54 + 4 as a decimal); one that comes out exact isn't.
+    let mut s = layer_of("w", fields.clone(), vec![vec![V::Int(5)], vec![V::Float(0.5)], vec![V::Int(1 << 54)]]);
+    let mark = s.notice_mark();
+    assert_eq!(stats(&mut s, json!({"layer": "w", "field": "x"}))["sum"], ((1_i64 << 54) + 4) as f64);
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.contains("the sum of 'x' is rounded"), n.loss())).collect();
+    assert_eq!(said, [(true, Some(rustgis_data::loss::LossCode::ChangedRounded))]);
+    let mut s = layer_of("w", fields.clone(), vec![vec![V::Float(0.0)], vec![V::Int(1 << 54)]]);
+    let mark = s.notice_mark();
+    stats(&mut s, json!({"layer": "w", "field": "x"}));
+    assert!(s.notices_since(mark).is_empty(), "an exact sum says nothing");
+    // Big whole numbers that cancel leave a sum of decimals rounded only as decimals round, which
+    // isn't said.
+    let cancel = vec![vec![V::Int(1 << 54)], vec![V::Int(-(1 << 54))], vec![V::Float(0.1)], vec![V::Float(0.2)]];
+    let mut s = layer_of("w", fields.clone(), cancel);
+    let mark = s.notice_mark();
+    stats(&mut s, json!({"layer": "w", "field": "x"}));
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    // Decimals alone past 2^53 round it the same way, and say so.
+    let mut s = layer_of("w", fields.clone(), vec![vec![V::Float((1_i64 << 54) as f64)], vec![V::Float(0.5)]]);
+    let mark = s.notice_mark();
+    stats(&mut s, json!({"layer": "w", "field": "x"}));
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.loss()).collect();
+    assert_eq!(said, [Some(rustgis_data::loss::LossCode::ChangedRounded)]);
+    // So is the exact sum given where the running one overflows.
+    let huge = || vec![V::Float(f64::MAX), V::Float(f64::MAX), V::Float(-f64::MAX), V::Float(-f64::MAX), V::Int(1 << 54)];
+    let mut rows: Vec<Vec<V>> = huge().into_iter().map(|v| vec![v]).collect();
+    rows.push(vec![V::Float(0.5)]);
+    let mut s = layer_of("w", fields.clone(), rows);
+    let mark = s.notice_mark();
+    stats(&mut s, json!({"layer": "w", "field": "x"}));
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedRounded)),
+        "{:?}",
+        s.notices_since(mark)
+    );
     // The same column with values a decimal holds: nothing said.
     let mut s = layer_of("w", fields, vec![vec![V::Int(5)], vec![V::Float(0.5)]]);
     let mark = s.notice_mark();
@@ -158,6 +197,10 @@ fn a_sum_too_large_for_a_decimal_is_left_out_with_a_notice_and_the_mean_stays_ri
     assert_eq!(v["count"], 2);
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert_eq!(said, ["w: the sum of 'x' is too large to hold as a decimal number (past about 1.8e308) and is left out"]);
+    assert!(
+        s.notices_since(mark).iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult)),
+        "each with its code"
+    );
     // Opposite extremes have a representable deviation, despite their squared spread.
     let mut s = layer_of("w", fields, vec![vec![V::Float(1.7e308)], vec![V::Float(-1.7e308)]]);
     let mark = s.notice_mark();
@@ -237,6 +280,7 @@ fn non_date_cells_in_a_date_field_are_counted_and_said() {
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
     assert_eq!(said.len(), 1);
     assert!(said[0].contains("1 value(s)") && said[0].contains("aren't dates"), "{said:?}");
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedValue)), "each with its code");
     let mut clean = layer_of("w", vec![Field::new("date", FieldType::Date)], vec![vec![V::Date(Date::parse("2026-01-01").unwrap())]]);
     let mark = clean.notice_mark();
     assert_eq!(stats(&mut clean, json!({"layer":"w","field":"date"}))["min"], "2026-01-01");
@@ -256,6 +300,7 @@ fn distinct_texts_are_counted_to_a_bound_and_past_it_the_answer_says_so() {
     assert_eq!(v["max"], "id99999");
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert_eq!(said, ["w: 'id' has more than 100000 distinct values; the distinct count stops at 100000"]);
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedOverLimit)), "each with its code");
     // Exactly the bound: counted whole, nothing said.
     let mut s = layer_of("w", fields, rows(crate::cmd::table_stats::MAX_DISTINCT));
     let mark = s.notice_mark();
@@ -319,6 +364,25 @@ fn the_desktops_count_ahead_is_what_the_command_answers_and_a_changed_layer_is_r
     assert!(e.to_lowercase().contains("cancel") && control.looked() > 0, "{e}");
 }
 
+/// The rows a count still holds are counted in Undo's memory budget while an edit replaces them
+/// and the history is cleared (#4191).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_count_ahead_counts_its_rows_while_an_edit_replaces_them() {
+    use crate::cmd::reads::read_ahead;
+    use rustgis_analysis::control::Control;
+    let mut s = parcels();
+    s.undo_memory.memory = None;
+    let read =
+        read_ahead(&mut s, "table.statistics", &json!({"layer": "parcels", "field": "area"})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("edit.setValue", &json!({"layer": "parcels", "row": 0, "field": "name", "value": "y".repeat(4096)})).unwrap();
+    s.clear_history();
+    let with_read = s.undo_memory.held(&s.project, &[], &[]);
+    drop(read);
+    let without = s.undo_memory.held(&s.project, &[], &[]);
+    assert!(with_read > without, "the read's rows were counted: {with_read} with it, {without} without");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_unprepared_window_thread_refuses_statistics_but_a_prepared_read_lands() {
@@ -350,4 +414,129 @@ fn the_count_ahead_reports_progress_over_every_row() {
         read_ahead(&mut s, "table.statistics", &json!({"layer": "w", "field": "n"})).unwrap().run(&control).unwrap();
         assert_eq!(control.progress(), Some((n as u64, n as u64)), "{n} rows");
     }
+}
+
+/// The four points of #4072: `days` 40 on the last, which `days >= 183` hides.
+fn stations() -> Session {
+    let mut s = Session::new(Project::default());
+    let text = "name,lon,lat,v,days\nA,-43.94,-19.92,6,300\nB,-42.54,-19.47,9,250\nC,-46.87,-17.22,16,197\nD,-43.62,-19.71,33,40\n";
+    s.run("layer.addDataText", &json!({"fileName": "pts.csv", "text": text})).unwrap();
+    s
+}
+
+/// Only the rows the definition query keeps are counted, as Summary Statistics counts them (#4072),
+/// and the answer and a notice say how many it left out.
+#[test]
+fn a_definition_query_leaves_its_hidden_rows_out_as_the_tools_do() {
+    let mut s = stations();
+    s.run("layer.definitionQuery", &json!({"layer": "pts", "where": "days >= 183"})).unwrap();
+    let mark = s.notice_mark();
+    let v = stats(&mut s, json!({"layer": "pts", "field": "v"}));
+    assert_eq!((v["rows"].clone(), v["count"].clone(), v["sum"].clone()), (json!(3), json!(3), json!(31.0)), "{v}");
+    assert!((v["mean"].as_f64().unwrap() - 31.0 / 3.0).abs() < 1e-12, "{v}");
+    assert_eq!((v["definitionQuery"].clone(), v["hiddenByQuery"].clone()), (json!(true), json!(1)));
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said, ["pts: the statistics of 'v' leave out the 1 feature(s) its definition query hides"]);
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "the layer's data is intact");
+    s.run("gp.run", &json!({"tool": "summaryStatistics", "params": {"input": "pts", "field": "v"}})).unwrap();
+    let out = s.project.tables.last().unwrap();
+    assert_eq!(out.value(0, out.field_index("SUM_v").unwrap()), &V::Float(31.0), "the tool's sum is the same");
+    // A text column too.
+    let v = stats(&mut s, json!({"layer": "pts", "field": "name"}));
+    assert_eq!((v["count"].clone(), v["max"].clone(), v["hiddenByQuery"].clone()), (json!(3), json!("C"), json!(1)));
+}
+
+/// "selected" counts the selection within the query: a selected row it hides is left out.
+#[test]
+fn a_selection_is_counted_within_the_definition_query() {
+    let mut s = stations();
+    s.run("layer.definitionQuery", &json!({"layer": "pts", "where": "days >= 183"})).unwrap();
+    s.run("select.rows", &json!({"layer": "pts", "rows": [0, 3, 3], "mode": "new"})).unwrap();
+    let mark = s.notice_mark();
+    let v = stats(&mut s, json!({"layer": "pts", "field": "v", "selected": true}));
+    assert_eq!((v["rows"].clone(), v["sum"].clone(), v["selected"].clone()), (json!(1), json!(6.0), json!(true)), "{v}");
+    assert_eq!((v["definitionQuery"].clone(), v["hiddenByQuery"].clone()), (json!(true), json!(1)));
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said, ["pts: the statistics of 'v' leave out the 1 selected feature(s) its definition query hides"]);
+    // Only hidden rows selected: none counted, each said.
+    s.run("select.rows", &json!({"layer": "pts", "rows": [3], "mode": "new"})).unwrap();
+    let v = stats(&mut s, json!({"layer": "pts", "field": "v", "selected": true}));
+    assert_eq!(
+        (v["rows"].clone(), v["count"].clone(), v["mean"].clone(), v["hiddenByQuery"].clone()),
+        (json!(0), json!(0), Value::Null, json!(1))
+    );
+    // Nothing selected: still no rows, and nothing hidden of them.
+    s.run("select.clear", &Value::Null).unwrap();
+    let mark = s.notice_mark();
+    let v = stats(&mut s, json!({"layer": "pts", "field": "v", "selected": true}));
+    assert_eq!((v["rows"].clone(), v["hiddenByQuery"].clone()), (json!(0), json!(0)));
+    assert!(s.notices_since(mark).is_empty());
+}
+
+/// A layer with no query, or one that keeps every row, is counted whole and says nothing; a query
+/// that no longer reads is not applied, and that is said.
+#[test]
+fn without_a_query_that_hides_rows_every_row_is_counted() {
+    let mut s = stations();
+    for query in ["", "days > 0"] {
+        s.run("layer.definitionQuery", &json!({"layer": "pts", "where": query})).unwrap();
+        let mark = s.notice_mark();
+        let v = stats(&mut s, json!({"layer": "pts", "field": "v"}));
+        assert_eq!((v["rows"].clone(), v["mean"].clone(), v["hiddenByQuery"].clone()), (json!(4), json!(16.0), json!(0)), "{query}");
+        assert_eq!(v["definitionQuery"], !query.is_empty(), "{query}");
+        assert!(s.notices_since(mark).is_empty(), "{query}");
+    }
+    let id = s.map().layer_by_name("pts").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().definition_query = Some("nope >= 183".into());
+    let mark = s.notice_mark();
+    let v = stats(&mut s, json!({"layer": "pts", "field": "v"}));
+    assert_eq!((v["rows"].clone(), v["definitionQuery"].clone(), v["hiddenByQuery"].clone()), (json!(4), json!(false), json!(0)));
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    let why = rustgis_data::rows::Query::compile(Some("nope >= 183"), &s.map().layer(id).unwrap().dataset).err().unwrap();
+    assert_eq!(said, [format!("1 layer with an unreadable definition query; reading without that query: pts: {why}")]);
+    let codes: Vec<_> = s.notices_since(mark).iter().map(|n| n.loss()).collect();
+    assert_eq!(codes, [Some(rustgis_data::loss::LossCode::AssumedNoQuery)]);
+}
+
+/// A count made ahead under one query is refused when it lands under another, as one made under
+/// another selection is.
+#[test]
+fn a_query_changed_while_the_count_ran_is_refused() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let mut s = stations();
+    let p = json!({"layer": "pts", "field": "v"});
+    let read = read_ahead(&mut s, "table.statistics", &p).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("layer.definitionQuery", &json!({"layer": "pts", "where": "days >= 183"})).unwrap();
+    let e = read_land(&mut s, read).unwrap_err();
+    assert_eq!(e, "pts: the layer, its selection or its definition query changed while the statistics were counted: ask again");
+    // Asked again, the count made ahead (the desktop's path) leaves the hidden row out and says so.
+    let read = read_ahead(&mut s, "table.statistics", &p).unwrap().run(&Control::stoppable()).unwrap();
+    let mark = s.notice_mark();
+    let v = read_land(&mut s, read).unwrap();
+    assert_eq!((v["rows"].clone(), v["hiddenByQuery"].clone(), v["sum"].clone()), (json!(3), json!(1), json!(31.0)), "{v}");
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said, ["pts: the statistics of 'v' leave out the 1 feature(s) its definition query hides"]);
+}
+
+/// The definition query is matched inside the count, so its walk over the rows it hides reports
+/// progress and looks at Cancel too, and no list of the rows it keeps is made first.
+#[test]
+fn the_query_is_matched_within_the_counts_progress_and_cancel() {
+    use crate::cmd::reads::read_ahead;
+    use rustgis_analysis::control::Control;
+    // 3,000 rows, the first 2,000 hidden: the count's second look at Cancel (row 1,024) falls among
+    // the hidden rows, so a Cancel there stops the query's walk. Matched before the count, the
+    // query would leave 1,000 rows and a single look, and the count would finish.
+    let rows: Vec<Vec<V>> = (0..3000).map(|i| vec![V::Int(i)]).collect();
+    let mut s = layer_of("w", vec![Field::new("n", FieldType::Integer)], rows);
+    s.run("layer.definitionQuery", &json!({"layer": "w", "where": "n >= 2000"})).unwrap();
+    let control = Control::cancelled_at_look(2);
+    let e = read_ahead(&mut s, "table.statistics", &json!({"layer": "w", "field": "n"})).unwrap().run(&control).err();
+    assert_eq!(e.as_deref(), Some("[error.operation-cancelled] Column Statistics was cancelled 34% of the way through its current step"));
+    let mut s = stations();
+    s.run("layer.definitionQuery", &json!({"layer": "pts", "where": "days >= 183"})).unwrap();
+    let control = Control::stoppable();
+    read_ahead(&mut s, "table.statistics", &json!({"layer": "pts", "field": "v"})).unwrap().run(&control).unwrap();
+    assert_eq!(control.progress(), Some((4, 4)), "every row walked, the hidden one included");
 }

@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 #[serde(deny_unknown_fields)]
 struct Document {
     rustgis_shortcuts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requires: Vec<String>,
     #[serde(deserialize_with = "import_bindings")]
     bindings: Vec<Change>,
 }
@@ -35,6 +37,7 @@ fn import_bindings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
 pub(crate) struct Preview {
     pub text: String,
     pub summary: Value,
+    pub skipped: Vec<Chord>,
 }
 
 /// Route picker and dropped shortcut bytes without allocating a base64 copy of oversized input.
@@ -87,33 +90,71 @@ fn input(p: &Value) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
-/// Validate every record before exposing a preview or changing the live map.
-fn merge(app: &RustGisApp, text: &str) -> Result<(Keymap, Value), String> {
+/// Validate every record before exposing a preview or changing the live map, then apply only
+/// bindings the native menu permits. A skipped assignment cannot displace a current binding.
+fn merge(app: &RustGisApp, text: &str) -> Result<(Keymap, Value, Vec<Chord>), String> {
     if text.len() > MAX_FILE_BYTES {
         return Err(tl!("Shortcut file exceeds the size limit.").into());
     }
-    let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    if value.get("rustgis_shortcuts").and_then(Value::as_u64).is_some_and(|version| version != 1) {
-        return Err(tl!("Unsupported shortcut file version.").into());
-    }
-    let doc: Document = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let doc: Document = match serde_json::from_str(text) {
+        Ok(doc) => doc,
+        Err(err) => {
+            if serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|v| v.get("rustgis_shortcuts").and_then(Value::as_u64))
+                .is_some_and(|version| version != 1)
+            {
+                return Err(tl!("Unsupported shortcut file version.").into());
+            }
+            return Err(err.to_string());
+        }
+    };
     if doc.rustgis_shortcuts != 1 {
         return Err(tl!("Unsupported shortcut file version.").into());
     }
+    let unknown_caps = rustgis_engine::unknown_capabilities(doc.requires.iter().map(String::as_str));
+    if !unknown_caps.is_empty() {
+        return Err(crate::i18n::fmt("This shortcut file needs a newer RustGIS ({caps}).", &[("caps", &unknown_caps.join(", "))]));
+    }
     let changes = serde_json::to_string(&doc.bindings).map_err(|e| e.to_string())?;
+    {
+        let mut checked = app.ui.keymap.clone();
+        if !checked.apply_preferences(&changes) {
+            return Err(tl!("Shortcut file contains invalid or reserved bindings.").into());
+        }
+    }
+    // Validation above includes every record, even those this platform will leave out.
+    let mut skipped = Vec::new();
+    for change in &doc.bindings {
+        let chord = Chord::parse(&change.keys).ok_or(tl!("Invalid shortcut key."))?;
+        if !change.remove && shortcutui::reserved(app, chord, &change.command) {
+            skipped.push(chord);
+        }
+    }
+    let mut kept = Vec::new();
+    let mut assigned = std::collections::HashSet::new();
+    for change in &doc.bindings {
+        let chord = Chord::parse(&change.keys).ok_or(tl!("Invalid shortcut key."))?;
+        // A rejected rebind must not remove its displaced default. After an accepted assignment,
+        // a removal is explicit and stays in the file's order.
+        let blocked = if change.remove {
+            skipped.contains(&chord) && !assigned.contains(&chord)
+        } else {
+            shortcutui::reserved(app, chord, &change.command)
+        };
+        if !blocked {
+            if !change.remove {
+                assigned.insert(chord);
+            }
+            kept.push(change);
+        }
+    }
     let mut merged = app.ui.keymap.clone();
-    if !merged.apply_preferences(&changes) {
+    if !merged.apply_preferences(&serde_json::to_string(&kept).map_err(|e| e.to_string())?) {
         return Err(tl!("Shortcut file contains invalid or reserved bindings.").into());
     }
     if merged.preferences(&Keymap::new(&app.session.registry)).is_none() {
         return Err(tl!("Too many shortcut changes to save.").into());
-    }
-    let mut assigned = std::collections::HashSet::new();
-    for change in &doc.bindings {
-        let chord = Chord::parse(&change.keys).ok_or(tl!("Invalid shortcut key."))?;
-        if !change.remove {
-            assigned.insert(chord);
-        }
     }
     let unknown = assigned
         .iter()
@@ -130,49 +171,53 @@ fn merge(app: &RustGisApp, text: &str) -> Result<(Keymap, Value), String> {
                 .is_some_and(|new| app.ui.keymap.command_for(chord).is_some_and(|old| !old.runs(&new.command, &new.params)))
         })
         .count();
-    Ok((merged, json!({"bindings":doc.bindings.len(), "conflicts":conflicts, "unknown_commands":unknown})))
+    Ok((merged, json!({"bindings":kept.len(), "conflicts":conflicts, "unknown_commands":unknown, "skipped":skipped.len()}), skipped))
 }
 
 /// Include UI actions outside Command Search when recognizing portable command ids.
 fn known(app: &RustGisApp, id: &str) -> bool {
     app.session.registry.get(id).is_some()
         || rustgis_engine::plugins::command(id).is_some()
-        || crate::chrome::UI_COMMANDS.iter().any(|(c, _, _)| *c == id)
-        || matches!(
-            id,
-            "ui.shortcuts"
-                | "ui.commandSearch"
-                | "ui.open"
-                | "ui.save"
-                | "ui.saveAs"
-                | "ui.ribbon"
-                | "ui.identify"
-                | "ui.shortcuts.set"
-                | "ui.shortcuts.reset"
-                | "ui.about"
-                | "ui.pane.contents"
-        )
+        || crate::uicmds::ui_command(id).is_some_and(|command| command.shortcut != crate::uicmds::Shortcut::Unlisted)
 }
 
 /// Export just the overrides, leaving future defaults free to arrive on another device.
 fn document(app: &RustGisApp) -> Result<String, String> {
-    let changes = app.ui.keymap.preferences(&Keymap::new(&app.session.registry)).ok_or(tl!("Too many shortcut changes to save."))?;
-    let bindings = serde_json::from_str(&changes).map_err(|e| e.to_string())?;
-    let text = serde_json::to_string(&Document { rustgis_shortcuts: 1, bindings }).map_err(|e| e.to_string())?;
+    let (requires, bindings) =
+        app.ui.keymap.preference_parts(&Keymap::new(&app.session.registry)).ok_or(tl!("Too many shortcut changes to save."))?;
+    let text = serde_json::to_string(&Document { rustgis_shortcuts: 1, requires, bindings }).map_err(|e| e.to_string())?;
     // Compact output and the metadata allowance let every valid saved configuration export.
     if text.len() > MAX_FILE_BYTES {
         return Err(tl!("Shortcut file exceeds the size limit.").into());
+    }
+    // Verify the final root-object document parses within serde_json's nesting limit for import.
+    if serde_json::from_str::<Document>(&text).is_err() {
+        return Err(tl!("Too many shortcut changes to save.").into());
     }
     Ok(text)
 }
 
 /// UI command boundary: file import previews by default; confirmation commits a complete merge.
+/// Asks where to save the exported shortcuts on the desktop and writes them there.
+#[cfg(not(target_arch = "wasm32"))]
+fn ask_export_path(app: &mut RustGisApp, text: String) -> Result<Value, String> {
+    app.ask_save("rustgis-shortcuts.json", &["json"], tl!("Keyboard shortcuts"), move |_app, picked| {
+        if let Some(path) = picked {
+            rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), text.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        Ok(Value::Null)
+    })
+}
+
 pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
     match id {
         "ui.shortcuts.import" => {
             if p.is_null() || p.as_object().is_some_and(|o| o.is_empty()) {
                 if let Some(open) = &app.services.open_async {
                     app.ui.pending_open = None;
+                    if let Some(snapshot) = &app.services.open_options {
+                        snapshot(&app.ui);
+                    }
                     open("shortcuts");
                     return Ok(Value::Null);
                 }
@@ -182,16 +227,37 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                 return Ok(Value::Null);
             }
             let text = input(p)?;
-            let (merged, summary) = merge(app, &text)?;
+            let (merged, summary, skipped) = merge(app, &text)?;
             if p.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
                 if app.ui.shortcut_preferences_blocked {
                     return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
                 }
-                app.ui.keymap = merged;
-                shortcutui::save(app);
+                if app.ui.shortcut_preferences_overtaken {
+                    return Err(tl!("Another copy of RustGIS changed saved shortcuts; Reset All before importing.").into());
+                }
+                let previous = std::mem::replace(&mut app.ui.keymap, merged);
+                let prev_retry = (app.ui.shortcut_preferences_retry, app.ui.shortcut_preferences_retry_at);
+                match shortcutui::save_checked(app) {
+                    crate::PrefUpdate::Refused => {
+                        app.ui.keymap = previous;
+                        let msg = if app.ui.shortcut_preferences_blocked {
+                            tl!("Reset unreadable saved shortcuts before importing.")
+                        } else {
+                            tl!("Another copy of RustGIS changed saved shortcuts; Reset All before importing.")
+                        };
+                        return Err(msg.into());
+                    }
+                    crate::PrefUpdate::Busy => {
+                        app.ui.keymap = previous;
+                        (app.ui.shortcut_preferences_retry, app.ui.shortcut_preferences_retry_at) = prev_retry;
+                        return Err(tl!("Settings are busy in another window; try importing again.").into());
+                    }
+                    crate::PrefUpdate::Saved | crate::PrefUpdate::Unchanged | crate::PrefUpdate::Failed => {}
+                }
                 app.ui.shortcut_editor.import = None;
+                shortcutui::report_skipped(app, &skipped);
             } else {
-                app.ui.shortcut_editor.import = Some(Preview { text, summary: summary.clone() });
+                app.ui.shortcut_editor.import = Some(Preview { text, summary: summary.clone(), skipped });
                 app.ui.shortcut_editor.open = true;
             }
             Ok(summary)
@@ -208,9 +274,10 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                 }
             } else if !p.get("text").and_then(Value::as_bool).unwrap_or(false) {
                 if let Some(download) = &app.services.download {
-                    download("rustgis-shortcuts.json", text.as_bytes().to_vec())?;
-                } else if let Some(path) = dialogs::pick_save("rustgis-shortcuts.json", &["json"], tl!("Keyboard shortcuts")) {
-                    rustgis_engine::data::io::write_atomic(std::path::Path::new(&path), text.as_bytes()).map_err(|e| e.to_string())?;
+                    download("rustgis-shortcuts.json", std::sync::Arc::new(text.as_bytes().to_vec()))?;
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    ask_export_path(app, text.clone())?;
                 }
             }
             Ok(json!({"text":text}))
@@ -218,7 +285,8 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
         "ui.shortcuts.set" | "ui.shortcuts.reset" => {
             let defaults = Keymap::new(&app.session.registry);
             let mut next = app.ui.keymap.clone();
-            if id == "ui.shortcuts.reset" && p.get("keys").is_none() {
+            let reset_all = id == "ui.shortcuts.reset" && p.get("keys").is_none();
+            if reset_all {
                 if !p.is_null() && !p.as_object().is_some_and(|o| o.is_empty()) {
                     return Err(tl!("Provide keys to reset, or no parameters to reset all.").into());
                 }
@@ -245,11 +313,18 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                     }
                 }
             }
+            if next.bindings.iter().any(|b| shortcutui::reserved(app, b.chord, &b.command)) {
+                return Err(tl!("Invalid or reserved shortcut key.").into());
+            }
             if next.preferences(&defaults).is_none() {
                 return Err(tl!("Too many shortcut changes to save.").into());
             }
             app.ui.keymap = next;
-            shortcutui::save(app);
+            if reset_all {
+                shortcutui::save_reset(app);
+            } else {
+                shortcutui::save(app);
+            }
             app.ui.shortcut_editor.import = None;
             Ok(Value::Null)
         }

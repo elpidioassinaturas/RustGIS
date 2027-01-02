@@ -6,7 +6,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use rustgis_data::Value as Attr;
+use rustgis_data::ValueRef;
 use rustgis_geom::{Coord, Extent, GridError};
 use serde_json::{Value, json};
 
@@ -17,7 +17,7 @@ pub fn commands() -> Vec<C> {
     vec![
         // Not a view command: going to a feature selects it.
         C::new("map.search", "Search", "Map", search_cmd).inputs(search_inputs).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"query": "a latitude and longitude (40.7, -74.0; 40°42'N 74°0'W), a UTM position (33U 412345 5523456; 33 north 412345 5523456) or an MGRS reference (33UVP1234523456; 33U VP 12345 23456), north of 84° N or south of 80° S UPS (north 2077146 1562481) or polar MGRS (Z AC 77146 62481; ZAC7714662481), a layer, a bookmark or a value in a layer's table. Polar text that may be a name or a code (BAG123456) lists table hits first and answers coordinateMayBeText", "limit"?: 1–50, "go"?: true (the first hit) | index}"#,
+            r#"{"query": "a latitude and longitude (40.7, -74.0; 40°42'N 74°0'W), a UTM position (33U 412345 5523456; 33 north 412345 5523456) or an MGRS reference (33UVP1234523456; 33U VP 12345 23456), north of 84° N or south of 80° S UPS (north 2077146 1562481) or polar MGRS (Z AC 77146 62481; ZAC7714662481), an easting and northing with their system as the map's right-click menu copies them (2600000 mE 1200000 mN EPSG:2056; answers positionError when that names no place), a layer, a bookmark or a value in a layer's table. Polar text that may be a name or a code (BAG123456) lists table hits first and answers coordinateMayBeText", "limit"?: 1–50, "go"?: true (the first hit) | index}"#,
         ),
     ]
 }
@@ -61,7 +61,7 @@ impl TileIdentity {
             kind: tile.kind,
             url: (tile.time_url.is_none() && tile.time_urls.is_empty()).then(|| tile.url.clone()),
             time_url: tile.time_url.clone(),
-            dated_sources: digest(&tile.time_urls),
+            dated_sources: digest(&tile.time_urls, &tile.time_public),
             overlay: tile.overlay,
             bounds: tile.bounds,
             layers: tile.layers.clone(),
@@ -74,7 +74,7 @@ impl TileIdentity {
             && self.kind == tile.kind
             && self.url.as_ref().is_none_or(|url| url == &tile.url)
             && self.time_url == tile.time_url
-            && self.dated_sources == digest(&tile.time_urls)
+            && self.dated_sources == digest(&tile.time_urls, &tile.time_public)
             && self.overlay == tile.overlay
             && self.bounds == tile.bounds
             && self.layers == tile.layers
@@ -84,12 +84,13 @@ impl TileIdentity {
 
 /// Digest of a layer's per-date addresses and dates, which stand in for the list itself: two
 /// dated layers that share a name are told apart by their sources, not just by having some.
-fn digest(time_urls: &[(f64, String)]) -> u64 {
+fn digest(time_urls: &[(f64, String)], public: &[f64]) -> u64 {
     let mut h = DefaultHasher::new();
     time_urls.len().hash(&mut h);
     for (date, url) in time_urls {
         date.to_bits().hash(&mut h);
         url.hash(&mut h);
+        rustgis_map::TileLayer::is_public_date(public, *date).hash(&mut h);
     }
     h.finish()
 }
@@ -136,6 +137,11 @@ pub struct Results {
     /// that doesn't hold its northing, square letters the zone doesn't use, `S` that may mean
     /// south); `None` when it isn't written as one, or reads.
     pub grid_error: Option<GridError>,
+    /// Why the query, written as an easting and a northing with their system (as the map's
+    /// right-click menu copies them), names no place: a unit the system doesn't count in, a
+    /// system of the Earth on another body's map, a place outside the system. `None` when it isn't
+    /// written so, or reads.
+    pub position_error: Option<String>,
     /// Whether the coordinate among the hits was read from text that may as well be a name or a
     /// code: a polar (UPS) reference, which starts with a letter (`BAG123456`), unless it is
     /// plainly a place ([`plainly_polar_place`]). The search box still
@@ -167,9 +173,21 @@ fn search_map(map: &rustgis_map::Map, query: &str, limit: usize) -> Results {
     // place comes after their hits, so a feature named so is found first.
     let mut plainly_coordinate = false;
     let mut polar_place = None;
-    if let Some(c) = parse_lat_lon(&q) {
+    // Read once: it may name a system whose conversion is made then, and the search box asks as
+    // you type.
+    let lat_lon = parse_lat_lon(&q);
+    let in_system = if lat_lon.is_none() { super::navigate::read_system_position(map, &q) } else { None };
+    if let Some(c) = lat_lon {
         out.hits.push(Hit::Coordinate { lon: c.x, lat: c.y });
         plainly_coordinate = q.chars().any(|c| matches!(c, '.' | '°' | 'º' | '\'' | '′' | '"' | '″') || c.is_alphabetic());
+    } else if let Some(Ok(c)) = in_system {
+        // An easting and a northing in a named system, as the map's right-click menu copies them
+        // (`2600000 mE  1200000 mN  EPSG:2056`). Plainly one when the system is a code; a name
+        // (`12 34 robinson`) may be a feature's too, so the tables are searched as well.
+        out.hits.push(Hit::Coordinate { lon: c.x, lat: c.y });
+        plainly_coordinate = q.contains(':');
+    } else if let Some(Err(e)) = in_system {
+        out.position_error = Some(e);
     } else if map.body().is_earth() {
         match read_grid_reference(&q) {
             Ok(c) if letter_led(&q) && !plainly_polar_place(&q) => polar_place = Some(c),
@@ -205,13 +223,13 @@ fn search_map(map: &rustgis_map::Map, query: &str, limit: usize) -> Results {
             // The best few: an exact value, then one that starts with the query, then the rest;
             // each feature by its best-matching field.
             let mut best: Vec<(u8, u8, usize, usize)> = Vec::new();
-            for (row, feat) in l.dataset.features.iter().enumerate().take(MAX_ROWS) {
+            for (row, feat) in l.dataset.features.rows().enumerate().take(MAX_ROWS) {
                 let mut mine: Option<(u8, u8, usize, usize)> = None;
-                for (fi, v) in feat.attrs.iter().enumerate() {
+                for (fi, v) in feat.values().enumerate() {
                     let rank = match v {
-                        Attr::Text(t) => rank_text(t, &needle),
-                        Attr::Int(i) => number.filter(|n| *n == *i as f64).map(|_| 0),
-                        Attr::Float(x) => number.filter(|n| n == x).map(|_| 0),
+                        ValueRef::Text(t) => rank_text(t, &needle),
+                        ValueRef::Int(i) => number.filter(|n| *n == i as f64).map(|_| 0),
+                        ValueRef::Float(x) => number.filter(|n| *n == x).map(|_| 0),
                         _ => None,
                     };
                     if let Some(rank) = rank {
@@ -236,14 +254,14 @@ fn search_map(map: &rustgis_map::Map, query: &str, limit: usize) -> Results {
                 out.partial.push(l.id);
             }
             for (_, _, row, fi) in best {
-                let Some(feat) = l.dataset.features.get(row) else { continue };
-                let Some(v) = feat.attrs.get(fi) else { continue };
+                let Some(feat) = l.dataset.features.row(row) else { continue };
+                let Some(v) = feat.values().nth(fi) else { continue };
                 let field = l.dataset.fields.get(fi).map(|f| f.display().to_string()).unwrap_or_default();
                 let value: String = v.to_string().chars().take(MAX_CHARS).collect();
                 let name = name_fi
                     .filter(|n| *n != fi)
-                    .and_then(|n| feat.attrs.get(n))
-                    .filter(|v| !matches!(v, Attr::Null))
+                    .and_then(|n| feat.values().nth(n))
+                    .filter(|v| !matches!(v, ValueRef::Null))
                     .map(|v| v.to_string().chars().take(MAX_CHARS).collect());
                 out.hits.push(Hit::Feature { layer: l.id, layer_name: l.name.clone(), row, field, value, name });
             }
@@ -308,15 +326,23 @@ fn contains_ci(t: &str, needle: &str) -> bool {
 pub fn go_to(s: &mut Session, hit: &Hit) -> CmdResult {
     match hit {
         Hit::Coordinate { lon, lat } => {
-            s.zoom_to(&around(Coord::new(*lon, *lat)));
+            let at = Coord::new(*lon, *lat);
+            s.zoom_to_point(at, &around(at));
             Ok(Value::Null)
         }
         Hit::Layer { id, name } => {
             let e = s.map().layer(*id).map(|l| l.shown_extent()).ok_or_else(|| format!("no layer '{name}'"))?;
             s.active_layer = Some(*id);
             if !e.is_empty() {
-                s.zoom_to(&e);
+                if e.width() == 0.0 && e.height() == 0.0 {
+                    s.zoom_to_point(e.center(), &e);
+                } else {
+                    s.zoom_to(&e);
+                }
             }
+            // Not measured here: a layer read in place with a query is zoomed to what was measured
+            // last, else to whole, and says so (#4301).
+            super::shown::say_whole(s, *id);
             Ok(Value::Null)
         }
         Hit::Tile { index, identity, name, .. } => {
@@ -340,7 +366,11 @@ pub fn go_to(s: &mut Session, hit: &Hit) -> CmdResult {
             let e = s.map().layer(*layer).map(|l| l.rows_extent([*row])).unwrap_or_default();
             // A feature without a shape (a table row) is still selected.
             if !e.is_empty() {
-                s.zoom_to(&if e.width() == 0.0 && e.height() == 0.0 { around(e.center()) } else { e });
+                if e.width() == 0.0 && e.height() == 0.0 {
+                    s.zoom_to_point(e.center(), &around(e.center()));
+                } else {
+                    s.zoom_to(&e);
+                }
             }
             Ok(Value::Null)
         }
@@ -348,7 +378,7 @@ pub fn go_to(s: &mut Session, hit: &Hit) -> CmdResult {
 }
 
 /// A town-sized view around a point (about 1:150,000 on a screen).
-fn around(c: Coord) -> Extent {
+pub(crate) fn around(c: Coord) -> Extent {
     Extent::new(c.x - 0.05, c.y - 0.04, c.x + 0.05, c.y + 0.04)
 }
 
@@ -368,10 +398,17 @@ fn search_request(map: &rustgis_map::Map, p: &Value) -> Result<(Results, Option<
         ),
     };
     if let Some(i) = pick {
-        r.hits.get(i).ok_or_else(|| match (r.hits.is_empty(), r.grid_error) {
-            (true, Some(e)) => format!("nothing matches '{query}': as a grid reference, {e}"),
-            (true, None) => format!("nothing matches '{query}'"),
-            (false, _) => format!("no hit {i}"),
+        r.hits.get(i).ok_or_else(|| match (r.hits.is_empty(), r.grid_error, &r.position_error) {
+            (true, Some(e), _) => format!("nothing matches '{query}': as a grid reference, {e}"),
+            (true, None, Some(e)) => {
+                if rustgis_data::error::ErrorCode::from_message(e).is_some() {
+                    rustgis_data::error::ErrorCode::with_context(e, format!("nothing matches '{query}': as a position"))
+                } else {
+                    format!("nothing matches '{query}': as a position, {e}")
+                }
+            }
+            (true, None, None) => format!("nothing matches '{query}'"),
+            (false, ..) => format!("no hit {i}"),
         })?;
     }
     Ok((r, pick))
@@ -404,6 +441,9 @@ fn search_cmd(s: &mut Session, p: &Value) -> CmdResult {
     let mut out = json!({"hits": r.hits.iter().map(Hit::to_json).collect::<Vec<_>>(), "partial": r.partial});
     if let Some(e) = r.grid_error {
         out["gridError"] = json!(e.to_string());
+    }
+    if let Some(e) = &r.position_error {
+        out["positionError"] = json!(e);
     }
     if r.coordinate_may_be_text {
         // The coordinate hit came from polar grid text that may as well be a name or a code.
@@ -1365,5 +1405,178 @@ mod tests {
         assert!(search_cmd(&mut s, &json!({"query": "Tokyo", "go": 0.0})).is_ok());
         let e = search_cmd(&mut s, &json!({"query": "Tokyo", "go": -1.5})).err().unwrap_or_default();
         assert!(e.starts_with("go is"), "{e}");
+    }
+
+    /// A lone point goes to the Point Scale setting, not to a neighbourhood (#2894); with none set,
+    /// as before.
+    #[test]
+    fn going_to_a_lone_point_takes_the_point_scale() {
+        let run = |scale: Option<f64>| {
+            let mut s = Session::new(crate::sample::world_project());
+            s.view_size = (1000.0, 700.0);
+            s.set_point_scale(scale).unwrap();
+            search_cmd(&mut s, &json!({"query": "Tokyo", "go": true})).unwrap();
+            let at = s.map().layers.iter().find(|l| !l.selection.is_empty()).map(|l| l.rows_extent(l.selection.iter().copied()).center());
+            (s, at.unwrap())
+        };
+        let (automatic, tokyo) = run(None);
+        assert!(automatic.map().scale() > 10_000.0, "a neighbourhood: {}", automatic.map().scale());
+        let (s, _) = run(Some(1000.0));
+        let want = s.map().to_map(tokyo).unwrap();
+        let center = s.map().camera.center;
+        assert!((s.map().scale() - 1000.0).abs() < 0.5, "1:{}", s.map().scale());
+        assert!((center.x - want.x).abs() < 1e-6 && (center.y - want.y).abs() < 1e-6, "{center:?} {want:?}");
+    }
+
+    /// One point layer, one feature, at lon/lat.
+    fn one_point(s: &mut Session, lon: f64, lat: f64) -> u32 {
+        let mut ds = rustgis_data::Dataset::new("Lone", rustgis_data::GeometryType::Point, Vec::new());
+        ds.push(Some(rustgis_data::Geometry::Point(Coord::new(lon, lat))), Vec::new());
+        crate::cmd::layer::add_dataset(s, ds)
+    }
+
+    #[test]
+    fn zoom_to_selection_and_layer_take_a_lone_point_to_the_point_scale() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(2500.0)).unwrap();
+        let id = one_point(&mut s, 10.0, 20.0);
+        s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
+        assert!((s.map().scale() - 2500.0).abs() < 0.5, "layer: 1:{}", s.map().scale());
+        s.run("map.zoomFull", &json!({})).unwrap();
+        s.run("select.all", &json!({"layer": id})).unwrap();
+        s.run("select.zoomTo", &json!({})).unwrap();
+        assert!((s.map().scale() - 2500.0).abs() < 0.5, "selection: 1:{}", s.map().scale());
+        // More than one place is fitted, not taken to the setting.
+        s.run("map.zoomFull", &json!({})).unwrap();
+        s.run("layer.zoomTo", &json!({"layer": ["Cities", "Lone"]})).unwrap();
+        assert!(s.map().scale() > 100_000.0, "1:{}", s.map().scale());
+    }
+
+    #[test]
+    fn the_point_scale_refuses_what_is_not_a_scale() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.set_point_scale(Some(1000.0)).unwrap();
+        for bad in [0.0, -5.0, 0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, 2e9] {
+            assert!(s.set_point_scale(Some(bad)).is_err(), "{bad}");
+            assert_eq!(s.point_scale(), Some(1000.0), "{bad}");
+        }
+        s.set_point_scale(Some(1.0)).unwrap();
+        s.set_point_scale(Some(1e9)).unwrap();
+        s.set_point_scale(None).unwrap();
+        assert_eq!(s.point_scale(), None);
+    }
+
+    #[test]
+    fn a_point_the_map_cannot_show_leaves_the_view_and_says_so() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        let before = s.map().camera;
+        s.zoom_to_point(Coord::new(10.0, 89.0), &Extent::new(9.99, 88.99, 10.01, 89.01));
+        assert_eq!(s.map().camera, before);
+        assert!(s.notices.iter().any(|n| n.text.contains("beyond what the map's projection shows")), "{:?}", s.notices);
+    }
+
+    #[test]
+    fn a_globe_keeps_the_neighbourhood() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.run("map.projection", &json!({"type": "globe"})).unwrap();
+        s.set_point_scale(Some(1000.0)).unwrap();
+        assert!(s.zoom_to_point(Coord::new(10.0, 20.0), &Extent::new(9.9, 19.9, 10.1, 20.1)));
+        let mut automatic = Session::new(crate::sample::world_project());
+        automatic.view_size = (1000.0, 700.0);
+        automatic.run("map.projection", &json!({"type": "globe"})).unwrap();
+        automatic.zoom_to(&Extent::new(9.9, 19.9, 10.1, 20.1));
+        assert_eq!(s.map().camera, automatic.map().camera);
+    }
+
+    #[test]
+    fn a_scale_the_camera_cannot_reach_is_said() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        s.zoom_to_point(Coord::new(10.0, 20.0), &Extent::new(9.9, 19.9, 10.1, 20.1));
+        assert!(!s.notices.iter().any(|n| n.text.contains("can't zoom")), "{:?}", s.notices);
+        s.set_point_scale(Some(1e9)).unwrap();
+        s.zoom_to_point(Coord::new(10.0, 20.0), &Extent::new(9.9, 19.9, 10.1, 20.1));
+        assert!(s.notices.iter().any(|n| n.text.starts_with("The map can't zoom to 1:1000000000; it zoomed to 1:")), "{:?}", s.notices);
+    }
+
+    #[test]
+    fn a_place_without_an_extent_goes_to_the_point_scale() {
+        use crate::render::rustgis_tiles::geocode::Place;
+        let place = |bbox| Place { name: "Here".into(), lon: 10.0, lat: 20.0, bbox };
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        crate::cmd::geocode::go_to_place(&mut s, &place(None));
+        assert!((s.map().scale() - 1000.0).abs() < 0.5, "1:{}", s.map().scale());
+        crate::cmd::geocode::go_to_place(&mut s, &place(Some([9.0, 19.0, 11.0, 21.0])));
+        assert!(s.map().scale() > 10_000.0, "1:{}", s.map().scale());
+        // An extent too wide to fit is not a point: around it, as with Automatic.
+        let wide = place(Some([-125.0, 25.0, -65.0, 50.0]));
+        crate::cmd::geocode::go_to_place(&mut s, &wide);
+        let mut automatic = Session::new(crate::sample::world_project());
+        automatic.view_size = (1000.0, 700.0);
+        crate::cmd::geocode::go_to_place(&mut automatic, &wide);
+        assert_eq!(s.map().camera, automatic.map().camera);
+    }
+
+    /// Only Zoom To Selection, Zoom To Layer and a search take one point to the setting: Full
+    /// Extent and the framing of a layer just added keep the neighbourhood, as before.
+    #[test]
+    fn full_extent_and_adding_a_layer_keep_the_neighbourhood_of_a_lone_point() {
+        let frame = |scale: Option<f64>| {
+            let mut s = Session::new(crate::Project::default());
+            s.view_size = (1000.0, 700.0);
+            s.set_point_scale(scale).unwrap();
+            let id = one_point(&mut s, 10.0, 20.0);
+            let added = s.map().camera;
+            s.run("map.zoomFull", &json!({})).unwrap();
+            let full = s.map().camera;
+            (id, added, full)
+        };
+        let (_, added, full) = frame(None);
+        let (_, set_added, set_full) = frame(Some(1000.0));
+        assert_eq!(added, set_added, "adding the layer");
+        assert_eq!(full, set_full, "Full Extent");
+    }
+
+    #[test]
+    fn a_search_hit_that_is_a_one_point_layer_takes_the_point_scale() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (1000.0, 700.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        one_point(&mut s, 10.0, 20.0);
+        s.run("map.zoomFull", &json!({})).unwrap();
+        let v = search_cmd(&mut s, &json!({"query": "Lone", "go": 0})).unwrap();
+        assert_eq!(v["hits"][0]["kind"], "layer", "{v}");
+        assert!((s.map().scale() - 1000.0).abs() < 0.5, "1:{}", s.map().scale());
+    }
+
+    #[test]
+    fn a_projected_map_goes_to_the_point_scale_too() {
+        for system in ["EPSG:2056", "EPSG:3857"] {
+            let mut s = Session::new(crate::sample::world_project());
+            s.view_size = (1000.0, 700.0);
+            s.run("map.projection", &json!({"type": system})).unwrap();
+            s.set_point_scale(Some(2000.0)).unwrap();
+            let id = one_point(&mut s, 8.0, 47.0);
+            s.run("map.zoomFull", &json!({})).unwrap();
+            s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
+            assert!((s.map().scale() - 2000.0).abs() < 1.0, "{system}: 1:{}", s.map().scale());
+        }
+    }
+
+    #[test]
+    fn a_view_without_size_is_not_moved() {
+        let mut s = Session::new(crate::sample::world_project());
+        s.view_size = (0.0, 0.0);
+        s.set_point_scale(Some(1000.0)).unwrap();
+        let before = s.map().camera;
+        assert!(!s.zoom_to_point(Coord::new(10.0, 20.0), &Extent::new(9.9, 19.9, 10.1, 20.1)));
+        assert_eq!(s.map().camera, before);
     }
 }

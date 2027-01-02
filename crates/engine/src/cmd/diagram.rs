@@ -26,7 +26,7 @@ pub fn commands() -> Vec<C> {
             .inputs(super::Inputs::single_layer)
             .when(need_feature_layer)
             .params(
-                r##"{"layer"?, "kind": "pie"|"bar", "fields": [numeric field names, or {"field": name, "color"?: "#RRGGBB"|"#RRGGBBAA"}] (a slice or bar each, in order; colours default to the palette new layers take), "size"?: points (fixed: a pie's radius or a bar chart's height, the same for every feature) | {"from"?: points (default 6), "to"?: points (default 40)} (grown with the categories' sum, square-root scaled as Proportional symbols are; the default), "startAngle"?: degrees clockwise from north (a pie's first slice; default 0), "labels"?: "none"|"value"|"percent"|"both" (what each slice or bar says beside it: its value in the legend's number format, its share of the total in percent, or both; default "none"), "background"?: "#RRGGBB"|"#RRGGBBAA"|null (the disc or box behind the chart; default none), "outline"?: {"color"?: "#RRGGBB"|"#RRGGBBAA" (default #4D4D4D), "width"?: points (default 0.75)}} (drawn on each feature over its symbol)"##,
+                r##"{"layer"?, "kind": "pie"|"bar", "fields": [numeric field names, or {"field": name, "color"?: "#RRGGBB"|"#RRGGBBAA"}] (a slice or bar each, in order; colours default to the palette new layers take), "size"?: points (1/96 inch; fixed: a pie's radius or a bar chart's height, the same for every feature) | {"from"?: points (1/96 inch; default 6), "to"?: points (1/96 inch; default 40)} (grown with the categories' sum, square-root scaled as Proportional symbols are; the default), "startAngle"?: degrees clockwise from north (a pie's first slice; default 0), "labels"?: "none"|"value"|"percent"|"both" (what each slice or bar says beside it: its value in the legend's number format, its share of the total in percent, or both; default "none"), "background"?: "#RRGGBB"|"#RRGGBBAA"|null (the disc or box behind the chart; default none), "outline"?: {"color"?: "#RRGGBB"|"#RRGGBBAA" (default #4D4D4D), "width"?: points (1/96 inch; default 0.75)}} (drawn on each feature over its symbol)"##,
             ),
         C::new("layer.clearDiagram", "Clear Diagram", "Style › Drawing", |s, p| with(s, p, |l| l.diagram = None))
             .roles(&[])
@@ -40,7 +40,7 @@ pub fn commands() -> Vec<C> {
             .inputs(super::Inputs::single_layer)
             .view()
             .when(need_feature_layer)
-            .params(r#"{"layer"?: name|id} → {"kind", "fields": [{"field", "color"}], "size": points (fixed) | {"from", "to", "min", "max"} (scaled; min and max are the range of sums it was measured over), "startAngle"?, "labels", "background"?, "outline"} or null without one (layer.diagram takes it back as it is)"#),
+            .params(r#"{"layer"?: name|id} → {"kind", "fields": [{"field", "color"}], "size": points (1/96 inch; fixed) | {"from", "to", "min", "max"} (scaled; min and max are the range of sums it was measured over), "startAngle"?, "labels", "background"?, "outline"} or null without one (layer.diagram takes it back as it is)"#),
     ]
 }
 
@@ -151,9 +151,13 @@ fn set(s: &mut Session, p: &Value) -> CmdResult {
     if l.is_streamed() && matches!(size, Asked::Scaled(..)) {
         return Err("a size scaled by the sum needs all of a streamed layer: layer.loadAll first, or a fixed size".into());
     }
-    // Every field must be there, and hold numbers.
+    // Every field must be there, and hold numbers. A name with a case twin is refused unless the
+    // diagram already draws it, as set again over its own fields (#1955).
+    let current: Vec<String> = l.diagram.as_ref().map(|d| d.categories.iter().map(|c| c.field.clone()).collect()).unwrap_or_default();
     for (field, _) in &asked {
-        let fi = l.dataset.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
+        let fi =
+            if current.contains(field) { l.dataset.field_index(field) } else { super::edit::kept_field(&l.dataset, field, "a diagram")? }
+                .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
         if !l.dataset.fields.get(fi).is_some_and(|fd| fd.ty.is_numeric()) {
             return Err(format!("'{field}' is not a numeric field"));
         }
@@ -245,16 +249,19 @@ pub(crate) fn hidden_notice(s: &mut Session, id: u32) {
     }
 }
 
-/// What [`hidden_notice`] says about `l`, or `None` when its diagram (if any) shows: also given
-/// for each such layer a project, map file or layer file opens with.
+/// What [`hidden_notice`] says about `l`, or `None` when its diagram (if any) shows. Opening a
+/// project, map file or layer file checks only whether this is `Some`, counting such layers by
+/// kind in one notice each; this text isn't shown there.
 pub(crate) fn hidden_text(l: &rustgis_map::Layer) -> Option<String> {
     l.diagram.as_ref()?;
     // A name read from a file may be any length.
     let name = crate::project::short_name(&l.name);
     match l.geometry_type() {
-        GeometryType::Point if l.aggregation.is_some() => Some(format!(
-            "Layer '{}': its diagram doesn't show while its points are aggregated into bins; turn Aggregation off to see it",
-            name
+        // Clusters draw the diagrams of the points alone.
+        GeometryType::Point if l.bins_points() => Some(format!(
+            "Layer '{}': its diagram doesn't show while its points are {}; turn Aggregation off to see it",
+            name,
+            aggregated_as(l)
         )),
         // Given on the globe too, which draws the polygons flat with their charts: the map may
         // be made flat and tilted later.
@@ -264,6 +271,12 @@ pub(crate) fn hidden_text(l: &rustgis_map::Layer) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// How a point layer under an aggregation setting is drawn, for the notices that say what doesn't
+/// show: "aggregated into bins", or "drawn as a heat map" (#882 piece 8b).
+pub(crate) fn aggregated_as(l: &rustgis_map::Layer) -> &'static str {
+    if l.aggregation.as_ref().is_some_and(|a| a.heat.is_some()) { "drawn as a heat map" } else { "aggregated into bins" }
 }
 
 /// The range of the categories' sums over `ds`'s features, which a scaled size grows over: (0, 1)
@@ -279,6 +292,23 @@ pub(crate) fn sum_range(d: &DiagramSettings, ds: &rustgis_data::Dataset) -> (f64
         }
     }
     if max >= min && min.is_finite() && max.is_finite() { (min, max) } else { (0.0, 1.0) }
+}
+
+/// Like [`sum_range`], starting a progress stage and checking Cancel between features so callers
+/// on worker threads or live commands report progress and stop cleanly on large layers.
+pub(crate) fn sum_range_checked(d: &DiagramSettings, ds: &rustgis_data::Dataset) -> Result<(f64, f64), String> {
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let fields = d.field_indices(ds);
+    rustgis_data::progress::begin(ds.features.len());
+    for row in 0..ds.features.len() {
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+        if let Some((_, total)) = d.values_at(ds, row, &fields) {
+            min = min.min(total);
+            max = max.max(total);
+        }
+    }
+    Ok(if max >= min && min.is_finite() && max.is_finite() { (min, max) } else { (0.0, 1.0) })
 }
 
 /// The layer's diagram settings, or null without one.
@@ -542,7 +572,7 @@ mod tests {
             "1 diagram(s) that could not be read or named no field removed",
             "1 diagram category(ies) with a blank field name",
             "1 diagram category(ies) repeating an earlier field kept",
-            "1 layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference or a background on a map frame repaired while opening the project (in \"Poster\")",
+            "1 layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a map frame grid's coordinate system too long to keep, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired while opening the project (in \"Poster\")",
         ] {
             assert!(said.iter().any(|t| t.contains(text)), "{text}: {said:?}");
         }
@@ -579,10 +609,7 @@ mod tests {
         let mark = full.notices.len();
         full.run("map.import", &json!({"text": map})).unwrap();
         let said: Vec<&str> = full.notices[mark..].iter().map(|n| n.text.as_str()).collect();
-        assert!(
-            said.iter().any(|t| t.contains("1 layout(s) beyond the 200 a project holds removed while checking the project")),
-            "{said:?}"
-        );
+        assert!(said.iter().any(|t| t.contains("1 layout(s) beyond the 200 a project holds removed while importing the map")), "{said:?}");
         // A map import takes the layers' diagrams, so says what reading them changed.
         let mut damaged_map: serde_json::Value = serde_json::from_str(&map).unwrap();
         let layer = damaged_map["layers"].as_array_mut().unwrap().iter_mut().find(|l| l["id"] == json!(id)).unwrap();

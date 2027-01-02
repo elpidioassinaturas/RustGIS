@@ -32,11 +32,16 @@ fn box_shell() -> Json {
 }
 
 fn messages_of(out: &[(Dataset, ReadReport)]) -> Vec<String> {
-    out.iter().flat_map(|(_, r)| r.messages.clone()).collect()
+    out.iter().flat_map(|(_, r)| r.messages.texts().map(str::to_string).collect::<Vec<_>>()).collect()
 }
 
 fn says(out: &[(Dataset, ReadReport)], text: &str) -> bool {
     messages_of(out).iter().any(|m| m.contains(text))
+}
+
+/// How many `dropped.geometry` notices the read gave.
+fn dropped_geometry(out: &[(Dataset, ReadReport)]) -> usize {
+    out.iter().flat_map(|(_, r)| r.messages.iter()).filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).count()
 }
 
 fn value(ds: &Dataset, row: usize, field: &str) -> crate::Value {
@@ -311,13 +316,32 @@ fn a_compound_system_is_read_by_its_horizontal_part() {
     for urn in ["https://www.opengis.net/def/crs/EPSG/0/7415", "urn:ogc:def:crs:EPSG::7415"] {
         v["metadata"]["referenceSystem"] = json!(urn);
         let out = read("m.city.json", v.to_string().as_bytes(), None).unwrap();
-        let ds = &out[0].0;
+        // Held in its horizontal system; placed in longitude/latitude.
+        let ds = &out[0].0.in_lonlat().unwrap().into_owned();
         let Some(Geometry::Polygon(p)) = geometry(ds, 0) else { panic!("{:?}", geometry(ds, 0)) };
         let c = p[0][0][0];
         assert!((c.x - 4.32).abs() < 0.05 && (c.y - 52.0).abs() < 0.05, "{urn}: {c:?}");
         assert_eq!(ds.crs, Crs::from_epsg(28992));
     }
     assert_eq!(horizontal_epsg(2056), 2056, "a plain system is itself");
+}
+
+/// A model in local metres, given ENGINEERING (#1971), is held as its vertices are, with nothing
+/// assumed.
+#[test]
+fn an_engineering_model_keeps_its_local_metres() {
+    let object = json!({"a": {"type": "LandUse", "geometry": [{"type": "MultiSurface", "lod": "1", "boundaries": [[[0, 1, 2]]]}]}});
+    let mut v: Json = serde_json::from_slice(&doc(json!([[120, 30, 0], [250, 30, 0], [250, 95, 0]]), object)).unwrap();
+    v.as_object_mut().unwrap().remove("metadata");
+    let out = read("m.city.json", v.to_string().as_bytes(), Some(Crs::Engineering)).unwrap();
+    let ds = &out[0].0;
+    assert_eq!((ds.crs, ds.coord_crs()), (Some(Crs::Engineering), Crs::Engineering));
+    let Some(Geometry::Polygon(p)) = geometry(ds, 0) else { panic!("{:?}", geometry(ds, 0)) };
+    // The ring may start at another of its vertices; each is as the file has it.
+    let mut xy: Vec<(f64, f64)> = p[0][0].iter().take(3).map(|c| (c.x, c.y)).collect();
+    xy.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(xy, [(120.0, 30.0), (250.0, 30.0), (250.0, 95.0)]);
+    assert_eq!(messages_of(&out), Vec::<String>::new(), "given, so nothing was assumed");
 }
 
 /// With no system named: longitude/latitude if it can be (and said), else an error, unless given.
@@ -328,10 +352,11 @@ fn a_file_with_no_system_is_not_placed_by_a_guess() {
     v.as_object_mut().unwrap().remove("metadata");
     let out = read("m.city.json", v.to_string().as_bytes(), None).unwrap();
     assert!(says(&out, "names no coordinate system"), "{:?}", messages_of(&out));
+    assert!(says(&out, "for a model in local metres give \"crs\": \"ENGINEERING\""), "{:?}", messages_of(&out));
 
     v["vertices"] = json!([[85000, 447000, 0], [85100, 447000, 0], [85100, 447100, 0]]);
     let e = read("m.city.json", v.to_string().as_bytes(), None).unwrap_err().to_string();
-    assert!(e.contains("names no coordinate system") && e.contains("crs"), "{e}");
+    assert!(e.contains("names no coordinate system") && e.contains("ENGINEERING for a model in local metres"), "{e}");
     let out = read("m.city.json", v.to_string().as_bytes(), Crs::from_epsg(28992)).unwrap();
     assert_eq!(out[0].0.crs, Crs::from_epsg(28992));
     assert_eq!(messages_of(&out), Vec::<String>::new(), "given, so nothing was assumed");
@@ -444,7 +469,7 @@ fn hostile_geometry_is_left_out_and_counted() {
     assert!(says(&out, "2 city objects couldn't be read"), "{:?}", messages_of(&out));
     assert!(says(&out, "1 city objects have attributes that aren't names and values"), "{:?}", messages_of(&out));
     assert!(says(&out, "geometries of unknown types are left out: Blob"), "{:?}", messages_of(&out));
-    // Vertices that aren't three numbers, or a number past what a float holds: the file is broken.
+    // Vertices must have three numbers, with X and Y in range.
     let e = read("m.city.json", &doc(json!([[0, 0]]), json!({})), None).unwrap_err().to_string();
     assert!(e.contains("invalid length"), "{e}");
     let far = br#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1,1,1],"translate":[0,0,0]},"vertices":[[1e999,0,0]],"CityObjects":{}}"#;
@@ -562,10 +587,9 @@ fn a_lone_face_nearly_on_edge_is_a_wall() {
     assert!(messages_of(&out).is_empty(), "{:?}", messages_of(&out));
 }
 
-/// Lines and points show the level of detail they came from, not the footprint's. Their own heights
-/// differing is more than `z_min` and `z_max` keep, which is said; all at one height, it isn't.
+/// Lines and points show their own level of detail, and lines retain each vertex height.
 #[test]
-fn lines_and_points_keep_their_level_and_say_when_heights_go() {
+fn lines_and_points_keep_their_level() {
     let line = |ring: Json| json!({"type": "MultiLineString", "lod": "0", "boundaries": [ring]});
     let surface = json!({"type": "MultiSurface", "lod": "1", "boundaries": [[[0, 1, 2, 3]]]});
     let bytes = doc(box_vertices(), json!({"a": {"type": "Road", "geometry": [line(json!([0, 1, 5])), surface]}}));
@@ -573,8 +597,8 @@ fn lines_and_points_keep_their_level_and_say_when_heights_go() {
     assert_eq!(out.iter().map(|(d, _)| d.name.as_str()).collect::<Vec<_>>(), ["m Road", "m Road lines"]);
     assert_eq!(value(&out[0].0, 0, "lod"), crate::Value::Text("1".into()));
     assert_eq!(value(&out[1].0, 0, "lod"), crate::Value::Text("0".into()));
-    assert!(out[1].0.zm_dropped);
-    assert!(out[1].1.messages.iter().any(|m| m.contains("1 feature had Z or M values")), "{:?}", out[1].1);
+    assert!(!out[1].0.zm_dropped);
+    assert_eq!(out[1].0.features.zm(0).as_deref().and_then(crate::Zm::z), Some([0.0, 0.0, 5.0].as_slice()));
 
     let bytes = doc(
         box_vertices(),
@@ -624,27 +648,50 @@ fn what_a_file_says_of_its_coordinate_system_is_checked() {
     assert!(says(&out, "coordinates are not longitude/latitude"), "{:?}", messages_of(&out));
 }
 
-/// A geometry the coordinate system can't convert is lost, which defining the projection again can't
-/// bring back, so the layer says so. With none converted the system is wrong: an error.
+/// A geometry the coordinate system can't convert is kept as the file holds it and said; it doesn't
+/// draw. With none converted the system seems wrong: said so, and kept, so Define Projection can
+/// set the right one (#2032 C2f-4b).
 #[test]
-fn objects_that_cant_be_converted_mark_the_layer() {
+fn objects_that_cant_be_converted_are_kept_and_said() {
     let triangle =
         |a: i64| json!({"type": "LandUse", "geometry": [{"type": "MultiSurface", "lod": "1", "boundaries": [[[a, a + 1, a + 2]]]}]});
     let near = [[0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], [1000.0, 1000.0, 0.0]];
     let far = [[1e12, 0.0, 0.0], [1e12 + 1000.0, 0.0, 0.0], [1e12 + 1000.0, 1000.0, 0.0]];
     let vertices: Vec<[f64; 3]> = near.iter().chain(&far).copied().collect();
     let bytes = doc(json!(vertices), json!({"a": triangle(0), "b": triangle(3)}));
-    let out = read("m.city.json", &bytes, Some(Crs::WebMercator)).unwrap();
-    assert!(out[0].0.crs_incomplete);
-    assert!(says(&out, "1 city objects have coordinates outside their coordinate system"), "{:?}", messages_of(&out));
-    let bytes = doc(json!(vertices), json!({"a": triangle(0)}));
-    let out = read("m.city.json", &bytes, Some(Crs::WebMercator)).unwrap();
+    let out = read("m.city.json", &bytes, Some(Crs::Epsg(32631))).unwrap();
     assert!(!out[0].0.crs_incomplete);
+    assert!(out[0].0.features.rows().all(|r| r.geometry().is_some()), "both kept");
+    assert!(
+        says(&out, "one of the city objects has a place in EPSG:32631 that can't be given in longitude/latitude"),
+        "{:?}",
+        messages_of(&out)
+    );
+    assert_eq!(dropped_geometry(&out), 1, "{:?}", messages_of(&out));
+    let bytes = doc(json!(vertices), json!({"a": triangle(0)}));
+    let out = read("m.city.json", &bytes, Some(Crs::Epsg(32631))).unwrap();
+    assert!(!out[0].0.crs_incomplete);
+    assert_eq!(dropped_geometry(&out), 0, "every object places: {:?}", messages_of(&out));
     // Only that the system given goes over the one the file names (`doc`'s EPSG:4326).
-    assert_eq!(messages_of(&out), vec!["the file names EPSG:4326, and is read in EPSG:3857, the coordinate system given".to_string()]);
+    assert_eq!(messages_of(&out), vec!["the file names EPSG:4326, and is read in EPSG:32631, the coordinate system given".to_string()]);
     let bytes = doc(json!(vertices), json!({"b": triangle(3)}));
-    let e = read("m.city.json", &bytes, Some(Crs::WebMercator)).unwrap_err().to_string();
-    assert!(e.contains("no object could be converted"), "{e}");
+    let out = read("m.city.json", &bytes, Some(Crs::Epsg(32631))).unwrap();
+    assert!(out[0].0.features.rows().all(|r| r.geometry().is_some()));
+    assert!(says(&out, "none of the city objects has a place in longitude/latitude from EPSG:32631"), "{:?}", messages_of(&out));
+    assert_eq!(dropped_geometry(&out), 1, "{:?}", messages_of(&out));
+}
+
+/// An object its system converts to beyond longitude/latitude (Web Mercator a trillion metres
+/// east) is kept and draws out of place, and the layer says so (#2032 C2f-4b).
+#[test]
+fn objects_converted_beyond_longitude_latitude_are_said() {
+    let triangle =
+        |a: i64| json!({"type": "LandUse", "geometry": [{"type": "MultiSurface", "lod": "1", "boundaries": [[[a, a + 1, a + 2]]]}]});
+    let far = [[1e12, 0.0, 0.0], [1e12 + 1000.0, 0.0, 0.0], [1e12 + 1000.0, 1000.0, 0.0]];
+    let bytes = doc(json!(far), json!({"a": triangle(0)}));
+    let out = read("m.city.json", &bytes, Some(Crs::WebMercator)).unwrap();
+    assert!(out[0].0.features.rows().all(|r| r.geometry().is_some()));
+    assert!(says(&out, "coordinates that come out beyond longitude/latitude once converted from EPSG:3857"), "{:?}", messages_of(&out));
 }
 
 /// An object is counted once in a notice, however many of its geometry families it loses.
@@ -662,8 +709,12 @@ fn an_object_losing_several_families_is_counted_once() {
             "b": {"type": "LandUse", "geometry": [surface(3), line]},
         }),
     );
-    let out = read("m.city.json", &bytes, Some(Crs::WebMercator)).unwrap();
-    assert!(says(&out, "1 city objects have coordinates outside their coordinate system"), "{:?}", messages_of(&out));
+    let out = read("m.city.json", &bytes, Some(Crs::Epsg(32631))).unwrap();
+    assert!(
+        says(&out, "one of the city objects has a place in EPSG:32631 that can't be given in longitude/latitude"),
+        "{:?}",
+        messages_of(&out)
+    );
 }
 
 /// A byte order mark doesn't hide a model, and a file named only `.city.json` still names its layer.
@@ -859,12 +910,14 @@ fn setting_grounds_is_bounded() {
     let mut cycle = vec![built("a", Some("b"), Some((1.0, 2.0))), built("b", Some("a"), Some((0.0, 1.0)))];
     assert_eq!(set_grounds(&mut cycle, MAX_PARENT_VISITS), None);
     assert_eq!((cycle[0].ground, cycle[1].ground), (Some(0.0), Some(0.0)));
-    let said = |c: &Counts| messages(c).into_iter().filter(|m| m.contains("base_height is measured")).collect::<Vec<_>>();
+    let said = |c: &Counts| messages(c).into_iter().filter(|m| m.text.contains("base_height is measured")).collect::<Vec<_>>();
+    let notes = said(&Counts { ground_rounds: 3, ..Counts::default() });
     assert_eq!(
-        said(&Counts { ground_rounds: 3, ..Counts::default() }),
-        [
-            "parent chains go deeper than 3 levels: some parts' base_height is measured from a parent, not from the topmost object they are part of"
-        ]
+        notes.iter().map(|n| (n.text.as_str(), n.loss)).collect::<Vec<_>>(),
+        [(
+            "parent chains go deeper than 3 levels: some parts' base_height is measured from a parent, not from the topmost object they are part of",
+            Some(crate::loss::LossCode::ApproximatedMultipatch)
+        )]
     );
     assert!(said(&Counts::default()).is_empty(), "grounds that settled say nothing");
 }
@@ -1497,7 +1550,7 @@ fn a_line_starting_at_nan_is_said_when_lost() {
     parts.lines.add_lines(1.0, || Some("1".into()), vec![vec![[f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]]);
     parts.lines.add_lines(2.0, || Some("2".into()), vec![vec![[0.0, 0.0, 0.0]]]);
     let (mut counts, mut budget) = (Counts::default(), MAX_FILE_FACES);
-    let made = object_rows(parts, 0, &mut counts, &mut budget);
+    let made = object_rows(parts, 0, &mut counts, &mut budget).unwrap();
     assert_eq!(made.rows.first().and_then(|r| r.lod.as_deref()), Some("2"));
     assert_eq!((counts.unusable_lost, counts.no_footprint), (1, 0));
     // With NaN and one point that is a number, it has no two points to draw from: nothing is lost.
@@ -1505,7 +1558,7 @@ fn a_line_starting_at_nan_is_said_when_lost() {
     parts.lines.add_lines(1.0, || Some("1".into()), vec![vec![[f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [f64::NAN, 5.0, 0.0]]]);
     parts.lines.add_lines(2.0, || Some("2".into()), vec![vec![[0.0, 0.0, 0.0]]]);
     let mut counts = Counts::default();
-    let made = object_rows(parts, 0, &mut counts, &mut budget);
+    let made = object_rows(parts, 0, &mut counts, &mut budget).unwrap();
     assert_eq!(made.rows.first().and_then(|r| r.lod.as_deref()), Some("2"));
     assert_eq!(counts.unusable_lost, 0);
 }
@@ -1779,4 +1832,28 @@ fn a_building_of_parts_stands_in_them() {
     );
     let out = read("m.city.json", &installed, None).unwrap();
     assert!(stands_in(&out, "m Building"), "an installation isn't a part");
+}
+
+/// What a read leaves out or draws otherwise is said as a loss with its code, so `--strict`,
+/// Python and MCP see it; a clean model says nothing (`a_flat_model_gives_no_notice`).
+#[test]
+fn the_losses_of_a_read_carry_their_codes() {
+    use crate::loss::LossCode;
+    let bytes = doc(
+        box_vertices(),
+        json!({
+            "b": {"type": "Building", "attributes": {"id": "own"},
+                "geometry": [{"type": "Solid", "lod": "2", "boundaries": [[[[0, 3, 2, 1]], [[4, 5, 6, 7]], [[0, 1, 0]]]]}]},
+            "tree": {"type": "SolitaryVegetationObject", "geometry": [
+                {"type": "GeometryInstance", "template": 0, "boundaries": [4], "transformationMatrix": []}]},
+            "ground": {"type": "TINRelief", "geometry": [{"type": "CompositeSurface", "lod": "1", "boundaries": [[[0, 1, 2]]]}]},
+        }),
+    );
+    let out = read("m.city.json", &bytes, None).unwrap();
+    let coded = |text: &str| out.iter().flat_map(|(_, r)| r.messages.iter()).find(|m| m.text.contains(text)).and_then(|m| m.loss);
+    assert_eq!(coded("rings with fewer than three"), Some(LossCode::DroppedRing), "{:?}", messages_of(&out));
+    assert_eq!(coded("drawn as their footprints"), Some(LossCode::ApproximatedMultipatch));
+    assert_eq!(coded("geometry instances are drawn as a point"), Some(LossCode::ApproximatedMultipatch));
+    assert_eq!(coded("TINRelief objects aren't drawn"), Some(LossCode::DroppedFeature));
+    assert_eq!(coded("attributes renamed with a number"), Some(LossCode::ChangedFieldName));
 }

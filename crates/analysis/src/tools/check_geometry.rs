@@ -2,6 +2,7 @@
 //! each with what is wrong ([`crate::validity`]), in stored coordinates.
 use super::*;
 use crate::validity::{self, Checked, Code, Limit, Problem};
+use rustgis_data::subject::Fingerprint;
 
 const TOOL: &str = "Check Geometry";
 /// The most problems one feature's `detail` describes; the rest are counted.
@@ -10,6 +11,8 @@ const MAX_DETAILS: usize = 20;
 /// Writes the checked features (the selected ones, or all) that have problems, as stored, with
 /// their attributes and two text fields: the problem codes and their description. A geometry
 /// with non-finite coordinates is written without geometry, so it can't spoil the layer's extent.
+/// The result's [`findings`](crate::ToolResult::findings) list the same features by id, with their
+/// geometry's fingerprint, for Needs attention: only theirs are hashed.
 pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     run_with_room(inp, p, web_has_room, |g| validity::check(g, validity::MAX_WORK))
 }
@@ -55,13 +58,21 @@ fn run_with_room(
     if ds.geometry_type == GeometryType::None {
         return Err(format!("{TOOL} needs a layer with geometry: '{}' is a table", ds.name));
     }
-    let mut rows = rows(inp, p, "input", ds);
+    // `selectedOnly` false: every feature the definition query keeps, whatever is selected. The
+    // value was read as true or false before the run ([`crate::resolve_params`]).
+    let ignored_selection = p.get("selectedOnly").and_then(Json::as_bool) == Some(false);
+    let mut rows: Vec<usize> = if ignored_selection {
+        selected_rows(inp.query_rows(s(p, "input")), ds.features.len()).collect()
+    } else {
+        rows(inp, p, "input", ds)
+    };
     rows.sort_unstable();
     rows.dedup();
     let width = ds.fields.len();
     let mut out = copy_schema(ds, out_name(p, format!("{}_check", ds.name)), ds.geometry_type);
     out.crs = ds.crs;
     out.crs_incomplete = ds.crs_incomplete;
+    out.polygon_on_left = ds.polygon_on_left;
     out.zm_dropped = ds.zm_dropped;
     let mut notes = Vec::new();
     let mut problem_field = String::new();
@@ -80,12 +91,13 @@ fn run_with_room(
     // memory allocated fallibly as the copies below are.
     let mut tally = Tally { checked: rows.len(), ..Tally::default() };
     let mut found: Vec<Found> = Vec::new();
+    let mut flagged: Vec<crate::findings::Flagged> = Vec::new();
     crate::control::begin(rows.len());
     for (i, row) in rows.iter().enumerate() {
         crate::control::check()?;
         crate::control::reached(i);
-        let Some(f) = ds.features.get(*row) else { continue };
-        let checked = check(f.geometry.as_ref());
+        let Some(f) = ds.features.row(*row) else { continue };
+        let checked = check(f.geometry().as_deref());
         tally.unrelated += usize::from(checked.unrelated);
         let codes = checked.codes();
         if codes.is_empty() {
@@ -101,13 +113,21 @@ fn run_with_room(
         tally.work_limit += usize::from(limit(Limit::Work));
         tally.memory += usize::from(limit(Limit::Memory));
         tally.relate_failed += usize::from(limit(Limit::Relate));
-        tally.extra += usize::from(f.attrs.len() > width);
+        tally.extra += usize::from(f.values().skip(width).any(|v| !v.is_null()));
         let no_memory =
             |e: TryReserveError| format!("{TOOL}: not enough memory for the {} with problems found so far: {e}", features(tally.found));
         let names: Vec<&str> = codes.iter().map(|c| c.as_str()).collect();
         let problem = joined(&names, ", ").map_err(no_memory)?;
         let detail = details(&checked.problems).map_err(no_memory)?;
         found.try_reserve(1).map_err(no_memory)?;
+        flagged.try_reserve(1).map_err(no_memory)?;
+        let fingerprint = Fingerprint::of_geometry(f.geometry().as_deref());
+        flagged.push(crate::findings::Flagged {
+            fingerprint,
+            id: f.id(),
+            row: u32::try_from(*row).unwrap_or(u32::MAX),
+            problems: crate::findings::Problems::of(&codes),
+        });
         found.push(Found { row: *row, problem, detail, non_finite: codes.contains(&Code::NonFiniteCoordinate) });
     }
 
@@ -119,9 +139,10 @@ fn run_with_room(
         let need = found
             .iter()
             .filter_map(|item| {
-                let f = ds.features.get(item.row)?;
-                let geometry = f.geometry.as_ref().filter(|_| !item.non_finite);
-                Some(row_bytes(&f.attrs, width, out.fields.len(), &[&item.problem, &item.detail], geometry))
+                let f = ds.features.row(item.row)?;
+                let geometry = f.geometry().filter(|_| !item.non_finite);
+                let zm = crate::heights::bytes(f.zm().as_deref(), geometry.as_ref().map_or(0, |g| g.coord_count()));
+                Some(row_bytes(f.values(), width, out.fields.len(), &[&item.problem, &item.detail], geometry.as_deref()).saturating_add(zm))
             })
             .fold(0u64, u64::saturating_add);
         if !has_room(need) {
@@ -133,39 +154,72 @@ fn run_with_room(
         }
     }
     let no_memory = |e: TryReserveError| format!("{TOOL}: not enough memory for the {} with problems: {e}", features(n));
-    let mut list: Vec<Feature> = Vec::new();
-    list.try_reserve_exact(n).map_err(no_memory)?;
+    // Each row goes into the output layer as it is copied, each part of the layer packed as it
+    // fills (as a reader's are), so the rows are never held whole.
+    let mut list = rustgis_data::Features::default();
+    let mut zm_dropped = 0usize;
     for item in found {
         // The copies can take a while for many large features: a cancel still stops them.
         crate::control::check()?;
-        let Some(f) = ds.features.get(item.row) else { continue };
+        let Some(f) = ds.features.row(item.row) else { continue };
         let mut attrs = Vec::new();
         attrs.try_reserve_exact(width.saturating_add(2)).map_err(no_memory)?;
-        for v in f.attrs.iter().take(width) {
+        for v in f.values().take(width) {
             attrs.push(try_clone_value(v).map_err(no_memory)?);
         }
         attrs.resize(width, Value::Null);
         attrs.push(Value::Text(item.problem));
         attrs.push(Value::Text(item.detail));
-        let geometry =
-            if item.non_finite { None } else { f.geometry.as_ref().map(crate::merge::clone_geometry).transpose().map_err(no_memory)? };
+        zm_dropped += usize::from(item.non_finite && f.zm().is_some());
+        let shape = if item.non_finite { None } else { f.try_shape().map_err(no_memory)? };
         // The input's id, so a row leads back to its feature.
-        list.push(Feature { id: f.id, geometry, attrs });
+        if let Err(e) = list.try_push_shape(f.id(), shape, attrs) {
+            drop(list);
+            return Err(no_memory(e));
+        }
     }
-    out.features = list.into();
+    out.features = list;
 
-    let mut messages = notices(&tally, &problem_field);
+    let (mut messages, mut losses) = notices(&tally, &problem_field);
+    losses.extend(crate::heights::dropped(TOOL, zm_dropped, "a geometry with non-finite coordinates is left out"));
     messages.extend(notes);
-    Ok(ToolResult { losses: Vec::new(), output: Output::Layer(out), messages })
+    flagged.shrink_to_fit();
+    // Which rows a partial check read, so a later look keeps what it didn't cover of an earlier
+    // result: 8 bytes each, for as long as the result is kept. Rows, not ids: ids needn't be
+    // unique. `rows` is sorted and has no repeats.
+    let covered = if rows.len() < ds.features.len() {
+        let mut read = Vec::new();
+        read.try_reserve_exact(rows.len()).map_err(|e| format!("{TOOL}: not enough memory to note which features were checked: {e}"))?;
+        read.extend(rows.iter().filter(|row| **row < ds.features.len()).map(|row| u64::try_from(*row).unwrap_or(u64::MAX)));
+        Some(read)
+    } else {
+        None
+    };
+    let findings = crate::findings::GeometryFindings {
+        input: s(p, "input").to_string(),
+        checked: tally.checked,
+        of: ds.features.len(),
+        flagged,
+        covered,
+        ignored_selection,
+        layer: None,
+    };
+    Ok(ToolResult { findings: Some(Box::new(findings)), losses, output: Output::Layer(out), messages })
 }
 
 /// The memory an output row copying `attrs` (`width` of them, of `out_width` values in the
 /// output) takes, with the text fields `texts` added and `geometry`: what [`point_bytes`] counts for
 /// a row, the texts, and the geometry, held twice (the layer's copy and the map's projected one for
 /// drawing), each allocation with its overhead.
-pub(super) fn row_bytes(attrs: &[Value], width: usize, out_width: usize, texts: &[&str], geometry: Option<&Geometry>) -> u64 {
+pub(super) fn row_bytes<'a>(
+    attrs: impl IntoIterator<Item = rustgis_data::ValueRef<'a>>,
+    width: usize,
+    out_width: usize,
+    texts: &[&str],
+    geometry: Option<&Geometry>,
+) -> u64 {
     let u = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
-    let own = attrs.get(..width).unwrap_or(attrs);
+    let own = attrs.into_iter().take(width);
     let text = texts.iter().fold(0u64, |n, t| n.saturating_add(u(t.len())).saturating_add(ALLOCATION_OVERHEAD));
     let geometry = match geometry {
         None => 0,
@@ -183,17 +237,22 @@ pub(super) fn row_bytes(attrs: &[Value], width: usize, out_width: usize, texts: 
 }
 
 /// The run's notices: the result in one line, then one notice per kind of feature not checked
-/// fully or not copied whole. `problem` is the output's problem field.
-fn notices(t: &Tally, problem: &str) -> Vec<String> {
+/// fully or not copied whole, and the losses among them. `problem` is the output's problem field.
+fn notices(t: &Tally, problem: &str) -> (Vec<String>, Vec<rustgis_data::loss::LossMessage>) {
+    use rustgis_data::loss::{LossCode, LossMessage};
     let mut messages = vec![summary(t.found, t.checked, &t.counts)];
+    let mut losses = Vec::new();
     let they = |n: usize| if n == 1 { "it is" } else { "they are" };
     let non_finite = Code::ALL.iter().position(|c| *c == Code::NonFiniteCoordinate).and_then(|k| t.counts.get(k)).copied().unwrap_or(0);
     if non_finite > 0 {
-        messages.push(format!(
-            "{TOOL}: {} with non-finite coordinates {} written without geometry",
-            features(non_finite),
-            if non_finite == 1 { "is" } else { "are" }
-        ));
+        losses.push(LossMessage {
+            code: LossCode::DroppedGeometry,
+            text: format!(
+                "{TOOL}: {} with non-finite coordinates {} written without geometry",
+                features(non_finite),
+                if non_finite == 1 { "is" } else { "are" }
+            ),
+        });
     }
     if t.work_limit > 0 {
         messages.push(format!(
@@ -224,12 +283,15 @@ fn notices(t: &Tally, problem: &str) -> Vec<String> {
         ));
     }
     if t.extra > 0 {
-        messages.push(format!(
-            "{TOOL}: {} had more attribute values than the layer has fields; the extra values aren't in the output",
-            features(t.extra)
-        ));
+        losses.push(LossMessage {
+            code: LossCode::DroppedExtraAttributes,
+            text: format!(
+                "{TOOL}: {} had more attribute values than the layer has fields; the extra values aren't in the output",
+                features(t.extra)
+            ),
+        });
     }
-    messages
+    (messages, losses)
 }
 
 /// "1 feature", "2 features".
@@ -251,7 +313,7 @@ fn summary(found: usize, checked: usize, counts: &[usize]) -> String {
 
 /// The descriptions of a feature's problems, joined with "; ": the first [`MAX_DETAILS`], then how
 /// many more there are.
-fn details(problems: &[validity::Problem]) -> Result<String, TryReserveError> {
+pub(crate) fn details(problems: &[validity::Problem]) -> Result<String, TryReserveError> {
     let mut parts: Vec<String> = problems.iter().take(MAX_DETAILS).map(validity::Problem::describe).collect();
     let more = problems.len().saturating_sub(MAX_DETAILS);
     if more > 0 {
@@ -295,6 +357,50 @@ mod tests {
         }
     }
 
+    /// One layer with rows selected, and a definition query keeping some of them.
+    struct Selected {
+        ds: Dataset,
+        selection: Vec<usize>,
+        kept: Vec<usize>,
+    }
+    impl Inputs for Selected {
+        fn dataset(&self, _: &str) -> Option<&Dataset> {
+            Some(&self.ds)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &self.selection
+        }
+        fn query_rows(&self, _: &str) -> &[usize] {
+            &self.kept
+        }
+    }
+
+    /// The tool reads `selectedOnly` itself: off, it checks every row the definition query keeps,
+    /// whatever is selected, from any caller; a value that isn't true or false is refused.
+    #[test]
+    fn selected_only_false_reads_past_the_selection() {
+        let bowtie =
+            || Geometry::Polygon(vec![vec![[(0., 0.), (2., 2.), (2., 0.), (0., 2.), (0., 0.)].map(|(x, y)| Coord::new(x, y)).to_vec()]]);
+        let mut ds = Dataset::new("input", GeometryType::Polygon, vec![]);
+        for _ in 0..3 {
+            ds.push_next(Some(bowtie()), vec![]);
+        }
+        let run = |inp: &Selected, p: serde_json::Value| crate::run("checkGeometry", inp, &p);
+        let selected = Selected { ds, selection: vec![1], kept: Vec::new() };
+        let findings =
+            |r: Result<ToolResult, String>| r.map(|r| r.findings.map(|f| (f.checked, f.of, f.flagged.len(), f.ignored_selection)));
+        assert_eq!(findings(run(&selected, serde_json::json!({"input": "input"}))), Ok(Some((1, 3, 1, false))));
+        for off in [serde_json::json!(false), serde_json::json!("false")] {
+            assert_eq!(findings(run(&selected, serde_json::json!({"input": "input", "selectedOnly": off}))), Ok(Some((3, 3, 3, true))));
+        }
+        // With a definition query keeping two of the rows: those two.
+        let queried = Selected { kept: vec![0, 2], ..selected };
+        let r = run(&queried, serde_json::json!({"input": "input", "selectedOnly": false}));
+        assert_eq!(r.as_ref().map(|r| r.findings.as_ref().and_then(|f| f.covered.clone())), Ok(Some(vec![0, 2])));
+        let refused = run(&queried, serde_json::json!({"input": "input", "selectedOnly": "no"})).map(|_| ()).unwrap_err();
+        assert!(refused.contains("'Selected Features Only' must be true or false"), "{refused}");
+    }
+
     fn too_complex(work_limit: usize, relate_failed: usize, both: usize) -> Tally {
         let mut counts = [0; Code::ALL.len()];
         if let Some(n) = Code::ALL.iter().position(|c| *c == Code::TooComplex).and_then(|k| counts.get_mut(k)) {
@@ -308,14 +414,14 @@ mod tests {
     #[test]
     fn features_not_checked_fully_are_counted_by_reason() {
         assert_eq!(
-            notices(&too_complex(0, 1, 0), "problem"),
+            notices(&too_complex(0, 1, 0), "problem").0,
             [
                 "Check Geometry: 1 of 9 features has problems (too_complex: 1)",
                 "Check Geometry: some rings or parts of 1 feature could not be checked against each other, because geo's relate operation failed on them; it is in the output as too_complex",
             ]
         );
         assert_eq!(
-            notices(&too_complex(2, 3, 1), "problem"),
+            notices(&too_complex(2, 3, 1), "problem").0,
             [
                 "Check Geometry: 4 of 9 features have problems (too_complex: 4)",
                 "Check Geometry: 2 features could not be checked fully (too complex for the work limit); they are in the output as too_complex",
@@ -326,7 +432,7 @@ mod tests {
         for n in [1, 2] {
             memory.memory = n;
             assert_eq!(
-                notices(&memory, "problem").get(1).map(String::as_str),
+                notices(&memory, "problem").0.get(1).map(String::as_str),
                 Some(if n == 1 {
                     "Check Geometry: 1 feature could not be checked fully, because there wasn't enough memory to check it; it is in the output as too_complex"
                 } else {
@@ -336,7 +442,7 @@ mod tests {
         }
         let t = Tally { checked: 2, found: 2, unrelated: 2, ..Tally::default() };
         assert_eq!(
-            notices(&t, "problem_2").last().map(String::as_str),
+            notices(&t, "problem_2").0.last().map(String::as_str),
             Some(
                 "Check Geometry: the rings or parts of 2 features weren't all checked against each other, because some of their rings or parts already have problems of their own (see problem_2)"
             )
@@ -368,7 +474,7 @@ mod tests {
         assert_eq!(out.features.len(), 1);
         // The row with its copied text, the codes and the detail, and the geometry twice: its five
         // coordinates and three lists, each with an allocation's overhead.
-        let row = point_bytes(&inp.0.features[0].attrs, 3);
+        let row = point_bytes(inp.0.features[0].attrs.iter().map(Value::view), 3);
         let added = ("self_intersection".len() + "exterior ring of part 1 crosses itself".len()) as u64 + 2 * ALLOCATION_OVERHEAD;
         let geometry = rustgis_data::source::chunk_memory::geometry_bytes(inp.0.features[0].geometry.as_ref().unwrap()) as u64
             + 3 * ALLOCATION_OVERHEAD;

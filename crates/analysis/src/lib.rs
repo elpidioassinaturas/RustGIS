@@ -14,24 +14,33 @@
 //! [`tool`] and run by [`run`] like the rest.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub(crate) mod apart;
 pub mod attribute_join;
 pub mod control;
 pub mod convert;
 pub mod density;
 pub mod dggs;
+mod edge_index;
+pub(crate) mod extent_index;
+pub mod findings;
 pub mod geodesic;
 pub mod georef;
+pub mod heights;
 mod join;
+mod knn;
 pub mod kriging;
 mod merge;
+mod multipoint;
 pub mod network;
 pub mod neural;
 mod parallel;
 mod parameters;
+mod pole_loops;
 pub mod rasterops;
 mod repair;
 pub mod selection;
 pub mod sketch_edit;
+mod source_values;
 mod stats;
 pub mod tissot;
 mod tools;
@@ -40,7 +49,7 @@ pub mod trend;
 mod validity;
 pub mod warp;
 
-pub use attribute_join::{DuplicateStrategy, JoinFieldOptions, JoinFieldReport, join_field};
+pub use attribute_join::{DuplicateStrategy, JoinFieldOptions, JoinFieldReport, join_field, join_field_within};
 pub use density::{
     DENSITY_CELLS_FLOOR, KernelType, MAX_DENSITY_WORK, auto_cell_size, kernel_density, max_density_cells, points_extent,
     resolve_grid_extent, silverman_bandwidth,
@@ -48,12 +57,34 @@ pub use density::{
 pub use parallel::scratch_budget;
 pub use parameters::StatisticList;
 pub use tools::{
-    SimplifyNotes, TOOLS, find_field_case_insensitive, holds_coordinates, in_its_units, layer_raster_crs, max_buffer_bytes, min_pad,
-    param_applies, past_pole, points_in, projected_crs, raster_crs, simplify_geometry, zonal_bands,
+    DEGREES_HOLD, FieldsRead, PLAUSIBLE_ELEVATION, SimplifyNotes, TOOLS, area_reads, beyond_degrees, fields_read,
+    find_field_case_insensitive, holds_coordinates, in_its_units, layer_raster_crs, max_buffer_bytes, mercator_cut, min_pad, padded_around,
+    param_applies, past_pole, points_from, points_held_in_degrees, points_in, projected_crs, raster_crs, raster_crs_in, simplify_geometry,
+    simplify_shape, whole_u64, zonal_bands,
 };
 
 use rustgis_data::Dataset;
 use serde_json::Value;
+
+/// Whether a tool that works in its first input's own system ([`ToolSpec::works_in_own_system`]),
+/// and the Geostatistical Wizard, works in `crs`: a projected system, whose coordinates are a
+/// plane's. Longitude/latitude, Web Mercator and the other world projections (whose plane has the
+/// antimeridian as a seam and the poles as lines,
+/// [`rustgis_data::raster::Crs::is_world_projection`]), and other geographic or geocentric
+/// systems, keep the longitude/latitude path, whose plane and geodesics their coordinates need. So
+/// does a system whose conversion can't be made or gives no parameters, whose unit and axes
+/// ([`rustgis_data::raster::Crs::unit_and_axes`]) aren't known. A local engineering system
+/// ([`rustgis_data::raster::Crs::Engineering`]) is a plane in metres, east and north.
+pub fn works_in(crs: rustgis_data::raster::Crs) -> bool {
+    if crs == rustgis_data::raster::Crs::Engineering {
+        return true;
+    }
+    crs != rustgis_data::raster::Crs::LonLat
+        && !crs.is_world_projection()
+        && !crs.is_geographic()
+        && !crs.is_geocentric()
+        && crs.transformer().is_ok_and(|t| t.params().is_some())
+}
 
 /// Parameter kinds, which the Tools pane turns into widgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +95,8 @@ pub enum ParamKind {
     PolygonLayer,
     /// A point layer.
     PointLayer,
+    /// A line layer (#2643).
+    LineLayer,
     /// A field of the associated input (the longest `<input>_` name prefix, else the first layer).
     Field,
     /// Several field names entered as text, with suggestions from the associated input (tools
@@ -101,7 +134,7 @@ pub enum ParamKind {
     VectorLayers,
     /// On or off.
     Bool,
-    /// A file path typed by the user (for data RustGIS doesn't open as a layer, such as LiDAR).
+    /// A file path, or the name of a file selected in the browser.
     Path,
     /// A file written by the tool, not an input to read. Native callers supply a destination;
     /// browser callers supply a download name (or use the tool's suggested name).
@@ -122,6 +155,84 @@ pub struct ParamSpec {
     pub help: &'static str,
 }
 
+/// The rows a tool selects, a bit a row: about 15.5 MiB for 130 million rows, where their numbers
+/// would take 1 GiB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowBitmap {
+    words: Vec<u64>,
+    selected: usize,
+}
+
+impl RowBitmap {
+    /// No rows.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Room for rows `0..new_len`, its growth charged to `kept` when it is kept across a run's
+    /// pieces, or an error when the memory isn't there.
+    pub fn try_grow(&mut self, new_len: usize, kept: Option<&rustgis_data::memory::Kept>) -> Result<(), String> {
+        const NO_ROOM: &str = "not enough memory to hold the selection bitmap; filter or clip the layer first";
+        let need = new_len.div_ceil(64);
+        if let Some(extra) = need.checked_sub(self.words.len()).filter(|&e| e > 0) {
+            match kept {
+                Some(kept) => kept.reserve(&mut self.words, extra, NO_ROOM)?,
+                None => self.words.try_reserve(extra).map_err(|_| NO_ROOM.to_string())?,
+            }
+            self.words.resize(need, 0);
+        }
+        Ok(())
+    }
+
+    /// Selects `row`, which [`Self::try_grow`] made room for (a row past that is ignored).
+    #[inline]
+    pub fn set(&mut self, row: usize) {
+        let word = row >> 6;
+        let mask = 1u64 << (row & 63);
+        if let Some(slot) = self.words.get_mut(word)
+            && (*slot & mask) == 0
+        {
+            *slot |= mask;
+            self.selected += 1;
+        }
+    }
+
+    /// How many rows are selected.
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        self.selected
+    }
+
+    /// The bytes it holds.
+    #[inline]
+    pub fn storage_bytes(&self) -> usize {
+        self.words.len().saturating_mul(std::mem::size_of::<u64>())
+    }
+
+    /// The selected rows, ascending.
+    pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, &word)| {
+            let mut w = word;
+            let base = wi << 6;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let tz = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some(base + tz)
+            })
+        })
+    }
+
+    /// The selected rows' numbers, ascending.
+    pub fn to_vec(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.selected);
+        out.extend(self.iter_ones());
+        out
+    }
+}
+
 /// What a tool produced.
 #[derive(Clone, Debug)]
 pub enum Output {
@@ -129,6 +240,9 @@ pub enum Output {
     Layer(Dataset),
     /// Rows to select in an existing layer.
     Selection { layer: String, rows: Vec<usize> },
+    /// Rows to select in an existing layer read in pieces, a bit a row: such a layer can have
+    /// more rows than their numbers would fit in memory.
+    SelectionBitmap { layer: String, rows: RowBitmap },
     /// An existing layer's dataset replaced (e.g. new fields).
     Update { layer: String, dataset: Dataset },
     /// A standalone table.
@@ -159,6 +273,10 @@ pub struct RasterInput<'a> {
     pub path: Option<&'a str>,
     /// The file's name and bytes, when it is embedded in the project.
     pub embedded: Option<(&'a str, &'a [u8])>,
+    /// When true, `raster` holds only header metadata for coordinate checks (a preview whose
+    /// overview has not loaded): staging must pass `path` on disk and refuse if missing rather
+    /// than serializing the placeholder grid.
+    pub header_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -169,23 +287,126 @@ pub struct ToolResult {
     /// Losses identified by the producer. Consumers that display plain text read both
     /// `messages` and the text of these losses.
     pub losses: Vec<rustgis_data::loss::LossMessage>,
+    /// What a check found, feature by feature, for the session to keep beside the layer it
+    /// checked (Check Geometry's). `None` for every other tool.
+    pub findings: Option<Box<findings::GeometryFindings>>,
 }
+
+/// A seekable input, such as a browser File read in blocks inside a worker.
+pub trait FileReader: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> FileReader for T {}
 
 /// Access to the map's layers by name.
 pub trait Inputs {
-    /// A vector layer or table by name, in longitude/latitude: the space every tool reads its
-    /// inputs in and writes its outputs in.
+    /// Full-resolution block reader for Zonal Statistics, if the raster is read in place.
+    fn zone_raster(&self, _layer: &str) -> Option<&dyn rasterops::ZoneRaster> {
+        None
+    }
+
+    /// The id changes on every new selection, even if the file name stays the same.
+    fn file_reader(&self, _key: &str, _name: &str) -> Option<(u64, Box<dyn FileReader>)> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Open a named local input after the host has authorized the tool.
+    fn open_input(&self, _path: &str, what: &str) -> Result<Box<dyn FileReader>, String> {
+        Err(format!("{what} requires local file access"))
+    }
+
+    /// A vector layer or table by name, in the system the tool works in: longitude/latitude, or
+    /// for a tool that works in its first input's own system ([`ToolSpec::works_in_own_system`]),
+    /// that system when it is a projected one. Its outputs are made in the same system.
     fn dataset(&self, layer: &str) -> Option<&Dataset>;
+    /// The system the run works in: the one [`Inputs::dataset`] gives layers in, and its outputs
+    /// are made in. Longitude/latitude unless the tool works in its first input's own projected
+    /// system ([`ToolSpec::works_in_own_system`]); the run's plane follows it ([`convert::Plane`]).
+    fn work_crs(&self) -> rustgis_data::raster::Crs {
+        rustgis_data::raster::Crs::LonLat
+    }
+    /// The project's coordinate system (#2032 C3a), when it has one: the system a grid made from a
+    /// layer in degrees, or with no system, is made in when the run names none
+    /// ([`tools::raster_crs_in`]).
+    fn project_crs(&self) -> Option<rustgis_data::raster::Crs> {
+        None
+    }
+    /// The standalone tables' names. A table output of one of these names replaces that table, so a
+    /// tool naming tables of its own keeps off them.
+    fn table_names(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// A standalone table by its id: an input given as a number, which no name is taken for.
     fn table(&self, _id: u32) -> Option<&Dataset> {
         None
     }
+    /// The rows selected in a standalone table given by its id ([`Inputs::table`]). Empty means every row.
+    fn table_selection(&self, _id: u32) -> &[usize] {
+        &[]
+    }
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];
+    /// Whether `layer` has a row restriction that admits no rows (such as one input of Merge
+    /// lying wholly outside the environment's extent), so an empty [`Inputs::selection`] means
+    /// no rows rather than every row.
+    fn is_empty_selection(&self, _layer: &str) -> bool {
+        false
+    }
+    /// The rows of `layer` inside the environment's extent, for an input they are kept apart from
+    /// [`Inputs::selection`] for: one read whatever is selected or queried (`countPoints`'s
+    /// `polygons`), or Tabulate Intersection's zones where the same layer is its classes, which stay
+    /// whole. Empty means no environment extent restricts the layer.
+    fn extent_rows(&self, _layer: &str) -> &[usize] {
+        &[]
+    }
+    /// The rows of a layer a tool told to read every feature whatever is selected reads (Check
+    /// Geometry's and Export Features' `selectedOnly: false`): those its definition query keeps.
+    /// Empty means every row, as where there is no definition query.
+    fn query_rows(&self, _layer: &str) -> &[usize] {
+        &[]
+    }
+    /// A layer read a piece at a time rather than whole, for a tool that keeps none of its
+    /// features once it is done with them (Clip's input): each piece in turn, every row of it, in
+    /// the layer's order and the system the run works in, to `visit`; [`Inputs::dataset`] then
+    /// gives the layer with no features, its fields and system as whole. `None` where the layer
+    /// is read whole, as by default. An error of `visit`'s ends the read and is returned.
+    fn pieces(&self, _layer: &str, _visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+        None
+    }
+    /// The one budget a run reading a layer in pieces ([`Inputs::pieces`]) charges what it keeps
+    /// across them to, shared with what the inputs keep of the pieces themselves (the read rows'
+    /// ids). `None` where nothing is read in pieces; a tool then plans its own.
+    fn kept(&self) -> Option<&rustgis_data::memory::Kept> {
+        None
+    }
+    /// The rings that loop around a pole in the pieces [`Inputs::pieces`] gave of `layer`, and the
+    /// features that have any ([`rustgis_data::pole_loop_count`]): [`Inputs::dataset`] has none of
+    /// those features left to count them in. `None` where the layer was read whole.
+    fn pieces_pole_loops(&self, _layer: &str) -> Option<(usize, usize)> {
+        None
+    }
     /// A raster layer by name.
     fn raster(&self, _layer: &str) -> Option<RasterInput<'_>> {
         None
+    }
+    /// Whether `layer` names a raster layer, its pixels read or not: a tool that reads features
+    /// or rows refuses it rather than read it as a table with no rows (#4242).
+    fn is_raster(&self, _layer: &str) -> bool {
+        false
+    }
+    /// A vector layer by name as it is held, in its own system ([`Dataset::coord_crs`]), all of
+    /// its features, for what is measured of it whole: an interpolation's `extent` naming it
+    /// (#4071). Not for reading its rows, which [`Inputs::dataset`] gives in the run's system.
+    /// `Some(Err)` says why a layer can't be given whole. By default, [`Inputs::dataset`]'s.
+    fn own_dataset(&self, layer: &str) -> Option<Result<&Dataset, String>> {
+        self.dataset(layer).map(Ok)
+    }
+    /// The active map's coordinate system, for a plugin tool's layer parameter that asks for its
+    /// features in it (`"crs": "map"`, #1934): Web Mercator for the globe, or the projection's
+    /// EPSG system. An error says why there is none to give (no map, another body's, a projection
+    /// with no EPSG code).
+    fn map_crs(&self) -> Result<rustgis_data::raster::Crs, String> {
+        Err("there is no map to take a coordinate system from".into())
     }
     /// The active map's flat projection, for tools that show what it does to the Earth (Tissot's
     /// indicatrix): its name. `None` when there's no map or it is a globe.
@@ -197,12 +418,25 @@ pub trait Inputs {
     fn project(&self, _c: rustgis_geom::Coord) -> Option<rustgis_geom::Coord> {
         None
     }
+    /// A point of the active map's projection plane, in metres, back to longitude/latitude: the
+    /// inverse of [`Inputs::project`], for a tool that lays something out on that plane (the
+    /// anchored hexagon grid). `None` where the projection doesn't reach, or with no flat map.
+    fn unproject(&self, _m: rustgis_geom::Coord) -> Option<rustgis_geom::Coord> {
+        None
+    }
+    /// The meridian where the active map's flat projection wraps from one side to the other, not
+    /// normalised (330 for one centred on 150°E): 180 for Web Mercator, `None` for a projection
+    /// limited to an area of use, or with no flat map.
+    fn map_edge(&self) -> Option<f64> {
+        None
+    }
     /// The longitude/latitude extent the map's view shows, when there is a view.
     fn view_extent(&self) -> Option<rustgis_geom::Extent> {
         None
     }
 
     /// Builds a vector-tile archive without coupling the analysis crate to the tile crate.
+    /// `file_name` is the file it is for, which a refusal names.
     fn vector_to_pmtiles(
         &self,
         _dataset: &Dataset,
@@ -210,12 +444,14 @@ pub trait Inputs {
         _min_zoom: u8,
         _max_zoom: u8,
         _source_layer: &str,
+        _file_name: &str,
     ) -> Result<(Vec<u8>, Vec<String>), String> {
         Err("vector-to-PMTiles export is unavailable in this input provider".into())
     }
 
-    /// Builds a raster tile archive with the layer's existing display style.
-    fn raster_to_pmtiles(&self, _layer: &str, _min_zoom: u8, _max_zoom: u8) -> Result<Vec<u8>, String> {
+    /// Builds a raster tile archive with the layer's existing display style, for the file
+    /// `file_name`, which a refusal names.
+    fn raster_to_pmtiles(&self, _layer: &str, _min_zoom: u8, _max_zoom: u8, _webp: bool, _file_name: &str) -> Result<Vec<u8>, String> {
         Err("raster-to-PMTiles export is unavailable in this input provider".into())
     }
 }
@@ -227,6 +463,125 @@ pub struct ToolSpec {
     pub summary: &'static str,
     pub params: &'static [ParamSpec],
     pub run: fn(&dyn Inputs, &Value) -> Result<ToolResult, String>,
+}
+
+/// The built-in tools that work in their first input's own coordinate system when it is a
+/// projected one, rather than in longitude/latitude ([`ToolSpec::works_in_own_system`]): those
+/// whose results don't depend on the system's units or shape beyond what the input's own
+/// coordinates give (attributes, vertices, envelopes, validity), the overlays and spatial
+/// relations, worked on in its plane rather than the analysis plane, and the tools that measure
+/// distances in metres, measured flat there in its unit ([`convert::own_length`]). Areas they
+/// report are still measured on the ground.
+const OWN_SYSTEM_TOOLS: &[&str] = &[
+    "summaryStatistics",
+    "pivotTable",
+    "joinField",
+    "selectByAttributes",
+    "exportFeatures",
+    "setValuesToNull",
+    "polygonToLine",
+    "splitLineAtVertices",
+    "featureEnvelopeToPolygon",
+    "unsplitLine",
+    "featureVerticesToPoints",
+    "merge",
+    "checkGeometry",
+    "repairGeometry",
+    "compareRepairs",
+    // Overlays and spatial relations, worked on in the system's plane (#2032 C2e-2).
+    "clip",
+    "erase",
+    "intersect",
+    "identity",
+    "union",
+    "symmetricalDifference",
+    "update",
+    "split",
+    "dissolve",
+    "convexHull",
+    "featureToPoint",
+    "countPoints",
+    "selectByLocation",
+    "spatialJoin",
+    // Distances in metres, measured flat in the system's unit (#2032 C2e-3).
+    "buffer",
+    "simplify",
+    "pointsAlongLines",
+    "near",
+    // Arcs drawn in the system's own plane, their height flat there.
+    "bendLines",
+    // Grids and zones on rasters, from the system's own coordinates (#2032 C2e-4).
+    "lidarGrid",
+    "idwInterpolation",
+    "kriging",
+    "kernelDensity",
+    "zonalStats",
+    "tabulateArea",
+    // Neighbors of points (nearest or in a distance band) measured in the system's own plane.
+    "getisOrdGiStar",
+    // A point's x and y in the system's own unit, areas and lengths still on the ground; networks
+    // searched on the ground, kept under the layer as it is held (#2032 C2e-5).
+    "calculateGeometry",
+    "traceNetwork",
+    "serviceArea",
+    "odCostMatrix",
+];
+
+impl ToolSpec {
+    /// Whether the tool works in its first input's own coordinate system when that is a projected
+    /// one: its inputs are given to it in that system ([`Inputs::dataset`]), the others converted
+    /// into it, and its outputs are held there. Every other tool, and every external one, works in
+    /// longitude/latitude.
+    ///
+    /// Distances in metres are measured flat there, in the system's unit (#2032 C2e-3).
+    pub fn works_in_own_system(&self) -> bool {
+        OWN_SYSTEM_TOOLS.contains(&self.id) && TOOLS.iter().any(|t| std::ptr::eq(t, self))
+    }
+
+    /// What the tool does with the heights (Z) and measures (M) of the features it reads: `None`
+    /// for one that writes no features made of them, and for an external tool, which says itself
+    /// what it does.
+    pub fn heights(&self) -> Option<heights::Heights> {
+        heights::of_tool(self.id).filter(|_| TOOLS.iter().any(|t| std::ptr::eq(t, self)))
+    }
+
+    /// Whether the tool, though it works in its first input's own system, always measures lengths
+    /// and areas on the WGS 84 ellipsoid (the last of [`OWN_SYSTEM_TOOLS`]): a local engineering
+    /// drawing, with no place there, can't be measured by it. (`countPoints` measures on the
+    /// ellipsoid only when summarizing lines or polygons, which callers check from its input.)
+    pub fn measures_on_the_ground(&self) -> bool {
+        matches!(self.id, "calculateGeometry" | "serviceArea" | "odCostMatrix" | "traceNetwork")
+    }
+
+    /// Whether the tool crosses its inputs' edges with each other's (overlays and spatial
+    /// relations) or measures to them (Near), where how an edge runs between its vertices decides
+    /// the result, not only where they are: a run in its first input's own system then says when
+    /// another input's edges, converted into it, run far from where a run in longitude/latitude
+    /// takes them.
+    pub fn reads_edges(&self) -> bool {
+        matches!(
+            self.id,
+            "clip"
+                | "erase"
+                | "intersect"
+                | "identity"
+                | "union"
+                | "symmetricalDifference"
+                | "update"
+                | "split"
+                | "countPoints"
+                | "selectByLocation"
+                | "spatialJoin"
+                | "near"
+        )
+    }
+
+    /// Whether the tool reads the geometry of the layer its parameter `param` names, rather than
+    /// only its attributes (Join Field's join table, XY Table To Point's table): one whose geometry it
+    /// doesn't read needn't be converted into the system it works in.
+    pub fn reads_geometry_of(&self, param: &str) -> bool {
+        !matches!((self.id, param), ("joinField", "joinTable") | ("xyTableToPoint", "input"))
+    }
 }
 
 /// Runs an external tool (the spec says which).
@@ -417,8 +772,18 @@ pub fn published_tools() -> impl Iterator<Item = &'static ToolSpec> {
     TOOLS.iter().chain(external)
 }
 
+/// The "; did you mean …?" ending for a tool name that no published tool has: up to three
+/// published tools closest to it by id and name, or nothing when none is close. Text only:
+/// nothing runs in place of the tool asked for.
+pub fn tool_suggestions(name: &str) -> String {
+    let tools: Vec<&ToolSpec> = published_tools().collect();
+    let ids = rustgis_data::suggest::closest(name, tools.iter().map(|t| (t.id, t.name)), rustgis_data::suggest::MAX);
+    rustgis_data::suggest::did_you_mean(&ids, "")
+}
+
 /// Resolves only published schemas and captures the same publication's runner and generation.
-/// IDs precede names; builtin display names precede external display names. Missing publication
+/// IDs precede names; builtin display names, then a built-in tool's former name
+/// ([`FORMER_NAMES`]), precede external display names. Missing publication
 /// remains missing until trusted native startup or an explicitly authorized loading action.
 pub fn resolve_published(name: &str) -> Option<ResolvedTool> {
     let builtin = |spec| ResolvedTool { spec, source: None, runner: None, generation: 0 };
@@ -442,8 +807,17 @@ pub fn resolve_published(name: &str) -> Option<ResolvedTool> {
         .find(|r| r.spec.id.eq_ignore_ascii_case(name))
         .copied()
         .or_else(|| TOOLS.iter().find(|t| t.name.eq_ignore_ascii_case(name)).map(builtin))
+        .or_else(|| {
+            let id = FORMER_NAMES.iter().find(|(old, _)| old.eq_ignore_ascii_case(name))?.1;
+            TOOLS.iter().find(|t| t.id == id).map(builtin)
+        })
         .or_else(|| external.into_iter().find(|r| r.spec.name.eq_ignore_ascii_case(name)))
 }
+
+/// Built-in tools' display names before a rename, and the ids they name: a script or notebook
+/// saved with the old name still runs the tool, after the built-in names have had their turn and
+/// before an external tool's name, as when the old name was the built-in's own.
+const FORMER_NAMES: &[(&str, &str)] = &[("A5 Grid", "a5Grid"), ("Aggregate Points to A5", "a5Aggregate")];
 
 /// The runner for external tools; never called (external specs carry the runner's id).
 pub fn external_placeholder(_: &dyn Inputs, _: &Value) -> Result<ToolResult, String> {
@@ -455,6 +829,37 @@ pub fn external_placeholder(_: &dyn Inputs, _: &Value) -> Result<ToolResult, Str
 /// asynchronous runner) does it too, so both check parameters the same way.
 pub fn resolve_params(spec: &ToolSpec, params: &Value) -> Result<Value, String> {
     params_for(spec, params, source_of(spec).is_none())
+}
+
+/// The keys of `params` that `spec` doesn't read, for an error that a required parameter is
+/// missing (#2307): a misspelled key is the likely reason, and a failed run's warnings are taken
+/// back, so the error says it: " (given 'clips', which Clip doesn't read)". Empty when there are
+/// none. Bounded as [`quoted_keys`] bounds them. A caller adding it to an error the tool gave
+/// checks for this exact text, so it isn't said twice.
+pub fn unread(spec: &ToolSpec, params: &Value) -> String {
+    let Some(given) = params.as_object() else { return String::new() };
+    let unknown: Vec<&str> = given.keys().map(String::as_str).filter(|k| !is_expected_key(spec, params, k)).collect();
+    if unknown.is_empty() {
+        return String::new();
+    }
+    format!(" (given {}, which {} doesn't read)", quoted_keys(unknown), spec.name)
+}
+
+/// Parameter keys a command or tool was given but doesn't read, quoted for a notice or an error
+/// (#194, #2307): `'a', 'b', 'c', 'd', 'e', 2 more`. Bounded, since the keys come from the caller:
+/// the first five, sorted, each cut to 40 characters, then how many more.
+pub fn quoted_keys(mut unknown: Vec<&str>) -> String {
+    unknown.sort_unstable();
+    // A control character (a newline, an escape) would reach a terminal as it is: shown as `?`.
+    let clip = |k: &str| {
+        let safe = k.chars().map(|c| if c.is_control() { '?' } else { c });
+        if k.chars().count() > 40 { safe.take(40).chain(['…']).collect() } else { safe.collect::<String>() }
+    };
+    let mut said: Vec<String> = unknown.iter().take(5).map(|k| format!("'{}'", clip(k))).collect();
+    if unknown.len() > 5 {
+        said.push(format!("{} more", unknown.len() - 5));
+    }
+    said.join(", ")
 }
 
 /// Applies the captured schema without looking its suite up again after a reload.
@@ -471,35 +876,71 @@ fn params_for(spec: &ToolSpec, params: &Value, built_in: bool) -> Result<Value, 
             p.insert(ps.name.to_string(), v);
         }
         if ps.required && p.get(ps.name).is_none_or(|v| v.is_null() || v.as_str() == Some("")) {
-            return Err(format!("{}: '{}' is required", spec.name, ps.label));
+            return Err(rustgis_data::error::ErrorCode::MissingParameter.message(format!(
+                "{}: '{}' is required{}",
+                spec.name,
+                ps.label,
+                unread(spec, params)
+            )));
         }
         // The built-in tools' choices are the whole list. An external tool's (GeoLibre's, a
         // plugin's) can be looser, such as GeoLibre's comma-separated lists of options: its own
         // runner checks them.
+        // A refused value's error names the keys it doesn't read too, as a missing one's does.
         if let ParamKind::Choice(choices) = ps.kind
             && built_in
             && let Some(v) = p.get_mut(ps.name)
         {
-            *v = choice(spec, ps, choices, v)?;
+            *v = choice(spec, ps, choices, v)
+                .map_err(|e| rustgis_data::error::ErrorCode::InvalidParameter.message(format!("{e}{}", unread(spec, params))))?;
         }
         if ps.kind == ParamKind::Bool
             && built_in
             && let Some(v) = p.get_mut(ps.name)
         {
-            *v = boolean(spec, ps, v)?;
+            *v = boolean(spec, ps, v)
+                .map_err(|e| rustgis_data::error::ErrorCode::InvalidParameter.message(format!("{e}{}", unread(spec, params))))?;
+        }
+        if matches!(ps.kind, ParamKind::Field | ParamKind::NumericField | ParamKind::CoordinateField)
+            && built_in
+            && let Some(v) = p.get(ps.name)
+            && !v.is_null()
+            && !v.is_string()
+        {
+            return Err(rustgis_data::error::ErrorCode::InvalidParameter.message(format!(
+                "{}: '{}' must be a field name (not {}){}",
+                spec.name,
+                ps.label,
+                shown(v),
+                unread(spec, params)
+            )));
         }
     }
     Ok(Value::Object(p))
 }
 
-pub use tools::JOIN_FIELD_ALIASES;
+pub use tools::{JOIN_FIELD_ALIASES, point_inside};
 
 /// Whether a parameter key is declared by `spec` or accepted as a valid parameter alias.
 pub fn is_accepted_param(spec: &ToolSpec, key: &str) -> bool {
-    if spec.params.iter().any(|p| p.name == key) {
-        return true;
-    }
-    if spec.id == "joinField" { JOIN_FIELD_ALIASES.contains(&key) } else { false }
+    spec.params.iter().any(|p| p.name == key) || (spec.id == "joinField" && JOIN_FIELD_ALIASES.contains(&key))
+}
+
+/// Whether a key given with a run isn't one to warn of (#2307): one [`is_accepted_param`] accepts,
+/// or the name the app's tool dialog puts beside a table's id for the run's history: `<name>_name`
+/// beside a layer parameter `<name>` that holds a table id (a number, or its digits as text for a
+/// tool that isn't built in, read as a table id is read). No tool reads it, so it isn't a
+/// parameter to run over either; given without the id, it's taken for a stray.
+pub fn is_expected_key(spec: &ToolSpec, params: &Value, key: &str) -> bool {
+    // A built-in tool reads digit text as a name, not a table id.
+    let table_id = |id: &Value| {
+        id.as_u64().is_some_and(|n| u32::try_from(n).is_ok())
+            || (source_of(spec).is_some() && id.as_str().is_some_and(|t| t.trim().parse::<u32>().is_ok()))
+    };
+    is_accepted_param(spec, key)
+        || key.strip_suffix("_name").is_some_and(|base| {
+            spec.params.iter().any(|p| p.name == base && matches!(p.kind, ParamKind::Layer)) && params.get(base).is_some_and(table_id)
+        })
 }
 
 /// The names a tool reads one of its parameters under, `key` among them, or none when it has no
@@ -592,18 +1033,35 @@ pub fn layer_list(value: &Value) -> Result<Vec<&str>, String> {
 
 /// Runs a tool with JSON parameters, filling defaults and checking required ones.
 pub fn run(id: &str, inputs: &dyn Inputs, params: &Value) -> Result<ToolResult, String> {
-    let spec = tool(id).ok_or_else(|| format!("no tool '{id}'"))?;
+    let spec = tool(id).ok_or_else(|| rustgis_data::error::ErrorCode::UnknownTool.message(format!("no tool '{id}'")))?;
     let p = resolve_params(spec, params)?;
     // A bug in a tool must not take the app down.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        validate_pole_inputs(spec, inputs, &p)?;
-        let result = match source_of(spec) {
-            Some((_, runner)) => runner(spec, inputs, &p),
-            None => (spec.run)(inputs, &p),
-        };
-        with_pole_loop_notes(result, spec, inputs, &p)
+        in_plane(inputs, || {
+            // The latitudes checked as they were read, before a loop is read as its area.
+            validate_pole_inputs(spec, inputs, &p)?;
+            let read = LoopsRead::of(spec, inputs, &p)?;
+            let inputs: &dyn Inputs = &read;
+            let result = match source_of(spec) {
+                Some((_, runner)) => runner(spec, inputs, &p),
+                None => (spec.run)(inputs, &p),
+            };
+            with_vertical_system(with_zm_note(with_pole_loop_notes(result, spec, inputs, &p), spec, &read, &p), spec, &read, &p)
+        })
     }))
-    .unwrap_or_else(|_| Err(format!("{} failed unexpectedly", spec.name)))
+    .unwrap_or_else(|payload| {
+        // A bug in a tool, said as one, with a reference to its details.
+        let incident = rustgis_data::incident::caught(payload.as_ref());
+        Err(rustgis_data::incident::message(spec.name, false, &incident.id))
+    })
+}
+
+/// `work` in the plane of the system `inputs` are given in ([`Inputs::work_crs`]): the analysis
+/// plane for longitude/latitude, a projected system's own coordinates otherwise
+/// ([`convert::Plane::Own`]).
+fn in_plane<T>(inputs: &dyn Inputs, work: impl FnOnce() -> T) -> T {
+    let _plane = convert::install(convert::run_plane_for(inputs.work_crs()));
+    work()
 }
 
 /// A tool's result with [`pole_loop_note`] added: to its messages, or to a refusal of polygons
@@ -613,6 +1071,9 @@ pub fn run(id: &str, inputs: &dyn Inputs, params: &Value) -> Result<ToolResult, 
 /// as it is.
 fn with_pole_loop_notes(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &dyn Inputs, p: &Value) -> Result<ToolResult, String> {
     match result {
+        // No pole in a projected system's own plane for a ring to loop around.
+        Ok(r) if convert::plane() == convert::Plane::Own => Ok(r),
+        Err(e) if convert::plane() == convert::Plane::Own => Err(e),
         Ok(mut r) => {
             r.messages.extend(pole_loop_note(spec, inputs, p, |_| true));
             Ok(r)
@@ -627,6 +1088,561 @@ fn with_pole_loop_notes(result: Result<ToolResult, String>, spec: &ToolSpec, inp
                 None => Err(e),
             }
         }
+    }
+}
+
+/// A tool's result with a `dropped.zm` loss when the features it read had heights or measures
+/// (Z or M) and the features it made have none, and it said nothing of them itself (#726): most
+/// tools work in x and y and build their output from them, so whatever a tool does, heights given
+/// to it are kept or said to be dropped. A tool that keeps them for some of its features, or
+/// that says `dropped.zm` or `approximated.zm` itself, is left to its own account, but for the
+/// polygons it was given without them, read as the area their rings around a pole enclose; so is
+/// one declared to keep them ([`heights::of_tool`]), which made its result of features without any
+/// when it says nothing. A result without features that have a geometry (a table, a selection, a raster, a file) drops nothing.
+fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &LoopsRead<'_>, p: &Value) -> Result<ToolResult, String> {
+    use rustgis_data::loss::{LossCode, LossMessage};
+    let mut r = result?;
+    let said = r.losses.iter().any(|l| matches!(l.code, LossCode::DroppedZm | LossCode::ApproximatedZm));
+    let made: Vec<&Dataset> = match &r.output {
+        Output::Layer(ds) | Output::Update { dataset: ds, .. } => vec![ds],
+        Output::Layers(layers) => layers
+            .iter()
+            .filter_map(|l| match l {
+                OutputLayer::Vector(ds) => Some(ds),
+                OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
+            })
+            .collect(),
+        Output::Selection { .. } | Output::SelectionBitmap { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+    };
+    if made.is_empty() {
+        return Ok(r);
+    }
+    let ZmRows { had: n, lost_as_areas } = inputs.zm_rows(spec, p)?;
+    if n == 0 {
+        return Ok(r);
+    }
+    let as_areas = (lost_as_areas > 0).then(|| LossMessage {
+        code: LossCode::DroppedZm,
+        text: format!(
+            "{}: {lost_as_areas} feature(s) had Z or M values (heights or measures), which were dropped: their rings go around a pole and were read as the area they enclose",
+            spec.name
+        ),
+    });
+    if said {
+        // In the notice the tool gave of its own: one for each code. None of these are counted
+        // there, as the tool was given them without heights.
+        match r.losses.iter_mut().find(|l| l.code == LossCode::DroppedZm) {
+            Some(own) if lost_as_areas > 0 => own.text.push_str(&format!(
+                "; {lost_as_areas} other feature(s) lost theirs because their rings go around a pole and were read as the area they enclose"
+            )),
+            Some(_) => {}
+            None => r.losses.extend(as_areas),
+        }
+        return Ok(r);
+    }
+    let mut shaped = false;
+    let mut seen_rows = 0usize;
+    for ds in &made {
+        for row in ds.features.rows() {
+            if seen_rows > 0 && seen_rows.is_multiple_of(4096) {
+                control::check()?;
+            }
+            seen_rows += 1;
+            if row.zm().is_some() {
+                // Kept by the tool: but not those of polygons it was given as other areas.
+                r.losses.extend(as_areas);
+                return Ok(r);
+            }
+            shaped |= row.has_geometry();
+        }
+    }
+    if !shaped {
+        return Ok(r);
+    }
+    // The outline of what is reached follows no source point or edge, even where a tool's lines do.
+    let outline = matches!(spec.id, "buffer" | "serviceArea")
+        && made.first().is_some_and(|ds| ds.geometry_type == rustgis_data::GeometryType::Polygon);
+    if !outline && spec.heights().is_some_and(|h| h != heights::Heights::Drops) {
+        r.losses.extend(as_areas);
+        return Ok(r);
+    }
+    let reason = if outline { ". The polygon outline follows no source point or edge." } else { ": the tool works in x and y" };
+    r.losses.push(LossMessage {
+        code: LossCode::DroppedZm,
+        text: format!(
+            "{}: {n} feature(s) it read had Z or M values (heights or measures), which its result doesn't have{reason}",
+            spec.name
+        ),
+    });
+    Ok(r)
+}
+
+/// A tool's result, the heights in it recorded in the vertical system those it read are in
+/// ([`Dataset::crs_block`]). When the layers whose heights it read don't say one and the same, its
+/// heights are recorded as in an unknown one, and a `dropped.vertical-crs` loss says so when any of
+/// them was known: a height is never converted. A layer without heights in the rows read has no say.
+fn with_vertical_system(
+    result: Result<ToolResult, String>,
+    spec: &ToolSpec,
+    inputs: &LoopsRead<'_>,
+    p: &Value,
+) -> Result<ToolResult, String> {
+    use rustgis_data::crs_block::CrsBlock;
+    let mut r = result?;
+    let contributing = inputs.contributing(spec, p);
+    // Most layers record none: then there is nothing to look for in their rows.
+    if contributing.iter().filter_map(|read| read.ds).all(|ds| ds.crs_block.is_none()) {
+        return Ok(r);
+    }
+    let mut read: Vec<(Option<&CrsBlock>, rustgis_data::raster::Crs)> = Vec::new();
+    for layer in &contributing {
+        if let Some(ds) = layer.ds
+            && inputs.read_heights(layer)?
+        {
+            let entry = (ds.crs_block.as_ref(), ds.held_in);
+            let datumless_ellipsoidal = entry.0.is_some_and(CrsBlock::is_ellipsoidal) && entry.1.geographic_code().is_none();
+            if datumless_ellipsoidal || !read.contains(&entry) {
+                read.push(entry);
+            }
+        }
+    }
+    // Each with every other, so the layers' order doesn't matter: a definition without a code can be
+    // the same as two others that aren't the same as each other.
+    let Some((first, _)) = read.first().copied() else { return Ok(r) };
+    let same = read.iter().enumerate().all(|(i, &(a, held_a))| {
+        read.iter().skip(i + 1).all(|&(b, held_b)| match (a, b) {
+            (Some(a), Some(b)) if a.is_ellipsoidal() && b.is_ellipsoidal() => same_ellipsoid(held_a, held_b),
+            (Some(a), Some(b)) => a.same_system(b),
+            (a, b) => a.is_none() && b.is_none(),
+        })
+    });
+    // With its code where any gives it.
+    let known = read.iter().filter_map(|(block, _)| *block).find(|block| block.has_code()).or(first);
+    let block = if same { known.cloned() } else { Some(CrsBlock::unknown()) };
+    let made: Vec<&mut Dataset> = match &mut r.output {
+        Output::Layer(ds) | Output::Update { dataset: ds, .. } => vec![ds],
+        Output::Layers(layers) => layers
+            .iter_mut()
+            .filter_map(|layer| match layer {
+                OutputLayer::Vector(ds) => Some(ds),
+                OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
+            })
+            .collect(),
+        Output::Selection { .. } | Output::SelectionBitmap { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+    };
+    let mut recorded = false;
+    for ds in made {
+        if any_height(ds, None)? {
+            ds.crs_block.clone_from(&block);
+            recorded = true;
+        }
+    }
+    // (One this version can't use is lost too: the layer it came from keeps it.)
+    if recorded && !same && read.iter().filter_map(|(block, _)| *block).any(|block| *block != CrsBlock::unknown()) {
+        r.losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedVerticalCrs,
+            text: format!(
+                "{}: the layers it read have heights in different vertical systems, or in one not known: the result's are as they were in each, and its vertical system is recorded as unknown",
+                spec.name
+            ),
+        });
+    }
+    Ok(r)
+}
+
+/// Whether two coordinate systems share one ellipsoid: one geographic datum by EPSG code. A system
+/// with none (an engineering drawing, a definition without a datum) has no known ellipsoid, so it
+/// is the same as no other.
+fn same_ellipsoid(a: rustgis_data::raster::Crs, b: rustgis_data::raster::Crs) -> bool {
+    a.geographic_code().is_some_and(|code| b.geographic_code() == Some(code))
+}
+
+/// Whether any of `rows` of `ds` (`None` for all) has a height at a vertex, not only the lack of one
+/// (NaN), up to the first that does. Checks Cancel every 4096 rows, and every 65,536 vertices of a row.
+fn any_height(ds: &Dataset, rows: Option<&[usize]>) -> Result<bool, String> {
+    let has = |row: usize| -> Result<bool, String> {
+        let zm = ds.features.zm(row);
+        for (i, z) in zm.as_deref().and_then(rustgis_data::Zm::z).unwrap_or_default().chunks(1 << 16).enumerate() {
+            if i > 0 {
+                control::check()?;
+            }
+            if z.iter().any(|z| !z.is_nan()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let n = rows.map_or(ds.features.len(), <[usize]>::len);
+    for i in 0..n {
+        if i > 0 && i % 4096 == 0 {
+            control::check()?;
+        }
+        if let Some(row) = rows.map_or(Some(i), |rows| rows.get(i).copied())
+            && has(row)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A tool's inputs with the polygons that loop around a pole read as the areas they enclose
+/// ([`pole_loops`], #1354), for the tools that read areas in the analysis plane
+/// ([`READ_AREAS_IN_THE_PLANE`]): each layer the tool names that has such a polygon is given as a
+/// copy that shares its rows but for those polygons ([`pole_loops::read_layer`]), and a layer read
+/// a piece at a time has each piece read so. Everything else is the inputs' own: every method of
+/// [`Inputs`] is passed on here, so one added to it must be too.
+struct LoopsRead<'a> {
+    inner: &'a dyn Inputs,
+    /// Whether the tool reads areas in the analysis plane, so its loops are read.
+    active: bool,
+    /// The layers read anew, by the name the tool gave, in ASCII lowercase, as layer names are
+    /// matched.
+    read: Vec<(String, Dataset)>,
+    /// The rings around a pole left in the pieces of each layer read a piece at a time, and their
+    /// features ([`Inputs::pieces_pole_loops`]): those with no side to read. By layer name, in
+    /// ASCII lowercase.
+    pieced_loops: std::cell::RefCell<Vec<(String, (usize, usize))>>,
+    /// The features with heights or measures in the pieces of each layer read a piece at a time
+    /// ([`with_zm_note`]). By layer name, in ASCII lowercase.
+    pieced_zm: std::cell::RefCell<Vec<(String, ZmRows)>>,
+}
+
+/// The features a run read that have heights or measures ([`LoopsRead::zm_rows`]).
+#[derive(Clone, Copy, Default)]
+struct ZmRows {
+    had: u64,
+    /// Those the tool was given without them, as the areas their rings around a pole enclose.
+    lost_as_areas: u64,
+}
+
+/// What a [`Contributing`] layer or table is named by.
+#[derive(PartialEq, Eq)]
+enum SourceKey {
+    /// By name, in ASCII lowercase.
+    Layer(String),
+    Table(u32),
+}
+
+/// A layer or table whose geometry reaches a tool's output ([`LoopsRead::contributing`]).
+struct Contributing<'d> {
+    key: SourceKey,
+    /// As the inputs hold it.
+    ds: Option<&'d Dataset>,
+    /// The rows the tool reads, in any order and maybe twice; `None` for all.
+    rows: Option<std::borrow::Cow<'d, [usize]>>,
+}
+
+impl<'a> LoopsRead<'a> {
+    /// The inputs of `spec`'s run with `p`: as they are for a tool that doesn't read areas in the
+    /// analysis plane, or in a run in a projected system's own plane, which has no pole.
+    fn of(spec: &ToolSpec, inner: &'a dyn Inputs, p: &Value) -> Result<Self, String> {
+        let mut read: Vec<(String, Dataset)> = Vec::new();
+        let active = READ_AREAS_IN_THE_PLANE.contains(&spec.id) && convert::plane() == convert::Plane::Analysis;
+        if active {
+            let names = spec
+                .params
+                .iter()
+                .filter(|param| matches!(param.kind, ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::VectorLayer))
+                .filter_map(|param| p.get(param.name).and_then(Value::as_str));
+            for name in names {
+                let key = name.to_ascii_lowercase();
+                if read.iter().any(|(k, _)| *k == key) {
+                    continue;
+                }
+                if let Some(ds) = inner.dataset(name)
+                    && ds.geometry_type == rustgis_data::GeometryType::Polygon
+                    && let Some(copy) = pole_loops::read_layer(ds)?
+                {
+                    read.push((key, copy));
+                }
+            }
+        }
+        Ok(LoopsRead {
+            inner,
+            active,
+            read,
+            pieced_loops: std::cell::RefCell::new(Vec::new()),
+            pieced_zm: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Each layer or table whose geometry reaches the output of the run of `spec` with `p`
+    /// ([`contributes_geometry`]), once, with the rows it reads ([`Inputs::selection`],
+    /// [`Inputs::table_selection`], [`Inputs::query_rows`] when `selectedOnly` is false and it
+    /// ignores the selection, or every row when that is empty or [`reads_all_rows`]): those of both
+    /// when two parameters name it.
+    fn contributing(&self, spec: &ToolSpec, p: &Value) -> Vec<Contributing<'a>> {
+        let mut reads: Vec<Contributing<'a>> = Vec::new();
+        let ignored_selection =
+            matches!(spec.id, "checkGeometry" | "exportFeatures") && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
+        let mut push =
+            |key: SourceKey, ds: Option<&'a Dataset>, these: Option<&'a [usize]>| match reads.iter_mut().find(|read| read.key == key) {
+                Some(read) => match (read.rows.as_mut(), these) {
+                    (Some(rows), Some(these)) => rows.to_mut().extend_from_slice(these),
+                    (Some(_), None) => read.rows = None,
+                    (None, _) => {}
+                },
+                None => reads.push(Contributing { key, ds, rows: these.map(Into::into) }),
+            };
+        let some = |rows: &'a [usize]| (!rows.is_empty()).then_some(rows);
+        let rows_of = |name: &str, all_rows: bool| {
+            if all_rows {
+                some(self.inner.extent_rows(name))
+            } else if ignored_selection {
+                some(self.inner.query_rows(name))
+            } else if self.inner.is_empty_selection(name) {
+                Some(&[][..])
+            } else {
+                some(self.inner.selection(name))
+            }
+        };
+        for param in spec.params.iter().filter(|param| contributes_geometry(spec, param.name, p)) {
+            let Some(val) = p.get(param.name) else { continue };
+            let all_rows = reads_all_rows(spec.id, param.name);
+            match param.kind {
+                ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer => {
+                    if let Some(name) = val.as_str() {
+                        push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name, all_rows));
+                    } else if let Some(id) = val.as_u64().and_then(|id| u32::try_from(id).ok()) {
+                        let these = if all_rows { None } else { some(self.inner.table_selection(id)) };
+                        push(SourceKey::Table(id), self.inner.table(id), these);
+                    }
+                }
+                ParamKind::VectorLayers => {
+                    if let Ok(names) = layer_list(val) {
+                        for name in names {
+                            push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name, all_rows));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        reads
+    }
+
+    /// Whether the rows read of `layer` have heights. Of a layer read a piece at a time, whether its
+    /// pieces had heights or measures, all that is known of them once read.
+    fn read_heights(&self, layer: &Contributing<'_>) -> Result<bool, String> {
+        if let SourceKey::Layer(name) = &layer.key
+            && let Some((_, count)) = self.pieced_zm.borrow().iter().find(|(k, _)| k == name)
+        {
+            return Ok(count.had > 0);
+        }
+        layer.ds.map_or(Ok(false), |ds| any_height(ds, layer.rows.as_deref()))
+    }
+
+    /// How many of the features the run of `spec` with `p` read have heights or measures: of each
+    /// layer or table whose geometry reaches the output ([`LoopsRead::contributing`]), as the
+    /// inputs hold them, and those of the pieces of a layer read a piece at a time. Checks Cancel
+    /// every 4096 rows so large inputs don't hold the window.
+    fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> Result<ZmRows, String> {
+        let pieced = self.pieced_zm.borrow();
+        let (mut n, mut lost_as_areas) = (0u64, 0u64);
+        let mut seen_rows = 0usize;
+        for Contributing { key, ds, rows } in self.contributing(spec, p) {
+            // The copy the tool was given, where some polygons were read as other areas.
+            let given = match &key {
+                SourceKey::Layer(layer) => self.read.iter().find(|(k, _)| k == layer).map(|(_, copy)| copy),
+                SourceKey::Table(_) => None,
+            };
+            let with = match &key {
+                SourceKey::Layer(layer) => pieced.iter().find(|(k, _)| k == layer).map(|(_, count)| *count),
+                SourceKey::Table(_) => None,
+            };
+            let with = if let Some(count) = with {
+                lost_as_areas = lost_as_areas.saturating_add(count.lost_as_areas);
+                count.had
+            } else if let Some(ds) = ds {
+                let mut count = 0u64;
+                let mut has = |row: usize| {
+                    if ds.features.zm(row).is_some() {
+                        count = count.saturating_add(1);
+                        lost_as_areas = lost_as_areas.saturating_add(u64::from(given.is_some_and(|copy| copy.features.zm(row).is_none())));
+                    }
+                };
+                match rows {
+                    None => {
+                        for row in 0..ds.features.len() {
+                            if seen_rows > 0 && seen_rows.is_multiple_of(4096) {
+                                control::check()?;
+                            }
+                            seen_rows += 1;
+                            has(row);
+                        }
+                    }
+                    Some(rows) => {
+                        let mut rows = rows.into_owned();
+                        rows.sort_unstable();
+                        rows.dedup();
+                        for row in rows {
+                            if seen_rows > 0 && seen_rows.is_multiple_of(4096) {
+                                control::check()?;
+                            }
+                            seen_rows += 1;
+                            has(row);
+                        }
+                    }
+                }
+                count
+            } else {
+                0
+            };
+            n = n.saturating_add(with);
+        }
+        Ok(ZmRows { had: n, lost_as_areas })
+    }
+}
+
+impl Inputs for LoopsRead<'_> {
+    fn file_reader(&self, key: &str, name: &str) -> Option<(u64, Box<dyn FileReader>)> {
+        self.inner.file_reader(key, name)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_input(&self, path: &str, what: &str) -> Result<Box<dyn FileReader>, String> {
+        self.inner.open_input(path, what)
+    }
+    fn dataset(&self, layer: &str) -> Option<&Dataset> {
+        let key = layer.to_ascii_lowercase();
+        match self.read.iter().find(|(k, _)| *k == key) {
+            Some((_, ds)) => Some(ds),
+            None => self.inner.dataset(layer),
+        }
+    }
+    fn work_crs(&self) -> rustgis_data::raster::Crs {
+        self.inner.work_crs()
+    }
+    fn project_crs(&self) -> Option<rustgis_data::raster::Crs> {
+        self.inner.project_crs()
+    }
+    fn table_names(&self) -> Vec<String> {
+        self.inner.table_names()
+    }
+    fn table(&self, id: u32) -> Option<&Dataset> {
+        self.inner.table(id)
+    }
+    fn table_selection(&self, id: u32) -> &[usize] {
+        self.inner.table_selection(id)
+    }
+    fn selection(&self, layer: &str) -> &[usize] {
+        self.inner.selection(layer)
+    }
+    fn is_empty_selection(&self, layer: &str) -> bool {
+        self.inner.is_empty_selection(layer)
+    }
+    fn extent_rows(&self, layer: &str) -> &[usize] {
+        self.inner.extent_rows(layer)
+    }
+    fn query_rows(&self, layer: &str) -> &[usize] {
+        self.inner.query_rows(layer)
+    }
+    fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+        let mut zm = ZmRows::default();
+        let mut seen_rows = 0usize;
+        // Of a piece as it is, and `given`, the copy the tool is given where some polygons were read
+        // as other areas.
+        let count_piece = |piece: &Dataset, given: Option<&Dataset>, zm: &mut ZmRows, seen_rows: &mut usize| -> Result<(), String> {
+            for (i, row) in piece.features.rows().enumerate() {
+                if *seen_rows > 0 && seen_rows.is_multiple_of(4096) {
+                    control::check()?;
+                }
+                *seen_rows += 1;
+                if row.zm().is_some() {
+                    zm.had = zm.had.saturating_add(1);
+                    zm.lost_as_areas = zm.lost_as_areas.saturating_add(u64::from(given.is_some_and(|copy| copy.features.zm(i).is_none())));
+                }
+            }
+            Ok(())
+        };
+        let record_zm = |zm: ZmRows| {
+            let key = layer.to_ascii_lowercase();
+            let mut counts = self.pieced_zm.borrow_mut();
+            counts.retain(|(k, _)| *k != key);
+            counts.push((key, zm));
+        };
+        // A tool whose loops aren't read: the pieces as they are.
+        if !self.active {
+            let done = self.inner.pieces(layer, &mut |piece| {
+                count_piece(piece, None, &mut zm, &mut seen_rows)?;
+                visit(piece)
+            });
+            if done.is_some() {
+                record_zm(zm);
+            }
+            return done;
+        }
+        let (mut rings, mut features) = (0, 0);
+        let done = self.inner.pieces(layer, &mut |piece| {
+            let read = if piece.geometry_type == rustgis_data::GeometryType::Polygon { pole_loops::read_layer(piece)? } else { None };
+            count_piece(piece, read.as_ref(), &mut zm, &mut seen_rows)?;
+            let piece = read.as_ref().unwrap_or(piece);
+            let (r, f) = rustgis_data::pole_loop_count((0..piece.features.len()).filter_map(|i| piece.features.geometry(i)));
+            (rings, features) = (rings + r, features + f);
+            visit(piece)
+        });
+        if done.is_some() {
+            record_zm(zm);
+            let key = layer.to_ascii_lowercase();
+            let mut counts = self.pieced_loops.borrow_mut();
+            counts.retain(|(k, _)| *k != key);
+            counts.push((key, (rings, features)));
+        }
+        done
+    }
+    fn kept(&self) -> Option<&rustgis_data::memory::Kept> {
+        self.inner.kept()
+    }
+    fn pieces_pole_loops(&self, layer: &str) -> Option<(usize, usize)> {
+        // What the pieces this read left around a pole; the inputs' own count, of the pieces as
+        // they were, where none were read here.
+        let key = layer.to_ascii_lowercase();
+        let read = self.pieced_loops.borrow().iter().find(|(k, _)| *k == key).map(|(_, counts)| *counts);
+        self.inner.pieces_pole_loops(layer).map(|own| read.unwrap_or(own))
+    }
+    fn zone_raster(&self, layer: &str) -> Option<&dyn rasterops::ZoneRaster> {
+        self.inner.zone_raster(layer)
+    }
+    fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
+        self.inner.raster(layer)
+    }
+    fn is_raster(&self, layer: &str) -> bool {
+        self.inner.is_raster(layer)
+    }
+    fn own_dataset(&self, layer: &str) -> Option<Result<&Dataset, String>> {
+        self.inner.own_dataset(layer)
+    }
+    fn map_crs(&self) -> Result<rustgis_data::raster::Crs, String> {
+        self.inner.map_crs()
+    }
+    fn projection_name(&self) -> Option<String> {
+        self.inner.projection_name()
+    }
+    fn project(&self, c: rustgis_geom::Coord) -> Option<rustgis_geom::Coord> {
+        self.inner.project(c)
+    }
+    fn unproject(&self, m: rustgis_geom::Coord) -> Option<rustgis_geom::Coord> {
+        self.inner.unproject(m)
+    }
+    fn map_edge(&self) -> Option<f64> {
+        self.inner.map_edge()
+    }
+    fn view_extent(&self) -> Option<rustgis_geom::Extent> {
+        self.inner.view_extent()
+    }
+    fn vector_to_pmtiles(
+        &self,
+        dataset: &Dataset,
+        rows: &[usize],
+        min_zoom: u8,
+        max_zoom: u8,
+        source_layer: &str,
+        file_name: &str,
+    ) -> Result<(Vec<u8>, Vec<String>), String> {
+        self.inner.vector_to_pmtiles(dataset, rows, min_zoom, max_zoom, source_layer, file_name)
+    }
+    fn raster_to_pmtiles(&self, layer: &str, min_zoom: u8, max_zoom: u8, webp: bool, file_name: &str) -> Result<Vec<u8>, String> {
+        self.inner.raster_to_pmtiles(layer, min_zoom, max_zoom, webp, file_name)
     }
 }
 
@@ -660,10 +1676,52 @@ fn reads_all_rows(tool: &str, param: &str) -> bool {
     matches!((tool, param), ("selectByLocation", "input") | ("countPoints", "polygons"))
 }
 
+/// Whether the run of `tool` that `p` asks for reads the layers it names: Generate Tessellation
+/// (`a5Grid`) reads its input over that layer's area only, not over the map's extent or the world.
+pub fn reads_layers(tool: &str, p: &Value) -> bool {
+    tool != "a5Grid" || p.get("area").and_then(Value::as_str) == Some("Input Layer")
+}
+
+/// Whether the vector layers `spec` makes keep the credits of the layers it reads (#5081): a built-in
+/// tool whose layers are all vector ones. A plugin or a suite doesn't say which of the layers named it read.
+pub fn passes_credits(spec: &ToolSpec) -> bool {
+    let raster = |p: &ParamSpec| matches!(p.kind, ParamKind::RasterLayer | ParamKind::RasterLayers);
+    TOOLS.iter().any(|t| std::ptr::eq(t, spec)) && !spec.params.iter().any(raster)
+}
+
+/// Whether the features of `param` give their geometry to `spec`'s output, rather than serving
+/// only as a mask, query, join or lookup layer whose heights aren't expected in the result, or an
+/// optional layer that the chosen mode doesn't read.
+fn contributes_geometry(spec: &ToolSpec, param: &str, p: &Value) -> bool {
+    if !spec.reads_geometry_of(param) {
+        return false;
+    }
+    if !reads_layers(spec.id, p) {
+        return false;
+    }
+    !matches!(
+        (spec.id, param),
+        ("clip", "clip")
+            | ("erase", "erase")
+            | ("split", "split")
+            | ("intersect", "overlay")
+            | ("identity", "overlay")
+            | ("spatialJoin", "join")
+            | ("near", "near")
+            | ("countPoints", "points")
+            | ("contour", "mask")
+            | ("flowpathCharacteristics", "basins")
+            | ("traceNetwork", "starts" | "barriers")
+            | ("serviceArea", "facilities")
+    )
+}
+
 /// What a tool's vector inputs hold that it can't read as areas: rings that loop around a pole
-/// without being cut at ±180° (#1354), in one notice with a count naming each layer that has
-/// them, for the tools that read areas in the analysis plane ([`READ_AREAS_IN_THE_PLANE`]), which
-/// takes longitude and latitude as x and y and so doesn't see the area such a ring goes around.
+/// without being cut at ±180° (#1354) and that [`LoopsRead`] left as they were, having no side to
+/// read ([`rustgis_geom::PoleLoop::Refused`]), in one notice with a count naming each layer that
+/// has them, for the tools that read areas in the analysis plane ([`READ_AREAS_IN_THE_PLANE`]),
+/// which takes longitude and latitude as x and y and so doesn't see the area such a ring goes
+/// around. The rings read as areas are no loops in the inputs the tool was given.
 /// Only the layers whose stored name `read` accepts are read. The rows counted are those the tool
 /// reads, each once: the layer's selection, or every row without one or where the tool reads them
 /// all ([`reads_all_rows`]). The walk over their vertices looks at Cancel between features, and
@@ -675,28 +1733,34 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
     // Each layer once, with every row the tool reads of it through any of the names it was given
     // by (Spatial Join may read one layer as target and join, through different selections):
     // `None` for all of them.
-    let mut reads: Vec<(&rustgis_data::Dataset, Option<Vec<usize>>)> = Vec::new();
+    let mut reads: Vec<(&rustgis_data::Dataset, Option<Vec<usize>>, Option<(usize, usize)>)> = Vec::new();
     let (mut layers, mut rings, mut features) = (Vec::new(), 0usize, 0usize);
-    let params =
-        spec.params.iter().filter(|param| matches!(param.kind, ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::VectorLayer));
+    let params = spec
+        .params
+        .iter()
+        .filter(|param| matches!(param.kind, ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::LineLayer | ParamKind::VectorLayer));
     for param in params {
         let Some(name) = p.get(param.name).and_then(Value::as_str) else { continue };
         let Some(ds) = inputs.dataset(name) else { continue };
         if !read(&ds.name) {
             continue;
         }
-        let selected = inputs.selection(name);
-        let these = if selected.is_empty() || reads_all_rows(spec.id, param.name) { None } else { Some(selected.to_vec()) };
-        match reads.iter_mut().find(|(s, _)| std::ptr::eq(*s, ds)) {
-            Some((_, rows)) => match (rows.as_mut(), these) {
+        let all_rows = reads_all_rows(spec.id, param.name);
+        if !all_rows && inputs.is_empty_selection(name) {
+            continue;
+        }
+        let selected = if all_rows { inputs.extent_rows(name) } else { inputs.selection(name) };
+        let these = if selected.is_empty() { None } else { Some(selected.to_vec()) };
+        match reads.iter_mut().find(|(s, ..)| std::ptr::eq(*s, ds)) {
+            Some((_, rows, _)) => match (rows.as_mut(), these) {
                 (Some(rows), Some(these)) => rows.extend(these),
                 (Some(_), None) => *rows = None,
                 (None, _) => {}
             },
-            None => reads.push((ds, these)),
+            None => reads.push((ds, these, inputs.pieces_pole_loops(name))),
         }
     }
-    for (ds, rows) in reads {
+    for (ds, rows, pieced) in reads {
         let rows: Box<dyn Iterator<Item = usize>> = match rows {
             None => Box::new(0..ds.features.len()),
             Some(mut rows) => {
@@ -705,8 +1769,9 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
                 Box::new(rows.into_iter())
             }
         };
-        let geometries = rows.take_while(|_| control::check().is_ok()).filter_map(|r| ds.features.get(r).and_then(|f| f.geometry.as_ref()));
+        let geometries = rows.take_while(|_| control::check().is_ok()).filter_map(|r| ds.features.geometry(r));
         let (r, f) = rustgis_data::pole_loop_count(geometries);
+        let (r, f) = pieced.map_or((r, f), |(pr, pf)| (r + pr, f + pf));
         if r > 0 {
             layers.push(ds.name.as_str());
             rings += r;
@@ -718,6 +1783,10 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
 
 /// Validates the rows a pole-aware tool reads, on either execution path.
 fn validate_pole_inputs(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value) -> Result<(), String> {
+    // A projected system's y is no latitude, and its plane has no poles.
+    if convert::plane() == convert::Plane::Own {
+        return Ok(());
+    }
     if matches!(
         spec.id,
         "clip"
@@ -732,16 +1801,21 @@ fn validate_pole_inputs(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value) -> Resu
             | "spatialJoin"
             | "selectByLocation"
     ) {
-        for param in spec
-            .params
-            .iter()
-            .filter(|p| matches!(p.kind, ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::VectorLayer))
-        {
+        for param in spec.params.iter().filter(|p| {
+            matches!(
+                p.kind,
+                ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer
+            )
+        }) {
             if let Some(name) = p.get(param.name).and_then(Value::as_str)
                 && let Some(ds) = inputs.dataset(name)
             {
-                let selected = inputs.selection(name);
-                if selected.is_empty() || reads_all_rows(spec.id, param.name) {
+                let all_rows = reads_all_rows(spec.id, param.name);
+                if !all_rows && inputs.is_empty_selection(name) {
+                    continue;
+                }
+                let selected = if all_rows { inputs.extent_rows(name) } else { inputs.selection(name) };
+                if selected.is_empty() {
                     validate_latitudes(ds, 0..ds.features.len())?;
                 } else {
                     validate_latitudes(ds, selected.iter().copied())?;
@@ -754,21 +1828,26 @@ fn validate_pole_inputs(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value) -> Resu
 
 /// Refuses latitudes outside the Earth, including infinities, instead of clamping them to a pole.
 pub fn validate_latitudes(ds: &rustgis_data::Dataset, rows: impl IntoIterator<Item = usize>) -> Result<(), String> {
-    let invalid = rows
-        .into_iter()
+    refuse_latitudes(&ds.name, latitudes_past(ds, rows))
+}
+
+/// The features of `rows` with a latitude [`validate_latitudes`] refuses.
+fn latitudes_past(ds: &rustgis_data::Dataset, rows: impl IntoIterator<Item = usize>) -> usize {
+    rows.into_iter()
         .filter(|&row| {
             let mut invalid = false;
-            if let Some(g) = ds.features.get(row).and_then(|f| f.geometry.as_ref()) {
-                g.for_each_coord(|c| invalid |= c.y.abs() > 90.0);
+            if let Some(f) = ds.features.row(row) {
+                f.for_each_coord(|c| invalid |= c.y.abs() > 90.0);
             }
             invalid
         })
-        .count();
+        .count()
+}
+
+/// The refusal of the layer `name` where `invalid` of its features have a latitude past ±90°.
+fn refuse_latitudes(name: &str, invalid: usize) -> Result<(), String> {
     if invalid > 0 {
-        Err(format!(
-            "'{name}' has {invalid} feature(s) with a latitude past ±90°; repair their coordinates before analysis",
-            name = ds.name
-        ))
+        Err(format!("'{name}' has {invalid} feature(s) with a latitude past ±90°; repair their coordinates before analysis"))
     } else {
         Ok(())
     }
@@ -794,14 +1873,27 @@ pub fn run_resolved(
     run_under(tool.spec.name, control, || {
         let params = tool.resolve_params(params)?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            validate_pole_inputs(tool.spec, inputs, &params)?;
-            let result = match tool.runner {
-                Some(runner) => runner(tool.spec, inputs, &params),
-                None => (tool.spec.run)(inputs, &params),
-            };
-            with_pole_loop_notes(result, tool.spec, inputs, &params)
+            in_plane(inputs, || {
+                validate_pole_inputs(tool.spec, inputs, &params)?;
+                let read = LoopsRead::of(tool.spec, inputs, &params)?;
+                let inputs: &dyn Inputs = &read;
+                let result = match tool.runner {
+                    Some(runner) => runner(tool.spec, inputs, &params),
+                    None => (tool.spec.run)(inputs, &params),
+                };
+                with_vertical_system(
+                    with_zm_note(with_pole_loop_notes(result, tool.spec, inputs, &params), tool.spec, &read, &params),
+                    tool.spec,
+                    &read,
+                    &params,
+                )
+            })
         }))
-        .unwrap_or_else(|_| Err(format!("{} failed unexpectedly", tool.spec.name)))
+        .unwrap_or_else(|payload| {
+            // A bug in a tool, said as one, with a reference to its details.
+            let incident = rustgis_data::incident::caught(payload.as_ref());
+            Err(rustgis_data::incident::message(tool.spec.name, false, &incident.id))
+        })
     })
 }
 
@@ -813,7 +1905,7 @@ pub fn run_under<T>(name: &str, control: &std::sync::Arc<control::Control>, work
     let still = rustgis_data::source::remote::current_still();
     rustgis_data::source::remote::check_still(&still)?;
     if control.is_cancelled() {
-        return Err(format!("{name} was cancelled before it started"));
+        return Err(rustgis_data::error::ErrorCode::OperationCancelled.message(format!("{name} was cancelled before it started")));
     }
     let _current = control::install(Some(control.clone()));
     // A file the work writes or reads counts and stops with it too.
@@ -831,10 +1923,10 @@ pub fn run_under<T>(name: &str, control: &std::sync::Arc<control::Control>, work
         }
         return res;
     }
-    Err(match control.progress() {
+    Err(rustgis_data::error::ErrorCode::OperationCancelled.message(match control.progress() {
         Some((done, total)) => {
             format!("{name} was cancelled {}% of the way through its current step", done.saturating_mul(100) / total.max(1))
         }
         None => format!("{name} was cancelled"),
-    })
+    }))
 }

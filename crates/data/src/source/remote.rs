@@ -78,6 +78,28 @@ pub fn is_too_large(e: &DataError) -> bool {
 /// covering, a server without ranges): it is downloaded whole instead.
 pub const READ_WHOLE: &str = "can't be read in place";
 
+/// Whether `error` says its file is read whole instead ([`READ_WHOLE`]), by its own words, not by
+/// what a refusing server answered ([`own_words`], #3938).
+pub fn reads_whole(error: &str) -> bool {
+    own_words(error).contains(READ_WHOLE)
+}
+
+/// An error's own words, without what a refusing server answered after its status
+/// (`… http status: 400: <answer>` gives `… http status: 400`): what tells errors apart reads
+/// these, so a server's words can't pass for the app's (#3938).
+pub fn own_words(error: &str) -> &str {
+    const STATUS: &str = "http status: ";
+    match error.find(STATUS).map(|i| i + STATUS.len() + 3) {
+        Some(end)
+            if error.get(end - 3..end).is_some_and(|c| c.bytes().all(|b| b.is_ascii_digit()))
+                && error.get(end..).is_some_and(|r| r.starts_with(": ")) =>
+        {
+            &error[..end]
+        }
+        _ => error,
+    }
+}
+
 /// An owned, principal-free predicate for a claimed deferred request.
 pub type Still = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 thread_local! { static STILL: std::cell::RefCell<Option<Still>> = const { std::cell::RefCell::new(None) }; }
@@ -99,7 +121,14 @@ pub fn with_optional_still<T>(still: Option<Still>, f: impl FnOnce() -> T) -> T 
     }
     let previous = current_still();
     let combined = match (previous.clone(), still) {
-        (Some(a), Some(b)) => Some(std::sync::Arc::new(move || a() && b()) as Still),
+        // A synchronous callback can re-enter its own captured guard. Wrapping it in
+        // itself doubles the work at each read. The same guard already has both sets of marks.
+        (Some(a), Some(b)) if Arc::ptr_eq(&a, &b) => Some(a),
+        (Some(a), Some(b)) => {
+            let marks = marks_of(&a) | marks_of(&b);
+            let both = std::sync::Arc::new(move || a() && b()) as Still;
+            Some(if marks == 0 { both } else { mark(both, marks) })
+        }
         (Some(a), None) => Some(a),
         (None, b) => b,
     };
@@ -119,6 +148,75 @@ pub fn with_captured_still<T>(still: Option<Still>, f: impl FnOnce() -> T) -> T 
     }
     let _restore = Restore(STILL.with(|s| s.replace(still)));
     f()
+}
+
+/// The marks a request context may carry: its requests reach only the internet ([`held_still`]),
+/// are never signed with the session's implicit S3 connections ([`unsigned_still`]), or are each
+/// held to an overall time limit ([`time_limited_still`]).
+const HELD: u8 = 1;
+const UNSIGNED: u8 = 2;
+const TIME_LIMITED: u8 = 4;
+
+/// The request contexts that carry marks, with the marks ([`HELD`], [`UNSIGNED`]).
+static MARKED: std::sync::Mutex<Vec<(std::sync::Weak<dyn Fn() -> bool + Send + Sync>, u8)>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `marks` to `still`.
+fn mark(still: Still, marks: u8) -> Still {
+    let mut all = MARKED.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(w, _)| w.strong_count() > 0);
+    let at = std::sync::Arc::as_ptr(&still).cast::<()>();
+    match all.iter_mut().find(|(w, _)| std::sync::Weak::as_ptr(w).cast::<()>() == at) {
+        Some((_, have)) => *have |= marks,
+        None => all.push((std::sync::Arc::downgrade(&still), marks)),
+    }
+    still
+}
+
+/// The marks `still` carries.
+fn marks_of(still: &Still) -> u8 {
+    let at = std::sync::Arc::as_ptr(still).cast::<()>();
+    let all = MARKED.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().filter(|(w, _)| std::sync::Weak::as_ptr(w).cast::<()>() == at).fold(0, |m, (_, have)| m | have)
+}
+
+/// Marks `still` as holding its requests to the internet (a plugin's command: plugins reach only
+/// the internet). The mark goes wherever the context does: a worker that re-enters it
+/// ([`current_still`], [`with_optional_still`], [`with_captured_still`]) is held too, and so is a
+/// context it is combined with.
+pub fn held_still(still: Still) -> Still {
+    mark(still, HELD)
+}
+
+/// Whether this thread's requests may reach only the internet: its request context was marked
+/// by [`held_still`].
+pub fn requests_held() -> bool {
+    current_still().is_some_and(|still| marks_of(&still) & HELD != 0)
+}
+
+/// Marks `still` as never signing its requests with the session's implicit S3 connections (a
+/// command run in a scope that may not use reserved authority). The mark goes wherever the
+/// context does, as [`held_still`]'s does.
+pub fn unsigned_still(still: Still) -> Still {
+    mark(still, UNSIGNED)
+}
+
+/// Whether this thread's requests are never signed with the session's implicit S3 connections:
+/// its request context was marked by [`unsigned_still`].
+pub fn requests_unsigned() -> bool {
+    current_still().is_some_and(|still| marks_of(&still) & UNSIGNED != 0)
+}
+
+/// Marks `still` as holding each of its requests to an overall time limit, from when it is sent
+/// to the last byte of its answer (a data cube summary's reads in the browser, #3883): where the
+/// fetcher keeps it, a read past it fails. The mark goes wherever the context does, as
+/// [`held_still`]'s does.
+pub fn time_limited_still(still: Still) -> Still {
+    mark(still, TIME_LIMITED)
+}
+
+/// Whether the requests of `still` are each held to an overall time limit ([`time_limited_still`]).
+pub fn is_time_limited(still: &Option<Still>) -> bool {
+    still.as_ref().is_some_and(|still| marks_of(still) & TIME_LIMITED != 0)
 }
 
 /// Checked immediately before a request-producing stage, without suspension before sending.
@@ -151,8 +249,31 @@ pub enum Failed {
     /// The download is larger than its limit (an answer past [`Want::Upto`], which a read asks
     /// for again smaller), with the fetcher's message.
     TooLarge(String),
+    /// The request failed in the network, as its transport knows it, with the transport's message.
+    Network(Transport, String),
     /// Anything else, with its message.
     Other(String),
+}
+
+/// How a request failed in the network, from the transport's own typed error (a connection's
+/// time limit, a refused connection), never read back from a message's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// The request reached its time limit before it finished.
+    Timeout,
+    /// The remote service couldn't be connected to or communicated with (its name, a connection or
+    /// a secure connection failed).
+    Unreachable,
+}
+
+impl Transport {
+    /// The ordinary error code this cause has.
+    pub fn code(self) -> crate::error::ErrorCode {
+        match self {
+            Transport::Timeout => crate::error::ErrorCode::NetworkTimeout,
+            Transport::Unreachable => crate::error::ErrorCode::NetworkUnreachable,
+        }
+    }
 }
 
 /// Called once with the bytes asked for, or why they couldn't be had.
@@ -485,7 +606,9 @@ impl Remote {
     }
 
     /// The requests that fetch what reads found missing: rounded out, merged and split into
-    /// pieces of a bounded size. Forgets them.
+    /// pieces of a bounded size. Forgets them. Parts asked for exactly ([`Remote::want`], a read's
+    /// plan of the columns it keeps) are merged only when they touch, so the bytes between them
+    /// (columns left out) aren't fetched; others are merged across a [`GAP`].
     fn take_missing(&self, drive: u64) -> Vec<Want> {
         let mut s = self.lock();
         let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut s.missing).into_iter().partition(|m| m.0 == drive);
@@ -494,27 +617,30 @@ impl Remote {
         let (tails, others): (Vec<_>, Vec<_>) = std::mem::take(&mut s.missing_tail).into_iter().partition(|t| t.0 == drive);
         s.missing_tail = others.into_iter().filter(|t| t.0 != 0).collect();
         let tail = tails.into_iter().map(|t| t.1).max();
-        let mut ranges: Vec<(u64, u64)> = mine
+        let mut ranges: Vec<(u64, u64, bool)> = mine
             .into_iter()
             .map(|(_, a, b, exact)| {
                 let (a, b) = if exact { (a, b) } else { (a / MIN_FETCH * MIN_FETCH, b.div_ceil(MIN_FETCH).saturating_mul(MIN_FETCH)) };
                 match s.end {
-                    Some(end) => (a.min(end), b.min(end)),
-                    None => (a, b),
+                    Some(end) => (a.min(end), b.min(end), exact),
+                    None => (a, b, exact),
                 }
             })
-            .filter(|(a, b)| a < b)
+            .filter(|(a, b, _)| a < b)
             .collect();
         ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (a, b) in ranges {
+        let mut merged: Vec<(u64, u64, bool)> = Vec::new();
+        for (a, b, exact) in ranges {
             match merged.last_mut() {
-                Some(last) if a <= last.1.saturating_add(GAP) => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
+                Some(last) if a <= last.1 || (!exact && !last.2 && a <= last.1.saturating_add(GAP)) => {
+                    last.1 = last.1.max(b);
+                    last.2 &= exact;
+                }
+                _ => merged.push((a, b, exact)),
             }
         }
         let mut out = Vec::new();
-        for (a, b) in merged {
+        for (a, b, _) in merged {
             let mut at = a;
             // `at < b`, so each piece ends past where it starts, even at the end of the range.
             while at < b {
@@ -635,6 +761,14 @@ pub fn forget_file(url: &str) {
     files().lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.url != url);
 }
 
+/// Forgets the fetched parts of every file of `urls`, going through the files once for them all.
+pub fn forget_files(urls: &std::collections::HashSet<String>) {
+    if urls.is_empty() {
+        return;
+    }
+    files().lock().unwrap_or_else(|e| e.into_inner()).retain(|r| !urls.contains(&r.url));
+}
+
 /// The error a read that needs bytes gives (it runs again once they are fetched).
 pub fn need() -> DataError {
     DataError::Format(NEED.into())
@@ -724,7 +858,8 @@ fn step_in<T: Send + 'static>(
     // Every request answered (or failed), the read runs again.
     struct Round<T> {
         left: usize,
-        failed: Option<String>,
+        /// The first failure, with its network cause when the transport knew one.
+        failed: Option<(Option<Transport>, String)>,
         done: Option<Box<dyn FnOnce(Result<T>) + Send>>,
     }
     let jobs: Vec<Job> = wants.into_iter().map(Job::Part).chain(answers.into_iter().map(Job::Answer)).collect();
@@ -750,11 +885,12 @@ fn step_in<T: Send + 'static>(
                     (Job::Part(Want::Range(a, b)), Err(Failed::PastEnd)) => remote2.insert(*a, b - a, Vec::new()),
                     (_, Err(e)) => {
                         let e = match e {
-                            Failed::NoRanges => format!("the server doesn't answer byte-range requests ({READ_WHOLE})"),
-                            Failed::PastEnd => "the last bytes asked for past the end of the file".into(),
-                            Failed::Dropped => "the request was dropped".into(),
-                            Failed::TooLarge(e) => e,
-                            Failed::Other(e) => e,
+                            Failed::NoRanges => (None, format!("the server doesn't answer byte-range requests ({READ_WHOLE})")),
+                            Failed::PastEnd => (None, "the last bytes asked for past the end of the file".into()),
+                            Failed::Dropped => (None, "the request was dropped".into()),
+                            Failed::TooLarge(e) => (None, e),
+                            Failed::Network(cause, e) => (Some(cause), e),
+                            Failed::Other(e) => (None, e),
                         };
                         let mut r = round2.lock().unwrap_or_else(|e| e.into_inner());
                         r.failed.get_or_insert(e);
@@ -767,7 +903,13 @@ fn step_in<T: Send + 'static>(
                 };
                 if let Some((Some(done), failed)) = next {
                     match failed {
-                        Some(e) => done(Err(DataError::Format(crate::diagnostics::message_with_address(remote2.url(), &e)))),
+                        Some((cause, e)) => {
+                            let e = crate::diagnostics::message_with_address(remote2.url(), &e);
+                            done(Err(match cause {
+                                Some(cause) => DataError::Network(cause, e),
+                                None => DataError::Format(e),
+                            }))
+                        }
                         None => step(remote2, work2, done, drive, rounds + 1, context),
                     }
                 }
@@ -926,9 +1068,32 @@ pub(crate) mod testing {
         install();
     }
 
+    /// Fails every fetch of an address starting with `prefix` with what `failed` makes.
+    pub(crate) fn fail(prefix: &str, failed: impl Fn() -> Failed + Send + Sync + 'static) {
+        failing().lock().unwrap_or_else(|e| e.into_inner()).push((prefix.to_string(), Arc::new(failed)));
+        install();
+    }
+
+    type Failing = Arc<dyn Fn() -> Failed + Send + Sync>;
+
+    fn failing() -> &'static Mutex<Vec<(String, Failing)>> {
+        static F: OnceLock<Mutex<Vec<(String, Failing)>>> = OnceLock::new();
+        F.get_or_init(Mutex::default)
+    }
+
     /// The one fetcher every test installs, so tests running at once serve each other's files.
     fn install() {
         set_fetcher(|url, w, done| {
+            let failing = failing()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|(p, _)| url.starts_with(p.as_str()))
+                .map(|(_, f)| f.clone());
+            if let Some(failed) = failing {
+                done(Err(failed()));
+                return;
+            }
             let handler = handlers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -972,7 +1137,74 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    /// A refusing server's words that read like the fallback to a download aren't taken for it (#3938).
+    #[test]
+    fn reads_whole_by_its_own_words() {
+        assert!(reads_whole(&format!("a FlatGeobuf without a spatial index {READ_WHOLE}")));
+        assert!(!reads_whole(&format!("https://x.org/a.fgb: http status: 400: this file {READ_WHOLE}")));
+        assert_eq!(own_words("https://x.org/a: http status: 400: larger than 3 bytes"), "https://x.org/a: http status: 400");
+        // The other markers read so too: a refusal saying them isn't taken for them.
+        assert!(!own_words(&format!("https://x.org/a.parquet: http status: 403: {NEED}")).contains(NEED));
+        assert!(own_words(&format!("https://x.org/a.parquet: {NEED}")).contains(NEED));
+    }
+
     use super::*;
+
+    /// A callback may start another read under the very context it captured. Each level
+    /// must check the same live predicate, without doubling the work of the next level.
+    #[test]
+    fn reentering_a_request_keeps_one_live_guard() {
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let watch = live.clone();
+        let guard = time_limited_still(Arc::new(move || watch.load(Ordering::SeqCst)));
+        with_still(guard.clone(), || {
+            with_optional_still(current_still(), || {
+                let nested = current_still().unwrap();
+                assert!(Arc::ptr_eq(&guard, &nested));
+                assert!(is_time_limited(&current_still()));
+                assert!(nested());
+                with_still(Arc::new(|| false), || assert!(!current_still().unwrap()()));
+                live.store(false, Ordering::SeqCst);
+                assert!(!nested());
+            });
+        });
+    }
+
+    /// The marks a request context carries are independent, and combine with the context they enter.
+    #[test]
+    fn request_context_marks_are_independent_and_combine() {
+        let seen = || (requests_held(), requests_unsigned());
+        assert_eq!(seen(), (false, false));
+        with_still(held_still(Arc::new(|| true)), || {
+            assert_eq!(seen(), (true, false));
+            with_still(unsigned_still(Arc::new(|| true)), || assert_eq!(seen(), (true, true)));
+            assert_eq!(seen(), (true, false));
+        });
+        with_still(unsigned_still(Arc::new(|| true)), || {
+            assert_eq!(seen(), (false, true));
+            with_still(Arc::new(|| true), || assert_eq!(seen(), (false, true)));
+            with_still(held_still(Arc::new(|| true)), || assert_eq!(seen(), (true, true)));
+            // A captured context replaces this one, marks and all.
+            with_captured_still(None, || assert_eq!(seen(), (false, false)));
+        });
+        // Marking again adds to a context's marks, never takes them away.
+        let both = unsigned_still(held_still(Arc::new(|| true)));
+        with_still(both, || assert_eq!(seen(), (true, true)));
+        assert_eq!(seen(), (false, false));
+    }
+
+    /// Forgetting files together drops each of them and keeps the others.
+    #[test]
+    fn forgetting_files_together_drops_each_and_keeps_the_rest() {
+        let urls = ["https://forget-files.test/a.fgb", "https://forget-files.test/b.fgb", "https://forget-files.test/c.fgb"];
+        for url in urls {
+            file(url);
+        }
+        forget_files(&std::collections::HashSet::from([urls[0].to_string(), urls[1].to_string()]));
+        let held: Vec<String> = files().lock().unwrap().iter().map(|r| r.url.clone()).filter(|u| u.contains("forget-files.test")).collect();
+        assert_eq!(held, [urls[2]]);
+        forget_file(urls[2]);
+    }
 
     #[test]
     fn held_ranges_and_late_publications_are_revoked() {
@@ -994,6 +1226,18 @@ mod tests {
         let replacement = crate::login_address::bind("eeeeeeeeeeeeeeee", "https://revoked.test", "https://revoked.test/file.fgb").unwrap();
         assert!(file(&replacement).bytes(0, 4).is_none());
         assert!(file("https://revoked.test/file.fgb").bytes(0, 4).is_none());
+    }
+
+    /// Parts a read plans (the columns it keeps) are fetched as asked: those a column left out
+    /// lies between are two requests, touching ones one, and neither takes the bytes between.
+    #[test]
+    fn planned_parts_leave_the_bytes_between_them() {
+        let r = Remote::new("https://x.org/t.parquet");
+        assert!(!r.want(100, 50) && !r.want(1_150, 50) && !r.want(150, 25));
+        assert_eq!(r.take_missing(0), vec![Want::Range(100, 175), Want::Range(1_150, 1_200)]);
+        // A part a read didn't plan is still rounded out, but a planned one near it stays apart.
+        assert!(r.bytes(10, 5).is_none() && !r.want(MIN_FETCH + 100, 10));
+        assert_eq!(r.take_missing(0), vec![Want::Range(0, MIN_FETCH), Want::Range(MIN_FETCH + 100, MIN_FETCH + 110)]);
     }
 
     #[test]
@@ -1066,6 +1310,59 @@ mod tests {
         history.push(crate::diagnostics::Severity::Error, "Data", &error, "");
         let report = history.report(crate::diagnostics::Filter::All);
         assert!(report.contains("HTTP 404") && !report.contains("hidden"), "{report}");
+    }
+
+    /// A read the network ended keeps the transport's cause as its code, its message unchanged; an
+    /// HTTP status or an unknown failure has none, and a read cancelled as the failure lands is
+    /// cancelled, not a network failure.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_the_network_ended_keeps_its_code() {
+        use crate::error::ErrorCode as C;
+        let read = |address: &str| {
+            let remote = Arc::new(Remote::new(address));
+            let read_remote = remote.clone();
+            let work: Arc<dyn Fn() -> Result<()> + Send + Sync> = Arc::new(move || {
+                read_remote.bytes(0, 8).ok_or_else(need)?;
+                Ok(())
+            });
+            drive_blocking(remote, work).err()
+        };
+        testing::fail("https://network-4972.test/timeout", || Failed::Network(Transport::Timeout, "timeout: global".into()));
+        testing::fail("https://network-4972.test/unreachable", || Failed::Network(Transport::Unreachable, "io: Connection refused".into()));
+        testing::fail("https://network-4972.test/unknown", || Failed::Other("Failed to fetch".into()));
+        for (address, code, said) in [
+            (
+                "https://network-4972.test/timeout.fgb",
+                Some(C::NetworkTimeout),
+                "[error.network-timeout] Add Data: https://network-4972.test/timeout.fgb: timeout: global",
+            ),
+            (
+                "https://network-4972.test/unreachable.fgb",
+                Some(C::NetworkUnreachable),
+                "[error.network-unreachable] Add Data: https://network-4972.test/unreachable.fgb: io: Connection refused",
+            ),
+            ("https://network-4972.test/unknown.fgb", None, "Add Data: https://network-4972.test/unknown.fgb: Failed to fetch"),
+            ("https://network-4972.test/missing.fgb", None, "Add Data: https://network-4972.test/missing.fgb: HTTP 404"),
+        ] {
+            let error = read(address);
+            assert_eq!(error.as_ref().and_then(DataError::code), code, "{address}");
+            assert_eq!(error.map(|e| e.with_context("Add Data")).as_deref(), Some(said));
+        }
+        // Cancelled while the request was out: the cancellation is what the read says.
+        let wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancel = wanted.clone();
+        testing::fail("https://network-4972.test/cancelled", move || {
+            cancel.store(false, Ordering::Relaxed);
+            Failed::Network(Transport::Timeout, "timeout: global".into())
+        });
+        let still_wanted = wanted.clone();
+        let error = with_still(Arc::new(move || still_wanted.load(Ordering::Relaxed)), || read("https://network-4972.test/cancelled.fgb"));
+        assert_eq!(error.as_ref().and_then(DataError::code), None);
+        assert_eq!(
+            error.map(|e| e.to_string()).as_deref(),
+            Some("https://network-4972.test/cancelled.fgb: request cancelled before it was sent")
+        );
     }
 
     #[test]

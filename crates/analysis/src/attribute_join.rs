@@ -4,7 +4,7 @@
 //! Conforms to RustGIS zero-panic architecture: bounded allocations, typed error handling,
 //! preservation of target ordering, schema preservation, and deterministic collision handling.
 
-use rustgis_data::{Dataset, Field, FieldType, Value};
+use rustgis_data::{Dataset, Field, FieldType, Value, ValueRef, Zone};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -42,28 +42,33 @@ pub enum JoinKey {
     FloatBits(u64),
     /// A date-time's instant, in microseconds since 1970 UTC, under [`KeyComparison::Instant`].
     Instant(i64),
+    /// A clock time that clocks in its field's zone skip, and the moment it is taken as (which tells
+    /// two zones apart), in microseconds since 1970. It equals only the same clock time in that
+    /// zone, never the hour after it.
+    Skipped(i64, i64),
 }
 
 impl JoinKey {
     /// Extracts a comparable [`JoinKey`] from a [`Value`].
     /// Returns `None` for null or non-finite floating-point numbers (NaN, infinity),
     /// ensuring that `NULL` never matches `NULL` and `NaN` never matches `NaN`.
-    pub fn from_value(v: &Value) -> Option<Self> {
+    pub fn from_value<'a>(v: impl Into<ValueRef<'a>>) -> Option<Self> {
+        let v = v.into();
         match v {
-            Value::Null => None,
-            Value::Int(i) => Some(JoinKey::Int(*i)),
-            Value::Text(s) => Some(JoinKey::Text(s.clone())),
-            Value::Bool(b) => Some(JoinKey::Bool(*b)),
+            ValueRef::Null => None,
+            ValueRef::Int(i) => Some(JoinKey::Int(i)),
+            ValueRef::Text(s) => Some(JoinKey::Text(s.to_owned())),
+            ValueRef::Bool(b) => Some(JoinKey::Bool(b)),
             // Dates match as their ISO text, so a date key also matches the same text.
-            Value::Date(_) | Value::DateTime(_) => Some(JoinKey::Text(v.to_string())),
-            Value::Float(f) => {
+            ValueRef::Date(_) | ValueRef::DateTime(_) => Some(JoinKey::Text(v.to_string())),
+            ValueRef::Float(f) => {
                 if !f.is_finite() {
                     return None;
                 }
                 // Normalize whole-number floats to Int so that 10.0 and 10 match across numeric types
-                if f.fract() == 0.0 && *f >= (i64::MIN as f64) && *f < (i64::MAX as f64) {
-                    let as_int = *f as i64;
-                    if (as_int as f64) == *f {
+                if f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64) {
+                    let as_int = f as i64;
+                    if (as_int as f64) == f {
                         return Some(JoinKey::Int(as_int));
                     }
                 }
@@ -74,10 +79,16 @@ impl JoinKey {
 
     /// Extracts a [`JoinKey`] for the given comparison: under [`KeyComparison::NumberAsText`] a
     /// whole number is written out in full (`47157000100`, `-5`), so it equals the same digits as text.
-    pub(crate) fn from_value_compared(v: &Value, comparison: KeyComparison) -> Option<Self> {
+    /// Under [`KeyComparison::Instant`], a date-time without a zone is in `zone`, its field's; one
+    /// that clocks skip there is [`JoinKey::Skipped`].
+    pub(crate) fn from_value_compared<'a>(v: impl Into<ValueRef<'a>>, comparison: KeyComparison, zone: Option<Zone>) -> Option<Self> {
+        let v = v.into();
         match (comparison, Self::from_value(v)?) {
             (KeyComparison::NumberAsText, JoinKey::Int(i)) => Some(JoinKey::Text(i.to_string())),
-            (KeyComparison::Instant, _) => v.temporal_key().map(JoinKey::Instant),
+            (KeyComparison::Instant, _) => v.same_moment_key(zone).map(|m| match m.skipped {
+                Some(wall) => JoinKey::Skipped(wall, m.at),
+                None => JoinKey::Instant(m.at),
+            }),
             (_, key) => Some(key),
         }
     }
@@ -90,6 +101,7 @@ impl JoinKey {
             JoinKey::Bool(b) => b.to_string(),
             JoinKey::FloatBits(bits) => f64::from_bits(*bits).to_string(),
             JoinKey::Instant(us) => rustgis_data::DateTime::with_offset(*us, 0).map_or_else(|| us.to_string(), |t| t.to_string()),
+            JoinKey::Skipped(us, _) => rustgis_data::DateTime::local(*us).map_or_else(|| us.to_string(), |t| t.to_string()),
         }
     }
 }
@@ -162,11 +174,184 @@ pub struct JoinFieldReport {
     /// Unmatched target records whose key equals a source key once leading zeros are dropped
     /// (`"01001"` against `1001`): compared as written, they don't match.
     pub leading_zero_mismatches: usize,
-    /// The first such pair as written, target key then source key (`"01001"`, `1001`).
+    /// The first such pair as written, target key then source key (`"01001"`, `1001`); a text key
+    /// longer than [`SAMPLE_KEY_CHARS`] is cut to its start and its length.
     pub leading_zero_example: Option<(String, String)>,
+    /// Rows of the join table (after any selection).
+    pub source_records: usize,
+    /// The first [`KEY_LIST_CAP`] unmatched target keys, in record order ("" for a null key).
+    pub unmatched_target_keys: Vec<String>,
+    /// Join-table rows whose key matched no target record.
+    pub unmatched_join: usize,
+    /// The first [`KEY_LIST_CAP`] unmatched join-table keys, in row order ("" for a null key).
+    pub unmatched_join_keys: Vec<String>,
+    /// Unmatched text keys of the join table that match an unmatched target key once edge spaces,
+    /// case and Unicode composition are ignored.
+    pub near_misses: usize,
+    /// Distinct join-table keys among those near misses (one key can pair with several target keys).
+    pub near_miss_keys: usize,
+    /// The first [`KEY_LIST_CAP`] of them.
+    pub near_miss_pairs: Vec<NearMiss>,
+    /// Unmatched target records (rows, not distinct keys) whose text key was not compared for near
+    /// misses, because the lookup was already at [`LOOSE_KEYS_CAP`] keys or [`LOOSE_BYTES_CAP`] bytes.
+    pub near_miss_unexamined: usize,
+    /// Unmatched join-table rows whose text key was not compared for near misses, because
+    /// [`LOOSE_KEYS_CAP`] distinct join-table keys had already been compared.
+    pub near_miss_join_unexamined: usize,
+}
+
+/// How many keys (or pairs) a note names before it says how many more there are.
+pub const KEY_LIST_CAP: usize = 10;
+
+/// How many distinct unmatched target keys are held, in loose form, to look for near misses.
+pub const LOOSE_KEYS_CAP: usize = 10_000;
+
+/// The most bytes of loose keys held for that lookup, so long keys cannot grow it past the bound
+/// that [`LOOSE_KEYS_CAP`] alone would give. Peak of the lookup: this plus about 64 bytes of map
+/// overhead per key (`LOOSE_KEYS_CAP` of them), about 4.7 MiB whatever the size of the target.
+pub const LOOSE_BYTES_CAP: usize = 4 << 20;
+
+/// How many distinct target keys with the same loose form are kept, so a note can name them all.
+pub const SAME_LOOSE_CAP: usize = 4;
+
+/// A join-table key and a target key that differ only in edge spaces, case or Unicode composition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NearMiss {
+    pub join_key: String,
+    pub target_key: String,
+    /// What differs, in words (`case`, `trailing space`, `accent written as two characters`).
+    pub reason: String,
+}
+
+/// Whether a note must not show `c` as written: control characters (including line and paragraph
+/// separators) and bidi controls, which would split the line or reorder the text around the key,
+/// and invisible format characters (zero-width spaces and joiners, the word joiner, the byte order
+/// mark, the soft hyphen), which would make a key print like another it doesn't match.
+fn is_unsafe_in_note(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{061c}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{00ad}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200d}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{feff}'
+        )
+}
+
+/// The most characters of a key a report keeps to show, so a pathological key (megabytes of
+/// spaces, say) isn't copied whole into its samples and notes.
+pub const SAMPLE_KEY_CHARS: usize = 200;
+
+/// `key` as a report keeps it: whole up to [`SAMPLE_KEY_CHARS`], otherwise its start and how
+/// long it is.
+fn sample_key(key: &str) -> String {
+    match key.char_indices().nth(SAMPLE_KEY_CHARS) {
+        Some((cut, _)) => format!("{}… ({} characters)", key.get(..cut).unwrap_or_default(), key.chars().count()),
+        None => key.to_string(),
+    }
+}
+
+/// A key as a note shows it: quoted, or `(empty)` for a null or empty key. Quotes, backslashes,
+/// control characters and bidi controls are escaped, so a note stays one line and shows the key
+/// that was read.
+fn quoted(key: &str) -> String {
+    if key.is_empty() {
+        return "(empty)".to_string();
+    }
+    let mut out = String::with_capacity(key.len() + 2);
+    out.push('\'');
+    for c in key.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            c if is_unsafe_in_note(c) => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The quoted `keys`, then `… and N more` when `total` is more than they are.
+fn key_list(keys: &[String], total: usize) -> String {
+    let mut text = keys.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", ");
+    if total > keys.len() {
+        let _ = write!(text, ", … and {} more", total - keys.len());
+    }
+    text
 }
 
 impl JoinFieldReport {
+    /// The unmatched target records and their first keys, or `None` when every record matched.
+    pub fn unmatched_target_notice(&self) -> Option<String> {
+        (self.unmatched_records > 0).then(|| {
+            format!(
+                "{} of {} target records have no match: {}",
+                self.unmatched_records,
+                self.total_records,
+                key_list(&self.unmatched_target_keys, self.unmatched_records)
+            )
+        })
+    }
+
+    /// The join-table rows that matched no target record and their first keys, or `None` when all matched.
+    pub fn unmatched_join_notice(&self) -> Option<String> {
+        (self.unmatched_join > 0).then(|| {
+            format!(
+                "{} of {} join-table rows matched no target: {}",
+                self.unmatched_join,
+                self.source_records,
+                key_list(&self.unmatched_join_keys, self.unmatched_join)
+            )
+        })
+    }
+
+    /// The unmatched keys that differ only in edge spaces, case or composition, or `None`.
+    pub fn near_miss_notice(&self) -> Option<String> {
+        // Without an unmatched join-table key there is nothing a near miss could pair with.
+        if self.unmatched_join == 0 {
+            return None;
+        }
+        let mut skipped = Vec::new();
+        if self.near_miss_unexamined > 0 {
+            skipped.push(format!("{} more unmatched target records", self.near_miss_unexamined));
+        }
+        if self.near_miss_join_unexamined > 0 {
+            skipped.push(format!("{} unmatched join-table rows", self.near_miss_join_unexamined));
+        }
+        let unexamined = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({} were not checked: the lookup holds at most {LOOSE_KEYS_CAP} keys a side, {} MiB of target keys and {SAME_LOOSE_CAP} target keys per loose form)",
+                skipped.join(" and "),
+                LOOSE_BYTES_CAP >> 20
+            )
+        };
+        if self.near_misses == 0 {
+            return (!skipped.is_empty()).then(|| format!("Near-miss check was partial: none found among the keys compared{unexamined}"));
+        }
+        let mut pairs = self
+            .near_miss_pairs
+            .iter()
+            .map(|p| format!("{} ~ {} ({})", quoted(&p.join_key), quoted(&p.target_key), p.reason))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.near_misses > self.near_miss_pairs.len() {
+            let _ = write!(pairs, ", … and {} more", self.near_misses - self.near_miss_pairs.len());
+        }
+        let keys = if self.near_miss_keys == 1 { "key would" } else { "keys would" };
+        Some(format!("{} {keys} match if compared loosely: {pairs}{unexamined}", self.near_miss_keys))
+    }
+
     pub fn message(&self, target_name: &str) -> String {
         let mut msg = format!(
             "Join Field on '{target_name}': {}/{} records matched ({} unmatched, {} fields added)",
@@ -199,9 +384,114 @@ fn without_leading_zeros(s: &str) -> Option<&str> {
     Some(if rest.is_empty() { "0" } else { rest })
 }
 
-/// A key value as the user wrote it: text quoted, numbers bare.
-fn written(v: &Value) -> String {
-    JoinKey::from_value(v).map(|k| k.display()).unwrap_or_default()
+/// A key value as the user wrote it: text quoted, numbers bare ([`written_key`]).
+fn written(v: ValueRef<'_>) -> String {
+    JoinKey::from_value(v).as_ref().map(written_key).unwrap_or_default()
+}
+
+/// A key as the user wrote it: text quoted and cut by [`sample_key`] past [`SAMPLE_KEY_CHARS`],
+/// other keys as [`JoinKey::display`] gives them.
+fn written_key(key: &JoinKey) -> String {
+    match key {
+        JoinKey::Text(s) => format!("\"{}\"", sample_key(s)),
+        other => other.display(),
+    }
+}
+
+/// A key value as a note lists it: the text itself (cut by [`sample_key`] past
+/// [`SAMPLE_KEY_CHARS`]), a number written out, "" for no key.
+fn key_label(v: ValueRef<'_>) -> String {
+    if let ValueRef::Text(text) = v {
+        return sample_key(text);
+    }
+    match JoinKey::from_value(v) {
+        Some(JoinKey::Text(s)) => sample_key(&s),
+        Some(other) => other.display(),
+        None => String::new(),
+    }
+}
+
+/// A text key with edge spaces, case and Unicode composition ignored (composed again after
+/// lowercasing, which can produce a decomposed form).
+fn loose(key: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    key.trim().nfc().collect::<String>().to_lowercase().nfc().collect()
+}
+
+/// Why two keys that [`loose`] makes equal differ, in words.
+fn loose_reason(join: &str, target: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let leading = |s: &str| s.get(..s.len().saturating_sub(s.trim_start().len())).unwrap_or_default().to_string();
+    let trailing = |s: &str| s.get(s.trim_end().len()..).unwrap_or_default().to_string();
+    let (lead, trail) = (leading(join) != leading(target), trailing(join) != trailing(target));
+    let (join, target) = (join.trim(), target.trim());
+    let mut reasons = Vec::new();
+    match (lead, trail) {
+        (true, true) => reasons.push("spaces at both ends"),
+        (true, false) => reasons.push("leading space"),
+        (false, true) => reasons.push("trailing space"),
+        (false, false) => {}
+    }
+    let composed = |s: &str| s.nfc().collect::<String>();
+    let case = composed(join) != composed(target);
+    let composition = join.to_lowercase() != target.to_lowercase();
+    if case {
+        reasons.push("case");
+    }
+    if composition {
+        reasons.push("accent written as two characters");
+    }
+    // The same letters in another character form (`Å` as the angstrom sign or as `Å`), whatever
+    // else differs: the keys stay unequal once the spaces are taken away.
+    if (!case && !composition && join != target) || reasons.is_empty() {
+        reasons.push("a different character form of the same letters");
+    }
+    reasons.join(" and ")
+}
+
+/// Validated key-field indices and comparison mode shared between progress sizing and execution
+/// so both always agree on the work units [`join_field`] advances.
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedKeys {
+    target_key_idx: usize,
+    source_key_idx: usize,
+    comparison: KeyComparison,
+}
+
+impl ResolvedKeys {
+    /// Validates `windowed` flags, resolves key field indices case-insensitively, and checks key
+    /// type compatibility once for both progress sizing and join execution.
+    pub(crate) fn resolve(target: &Dataset, source: &Dataset, target_field: &str, join_field: &str) -> Result<Self, String> {
+        if target.windowed {
+            return Err("the target layer is streamed; load all features first".into());
+        }
+        if source.windowed {
+            return Err("the source layer is streamed; load all features first".into());
+        }
+        let target_key_idx = crate::tools::find_field_case_insensitive(target, target_field)?;
+        let source_key_idx = crate::tools::find_field_case_insensitive(source, join_field)?;
+        let target_key_field = target.fields.get(target_key_idx).ok_or_else(|| "target key field missing".to_string())?;
+        let source_key_field = source.fields.get(source_key_idx).ok_or_else(|| "source key field missing".to_string())?;
+        let comparison = key_comparison(target_key_field, source_key_field)?;
+        Ok(Self { target_key_idx, source_key_idx, comparison })
+    }
+
+    /// Progress work units (`source_len` + optional `NumberAsText` scan + `target_len` + the unmatched-keys pass over `source_len`) that
+    /// [`join_field_prepared`] advances for datasets of these row counts.
+    pub(crate) fn work(self, target_len: usize, source_len: usize) -> usize {
+        let extra_scan = if self.comparison == KeyComparison::NumberAsText { source_len } else { 0 };
+        source_len.saturating_add(extra_scan).saturating_add(target_len).saturating_add(source_len)
+    }
+}
+
+/// Whether [`join_field_prepared`] starts its own `control::begin` step or advances within an
+/// active caller step (used by `joinField` to share one monotonic bar across subsetting and join).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinProgress {
+    /// Start a new `control::begin` step with the join's own work total.
+    Start,
+    /// Continue the caller's active `control::begin` step without resetting it.
+    Continue,
 }
 
 /// Executes a non-spatial attribute join from `source` onto `target`.
@@ -210,24 +500,46 @@ fn written(v: &Value) -> String {
 /// provided target dataset (when invoked through the tool, row selections are applied beforehand).
 /// Appends selected attributes from `source` based on matching key values.
 pub fn join_field(target: &Dataset, source: &Dataset, opts: &JoinFieldOptions<'_>) -> Result<(Dataset, JoinFieldReport), String> {
-    if target.windowed {
-        return Err("the target layer is streamed; load all features first".into());
-    }
-    if source.windowed {
-        return Err("the source layer is streamed; load all features first".into());
-    }
+    let keys = ResolvedKeys::resolve(target, source, opts.target_field, opts.join_field)?;
+    join_field_prepared(target, source, opts, keys, JoinProgress::Start)
+}
 
-    // 1. Resolve key field indices
-    let target_key_idx = crate::tools::find_field_case_insensitive(target, opts.target_field)?;
-    let source_key_idx = crate::tools::find_field_case_insensitive(source, opts.join_field)?;
+/// Executes [`join_field`] using pre-validated [`ResolvedKeys`] and explicit [`JoinProgress`]
+/// ownership.
+pub(crate) fn join_field_prepared(
+    target: &Dataset,
+    source: &Dataset,
+    opts: &JoinFieldOptions<'_>,
+    keys: ResolvedKeys,
+    progress: JoinProgress,
+) -> Result<(Dataset, JoinFieldReport), String> {
+    let joined = join_rows(target, source, opts, keys, progress, u64::MAX)?;
+    joined.map(|(out, report, _)| (out, report)).map_err(|bytes| format!("the joined text needs {bytes} bytes"))
+}
 
-    let target_key_field = target.fields.get(target_key_idx).ok_or_else(|| "target key field missing".to_string())?;
-    let source_key_field = source.fields.get(source_key_idx).ok_or_else(|| "source key field missing".to_string())?;
+/// What [`join_field_within`] gives: the joined data, its report and the bytes of text copied, or
+/// as `Err` the bytes of text the keys, or they and the matches, hold, more than the room for them.
+pub type Within = Result<(Dataset, JoinFieldReport, u64), u64>;
 
-    // 2. Validate key type compatibility
-    let comparison = key_comparison(target_key_field, source_key_field)?;
+/// [`join_field`] with at most `room` bytes of text to hold, in the index of the source's keys and
+/// copied to the matched rows: past that no column is made.
+pub fn join_field_within(target: &Dataset, source: &Dataset, opts: &JoinFieldOptions<'_>, room: u64) -> Result<Within, String> {
+    let keys = ResolvedKeys::resolve(target, source, opts.target_field, opts.join_field)?;
+    join_rows(target, source, opts, keys, JoinProgress::Start, room)
+}
 
-    // 3. Resolve which source fields to transfer
+/// The join itself, for [`join_field_prepared`] and [`join_field_within`].
+fn join_rows(
+    target: &Dataset,
+    source: &Dataset,
+    opts: &JoinFieldOptions<'_>,
+    keys: ResolvedKeys,
+    progress: JoinProgress,
+    room: u64,
+) -> Result<Within, String> {
+    let ResolvedKeys { target_key_idx, source_key_idx, comparison } = keys;
+
+    // 1. Resolve which source fields to transfer
     let transfer_indices: Vec<usize> = match opts.fields_to_transfer {
         Some(explicit) => {
             let mut indices = Vec::with_capacity(explicit.len());
@@ -249,10 +561,11 @@ pub fn join_field(target: &Dataset, source: &Dataset, opts: &JoinFieldOptions<'_
         }
     };
 
-    // 4. Build output schema with deterministic collision handling
+    // 2. Build output schema with deterministic collision handling
     let mut out = Dataset::new(opts.output_name.clone(), target.geometry_type, target.fields.clone());
     out.crs = target.crs;
-    out.crs_incomplete = target.crs_incomplete;
+    (out.crs_incomplete, out.zm_dropped) = (target.crs_incomplete, target.zm_dropped);
+    out.polygon_on_left = target.polygon_on_left;
     out.windowed = false;
 
     // Helper: generate a unique field name in `out`
@@ -270,81 +583,121 @@ pub fn join_field(target: &Dataset, source: &Dataset, opts: &JoinFieldOptions<'_
         let src_field = source.fields.get(src_idx).ok_or_else(|| "invalid source field index".to_string())?;
         let proposed = if opts.prefix.is_empty() { src_field.name.clone() } else { format!("{}{}", opts.prefix, src_field.name) };
         let unique_name = make_unique_field(&out.fields, &proposed);
+        // The rest of the field, a date-time's zone included, goes with its values.
         let alias = match &src_field.alias {
             Some(a) if unique_name == proposed => Some(a.clone()),
             _ => None,
         };
-        out.fields.push(Field { name: unique_name, ty: src_field.ty, alias });
+        out.fields.push(Field { name: unique_name, alias, ..src_field.clone() });
     }
 
-    // 5. Index source records: Map JoinKey -> source feature index
+    // 3. Index source records: Map JoinKey -> source feature index
+    if progress == JoinProgress::Start {
+        crate::control::begin(keys.work(target.features.len(), source.features.len()));
+    }
+    crate::control::check()?;
+    let (target_zone, source_zone) = (target.zone_of(target_key_idx), source.zone_of(source_key_idx));
+    // The index holds each source key's text, that of a number matched as text among them, however
+    // few rows the target has: counted before it is built.
+    let mut key_text = 0u64;
+    if room < u64::MAX {
+        for (n, row) in source.features.rows().enumerate() {
+            if n % 4096 == 4095 {
+                crate::control::check()?;
+            }
+            key_text = key_text.saturating_add(match row.value(source_key_idx) {
+                // And again without its leading zeros, where numbers are matched as text.
+                ValueRef::Text(text) => {
+                    let again = (comparison == KeyComparison::NumberAsText).then(|| without_leading_zeros(text)).flatten();
+                    (text.len() + again.map_or(0, str::len)) as u64
+                }
+                value => match JoinKey::from_value_compared(value, comparison, source_zone) {
+                    Some(JoinKey::Text(text)) => text.len() as u64,
+                    _ => 0,
+                },
+            });
+        }
+        if key_text > room {
+            return Ok(Err(key_text));
+        }
+    }
     let mut source_index: HashMap<JoinKey, usize> = HashMap::with_capacity(source.features.len());
     let mut duplicate_count = 0usize;
 
-    for (s_idx, s_feat) in source.features.iter().enumerate() {
-        let val = s_feat.attrs.get(source_key_idx).unwrap_or(&Value::Null);
-        let Some(key) = JoinKey::from_value_compared(val, comparison) else {
-            // Null or non-finite keys in source cannot match
-            continue;
-        };
-
-        match source_index.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut occ) => {
-                duplicate_count += 1;
-                match opts.duplicate_strategy {
-                    DuplicateStrategy::Error => {
-                        return Err(format!("duplicate key {} found in source table under Error duplicate strategy", occ.key().display()));
-                    }
-                    DuplicateStrategy::First => {}
-                    DuplicateStrategy::Last => {
-                        occ.insert(s_idx);
+    for (s_idx, s_feat) in source.features.rows().enumerate() {
+        crate::control::check()?;
+        let val = s_feat.value(source_key_idx);
+        if let Some(key) = JoinKey::from_value_compared(val, comparison, source_zone) {
+            match source_index.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut occ) => {
+                    duplicate_count += 1;
+                    match opts.duplicate_strategy {
+                        DuplicateStrategy::Error => {
+                            return Err(format!(
+                                "duplicate key {} found in source table under Error duplicate strategy",
+                                written_key(occ.key())
+                            ));
+                        }
+                        DuplicateStrategy::First => {}
+                        DuplicateStrategy::Last => {
+                            occ.insert(s_idx);
+                        }
                     }
                 }
-            }
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                vac.insert(s_idx);
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    vac.insert(s_idx);
+                }
             }
         }
+        crate::control::advance(1);
     }
 
     // Source text keys with leading zeros, by their digits without them: a target number that
     // lost its zeros (`1001` for `"01001"`) doesn't match, and the report says so.
     let mut zero_padded_sources: HashMap<String, usize> = HashMap::new();
     if comparison == KeyComparison::NumberAsText {
-        for (s_idx, s_feat) in source.features.iter().enumerate() {
-            if let Some(Value::Text(text)) = s_feat.attrs.get(source_key_idx)
+        for (s_idx, s_feat) in source.features.rows().enumerate() {
+            crate::control::check()?;
+            if let ValueRef::Text(text) = s_feat.value(source_key_idx)
                 && let Some(digits) = without_leading_zeros(text)
             {
                 zero_padded_sources.entry(digits.to_string()).or_insert(s_idx);
             }
+            crate::control::advance(1);
         }
     }
-    let source_key_value = |s_idx: usize| source.features.get(s_idx).and_then(|f| f.attrs.get(source_key_idx)).unwrap_or(&Value::Null);
+    let source_key_value = |s_idx: usize| source.features.value(s_idx, source_key_idx);
     let mut leading_zero_mismatches = 0usize;
     let mut leading_zero_example = None;
+    // The source rows a target record matched, and what the unmatched target records held: the
+    // first few keys to name, and every unmatched text key by its loose form for the near misses.
+    let mut source_matched = vec![false; source.features.len()];
+    let mut unmatched_target_keys: Vec<String> = Vec::new();
+    // Per loose form, the target rows (at most `SAME_LOOSE_CAP`, distinct texts) that hold it.
+    let mut unmatched_target_loose: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut loose_bytes = 0usize;
+    let mut near_miss_unexamined = 0usize;
 
     // 6. Join records into target
     let target_len = target.features.len();
     let mut matched_records = 0usize;
-    let mut out_features = Vec::with_capacity(target_len);
+    // The source row each target row matched; no value is copied until all are.
+    let mut matches: Vec<Option<usize>> = Vec::with_capacity(target_len);
 
-    for t_feat in &target.features {
-        if t_feat.attrs.len() > target.fields.len() {
+    let excess_columns = target.features.width() > target.fields.len();
+    for (t_idx, t_feat) in target.features.rows().enumerate() {
+        crate::control::check()?;
+        if excess_columns && t_feat.values().skip(target.fields.len()).any(|v| !v.is_null()) {
             return Err(format!(
                 "target feature {} has {} attributes, exceeding schema field count {}",
-                t_feat.id,
-                t_feat.attrs.len(),
+                t_feat.id(),
+                t_feat.values().len(),
                 target.fields.len()
             ));
         }
-        // Allocate the output row once. Growing a clone by a few columns can double its capacity.
-        let mut new_attrs = Vec::with_capacity(out.fields.len());
-        new_attrs.extend_from_slice(&t_feat.attrs);
-        // Rows can hold fewer values than the schema has fields: pad so joined values line up.
-        new_attrs.resize(target.fields.len(), Value::Null);
 
-        let t_val = t_feat.attrs.get(target_key_idx).unwrap_or(&Value::Null);
-        let t_key = JoinKey::from_value_compared(t_val, comparison);
+        let t_val = t_feat.value(target_key_idx);
+        let t_key = JoinKey::from_value_compared(t_val, comparison, target_zone);
         let matching_s_idx = t_key.as_ref().and_then(|k| source_index.get(k).copied());
         if matching_s_idx.is_none()
             && comparison == KeyComparison::NumberAsText
@@ -361,24 +714,135 @@ pub fn join_field(target: &Dataset, source: &Dataset, opts: &JoinFieldOptions<'_
             }
         }
 
-        if let Some(s_idx) = matching_s_idx {
+        // Unmatched or Null target key: Null in each joined field.
+        let s_feat = matching_s_idx.and_then(|s_idx| source.features.row(s_idx));
+        if let (Some(s_idx), Some(_)) = (matching_s_idx, s_feat) {
             matched_records += 1;
-            let s_feat = source.features.get(s_idx);
-            for &src_field_idx in &transfer_indices {
-                let attr_val = s_feat.and_then(|f| f.attrs.get(src_field_idx)).cloned().unwrap_or(Value::Null);
-                new_attrs.push(attr_val);
+            if let Some(flag) = source_matched.get_mut(s_idx) {
+                *flag = true;
             }
         } else {
-            // Unmatched or Null target key: pad with Value::Null
-            for _ in &transfer_indices {
-                new_attrs.push(Value::Null);
+            if unmatched_target_keys.len() < KEY_LIST_CAP {
+                unmatched_target_keys.push(key_label(t_val));
+            }
+            if let (ValueRef::Text(text), Some(JoinKey::Text(_))) = (t_val, &t_key) {
+                let key = loose(text);
+                if let Some(rows) = unmatched_target_loose.get_mut(&key) {
+                    let known = rows.iter().any(|&r| matches!(target.features.value(r, target_key_idx), ValueRef::Text(s) if s == text));
+                    if known {
+                        // The same key again: already held.
+                    } else if rows.len() < SAME_LOOSE_CAP {
+                        rows.push(t_idx);
+                    } else {
+                        near_miss_unexamined += 1;
+                    }
+                } else if unmatched_target_loose.len() < LOOSE_KEYS_CAP && loose_bytes.saturating_add(key.len()) <= LOOSE_BYTES_CAP {
+                    loose_bytes += key.len();
+                    unmatched_target_loose.insert(key, vec![t_idx]);
+                } else {
+                    near_miss_unexamined += 1;
+                }
             }
         }
-
-        out_features.push(rustgis_data::Feature { id: t_feat.id, geometry: t_feat.geometry.clone(), attrs: new_attrs });
+        matches.push(matching_s_idx.filter(|_| s_feat.is_some()));
+        crate::control::advance(1);
     }
 
-    out.features = out_features.into();
+    // The join-table rows no target record matched (a duplicate of a matched key counts as
+    // matched), and which of their text keys a target key differs from only loosely. Looks at
+    // cancellation in batches: the join's own looks are counted by its progress tests.
+    let mut unmatched_join = 0usize;
+    let mut unmatched_join_keys: Vec<String> = Vec::new();
+    let mut near_misses = 0usize;
+    let mut near_miss_keys = 0usize;
+    let mut near_miss_join_unexamined = 0usize;
+    let mut near_miss_pairs: Vec<NearMiss> = Vec::new();
+    let mut near_miss_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (s_idx, s_feat) in source.features.rows().enumerate() {
+        if s_idx % 4096 == 4095 {
+            crate::control::check()?;
+        }
+        crate::control::advance(1);
+        let val = s_feat.value(source_key_idx);
+        let first = JoinKey::from_value_compared(val, comparison, source_zone).and_then(|k| source_index.get(&k).copied());
+        if first.is_some_and(|first| source_matched.get(first).copied().unwrap_or(false)) {
+            continue;
+        }
+        unmatched_join += 1;
+        if unmatched_join_keys.len() < KEY_LIST_CAP {
+            unmatched_join_keys.push(key_label(val));
+        }
+        if let ValueRef::Text(text) = val
+            && !unmatched_target_loose.is_empty()
+            && let Some(rows) = unmatched_target_loose.get(&loose(text))
+            && !near_miss_seen.contains(text)
+        {
+            // The set of join keys already compared is bounded like the target lookup.
+            if near_miss_seen.len() >= LOOSE_KEYS_CAP {
+                near_miss_join_unexamined += 1;
+                continue;
+            }
+            near_miss_seen.insert(text);
+            let before = near_misses;
+            for &t_idx in rows {
+                if let ValueRef::Text(target_key) = target.features.value(t_idx, target_key_idx)
+                    && target_key != text
+                {
+                    near_misses += 1;
+                    if near_miss_pairs.len() < KEY_LIST_CAP {
+                        near_miss_pairs.push(NearMiss {
+                            join_key: sample_key(text),
+                            target_key: sample_key(target_key),
+                            reason: loose_reason(text, target_key),
+                        });
+                    }
+                }
+            }
+            if near_misses > before {
+                near_miss_keys += 1;
+            }
+        }
+    }
+
+    // Text is the value that takes more than its own place, and many rows can copy one long text:
+    // counted before any is copied.
+    let mut text = 0u64;
+    if room < u64::MAX {
+        for (n, matched) in matches.iter().enumerate() {
+            if n % 4096 == 4095 {
+                crate::control::check()?;
+            }
+            let Some(row) = matched.and_then(|s_idx| source.features.row(s_idx)) else { continue };
+            for &src_field_idx in &transfer_indices {
+                if let ValueRef::Text(s) = row.value(src_field_idx) {
+                    text = text.saturating_add(s.len() as u64);
+                }
+            }
+        }
+        if text > room - key_text {
+            return Ok(Err(key_text.saturating_add(text)));
+        }
+    }
+    // The joined fields as new columns beside the target's, which the output shares (#2431): only
+    // the new columns are new memory.
+    let mut joined: Vec<Vec<Value>> = transfer_indices.iter().map(|_| Vec::with_capacity(target_len)).collect();
+    for (n, matched) in matches.iter().enumerate() {
+        if n % 4096 == 4095 {
+            crate::control::check()?;
+        }
+        let row = matched.and_then(|s_idx| source.features.row(s_idx));
+        for (column, &src_field_idx) in joined.iter_mut().zip(&transfer_indices) {
+            column.push(row.map(|f| f.value(src_field_idx)).map_or(Value::Null, ValueRef::to_value));
+        }
+    }
+
+    let mut features = target.features.clone();
+    // Rows can hold fewer values than the schema has fields: pad so joined values line up.
+    features.fit_values(target.fields.len());
+    for column in joined {
+        features.push_column(column).map_err(|_| "the joined values don't match the target's rows".to_string())?;
+    }
+    out.features = features;
 
     let report = JoinFieldReport {
         matched_records,
@@ -388,9 +852,18 @@ pub fn join_field(target: &Dataset, source: &Dataset, opts: &JoinFieldOptions<'_
         duplicate_keys: duplicate_count,
         leading_zero_mismatches,
         leading_zero_example,
+        source_records: source.features.len(),
+        unmatched_target_keys,
+        unmatched_join,
+        unmatched_join_keys,
+        near_misses,
+        near_miss_keys,
+        near_miss_pairs,
+        near_miss_unexamined,
+        near_miss_join_unexamined,
     };
 
-    Ok((out, report))
+    Ok(Ok((out, report, text)))
 }
 
 #[cfg(test)]
@@ -693,6 +1166,27 @@ mod tests {
         assert_eq!(out.features[0].attrs[0], Value::Int(47157000200));
     }
 
+    /// The index holds each source key's text, numbers matched as text and a padded code's digits
+    /// among them: counted against the room, however few rows the target has.
+    #[test]
+    fn test_key_text_counts_against_the_room() {
+        let within = |target: Value, ty, keys: [Value; 2], key_ty, room| {
+            let target = make_table("target", vec![("GEOID", ty)], vec![vec![target]]);
+            let rows = keys.into_iter().map(|key| vec![key, Value::Int(1)]).collect();
+            let source = make_table("source", vec![("GEOID", key_ty), ("n", FieldType::Integer)], rows);
+            join_field_within(&target, &source, &key_opts(DuplicateStrategy::First), room).unwrap().map(|_| ())
+        };
+        // Numbers matched as text, 3 digits each.
+        let numbers = || [Value::Int(100), Value::Int(200)];
+        let none = || Value::Text("x".into());
+        assert_eq!(within(none(), FieldType::Text, numbers(), FieldType::Integer, 5), Err(6));
+        assert_eq!(within(none(), FieldType::Text, numbers(), FieldType::Integer, 6), Ok(()));
+        // Text codes, and again without their leading zeros.
+        let codes = || [Value::Text("007".into()), Value::Text("010".into())];
+        assert_eq!(within(Value::Int(1), FieldType::Integer, codes(), FieldType::Text, 8), Err(9));
+        assert_eq!(within(Value::Int(1), FieldType::Integer, codes(), FieldType::Text, 9), Ok(()));
+    }
+
     #[test]
     fn test_number_as_text_is_exact() {
         let target = make_table(
@@ -815,6 +1309,38 @@ mod tests {
         assert!(err.contains("duplicate key \"42\""), "{err}");
     }
 
+    /// The leading-zero warning cuts a long key as the other notes do: its start and its length
+    /// (#4569).
+    #[test]
+    fn long_keys_are_cut_in_the_leading_zero_warning() {
+        let target = make_table("target", vec![("GEOID", FieldType::Text)], vec![vec![Value::Text(format!("{}1", "0".repeat(499)))]]);
+        let source = make_table(
+            "source",
+            vec![("GEOID", FieldType::Integer), ("tag", FieldType::Text)],
+            vec![vec![Value::Int(1), Value::Text("one".into())]],
+        );
+        let (_, rep) = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap();
+        let cut = format!("\"{}… (500 characters)\"", "0".repeat(SAMPLE_KEY_CHARS));
+        assert_eq!(rep.leading_zero_example, Some((cut.clone(), "1".into())));
+        let notice = rep.leading_zero_notice().unwrap();
+        assert!(notice.contains(&format!("(first: target key {cut}, source key 1)")), "{notice}");
+    }
+
+    /// So does the duplicate-key error (#4569).
+    #[test]
+    fn long_keys_are_cut_in_the_duplicate_key_error() {
+        let long = "x".repeat(500);
+        let target = make_table("target", vec![("GEOID", FieldType::Text)], vec![vec![Value::Text("a".into())]]);
+        let source = make_table(
+            "source",
+            vec![("GEOID", FieldType::Text), ("tag", FieldType::Text)],
+            vec![vec![Value::Text(long.clone()), Value::Text("first".into())], vec![Value::Text(long), Value::Text("second".into())]],
+        );
+        let err = join_field(&target, &source, &key_opts(DuplicateStrategy::Error)).unwrap_err();
+        let cut = format!("\"{}… (500 characters)\"", "x".repeat(SAMPLE_KEY_CHARS));
+        assert_eq!(err, format!("duplicate key {cut} found in source table under Error duplicate strategy"));
+    }
+
     #[test]
     fn test_text_key_against_double_key_is_refused() {
         let target = make_table("target", vec![("GEOID", FieldType::Text)], vec![]);
@@ -861,6 +1387,51 @@ mod tests {
         let out = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap().0;
         assert_eq!(out.features[0].attrs[1], Value::Text("hearing".into()));
         assert_eq!(JoinKey::Instant(0).display(), "1970-01-01T00:00:00Z");
+    }
+
+    /// Keys without a zone are in their own field's, and the fields a join adds keep theirs.
+    #[test]
+    fn date_time_keys_match_in_their_fields_zones() {
+        let t = |s: &str| Value::parse(s, FieldType::DateTime);
+        let matched = |(a, a_zone): (&str, Option<&str>), (b, b_zone): (&str, Option<&str>)| {
+            let mut target = make_table("target", vec![("GEOID", FieldType::DateTime)], vec![vec![t(a)]]);
+            target.fields[0].zone = a_zone.and_then(Zone::find);
+            let mut source =
+                make_table("source", vec![("GEOID", FieldType::DateTime), ("at", FieldType::DateTime)], vec![vec![t(b), t(b)]]);
+            for f in &mut source.fields {
+                f.zone = b_zone.and_then(Zone::find);
+            }
+            let (out, report) = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap();
+            assert_eq!(out.fields[1].zone, b_zone.and_then(Zone::find));
+            report.matched_records == 1
+        };
+        let (chicago, tokyo) = (Some("America/Chicago"), Some("Asia/Tokyo"));
+        assert!(matched(("2026-03-05T14:30:00", chicago), ("2026-03-05T20:30:00Z", None)));
+        assert!(matched(("2026-03-05T20:30:00", None), ("2026-03-05T14:30:00", chicago)));
+        assert!(matched(("2026-03-05T14:30:00", chicago), ("2026-03-06T05:30:00", tokyo)));
+        assert!(!matched(("2026-03-05T14:30:00", chicago), ("2026-03-05T14:30:00Z", None)));
+        assert!(matched(("2026-03-05T14:30:00", None), ("2026-03-05T14:30:00Z", None)));
+        // Both in one zone, they match as they read: a skipped time isn't the hour after it.
+        assert!(matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T02:30:00", chicago)));
+        assert!(!matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T03:30:00", chicago)));
+        // Another name of the zone is the zone; another zone that skips the same time isn't.
+        assert!(matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T02:30:00", Some("US/Central"))));
+        assert!(!matched(("2026-03-08T02:30:00", chicago), ("2026-03-08T02:30:00", Some("America/New_York"))));
+    }
+
+    /// A record with an offset doesn't change which of the others match: 02:00, which clocks skip
+    /// that day, isn't 03:00.
+    #[test]
+    fn a_time_with_an_offset_does_not_change_how_the_others_match() {
+        let t = |s: &str| Value::parse(s, FieldType::DateTime);
+        let mut target = make_table("target", vec![("GEOID", FieldType::DateTime)], vec![vec![t("2026-03-08T02:00:00")]]);
+        let rows = vec![vec![t("2026-03-08T03:00:00"), Value::Int(1)], vec![t("2026-03-09T00:00:00Z"), Value::Int(2)]];
+        let mut source = make_table("source", vec![("GEOID", FieldType::DateTime), ("n", FieldType::Integer)], rows);
+        for ds in [&mut target, &mut source] {
+            ds.fields[0].zone = Zone::find("America/Chicago");
+        }
+        let (_, report) = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap();
+        assert_eq!(report.matched_records, 0);
     }
 
     #[test]
@@ -974,8 +1545,8 @@ mod tests {
         let (out, _) = join_field(&target, &source, &key_opts(DuplicateStrategy::First)).unwrap();
         assert_eq!(out.features[0].attrs[1], Value::Null);
         assert_eq!(out.features[1].attrs[1], Value::Text("hit".into()));
-        assert_eq!(JoinKey::from_value_compared(&Value::Int(5), KeyComparison::Exact), Some(JoinKey::Int(5)));
-        assert_eq!(JoinKey::from_value_compared(&Value::Null, KeyComparison::NumberAsText), None);
+        assert_eq!(JoinKey::from_value_compared(&Value::Int(5), KeyComparison::Exact, None), Some(JoinKey::Int(5)));
+        assert_eq!(JoinKey::from_value_compared(&Value::Null, KeyComparison::NumberAsText, None), None);
     }
 
     #[test]
@@ -1012,8 +1583,8 @@ mod tests {
             vec![("id", FieldType::Integer)],
             vec![(Coord::new(10.0, 20.0), vec![Value::Int(1)]), (Coord::new(30.0, 40.0), vec![Value::Int(2)])],
         );
-        target.features[0].id = 1007;
-        target.features[1].id = 2024;
+        target.features.set_id(0, 1007);
+        target.features.set_id(1, 2024);
         let source = make_table(
             "source",
             vec![("id", FieldType::Integer), ("note", FieldType::Text)],
@@ -1043,11 +1614,8 @@ mod tests {
         let schema_fields =
             vec![Field::new("id", FieldType::Integer), Field::new("desc", FieldType::Text), Field::new("category", FieldType::Text)];
         let mut target = Dataset::new("target", GeometryType::None, schema_fields);
-        target.features.push(rustgis_data::Feature {
-            id: 1,
-            geometry: None,
-            attrs: vec![Value::Int(42)], // Missing desc and category in row attrs
-        });
+        // Missing desc and category in row attrs
+        target.features.push_row(rustgis_data::Feature::new(1, None, vec![Value::Int(42)]));
 
         let source = make_table(
             "source",
@@ -1097,7 +1665,7 @@ mod tests {
             GeometryType::None,
             vec![
                 Field::new("id", FieldType::Integer),
-                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Estimated Cost ($)".to_string()) },
+                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Estimated Cost ($)".to_string()), zone: None },
             ],
         );
         source.push(None, vec![Value::Int(1), Value::Float(49.99)]);
@@ -1119,11 +1687,7 @@ mod tests {
     #[test]
     fn test_reject_oversized_target_row() {
         let mut target = Dataset::new("target", GeometryType::None, vec![Field::new("id", FieldType::Integer)]);
-        target.features.push(rustgis_data::Feature {
-            id: 10,
-            geometry: None,
-            attrs: vec![Value::Int(1), Value::Text("unexpected extra value".into())],
-        });
+        target.features.push_row(rustgis_data::Feature::new(10, None, vec![Value::Int(1), Value::Text("unexpected extra value".into())]));
         let source = make_table(
             "source",
             vec![("id", FieldType::Integer), ("val", FieldType::Text)],
@@ -1139,6 +1703,11 @@ mod tests {
         };
         let err = join_field(&target, &source, &opts).unwrap_err();
         assert!(err.contains("exceeding schema field count"));
+
+        target.features.set_value(0, 1, Value::Null);
+        let (out, _) = join_field(&target, &source, &opts).unwrap();
+        assert_eq!(out.features.width(), 2);
+        assert_eq!(out.value(0, 1), &Value::Text("ok".into()));
     }
 
     #[test]
@@ -1268,7 +1837,7 @@ mod tests {
             GeometryType::None,
             vec![
                 Field::new("id", FieldType::Integer),
-                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Existing Cost".to_string()) },
+                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Existing Cost".to_string()), zone: None },
             ],
         );
         target.push(None, vec![Value::Int(1), Value::Float(10.0)]);
@@ -1278,7 +1847,7 @@ mod tests {
             GeometryType::None,
             vec![
                 Field::new("id", FieldType::Integer),
-                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Source Cost".to_string()) },
+                Field { name: "cost".to_string(), ty: FieldType::Double, alias: Some("Source Cost".to_string()), zone: None },
             ],
         );
         source.push(None, vec![Value::Int(1), Value::Float(20.0)]);
@@ -1310,5 +1879,256 @@ mod tests {
         assert_eq!(out_col.fields[2].name, "cost_2");
         assert_eq!(out_col.fields[2].alias, None);
         assert_eq!(out_col.fields[2].display(), "cost_2");
+    }
+
+    #[test]
+    fn test_join_field_checks_cancel_and_reports_progress() {
+        use crate::control::Control;
+
+        // Case 1: Exact comparison (Integer vs Integer), 5 source rows (one Null key) + 5 target rows + 5 for the unmatched-keys pass => total 15.
+        let target = make_table("target", vec![("id", FieldType::Integer)], (1..=5).map(|i| vec![Value::Int(i)]).collect());
+        let source = make_table(
+            "source",
+            vec![("id", FieldType::Integer), ("tag", FieldType::Text)],
+            vec![
+                vec![Value::Int(1), Value::Text("a".into())],
+                vec![Value::Int(2), Value::Text("b".into())],
+                vec![Value::Null, Value::Text("null".into())],
+                vec![Value::Int(4), Value::Text("d".into())],
+                vec![Value::Int(5), Value::Text("e".into())],
+            ],
+        );
+        let opts = JoinFieldOptions {
+            target_field: "id",
+            join_field: "id",
+            fields_to_transfer: None,
+            prefix: "",
+            duplicate_strategy: DuplicateStrategy::First,
+            output_name: "joined".into(),
+        };
+
+        let counting = Control::cancelled_at_look(u64::MAX);
+        let (out, rep) = crate::run_under("Join Field", &counting, || join_field(&target, &source, &opts)).unwrap();
+        assert_eq!(rep.matched_records, 4);
+        assert_eq!(out.features.len(), 5);
+        assert_eq!(counting.progress(), Some((15, 15)));
+        assert_eq!(counting.looked(), 11);
+
+        let cancel_source = Control::cancelled_at_look(3);
+        let err = crate::run_under("Join Field", &cancel_source, || join_field(&target, &source, &opts)).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(cancel_source.looked(), 3);
+        assert_eq!(cancel_source.progress(), Some((1, 15)));
+
+        let cancel_target = Control::cancelled_at_look(8);
+        let err = crate::run_under("Join Field", &cancel_target, || join_field(&target, &source, &opts)).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(cancel_target.looked(), 8);
+        assert_eq!(cancel_target.progress(), Some((6, 15)));
+
+        // Case 2: NumberAsText comparison (Text target vs Integer source), 4 rows each => total 16.
+        let target_text =
+            make_table("target", vec![("GEOID", FieldType::Text)], (1..=4).map(|i| vec![Value::Text(i.to_string())]).collect());
+        let source_int = make_table(
+            "source",
+            vec![("GEOID", FieldType::Integer), ("tag", FieldType::Text)],
+            (1..=4).map(|i| vec![Value::Int(i), Value::Text(format!("v{i}"))]).collect(),
+        );
+        let opts_num = JoinFieldOptions {
+            target_field: "GEOID",
+            join_field: "GEOID",
+            fields_to_transfer: None,
+            prefix: "",
+            duplicate_strategy: DuplicateStrategy::First,
+            output_name: "joined_num".into(),
+        };
+
+        let counting_num = Control::cancelled_at_look(u64::MAX);
+        let (_, rep_num) = crate::run_under("Join Field", &counting_num, || join_field(&target_text, &source_int, &opts_num)).unwrap();
+        assert_eq!(rep_num.matched_records, 4);
+        assert_eq!(counting_num.progress(), Some((16, 16)));
+        assert_eq!(counting_num.looked(), 13);
+
+        let cancel_scan = Control::cancelled_at_look(7);
+        let err = crate::run_under("Join Field", &cancel_scan, || join_field(&target_text, &source_int, &opts_num)).unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(cancel_scan.looked(), 7);
+        assert_eq!(cancel_scan.progress(), Some((5, 16)));
+    }
+
+    #[test]
+    fn quoted_keeps_a_note_on_one_line() {
+        assert_eq!(quoted("plain"), "'plain'");
+        assert_eq!(quoted(""), "(empty)");
+        let odd = quoted("it's\nB\\C\t\u{7}");
+        assert_eq!(odd, "'it\\'s\\nB\\\\C\\t\\u{7}'");
+        assert!(!odd.contains('\n'));
+        // Combining marks are text, not control characters: they stay as written.
+        assert_eq!(quoted("Co\u{302}te"), "'Co\u{302}te'");
+
+        let mut report = JoinFieldReport {
+            matched_records: 0,
+            unmatched_records: 1,
+            total_records: 1,
+            transferred_fields: 0,
+            duplicate_keys: 0,
+            leading_zero_mismatches: 0,
+            leading_zero_example: None,
+            source_records: 0,
+            unmatched_target_keys: vec!["it's\nhere".into()],
+            unmatched_join: 0,
+            unmatched_join_keys: Vec::new(),
+            near_misses: 0,
+            near_miss_keys: 0,
+            near_miss_pairs: Vec::new(),
+            near_miss_unexamined: 0,
+            near_miss_join_unexamined: 0,
+        };
+        let note = report.unmatched_target_notice().unwrap();
+        assert_eq!(note, "1 of 1 target records have no match: 'it\\'s\\nhere'");
+        assert_eq!(note.lines().count(), 1);
+        assert_eq!(report.near_miss_notice(), None);
+        report.near_miss_unexamined = 3;
+        // With no unmatched join-table row there is nothing to pair with, so no note.
+        assert_eq!(report.near_miss_notice(), None);
+        report.unmatched_join = 1;
+        let partial = report.near_miss_notice().unwrap();
+        assert!(partial.starts_with("Near-miss check was partial"), "{partial}");
+        assert!(partial.contains("3 more unmatched target records were not checked"), "{partial}");
+        assert!(!partial.contains("No near misses"), "{partial}");
+    }
+
+    #[test]
+    fn quoted_escapes_separators_and_bidi_controls() {
+        for (c, shown) in [
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{202a}', "\\u{202a}"),
+            ('\u{202e}', "\\u{202e}"),
+            ('\u{2066}', "\\u{2066}"),
+            ('\u{2069}', "\\u{2069}"),
+            ('\u{200f}', "\\u{200f}"),
+            ('\u{85}', "\\u{85}"),
+            ('\r', "\\r"),
+            ('\'', "\\'"),
+        ] {
+            assert_eq!(quoted(&format!("a{c}b")), format!("'a{shown}b'"));
+        }
+        assert!(quoted("a\u{2067}\u{2028}b").is_ascii());
+        // Invisible format characters show, so 'Delta' with a zero-width space doesn't read as 'Delta'.
+        for (c, shown) in [('\u{200b}', "\\u{200b}"), ('\u{2060}', "\\u{2060}"), ('\u{feff}', "\\u{feff}"), ('\u{ad}', "\\u{ad}")] {
+            assert_eq!(quoted(&format!("Delta{c}")), format!("'Delta{shown}'"));
+        }
+        // Accents written as two characters are text, not format characters.
+        assert_eq!(quoted("e\u{301}"), "'e\u{301}'");
+    }
+
+    /// A long key is kept as its start and its length; a short one whole.
+    #[test]
+    fn sample_keys_are_bounded() {
+        let long = format!("{}A", " ".repeat(1 << 20));
+        let kept = key_label(ValueRef::Text(&long));
+        assert!(kept.ends_with(&format!("… ({} characters)", (1 << 20) + 1)), "{}", kept.len());
+        assert!(kept.chars().count() < SAMPLE_KEY_CHARS + 40);
+        assert_eq!(key_label(ValueRef::Text("Delta")), "Delta");
+        assert_eq!(sample_key(&"é".repeat(SAMPLE_KEY_CHARS)), "é".repeat(SAMPLE_KEY_CHARS));
+    }
+
+    #[test]
+    fn character_form_is_reported_next_to_a_space_difference() {
+        // The angstrom sign U+212B against A-ring U+00C5 plus a trailing space.
+        let reason = loose_reason("\u{212b}", "\u{c5} ");
+        assert_eq!(reason, "trailing space and a different character form of the same letters");
+        // Each alone still reads as before.
+        assert_eq!(loose_reason("Delta ", "Delta"), "trailing space");
+        assert_eq!(loose_reason("\u{212b}", "\u{c5}"), "a different character form of the same letters");
+        assert_eq!(loose_reason("gamma", "Gamma"), "case");
+    }
+
+    #[test]
+    fn near_miss_lookup_is_bounded_and_says_what_it_skipped() {
+        let target_rows = (0..LOOSE_KEYS_CAP + 5).map(|i| vec![Value::Text(format!("k{i}"))]).collect();
+        let target = make_table("target", vec![("key", FieldType::Text)], target_rows);
+        // The last target key is past the cap, so its near miss cannot be found, and the report counts it.
+        let last = format!("K{}", LOOSE_KEYS_CAP + 4);
+        let source = make_table("source", vec![("key", FieldType::Text)], vec![vec![Value::Text("K0".into())], vec![Value::Text(last)]]);
+        let opts = JoinFieldOptions {
+            target_field: "key",
+            join_field: "key",
+            fields_to_transfer: None,
+            prefix: "",
+            duplicate_strategy: DuplicateStrategy::First,
+            output_name: "joined".into(),
+        };
+        let (_, rep) = join_field(&target, &source, &opts).unwrap();
+        assert_eq!(rep.near_miss_unexamined, 5);
+        assert_eq!(rep.near_misses, 1);
+        let note = rep.near_miss_notice().unwrap();
+        assert!(note.contains("'K0' ~ 'k0' (case)"), "{note}");
+        assert!(note.contains("5 more unmatched target records were not checked"), "{note}");
+    }
+
+    fn join_texts(target: Vec<&str>, source: Vec<&str>) -> (JoinFieldReport, String) {
+        let rows = |keys: Vec<&str>| keys.into_iter().map(|k| vec![Value::Text(k.into())]).collect();
+        let target = make_table("target", vec![("key", FieldType::Text)], rows(target));
+        let source = make_table("source", vec![("key", FieldType::Text)], rows(source));
+        let opts = JoinFieldOptions {
+            target_field: "key",
+            join_field: "key",
+            fields_to_transfer: None,
+            prefix: "",
+            duplicate_strategy: DuplicateStrategy::First,
+            output_name: "joined".into(),
+        };
+        let (_, rep) = join_field(&target, &source, &opts).unwrap();
+        let note = rep.near_miss_notice().unwrap_or_default();
+        (rep, note)
+    }
+
+    #[test]
+    fn a_fully_matched_join_table_gives_no_near_miss_note_past_the_target_cap() {
+        let targets: Vec<String> = (0..LOOSE_KEYS_CAP + 20).map(|i| format!("t{i}")).collect();
+        let (rep, note) = join_texts(targets.iter().map(String::as_str).collect(), vec!["t0", "t1"]);
+        assert!(rep.near_miss_unexamined > 0);
+        assert_eq!(rep.unmatched_join, 0);
+        assert_eq!(note, "");
+    }
+
+    #[test]
+    fn near_miss_join_keys_compared_are_bounded_and_counted() {
+        let targets: Vec<String> = (0..LOOSE_KEYS_CAP).map(|i| format!("k{i}")).collect();
+        let mut joins: Vec<String> = (0..LOOSE_KEYS_CAP).map(|i| format!("K{i}")).collect();
+        joins.push(" k0".into());
+        let (rep, note) = join_texts(targets.iter().map(String::as_str).collect(), joins.iter().map(String::as_str).collect());
+        assert_eq!(rep.near_miss_keys, LOOSE_KEYS_CAP);
+        assert_eq!(rep.near_miss_join_unexamined, 1);
+        assert!(note.contains("1 unmatched join-table rows were not checked"), "{note}");
+    }
+
+    #[test]
+    fn near_miss_lookup_is_bounded_in_bytes_too() {
+        // Four keys of a quarter of the budget each fill it; the fifth is not held.
+        let long = |c: char| c.to_string().repeat(LOOSE_BYTES_CAP / 4);
+        let targets = [long('a'), long('b'), long('c'), long('d'), long('e')];
+        let (rep, note) = join_texts(targets.iter().map(String::as_str).collect(), vec!["x"]);
+        assert_eq!(rep.near_miss_unexamined, 1);
+        assert!(note.starts_with("Near-miss check was partial"), "{note}");
+    }
+
+    #[test]
+    fn near_misses_name_every_target_with_the_same_loose_form() {
+        let (rep, note) = join_texts(vec!["A", " a ", "A"], vec!["a"]);
+        assert_eq!(rep.near_misses, 2, "{note}");
+        // One join key pairs with both targets: the note counts keys, not pairs.
+        assert_eq!(rep.near_miss_keys, 1, "{note}");
+        assert!(note.starts_with("1 key would match if compared loosely: "), "{note}");
+        assert_eq!(rep.near_miss_unexamined, 0);
+        assert!(note.contains("'a' ~ 'A' (case)"), "{note}");
+        assert!(note.contains("'a' ~ ' a ' (spaces at both ends)"), "{note}");
+        // Past the small bound, the rest are counted as not checked.
+        let many = ["A", " a", "a ", " A ", "\ta"];
+        let (rep, _) = join_texts(many.to_vec(), vec!["a"]);
+        assert_eq!(rep.near_misses, SAME_LOOSE_CAP);
+        assert_eq!(rep.near_miss_unexamined, 1);
     }
 }

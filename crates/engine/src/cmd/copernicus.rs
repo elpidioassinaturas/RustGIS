@@ -65,16 +65,16 @@ fn login(_s: &mut Session, p: &Value) -> CmdResult {
     };
     let text = |k: &str| super::ps(p, k).unwrap_or("");
     let (_, warning) = copernicus::login(text("username"), text("password"), super::ps(p, "totp"), remember)?;
-    // Files refused before the sign-in are asked for again.
-    crate::render::rustgis_tiles::cache::clear();
+    // Another account's reads go, late answers included, and files refused before are asked for again.
+    crate::render::rustgis_tiles::cache::sign_out();
     Ok(status_warning(warning))
 }
 
-/// Not in the browser: a command can't wait for the browser's fetch. The web app signs in with
-/// `Services::copernicus_sign_in`, which its panel doesn't offer yet.
+/// Not in the browser: a command can't wait for the browser's fetch. The web app signs in from
+/// its panel, with `Services::copernicus_sign_in`.
 #[cfg(target_arch = "wasm32")]
 fn login(_s: &mut Session, _p: &Value) -> CmdResult {
-    Err("signing in to Copernicus Data Space is for the desktop app and the command line".into())
+    Err("in the web app, sign in to Copernicus Data Space from Home › Add › Web Data › Copernicus Data Space…".into())
 }
 
 fn logout(_s: &mut Session, _p: &Value) -> CmdResult {

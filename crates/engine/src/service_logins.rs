@@ -72,6 +72,10 @@ pub const CHOOSE_CONNECTION: &str = "Several saved connections match this addres
 pub const NO_SUCH_CONNECTION: &str = "No saved web-service connection with this id.";
 /// A request's `connection` that isn't text.
 pub const CONNECTION_TEXT: &str = "connection must be a saved web-service connection id (text)";
+/// A form-test probe given an unusable connection definition.
+pub const BAD_DEFINITION: &str = "The service test requires a valid web-service connection and login.";
+/// A form-test probe given an address that isn't plain and at the connection's origin.
+pub const BAD_ADDRESS: &str = "The service test requires a credential-free HTTP or HTTPS address at the connection's origin.";
 /// The commands that add layers from a service, and so may record the connection they came from
 /// (their `connection` parameter, or the connection whose login their address is read with).
 pub const ADD_COMMANDS: &[&str] = &[
@@ -209,27 +213,36 @@ fn owner(value: &Secret, c: &Connection, origin: Option<&str>) -> Owner {
     if origin == Some(saved_origin) && auth == c.auth && user == c.user && key_name == c.key_name { Owner::Mine } else { Owner::Other }
 }
 
-/// Serializes each check-then-write of a stored login in this process, so two sessions can't
-/// both see an empty account and replace each other's. The store has no conditional write, so
-/// another process writing the same account can still race this.
+/// Serialize ordinary replacement and deletion decisions between sessions in this process.
+/// A move additionally requires a store that can atomically claim an empty account.
 static STORE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Keeps the login of `c` on this computer, replacing an earlier one of its own or a damaged
 /// value; whether it was kept. Another connection's or a newer version's value is left unchanged.
 pub fn save(store: Store<'_>, c: &Connection, secret: &str) -> bool {
+    save_login(store, c, secret, true)
+}
+
+/// Moving a pasted token is never consent to replace a stored login, even one left behind
+/// under the same id by an earlier session. Only the store can make this check atomic.
+pub(crate) fn save_new(store: Store<'_>, c: &Connection, secret: &str) -> bool {
+    save_login(store, c, secret, false)
+}
+
+fn save_login(store: Store<'_>, c: &Connection, secret: &str, replace: bool) -> bool {
     let Some(store) = store else { return false };
     if c.id.is_empty() || c.auth.is_empty() {
         return false;
     }
     let Some(origin) = login_origin(c) else { return false };
     let Ok(value) = encode(c, &origin, secret) else { return false };
-    let _held = STORE_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match store.load(&account(&c.id)) {
-        Ok(Some(previous)) if owner(&previous, c, Some(&origin)) == Owner::Other => return false,
-        Err(_) => return false,
-        _ => {}
+    let account = account(&c.id);
+    if !replace {
+        return store.save_new_connection(&account, &value).unwrap_or(false);
     }
-    store.save(&account(&c.id), &value).is_ok()
+    let _held = STORE_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A different process can claim this id right up to the store acquiring its writer lock.
+    store.remember_connection(&account, &value, &|previous| owner(previous, c, Some(&origin)) != Owner::Other).unwrap_or(false)
 }
 
 /// What deleting the login saved for a web connection did.
@@ -262,6 +275,18 @@ pub fn forget_saved(logins: &mut crate::connections::DatabaseLogins, c: &Connect
 /// Whether `c` is a web-service connection (one that can log in with a method).
 pub fn is_service(c: &Connection) -> bool {
     SERVICE_KINDS.contains(&c.kind.as_str())
+}
+
+/// The origins a saved connection of `s` logs in to.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn login_origins(s: &Session) -> Vec<String> {
+    s.connections.connections.iter().filter(|c| is_service(c) && !c.auth.is_empty()).filter_map(login_origin).collect()
+}
+
+/// The origin of a request to `url`, as [`login_origins`] gives them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn address_origin(url: &str) -> Option<String> {
+    logins::origin(logins::inner(url))
 }
 
 /// The secret a login of `c` sends, as its method sends it: in a header, or as a query parameter.
@@ -323,8 +348,6 @@ impl Drop for TemporaryProbe {
 /// `url` is the address returned by the existing anonymous `connection.test` probe. Only a
 /// plain, credential-free address at the cleaned definition's exact origin may carry it.
 pub fn temporary_probe(c: &Connection, secret: &str, insecure: bool, url: &str) -> Result<(String, TemporaryProbe), String> {
-    const BAD_DEFINITION: &str = "The service test requires a valid web-service connection and login.";
-    const BAD_ADDRESS: &str = "The service test requires a credential-free HTTP or HTTPS address at the connection's origin.";
     if !c.id.is_empty() || !is_service(c) {
         return Err(BAD_DEFINITION.into());
     }
@@ -354,7 +377,10 @@ pub fn temporary_probe(c: &Connection, secret: &str, insecure: bool, url: &str) 
 }
 
 /// An active login belongs to one connection in one session; the token is not a secret, but
-/// saved projects must never treat it as authority to use another session's login.
+/// saved projects must never treat it as authority to use another session's login. The one
+/// exception is a borrowing copy ([`SessionLogins::borrowing`]): a command's own run on a copy of
+/// its session, which uses the logins its session opened for it and opens none.
+#[derive(Clone)]
 struct ActiveLogin {
     origin: String,
     binding: String,
@@ -381,6 +407,8 @@ pub struct SessionLogins {
     /// Connections logged out this session: their saved login isn't read again until an explicit
     /// `connection.login`.
     logged_out: BTreeSet<String>,
+    /// How often each connection's login changed this session ([`login_changes`]).
+    login_changes: BTreeMap<String, u64>,
     /// Why a saved login couldn't be read this session (a fixed sentence): the store isn't asked
     /// again, nor is it said again, until an explicit `connection.login`.
     failed: BTreeMap<String, &'static str>,
@@ -388,6 +416,18 @@ pub struct SessionLogins {
     said: BTreeSet<String>,
     /// Token generations under way, by connection id (see [`crate::service_tokens`]).
     pub(crate) pending: BTreeMap<String, crate::service_tokens::Pending>,
+    /// For a borrowing copy ([`SessionLogins::borrowing`]), why its session couldn't open the
+    /// login of each origin it was opened for, by origin: a login not open is refused with it.
+    borrowed: Option<BTreeMap<String, String>>,
+    /// While set, a login opened here leaves the layers and tiles of its connection as they are
+    /// and is recorded here instead ([`borrow_for`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    holding: Option<Vec<String>>,
+    /// Logins opened for a command running on a copy (Import QGIS Project) that haven't rebound
+    /// their connection's layers yet, with the token the running command keeps: rebound as it
+    /// lands ([`release_held`]), ended when it doesn't ([`reclaim_held`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    held: Vec<(std::sync::Arc<()>, Vec<String>)>,
 }
 
 impl SessionLogins {
@@ -398,15 +438,50 @@ impl SessionLogins {
             active: BTreeMap::new(),
             anonymous: false,
             logged_out: BTreeSet::new(),
+            login_changes: BTreeMap::new(),
             failed: BTreeMap::new(),
             said: BTreeSet::new(),
             pending: BTreeMap::new(),
+            borrowed: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            holding: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            held: Vec::new(),
         }
+    }
+
+    /// The logins a copy of this session uses while it runs a command of this session's on a
+    /// thread of its own (Import QGIS Project, #2476): those open here for `origins`, which this
+    /// session opened for it before it started, and why each that isn't couldn't be (`refused`,
+    /// by origin). The copy opens no login itself: it reads no saved login and asks for none, and a
+    /// login not open is refused with that reason. Dropping it ends none of the logins it borrowed,
+    /// which stay this session's; one logged out here meanwhile is no longer active, and its
+    /// requests are refused.
+    pub(crate) fn borrowing(&self, origins: &BTreeSet<String>, refused: BTreeMap<String, String>) -> Self {
+        let mut copy = Self::new();
+        copy.active = self.active.iter().filter(|(_, a)| origins.contains(&a.origin)).map(|(id, a)| (id.clone(), a.clone())).collect();
+        copy.anonymous = self.anonymous;
+        copy.logged_out.clone_from(&self.logged_out);
+        copy.login_changes.clone_from(&self.login_changes);
+        copy.borrowed = Some(refused);
+        copy
+    }
+
+    /// A borrowing copy of every login open here, for a copy of this session that draws what it
+    /// has (a publication preview, #3475): it opens none of its own.
+    pub(crate) fn borrowing_open(&self) -> Self {
+        let origins = self.active.values().map(|a| a.origin.clone()).collect();
+        self.borrowing(&origins, BTreeMap::new())
     }
 
     /// Starts or ends [`SessionLogins::anonymous`] reads, saying what it was.
     pub(crate) fn set_anonymous(&mut self, on: bool) -> bool {
         std::mem::replace(&mut self.anonymous, on)
+    }
+
+    /// Whether these are a borrowing copy's ([`SessionLogins::borrowing`]).
+    pub(crate) fn is_borrowing(&self) -> bool {
+        self.borrowed.is_some()
     }
 
     /// Whether [`SessionLogins::anonymous`] reads are running: nothing may pick a login for them.
@@ -448,7 +523,9 @@ pub(crate) fn anonymously<T>(s: &mut Session, on: bool, f: impl FnOnce(&mut Sess
 impl Drop for SessionLogins {
     fn drop(&mut self) {
         let mut ended = false;
-        for active in self.active.values() {
+        // A borrowing copy's logins are its session's, which ends them.
+        let own = if self.borrowed.is_some() { BTreeMap::new() } else { std::mem::take(&mut self.active) };
+        for active in own.values() {
             ended |= logins::deactivate(&active.binding);
         }
         for op in self.pending.values() {
@@ -483,6 +560,10 @@ fn clear_cache() {
 /// Other sessions and other connections at this origin retain their own bindings.
 /// Returns the number of addresses that could not be rebound; resolution reports it once.
 pub(crate) fn activate(s: &mut Session, c: &Connection, secret: Option<&Secret>, insecure: bool) -> Result<usize, String> {
+    // A borrowing copy neither opens a login nor ends one of its session's.
+    if s.web_logins.borrowed.is_some() {
+        return Err(REQUIRED.into());
+    }
     let origin = login_origin(c).ok_or(NO_ORIGIN)?;
     let next = match secret {
         Some(secret) => {
@@ -500,6 +581,16 @@ pub(crate) fn activate(s: &mut Session, c: &Connection, secret: Option<&Secret>,
         }
     }
     retry(s, &c.id);
+    // Opened for an import running on a copy: its layers here wait until the import lands. (A
+    // login replaced here was this session's already, and its session password with it.)
+    #[cfg(not(target_arch = "wasm32"))]
+    if !replaced && let Some(held) = s.web_logins.holding.as_mut() {
+        held.push(c.id.clone());
+        return Ok(0);
+    }
+    // Opened here by anything else: this session's, which no import's end may end.
+    #[cfg(not(target_arch = "wasm32"))]
+    unhold(s, &c.id);
     let failed = reselect(s, c, &origin);
     // Only a login that was replaced or removed leaves cached authenticated responses to drop;
     // a first login, or none, changes no cached tile.
@@ -519,7 +610,12 @@ pub(crate) fn reselect(s: &mut Session, c: &Connection, origin: &str) -> usize {
 }
 
 pub(crate) fn deactivate(s: &mut Session, c: &Connection, _origin: Option<String>) {
-    if let Some(old) = s.web_logins.active.remove(&c.id) {
+    #[cfg(not(target_arch = "wasm32"))]
+    unhold(s, &c.id);
+    // (A borrowing copy only stops using its session's login, which stays active there.)
+    if let Some(old) = s.web_logins.active.remove(&c.id)
+        && s.web_logins.borrowed.is_none()
+    {
         logins::deactivate(&old.binding);
         clear_cache();
     }
@@ -535,6 +631,11 @@ pub(crate) fn deactivate(s: &mut Session, c: &Connection, _origin: Option<String
 pub(crate) fn logout(s: &mut Session, c: &Connection) {
     forget(s, c);
     s.web_logins.logged_out.insert(c.id.clone());
+}
+
+/// Counts a change to the login of connection `id` for [`login_changes`].
+pub(crate) fn count_change(s: &mut Session, id: &str) {
+    *s.web_logins.login_changes.entry(id.to_string()).or_default() += 1;
 }
 
 /// Explicit login is the retry boundary for a failed store read or a deliberate logout.
@@ -555,6 +656,7 @@ pub(crate) fn forget_failure(s: &mut Session, id: &str) {
 /// Ends this session's login of `c` and its session secret (its definition changed or it was
 /// removed). The login saved on this computer is the caller's to delete.
 pub(crate) fn forget(s: &mut Session, c: &Connection) {
+    count_change(s, &c.id);
     deactivate(s, c, None);
     crate::service_tokens::cancel_for(s, &c.id);
     retry(s, &c.id);
@@ -571,6 +673,13 @@ pub fn logged_out(s: &Session, c: &Connection) -> bool {
     s.web_logins.logged_out.contains(&c.id)
 }
 
+/// Counts explicit logins, logouts and changes that retire the login identity of `id` this session.
+/// A login tested before the last change can't be reused. Failed logins and saved logins opened
+/// for layers or tests don't count.
+pub fn login_changes(s: &Session, id: &str) -> u64 {
+    s.web_logins.login_changes.get(id).copied().unwrap_or_default()
+}
+
 /// A plain address at the origin of a logged-in service connection, bound to that login. Anything
 /// else (another origin, a wrapper, a connection not logged in) comes back unchanged. An address
 /// at that origin that can't carry the login is refused, never read without it; so is one a
@@ -578,11 +687,7 @@ pub fn logged_out(s: &Session, c: &Connection) -> bool {
 pub(crate) fn bind_logged_in(s: &Session, connection: &str, url: &str) -> Result<String, String> {
     let Some(c) = s.connections.connections.iter().find(|c| c.id == connection && is_service(c)) else { return Ok(url.to_string()) };
     let Some(origin) = login_origin(c) else { return Ok(url.to_string()) };
-    // At the origin by its text too: an address that doesn't parse (a space in it) still names it.
-    let named = url.get(..origin.len()).is_some_and(|start| start.eq_ignore_ascii_case(&origin))
-        && url.get(origin.len()..).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']));
-    let at_origin = named || logins::origin(url).as_deref() == Some(origin.as_str());
-    if !at_origin || rustgis_data::login_address::is_wrapper(url) {
+    if !names_origin(&origin, url) || rustgis_data::login_address::is_wrapper(url) {
         return Ok(url.to_string());
     }
     // Even a public connection can gain a login later. A plugin must not leave a legend for
@@ -604,12 +709,65 @@ pub(crate) fn bind_logged_in(s: &Session, connection: &str, url: &str) -> Result
         return Ok(url.to_string());
     }
     let Some(active) = s.web_logins.active.get(&c.id) else { return Ok(url.to_string()) };
-    logins::bind(&active.binding, url).map_err(|_| {
+    logins::bind(&active.binding, url).map_err(|e| bind_error(url, e))
+}
+
+/// Whether `url` is at `origin`. By its text too: an address that doesn't parse (a space in it)
+/// still names it.
+fn names_origin(origin: &str, url: &str) -> bool {
+    let named = url.get(..origin.len()).is_some_and(|start| start.eq_ignore_ascii_case(origin))
+        && url.get(origin.len()..).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']));
+    named || logins::origin(url).as_deref() == Some(origin)
+}
+
+/// Why `logins::bind` refused `url`, which is at the login's origin by its text: the address can't
+/// carry a login (it has no readable origin), or the login itself is no longer usable (ended,
+/// replaced, an expired ArcGIS token), which its own sentence says.
+fn bind_error(url: &str, e: &str) -> String {
+    if e == rustgis_data::login_address::BAD || e == logins::NOT_COVERED {
         crate::sources::message_with_address(
             url,
             "this address can't carry the connection's login (it has a space, a control character or a backslash)",
         )
-    })
+    } else {
+        e.to_string()
+    }
+}
+
+/// A logged-in connection's login as a thread without the session carries it: the origin it goes
+/// to and its request binding, which holds no secret and ends with the login (a request bound to
+/// it then fails). See [`carried`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct Carried {
+    origin: String,
+    binding: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Carried {
+    /// `url` bound to the login when it is a plain address at the connection's origin; any other
+    /// address (another origin, one already bound) comes back unchanged. An address at the origin
+    /// that can't carry the login is refused, never read without it.
+    pub(crate) fn bind(&self, url: &str) -> Result<String, String> {
+        if !names_origin(&self.origin, url) || rustgis_data::login_address::is_wrapper(url) {
+            return Ok(url.to_string());
+        }
+        logins::bind(&self.binding, url).map_err(|e| bind_error(url, e))
+    }
+}
+
+/// The login of the saved web-service connection `connection` (its id), once it is open here (a
+/// request to it opens a saved one): `None` for a connection with no login to send.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn carried(s: &Session, connection: &str) -> Result<Option<Carried>, String> {
+    let c = s.connections.connections.iter().find(|c| c.id == connection && is_service(c)).ok_or(NO_SUCH_CONNECTION)?;
+    if c.auth.is_empty() {
+        return Ok(None);
+    }
+    let login = s.web_logins.active.get(&c.id).filter(|_| logged_in(s, c));
+    let (Some(origin), Some(login)) = (login_origin(c), login) else { return Err(format!("{}: log in first (connection.login)", c.name)) };
+    Ok(Some(Carried { origin, binding: login.binding.clone() }))
 }
 
 /// Whether `secret` is an ArcGIS token of `c` that is past its expiry (or expires on a clock that
@@ -624,7 +782,9 @@ fn lapsed(c: &Connection, secret: &Secret) -> bool {
 /// isn't asked for the same expired payload again. The saved login itself is left as it is.
 /// The connection stays chosen for its origin, so asking for a new login finds it.
 fn expire(s: &mut Session, c: &Connection) -> String {
-    if let Some(old) = s.web_logins.active.remove(&c.id) {
+    if let Some(old) = s.web_logins.active.remove(&c.id)
+        && s.web_logins.borrowed.is_none()
+    {
         logins::deactivate(&old.binding);
         clear_cache();
     }
@@ -668,6 +828,22 @@ pub fn known_secret(s: &mut Session, c: &Connection) -> Result<Secret, String> {
     };
     s.web_logins.failed.insert(c.id.clone(), error);
     Err(error.into())
+}
+
+/// Whether a request to `url` with no connection named could carry a saved login, or wait on a
+/// choice between connections. Read-only, unlike [`request`], which opens the login and asks the
+/// choice: it says only that a connection with a login is saved for the address (or the address is
+/// one bound to a login already), which is enough to refuse what holds no login.
+pub fn may_carry_login(s: &Session, url: &str) -> bool {
+    let plain = logins::inner(url);
+    let Some(origin) = logins::origin(plain) else { return false };
+    if s.web_logins.anonymous {
+        return false;
+    }
+    if plain != url {
+        return true;
+    }
+    s.connections.connections.iter().any(|c| is_service(c) && !c.auth.is_empty() && login_origin(c).as_deref() == Some(origin.as_str()))
 }
 
 /// Binds a request to a connection chosen in this session. A bare address can resolve to the
@@ -725,6 +901,23 @@ pub fn request(s: &mut Session, connection: Option<&str>, url: &str) -> Result<S
     if c.auth.is_empty() {
         return Ok(plain.to_string());
     }
+    // A borrowing copy opens no login: one its session didn't open for it is refused, saying why.
+    if let Some(refused) = &s.web_logins.borrowed
+        && !logged_in(s, &c)
+    {
+        return Err(refused.get(&origin).cloned().unwrap_or_else(|| REQUIRED.to_string()));
+    }
+    // A login opened for a running import is used here too: it is this session's from now on.
+    // Another import opening its logins borrows it too, and holds it as well.
+    #[cfg(not(target_arch = "wasm32"))]
+    if logged_in(s, &c) && s.web_logins.held.iter().any(|(_, ids)| ids.contains(&c.id)) {
+        if let Some(holding) = s.web_logins.holding.as_mut() {
+            holding.push(c.id.clone());
+        } else {
+            unhold(s, &c.id);
+            rebind_held(s, std::slice::from_ref(&c.id));
+        }
+    }
     if !logged_in(s, &c) {
         // Confirmed already: a web connection's session secret is kept only after its login passed
         // the plain-http:// check (`connection.login`), and is forgotten when the connection's
@@ -734,6 +927,113 @@ pub fn request(s: &mut Session, connection: Option<&str>, url: &str) -> Result<S
     }
     let active = s.web_logins.active.get(&c.id).ok_or(REQUIRED)?;
     logins::bind(&active.binding, plain).map_err(str::to_string)
+}
+
+/// The logins a copy of `s` running one of its commands uses ([`SessionLogins::borrowing`]): the
+/// login of each web address in `addresses`' origins, opened here first as a request to it would
+/// open it (a saved login read, a choice of connection asked for), and why each that couldn't be
+/// wasn't. The copy then sends only what `s` could send.
+///
+/// A login opened here leaves the layers and tiles already using its connection as they are,
+/// since the command may yet be cancelled: the token it gives the command keeps it pending until
+/// the command lands and calls [`release_held`], which rebinds them. A command that never lands
+/// drops its token, and [`reclaim_held`] ends the login again, as it was before.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn borrow_for<'a>(s: &mut Session, addresses: impl IntoIterator<Item = &'a str>) -> (SessionLogins, std::sync::Arc<()>) {
+    let (mut origins, mut refused) = (BTreeSet::new(), BTreeMap::new());
+    let outer = s.web_logins.holding.replace(Vec::new());
+    for address in addresses {
+        let Some(origin) = logins::origin(logins::inner(address)) else { continue };
+        if origins.insert(origin.clone())
+            && let Err(e) = request(s, None, address)
+        {
+            refused.insert(origin, e);
+        }
+    }
+    let opened = std::mem::replace(&mut s.web_logins.holding, outer).unwrap_or_default();
+    let token = std::sync::Arc::new(());
+    if !opened.is_empty() {
+        s.web_logins.held.push((token.clone(), opened));
+    }
+    (s.web_logins.borrowing(&origins, refused), token)
+}
+
+/// The command holding `token` ([`borrow_for`]) landed: the logins opened for it rebind their
+/// connections' layers and tiles here now, as any login opened here does.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn release_held(s: &mut Session, token: &std::sync::Arc<()>) {
+    let Some(i) = s.web_logins.held.iter().position(|(t, _)| std::sync::Arc::ptr_eq(t, token)) else { return };
+    let (_, ids) = s.web_logins.held.remove(i);
+    // The session's from now on: another import still running that holds one too can't end it.
+    for id in &ids {
+        unhold(s, id);
+    }
+    rebind_held(s, &ids);
+}
+
+/// Logins opened for a command that ended without landing (cancelled, refused, failed) end again,
+/// unless another command still running holds them: what it opened leaves nothing behind.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reclaim_held(s: &mut Session) -> bool {
+    if s.web_logins.held.iter().all(|(t, _)| std::sync::Arc::strong_count(t) > 1) {
+        return false;
+    }
+    let (ended, running): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut s.web_logins.held).into_iter().partition(|(t, _)| std::sync::Arc::strong_count(t) == 1);
+    s.web_logins.held = running;
+    let mut cleared = false;
+    for id in ended.into_iter().flat_map(|(_, ids)| ids) {
+        if s.web_logins.held.iter().any(|(_, ids)| ids.contains(&id)) {
+            continue;
+        }
+        if let Some(old) = s.web_logins.active.remove(&id) {
+            logins::deactivate(&old.binding);
+            s.database_logins.clear_session_password(&id);
+            cleared = true;
+        }
+    }
+    // The copy may have cached what it was sent with these logins.
+    if cleared {
+        clear_cache();
+    }
+    cleared
+}
+
+/// `id`'s login is no import's to end: opened, ended or used here by something else.
+#[cfg(not(target_arch = "wasm32"))]
+fn unhold(s: &mut Session, id: &str) {
+    for (_, ids) in &mut s.web_logins.held {
+        ids.retain(|held| held != id);
+    }
+}
+
+/// Logins opened for imports still running become this session's: a model's or a script's copy
+/// about to borrow every login here (`RuntimeAccounts::capture`) may outlast them. Their layers and
+/// tiles rebind now.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn adopt_held(s: &mut Session) {
+    let ids: Vec<String> = s.web_logins.held.iter_mut().flat_map(|(_, ids)| std::mem::take(ids)).collect();
+    rebind_held(s, &ids);
+}
+
+/// Rebinds the layers and tiles of each of `ids`' connections still logged in here.
+#[cfg(not(target_arch = "wasm32"))]
+fn rebind_held(s: &mut Session, ids: &[String]) {
+    for id in ids {
+        let Some(c) = s.connections.connections.iter().find(|c| c.id == *id).cloned() else { continue };
+        if !logged_in(s, &c) {
+            continue;
+        }
+        if let Some(origin) = login_origin(&c) {
+            let failed = reselect(s, &c, &origin);
+            if failed > 0 {
+                s.notify(
+                    format!("{}: {failed} address(es) could not carry the service login; their previous addresses were kept.", c.name),
+                    true,
+                );
+            }
+        }
+    }
 }
 
 /// Opens a service using its existing or remembered login without retrying a failed store read
@@ -749,6 +1049,13 @@ pub fn open_connection(s: &mut Session, c: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Marks an outbound fetch address anonymous when `anonymous` is set, preventing implicit S3
+/// signing and Earthdata/Copernicus/ArcGIS sign-in tokens on that request without altering the
+/// plain URL kept in layers or parameters.
+pub fn fetch_url(anonymous: bool, url: &str) -> String {
+    if anonymous { crate::render::rustgis_tiles::s3::anonymous_once(url) } else { url.to_string() }
+}
+
 pub fn request_params<'a>(s: &mut Session, p: &'a Value) -> Result<std::borrow::Cow<'a, Value>, String> {
     let Some(url) = p.get("url").and_then(Value::as_str) else { return Ok(std::borrow::Cow::Borrowed(p)) };
     let id = match p.get("connection") {
@@ -757,9 +1064,16 @@ pub fn request_params<'a>(s: &mut Session, p: &'a Value) -> Result<std::borrow::
         Some(Value::String(id)) => Some(id.as_str()),
         Some(_) => return Err(CONNECTION_TEXT.into()),
     };
-    if id.is_none() && (s.web_logins.anonymous || p.get("anonymous").and_then(Value::as_bool) == Some(true)) {
-        // An address bound to a login is no authority for it here either.
-        let plain = logins::inner(url);
+    if id.is_none() && (s.web_logins.anonymous || crate::cmd::asks_anonymous(p)) {
+        // An address bound to a web login or saved S3 connection is no authority for it here either.
+        let mut plain = url;
+        for _ in 0..8 {
+            let next = rustgis_data::s3_address::inner(logins::inner(plain));
+            if next == plain {
+                break;
+            }
+            plain = next;
+        }
         if plain == url {
             return Ok(std::borrow::Cow::Borrowed(p));
         }
@@ -782,9 +1096,7 @@ pub fn request_params<'a>(s: &mut Session, p: &'a Value) -> Result<std::borrow::
             .map(|(id, _)| id.as_str())
             .or_else(|| origin.as_deref().and_then(|o| s.database_logins.selection(WEB, o)))
             .or_else(|| {
-                let mut matches = s.connections.connections.iter().filter(|c| is_service(c) && login_origin(c) == origin);
-                let first = matches.next()?;
-                matches.next().is_none().then_some(first.id.as_str())
+                sole_login(s.connections.connections.iter().filter(|c| is_service(c) && login_origin(c) == origin)).map(|c| c.id.as_str())
             })
     } else {
         None
@@ -805,6 +1117,15 @@ pub fn request_params<'a>(s: &mut Session, p: &'a Value) -> Result<std::borrow::
 /// The web address a tile layer reads (a tile template's archive for a PMTiles or COG template).
 fn tile_address(url: &str) -> &str {
     crate::sources::template_archive(url).map_or(url, |(_, archive)| archive)
+}
+
+/// The address's only saved connection, taken for a layer that neither names one nor has one
+/// chosen this session: only one with a login, the one thing it gives such a layer. A public
+/// one would read the layer as it already reads, and leave its id on the layer, which asks for
+/// the connection once it is removed or the project is opened on another computer.
+fn sole_login<'a>(mut matches: impl Iterator<Item = &'a Connection>) -> Option<&'a Connection> {
+    let first = matches.next()?;
+    (matches.next().is_none() && !first.auth.is_empty()).then_some(first)
 }
 
 /// The web address a layer reads again later (a streamed source or a raster read in place).
@@ -845,11 +1166,14 @@ fn rebind_connection(s: &mut Session, c: &Connection) -> usize {
     };
     for m in &mut s.project.maps {
         for t in m.tiles.iter_mut().filter(|t| !t.anonymous && t.connection == c.id) {
-            rewrite(&mut t.url);
+            // A public date's file takes no login (#5922).
+            if !t.reads_anonymously(&t.url) {
+                rewrite(&mut t.url);
+            }
             if let Some(url) = &mut t.time_url {
                 rewrite(url);
             }
-            for (_, url) in &mut t.time_urls {
+            for (_, url) in t.time_urls.iter_mut().filter(|(d, _)| !rustgis_map::TileLayer::is_public_date(&t.time_public, *d)) {
                 rewrite(url);
             }
             for legend in &mut t.legends {
@@ -869,7 +1193,7 @@ fn rebind_connection(s: &mut Session, c: &Connection) -> usize {
                 // is); one not open yet, or whose open failed, opens on the next sync.
                 if changed {
                     if source.is_open() {
-                        let _ = source.reopen();
+                        let _ = source.reopen(&l.dataset.fields);
                     } else {
                         source.clear_error();
                     }
@@ -908,7 +1232,7 @@ fn rebind_connection(s: &mut Session, c: &Connection) -> usize {
 fn record_choice(s: &mut Session, origin: &str, old: &str, c: &Connection) {
     for m in &mut s.project.maps {
         for t in &mut m.tiles {
-            if !t.anonymous && t.connection == old && logins::origin(tile_address(&t.url)).as_deref() == Some(origin) {
+            if !t.anonymous && t.connection == old && logins::origin(tile_address(t.login_url())).as_deref() == Some(origin) {
                 t.connection = c.id.clone();
             }
         }
@@ -949,14 +1273,19 @@ fn reads(s: &Session) -> BTreeMap<(String, String), Reads> {
             // that other origin's saved login. If the connection is gone, only the displayed
             // address is evidence for the request: do not guess which dated origin owned it.
             let origin = if let Some(recorded) = recorded_origin {
-                std::iter::once(t.url.as_str())
+                std::iter::once(t.login_url())
                     .chain(t.time_url.as_deref())
-                    .chain(t.time_urls.iter().map(|(_, url)| url.as_str()))
+                    .chain(
+                        t.time_urls
+                            .iter()
+                            .filter(|(d, _)| !rustgis_map::TileLayer::is_public_date(&t.time_public, *d))
+                            .map(|(_, url)| url.as_str()),
+                    )
                     .any(|url| logins::origin(tile_address(url)).as_deref() == Some(recorded.as_str()))
                     .then_some(recorded)
-                    .or_else(|| logins::origin(tile_address(&t.url)))
+                    .or_else(|| logins::origin(tile_address(t.login_url())))
             } else {
-                logins::origin(tile_address(&t.url))
+                logins::origin(tile_address(t.login_url()))
             };
             let Some(origin) = origin else { continue };
             let r = out.entry((origin, t.connection.clone())).or_default();
@@ -1000,15 +1329,20 @@ fn reads(s: &Session) -> BTreeMap<(String, String), Reads> {
 
 /// Matches what the project reads from each origin (every origin, or those `only` names) to the
 /// saved connections of that origin, and logs in with the one that is clear: the connection the
-/// layers record, the one chosen this session, or the only one. Several, a missing login, or a
-/// recorded connection this computer doesn't have are asked about ([`LoginRequest`]), never
-/// guessed.
+/// layers record, the one chosen this session, or the only one if it has a login ([`sole_login`]).
+/// Several, a missing login, or a recorded connection this computer doesn't have are asked about
+/// ([`LoginRequest`]), never guessed.
+///
+/// Under a scope that may not use saved logins by itself (a peer's text, an agent's import), a
+/// connection with a login is never logged in to here: its layers ask for the login instead
+/// ([`LoginReason::Password`]), which the user gives explicitly.
 pub(crate) fn resolve(s: &mut Session, only: Option<&BTreeSet<String>>) {
     // Imports and nested commands a plugin runs must not adopt a login before their additions
     // have been marked anonymous at the plugin boundary.
     if s.web_logins.is_anonymous() {
         return;
     }
+    let may_login = s.policy_allows_reserved();
     let mut pending = Vec::new();
     let mut touched = BTreeSet::new();
     let mut rebind_failures = BTreeMap::new();
@@ -1033,7 +1367,7 @@ pub(crate) fn resolve(s: &mut Session, only: Option<&BTreeSet<String>>) {
             // A recorded connection this computer doesn't have is asked about: not replaced by
             // the origin's only connection, nor by an earlier choice (see [`adopt`]).
             [] if !r.recorded.is_empty() => None,
-            [] => selected.or_else(|| (candidates.len() == 1).then(|| candidates.first()).flatten()),
+            [] => selected.or_else(|| sole_login(candidates.iter())),
             _ => None,
         };
         let chosen = chosen.cloned();
@@ -1065,6 +1399,10 @@ pub(crate) fn resolve(s: &mut Session, only: Option<&BTreeSet<String>>) {
             }
             continue;
         };
+        if !may_login && !c.auth.is_empty() {
+            pending.push(request(LoginReason::Password, vec![c.id.clone()]));
+            continue;
+        }
         if recorded_id != c.id {
             record_choice(s, &origin, &recorded_id, &c);
         }
@@ -1256,9 +1594,8 @@ pub(crate) fn tag(s: &mut Session, params: &Value, before: Before, out: &Value) 
                 if let Some(id) = s.database_logins.selection(WEB, o) {
                     return Some(id.to_string());
                 }
-                let mut matches = s.connections.connections.iter().filter(|c| is_service(c) && login_origin(c).as_ref() == Some(o));
-                let first = matches.next()?;
-                matches.next().is_none().then(|| first.id.clone())
+                sole_login(s.connections.connections.iter().filter(|c| is_service(c) && login_origin(c).as_ref() == Some(o)))
+                    .map(|c| c.id.clone())
             }
             (None, None) => None,
         }
@@ -1285,7 +1622,7 @@ pub(crate) fn tag(s: &mut Session, params: &Value, before: Before, out: &Value) 
                 t.connection.clear();
                 continue;
             }
-            let origin = logins::origin(tile_address(&t.url));
+            let origin = logins::origin(tile_address(t.login_url()));
             if let Some(id) = pick(origin.as_ref()) {
                 t.connection = id;
             }
@@ -1297,6 +1634,9 @@ pub(crate) fn tag(s: &mut Session, params: &Value, before: Before, out: &Value) 
             added.insert(l.id);
             if anonymous || l.anonymous {
                 l.anonymous = true;
+                if let Some(rl) = l.raster.as_mut() {
+                    rl.anonymous = true;
+                }
                 l.connection.clear();
                 continue;
             }
@@ -1330,7 +1670,7 @@ pub(crate) fn tag(s: &mut Session, params: &Value, before: Before, out: &Value) 
             t.connection.clear();
             return Ok(());
         }
-        let origin = logins::origin(tile_address(&t.url));
+        let origin = logins::origin(tile_address(t.login_url()));
         if let Some(id) = pick(origin.as_ref()) {
             t.connection = id;
         }

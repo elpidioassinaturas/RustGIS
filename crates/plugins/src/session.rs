@@ -81,15 +81,20 @@ struct Running {
 impl Running {
     /// Whether one more line may be logged now; says once when lines stop being logged.
     fn may_log(&mut self) -> bool {
-        if self.logged.0.elapsed() > LOG_WINDOW {
-            self.logged = (Instant::now(), 0);
-        }
-        self.logged.1 += 1;
-        if self.logged.1 == MAX_LOGGED + 1 {
-            log::info!("{}: more output than {MAX_LOGGED} lines a minute; the rest isn't logged", self.plugin);
-        }
-        self.logged.1 <= MAX_LOGGED
+        may_log(&mut self.logged, &self.plugin)
     }
+}
+
+/// [`Running::may_log`] over the fields it reads, for code that holds other fields borrowed.
+fn may_log(logged: &mut (Instant, usize), plugin: &str) -> bool {
+    if logged.0.elapsed() > LOG_WINDOW {
+        *logged = (Instant::now(), 0);
+    }
+    logged.1 += 1;
+    if logged.1 == MAX_LOGGED + 1 {
+        log::info!("{plugin}: more output than {MAX_LOGGED} lines a minute; the rest isn't logged");
+    }
+    logged.1 <= MAX_LOGGED
 }
 
 static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
@@ -229,30 +234,33 @@ fn shut(mut r: Running, grace: Duration) -> (Option<ExitStatus>, bool, Option<St
 
 /// Logs the error output the program wrote since the last call, as it runs.
 fn log_errors(r: &mut Running) {
-    let (lines, dropped) = r.errs.lock().map(|mut k| (k.lines.drain(..).collect(), std::mem::take(&mut k.dropped))).unwrap_or_default();
-    let lines: Vec<String> = lines;
-    if dropped > 0 && r.may_log() {
-        log::info!("plugin {}: {dropped} earlier lines of its error output weren't kept", r.program);
-    }
-    for line in lines.into_iter().filter(|l| !l.trim().is_empty()) {
-        if r.may_log() {
-            log::info!("plugin {}: {line}", r.program);
-        }
-        r.last_stderr = Some(line);
+    let Running { errs, program, logged, plugin, last_stderr, .. } = r;
+    if let Some(line) = take_errors(errs, program, || may_log(logged, plugin)) {
+        *last_stderr = Some(line);
     }
 }
 
 /// Logs what is left of a program's error output; returns its last line.
 fn drain_errors(errs: &Kept, program: &str) -> Option<String> {
-    let (lines, dropped) = errs.lock().map(|mut k| (k.lines.drain(..).collect(), std::mem::take(&mut k.dropped))).unwrap_or_default();
-    let lines: Vec<String> = lines;
-    if dropped > 0 {
+    take_errors(errs, program, || true)
+}
+
+/// Takes the error output `errs` holds, logging each line (and how many earlier ones weren't
+/// kept) while `may_log` allows; returns the last line that isn't blank.
+fn take_errors(errs: &Kept, program: &str, mut may_log: impl FnMut() -> bool) -> Option<String> {
+    let (lines, dropped): (Vec<String>, usize) =
+        errs.lock().map(|mut k| (k.lines.drain(..).collect(), std::mem::take(&mut k.dropped))).unwrap_or_default();
+    if dropped > 0 && may_log() {
         log::info!("plugin {program}: {dropped} earlier lines of its error output weren't kept");
     }
-    for line in lines.iter().filter(|l| !l.trim().is_empty()) {
-        log::info!("plugin {program}: {line}");
+    let mut last = None;
+    for line in lines.into_iter().filter(|l| !l.trim().is_empty()) {
+        if may_log() {
+            log::info!("plugin {program}: {line}");
+        }
+        last = Some(line);
     }
-    lines.into_iter().rev().find(|l| !l.trim().is_empty())
+    last
 }
 
 /// Stops `plugin`'s program, if it's running.
@@ -310,7 +318,7 @@ fn handle(m: &Map<String, Value>, host: &mut dyn Host, r: &mut Running) -> Resul
         // A request that fails unexpectedly is an error answer, as in a WebAssembly plugin: the
         // program, out of the list while it's talked to, is never left running untracked.
         let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.call(op, &params)))
-            .unwrap_or_else(|_| Err(format!("'{op}' failed unexpectedly")));
+            .unwrap_or_else(|payload| Err(rustgis_data::incident::bug(&format!("'{op}'"), payload.as_ref())));
         let mut reply = match answer {
             Ok(v) => json!({"ok": v}),
             Err(e) => json!({"error": e}),
@@ -484,8 +492,19 @@ pub fn poll(plugin: &str, host: &mut dyn Host) -> Polled {
     let mut gone = process::exited(&mut r.child).then(|| Instant::now() + END_GRACE);
     for _ in 0..POLL_BATCH {
         let line = if let Some(until) = gone {
-            // One moment for all of it, not one a line.
-            r.rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok()
+            // One moment for all of it, not one a line; a batch that already read some leaves
+            // any silence check to the next poll, so a window expiring mid-batch doesn't mistake
+            // unread output for the end of it.
+            match r.rx.try_recv() {
+                Ok(l) => Some(l),
+                Err(TryRecvError::Disconnected) => None,
+                Err(TryRecvError::Empty) => match r.rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(l) => Some(l),
+                    Err(RecvTimeoutError::Disconnected) => None,
+                    Err(RecvTimeoutError::Timeout) if out.handled > 0 => break,
+                    Err(RecvTimeoutError::Timeout) => None,
+                },
+            }
         } else {
             match r.rx.try_recv() {
                 Ok(l) => Some(l),
@@ -558,8 +577,9 @@ pub fn poll(plugin: &str, host: &mut dyn Host) -> Polled {
     let Some(stopped) = ended else {
         flush(&mut r);
         put(r);
-        // A full batch may have left more: another frame for them, not whenever one comes.
-        if out.handled >= POLL_BATCH
+        // A full batch, or an exited program whose last output isn't settled yet, needs another
+        // frame even if nothing new arrives to wake it.
+        if (out.handled >= POLL_BATCH || gone.is_some())
             && let Some(w) = wake()
         {
             w();
@@ -604,5 +624,66 @@ fn flush(r: &mut Running) {
                 r.input_closed = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::sync_channel;
+
+    use super::*;
+
+    struct LogRecorder(Vec<String>);
+
+    impl Host for LogRecorder {
+        fn call(&mut self, op: &str, _: &Value) -> Result<Value, String> {
+            Err(format!("no '{op}'"))
+        }
+
+        fn log(&mut self, text: &str) {
+            self.0.push(text.to_string());
+        }
+    }
+
+    #[test]
+    fn poll_mid_batch_timeout_does_not_end_before_remaining_lines_arrive() {
+        let dir = std::env::temp_dir();
+        let argv = crate::testing::child_run("tests::process_child");
+        let spec = Spec::new(&argv, &dir).unwrap();
+        let Started { mut child, stdin, errs, rx: child_rx } = process::spawn(&spec, None).unwrap();
+        let _ = stdin.send(&json!({"id": "h", "params": {}}));
+        let _ = child.wait();
+        drop(child_rx);
+
+        let (tx, rx) = sync_channel(2);
+        put(Running {
+            plugin: "sess-mid-batch".into(),
+            program: spec.program,
+            child,
+            stdin,
+            rx,
+            errs,
+            next_id: 0,
+            logged: (Instant::now(), 0),
+            held: Vec::new(),
+            drained: 0,
+            input_closed: false,
+            last_stderr: None,
+        });
+
+        let mut host = LogRecorder(Vec::new());
+        tx.send(Line::Text(b"{\"log\":\"first\"}\n".to_vec())).unwrap();
+        // One line arrives, then the pipe stays open past END_GRACE: this poll handles the line
+        // and leaves the silence check to the next poll rather than dropping what follows.
+        let first = poll("sess-mid-batch", &mut host);
+        assert_eq!((first.handled, first.ended), (1, None));
+        assert_eq!(host.0, ["first"]);
+
+        tx.send(Line::Text(b"{\"log\":\"second\"}\n".to_vec())).unwrap();
+        drop(tx);
+        let second = poll("sess-mid-batch", &mut host);
+        assert_eq!(second.handled, 1);
+        assert_eq!(second.ended, Some(Ended { failed: false, last_error: None, unread: false, reason: None }));
+        assert_eq!(host.0, ["first", "second"]);
     }
 }

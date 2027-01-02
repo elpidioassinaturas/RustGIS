@@ -10,7 +10,7 @@
 //! than the cores. The setting holds for the whole process and isn't saved with a project. The
 //! browser has no threads, so there the count is always one.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::process_setting::{ProcessSetting, SettingWrite};
 
 /// The most threads one piece of work uses until a setting says otherwise.
 pub const DEFAULT_MAX: usize = 16;
@@ -19,14 +19,16 @@ pub const DEFAULT_MAX: usize = 16;
 pub const MOST: usize = 1024;
 
 /// The setting, `0` for none (the default).
-static SETTING: AtomicUsize = AtomicUsize::new(0);
+static SETTING: ProcessSetting = ProcessSetting::new();
 
 /// The computer's cores (the threads it runs at once), read once; one in the browser.
 pub fn cores() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
         static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        #[expect(clippy::disallowed_methods, reason = "the one place that reads the cores, which the thread count follows")]
+        let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+        cores
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -37,7 +39,46 @@ pub fn cores() -> usize {
 /// The most threads one piece of work may use now: the setting, or [`DEFAULT_MAX`] without one,
 /// never more than the cores; one in the browser.
 pub fn max() -> usize {
-    effective(setting(), cores())
+    let all = effective(setting(), cores());
+    match SHARE.with(std::cell::Cell::get) {
+        0 => all,
+        share => all.min(share),
+    }
+}
+
+thread_local! {
+    /// The most threads the work on this thread may start, `0` for no limit: a thread of a pool
+    /// shares the count with the others, so what it starts within doesn't multiply it.
+    static SHARE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The scratch memory the work on this thread may plan for, in bytes, `0` for no limit: the
+    /// threads of a pool share [`crate::memory::thread_scratch`] the same way.
+    static SCRATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The scratch memory the work on this thread is held to by [`within_share`], `0` for no limit.
+pub fn scratch_share() -> usize {
+    SCRATCH.with(std::cell::Cell::get)
+}
+
+/// Runs `work` with [`max`] held to `share` threads and [`crate::memory::thread_scratch`] to
+/// `scratch` bytes on this thread (at least one of each), as one thread of a pool that took both
+/// between its threads: a tile reader whose own decoding starts threads, each with scratch of its
+/// own, keeps the two levels within the count and the budget. The limits end with `work`, panic
+/// or not.
+pub fn within_share<R>(share: usize, scratch: usize, work: impl FnOnce() -> R) -> R {
+    struct Restore(usize, usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARE.with(|s| s.set(self.0));
+            SCRATCH.with(|s| s.set(self.1));
+        }
+    }
+    // Nested, the inner share narrows the outer one and never widens it.
+    let narrowed = |outer: usize, inner: usize| if outer == 0 { inner.max(1) } else { inner.max(1).min(outer) };
+    let share = narrowed(SHARE.with(std::cell::Cell::get), share);
+    let scratch = narrowed(SCRATCH.with(std::cell::Cell::get), scratch);
+    let _restore = Restore(SHARE.with(|s| s.replace(share)), SCRATCH.with(|s| s.replace(scratch)));
+    work()
 }
 
 /// [`max`] without a setting: the cores, at most [`DEFAULT_MAX`].
@@ -66,7 +107,7 @@ pub fn for_items(items: usize) -> usize {
 
 /// The setting, if one was made.
 pub fn setting() -> Option<usize> {
-    Some(SETTING.load(Ordering::Relaxed)).filter(|n| *n > 0)
+    SETTING.get().map(|n| n as usize)
 }
 
 /// Sets the most threads one piece of work may use, for the whole process (`None`: the default).
@@ -74,12 +115,15 @@ pub fn setting() -> Option<usize> {
 /// running keeps the threads it started with; work done in pieces (a data cube's trend) takes
 /// the new count from its next piece.
 pub fn set_max(threads: Option<usize>) -> Result<(), String> {
+    write_setting(threads, None).map(|_| ())
+}
+
+/// Sets the thread count and returns a receipt for startup rollback. If a generation is
+/// supplied, a later write (including one with the same value) leaves the setting alone.
+pub fn write_setting(threads: Option<usize>, expected: Option<u64>) -> Result<Option<SettingWrite>, String> {
     match threads {
         Some(n) if !(1..=MOST).contains(&n) => Err(format!("threads is 1 to {MOST}, or null for the default")),
-        _ => {
-            SETTING.store(threads.unwrap_or(0), Ordering::Relaxed);
-            Ok(())
-        }
+        _ => Ok(SETTING.write(threads.map(|n| n as u32), expected)),
     }
 }
 
@@ -100,6 +144,23 @@ mod tests {
         assert_eq!(effective(Some(48), 64), 48, "higher than the default cap");
         assert_eq!(effective(Some(48), 8), 8, "never more than the cores");
         assert_eq!(effective(Some(4), 0), 1, "at least one");
+    }
+
+    #[test]
+    fn a_pool_threads_share_holds_what_it_starts_and_ends_with_its_work() {
+        let (all, scratch) = (max(), crate::memory::thread_scratch());
+        assert_eq!(within_share(1, 1, max), 1);
+        assert_eq!(within_share(0, 0, max), 1, "at least one");
+        assert_eq!(within_share(usize::MAX, usize::MAX, max), all, "never more than the count");
+        // The scratch is held the same way: to the share, never above the whole.
+        assert_eq!(within_share(1, 1 << 20, crate::memory::thread_scratch), 1 << 20);
+        assert_eq!(within_share(1, usize::MAX, crate::memory::thread_scratch), scratch);
+        // Nested: the inner share ends, the outer holds, and an inner one doesn't widen it.
+        assert_eq!(
+            within_share(1, 1 << 20, || within_share(all.max(2), 1 << 30, || (max(), crate::memory::thread_scratch()))),
+            (1, 1 << 20)
+        );
+        assert_eq!((max(), crate::memory::thread_scratch(), scratch_share()), (all, scratch, 0), "no limit after");
     }
 
     #[test]

@@ -1,8 +1,8 @@
 # Contributing to RustGIS
 
-Contributions are welcome. This page covers what to work on and how to propose it. For build,
-test, docs and release mechanics see [docs/contributing.md](docs/contributing.md); for code
-conventions see [AGENTS.md](AGENTS.md).
+Contributions are welcome. This page covers what to work on and how to propose it. For how to
+make and submit a change see [docs/contributing.md](docs/contributing.md); for code conventions see
+[AGENTS.md](AGENTS.md); for releases see [Maintaining RustGIS](docs/maintaining.md#releases).
 
 ## Most roadmap items have no issue
 
@@ -18,7 +18,7 @@ something on the roadmap (or not on it) interests you, propose it and open a pul
 2. **Write a short proposal** if there is no issue. It covers:
    - the problem or workflow it serves;
    - what you plan to build: the commands it adds, where it sits in the ribbon (following the
-     [ribbon guidelines](docs/contributing.md#ribbon-guidelines)), which formats or tools are involved;
+     [ribbon guidelines](docs/ribbon-guidelines.md)), which formats or tools are involved;
    - which crates it touches and whether it adds a dependency;
    - for work that grows with the data, how it runs off the UI thread with progress and Cancel
      (see [Never hold the window](AGENTS.md#never-hold-the-window));
@@ -33,7 +33,7 @@ something on the roadmap (or not on it) interests you, propose it and open a pul
    [pull request template](.github/pull_request_template.md). If the change shows on screen, add
    screenshots to the description (before and after for a change to existing UI, after only for
    new UI); see [attachments](docs/contributing.md#documentation). Before it is ready for review,
-   it must meet the rules and quality gates in [AGENTS.md](AGENTS.md).
+   it must meet the rules and checks in [AGENTS.md](AGENTS.md).
 
 ## Pick freely or coordinate first
 
@@ -44,7 +44,8 @@ something on the roadmap (or not on it) interests you, propose it and open a pul
   - changes the data model (`Feature`, `Coord`, `Renderer`);
   - adds a dependency or a crate;
   - changes the `.rgis` project format, or an existing command's id or parameters (the CLI,
-    Python, MCP and saved scripts call commands by id);
+    Python, MCP and saved scripts call commands by id; `crates/engine/command-surface.txt` lists
+    them, and a test fails until a pull request that changes one commits the new file);
   - changes the plugin interface;
   - falls under _Exploratory_ in the roadmap.
 
@@ -55,6 +56,27 @@ Roadmap themes are not releases or an order. A pull request that lands a roadmap
 from the roadmap, or narrows it to what is left; one that lands an item of the
 [GeoLibre parity checklist](docs/geolibre-parity.md) updates that file. Either change goes in the same pull
 request.
+
+## Adding an AI provider
+
+A preset in the Assistant's list reads as RustGIS recommending a service. Requests can carry
+layer names, rows the assistant reads and pictures of the user's map. A preset needs:
+
+1. **A named operator and a published data policy.** Its site names the legal entity, country
+   and contact address, and explains retention and training for request and reply content,
+   including services it forwards to.
+2. **No training by default, or a plain warning.** Where the API provides a per-request control,
+   the preset uses it by default. Otherwise its description says when training can happen and
+   how users can turn it off. Check the account reached through the preset's key link.
+3. **Known upstreams.** A gateway names the services it forwards to. Requests must not pass
+   through anonymous resellers' accounts.
+4. **Affiliation disclosed** in the pull request.
+
+Link the evidence in the pull request, and add the same short description of the operator and
+privacy considerations to the preset and the [user guide](docs/user-guide/assistant.md#choosing-a-model).
+Keep setup instructions in the guide's Key column. Other services can use the OpenAI-compatible
+provider and its **Address**. A preset that stops meeting these criteria may be removed;
+removal must tell affected users before requests go to a different provider.
 
 ## AI-assisted contributions
 

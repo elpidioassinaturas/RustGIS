@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 use super::*;
 use crate::{Geometry, GeometryType, Value};
 
@@ -60,7 +61,7 @@ fn building(id: &str, inner: &str) -> String {
 }
 
 fn messages_of(out: &[(Dataset, ReadReport)]) -> Vec<String> {
-    out.iter().flat_map(|(_, r)| r.messages.clone()).collect()
+    out.iter().flat_map(|(_, r)| r.messages.texts().map(str::to_string).collect::<Vec<_>>()).collect()
 }
 
 fn says(out: &[(Dataset, ReadReport)], text: &str) -> bool {
@@ -204,12 +205,19 @@ fn a_compound_system_is_read_by_its_horizontal_part() {
     let out = read("model.gml", &bytes, None).unwrap();
     let ds = &out[0].0;
     assert_eq!(ds.crs, Some(Crs::Epsg(25832)));
-    let e = ds.extent();
+    let e = ds.lonlat_extent();
     assert!((e.min_x - 9.0).abs() < 0.01 && (e.min_y - 49.6).abs() < 0.1, "{e:?}");
     // One naming another system is refused.
     let other = inner.replace("EPSG:25832", "EPSG:25833");
     let err = read("model.gml", &model("EPSG:25832", &building("b1", &other)), None).unwrap_err().to_string();
     assert!(err.contains("different coordinate systems (EPSG:25832 and EPSG:25833)"), "{err}");
+    // One RustGIS doesn't know beside a known one: said as unknown, not as another system.
+    let unknown = inner.replace("EPSG:25832", "EPSG:999999");
+    let err = read("model.gml", &model("EPSG:25832", &building("b1", &unknown)), None).unwrap_err().to_string();
+    assert!(err.contains("a coordinate system RustGIS doesn't know (EPSG:999999 beside EPSG:25832)"), "{err}");
+    assert!(err.contains("give the coordinate system (crs)") && !err.contains("different coordinate systems"), "{err}");
+    // Given one, it is read in it.
+    assert!(read("model.gml", &model("EPSG:25832", &building("b1", &unknown)), Some(Crs::Epsg(25832))).is_ok());
 }
 
 /// A compound system's vertical part is said when its heights aren't metres upward: another unit, a
@@ -801,6 +809,12 @@ fn what_isnt_read_is_said() {
     ] {
         assert!(says(&out, text), "{text}: {:?}", messages_of(&out));
     }
+    // Each a loss with its code, so --strict, Python and MCP see it.
+    use crate::loss::LossCode;
+    let coded = |text: &str| out.iter().flat_map(|(_, r)| r.messages.iter()).find(|m| m.text.contains(text)).and_then(|m| m.loss);
+    assert_eq!(coded("appearances (textures and materials) aren't read"), Some(LossCode::DroppedValue));
+    assert_eq!(coded("terrain intersection curves"), Some(LossCode::DroppedGeometry));
+    assert_eq!(coded("have coordinates that can't be read"), Some(LossCode::DroppedGeometry));
     let point = layer(&out, "model CityFurniture");
     assert_eq!(point.features[0].geometry, Some(Geometry::Point(crate::Coord::new(1.0, 2.0))));
     assert_eq!(value(point, 0, "z_max"), Value::Null, "an instance's height is its template's");
@@ -1055,7 +1069,7 @@ fn a_system_given_reads_the_coordinates_as_written() {
     let ground = square(500_000.0, 5_500_000.0, 10.0, 0.0);
     let bytes = model("urn:ogc:def:crs:EPSG::4258", &building("b1", &surface("GroundSurface", &[polygon("g", &ground)])));
     let out = read("model.gml", &bytes, Some(Crs::Epsg(25832))).unwrap();
-    let e = out[0].0.extent();
+    let e = out[0].0.lonlat_extent();
     assert!((e.min_x - 9.0).abs() < 0.01 && (e.min_y - 49.6).abs() < 0.1, "{e:?}");
     // Latitude 10 to 12, longitude 0 to 4, given as the system the file names.
     let inner = surface("GroundSurface", &[polygon("g", "10 0 0 10 4 0 12 4 0 12 0 0 10 0 0")]);
@@ -1109,6 +1123,11 @@ fn a_file_broken_in_the_middle_is_refused() {
     // Markup that `<!` starts and nothing knows, in the middle: refused too. Ending at `<!`: cut.
     let bang = lonlat(&[building("b1", &box_surfaces("b1")), "<!x>".to_string(), building("b2", &box_surfaces("b2"))].concat());
     assert!(read("model.gml", &bang, None).is_err());
+    // Broken in the middle and ending at `<!` too: still refused, not read as cut short there.
+    let mut bang_cut = bang.clone();
+    bang_cut.extend_from_slice(b"<!");
+    let err = read("model.gml", &bang_cut, None).unwrap_err().to_string();
+    assert!(!err.contains("cut short"), "{err}");
     let whole = lonlat(&[building("b1", &box_surfaces("b1")), "<!-- n -->".to_string(), building("b2", &box_surfaces("b2"))].concat());
     let cut = whole.windows(4).position(|w| w == b"<!--").unwrap() + 2;
     let out = read("model.gml", &whole[..cut], None).unwrap();
@@ -1850,6 +1869,56 @@ fn reference(x: f64, y: f64, z: f64) -> String {
     format!("<core:referencePoint><gml:Point><gml:pos>{x} {y} {z}</gml:pos></gml:Point></core:referencePoint>")
 }
 
+#[test]
+fn a_placed_line_keeps_missing_prototype_heights() {
+    let prototype = r#"<core:relativeGMLGeometry><gml:LineString>
+        <gml:pos srsDimension="2">0 0</gml:pos><gml:pos srsDimension="3">1 1 -5</gml:pos>
+        </gml:LineString></core:relativeGMLGeometry>"#;
+    let member = furniture("mixed", &format!("{prototype}{}", reference(10.0, 20.0, 5.0)));
+    let out = read("model.gml", &model("EPSG:4979", &member), None).unwrap();
+    let lines = of_type(&out, GeometryType::Polyline);
+    let row = row_of(lines, "mixed");
+    let zm = lines.features.zm(row).unwrap();
+    assert!(zm.z().unwrap()[0].is_nan());
+    assert_eq!(zm.z().unwrap()[1], 0.0);
+    assert_eq!(lines.crs_block, Some(crate::crs_block::CrsBlock::ellipsoidal()));
+    assert_eq!(
+        lines.features[row].geometry,
+        Some(Geometry::Line(vec![vec![crate::Coord::new(10.0, 20.0), crate::Coord::new(11.0, 21.0)]]))
+    );
+}
+
+#[test]
+fn tilted_matrix_with_missing_prototype_height_falls_back_to_reference_point() {
+    // Row 0 takes Z into X (0, 0, 1, 0): a 2D prototype vertex has no Z to place its X from.
+    let prototype = r#"<core:transformationMatrix>1 0 1 0 0 1 0 0 0 0 1 0 0 0 0 1</core:transformationMatrix>
+        <core:relativeGMLGeometry><gml:LineString>
+        <gml:pos srsDimension="2">0 0</gml:pos><gml:pos srsDimension="3">1 1 2</gml:pos>
+        </gml:LineString></core:relativeGMLGeometry>"#;
+    let member = furniture("tilted", &format!("{prototype}{}", reference(10.0, 20.0, 5.0)));
+    let out = read("model.gml", &model("EPSG:4979", &member), None).unwrap();
+    assert!(out.iter().all(|(ds, _)| ds.geometry_type != GeometryType::Polyline));
+    let points = of_type(&out, GeometryType::Point);
+    assert_eq!(points.features[row_of(points, "tilted")].geometry, Some(Geometry::Point(crate::Coord::new(10.0, 20.0))));
+}
+
+#[test]
+fn implicit_line_uses_reference_point_vertical_without_model_envelope() {
+    let xml = br#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"
+        xmlns:frn="http://www.opengis.net/citygml/cityfurniture/2.0" xmlns:gml="http://www.opengis.net/gml">
+        <core:cityObjectMember><frn:CityFurniture gml:id="f1"><frn:lod1ImplicitRepresentation>
+        <core:ImplicitGeometry>
+            <core:relativeGMLGeometry><gml:LineString>
+                <gml:pos srsDimension="3">0 0 0</gml:pos><gml:pos srsDimension="3">1 1 2</gml:pos>
+            </gml:LineString></core:relativeGMLGeometry>
+            <core:referencePoint><gml:Point srsName="EPSG:4979"><gml:pos>10 20 5</gml:pos></gml:Point></core:referencePoint>
+        </core:ImplicitGeometry></frn:lod1ImplicitRepresentation></frn:CityFurniture></core:cityObjectMember>
+    </core:CityModel>"#;
+    let out = read("model.gml", xml, None).unwrap();
+    let lines = of_type(&out, GeometryType::Polyline);
+    assert_eq!(lines.crs_block, Some(crate::crs_block::CrsBlock::ellipsoidal()));
+}
+
 /// An implicit geometry is its prototype placed by its matrix at its reference point, with its
 /// heights: written in place (its own `srsName`, a local system, refuses nothing) or linked from
 /// another member. One whose matrix can't be read is its reference point, and said.
@@ -1933,6 +2002,21 @@ fn a_prototype_that_cant_be_read_is_said_once() {
     let out = read("model.gml", &lonlat(&members), None).unwrap();
     assert!(says(&out, "1 geometries of city objects have coordinates that can't be read"), "{:?}", messages_of(&out));
     assert!(says(&out, "2 geometry instances are drawn as a point"), "{:?}", messages_of(&out));
+}
+
+/// An implicit geometry inside a prototype places nothing: said as such, not as a geometry of an
+/// unknown type.
+#[test]
+fn an_implicit_geometry_inside_a_prototype_is_said() {
+    let nested = format!(
+        "<core:relativeGMLGeometry><gml:MultiGeometry><gml:geometryMember><core:ImplicitGeometry>{}</core:ImplicitGeometry></gml:geometryMember></gml:MultiGeometry></core:relativeGMLGeometry>{}",
+        reference(1.0, 1.0, 0.0),
+        reference(5.0, 5.0, 0.0)
+    );
+    let out = read("model.gml", &lonlat(&furniture("t1", &nested)), None).unwrap();
+    assert!(says(&out, "1 implicit geometries inside a prototype aren't placed"), "{:?}", messages_of(&out));
+    assert!(!says(&out, "unknown types"), "{:?}", messages_of(&out));
+    assert!(says(&out, "its template or prototype is missing, in another file, can't be read or draws nothing"), "{:?}", messages_of(&out));
 }
 
 /// A prototype's geometry linked from outside an implicit geometry isn't read as the file's.

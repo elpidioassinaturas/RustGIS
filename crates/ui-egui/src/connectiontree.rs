@@ -10,7 +10,10 @@ use std::sync::Arc;
 use egui::collapsing_header::CollapsingState;
 use egui::{Label, RichText, Sense, Ui};
 use rustgis_engine::connections::{Connection, DATABASE_KINDS};
-use rustgis_engine::render::rustgis_tiles::{address::Origin, cache, stac};
+use rustgis_engine::render::rustgis_tiles::{
+    address::{Origin, Reach},
+    cache, stac,
+};
 use rustgis_engine::sources::Source;
 use serde_json::{Value, json};
 
@@ -55,8 +58,13 @@ pub(crate) const ORIGIN: &str = "_origin";
 /// Runs `ui.addUrl` for a dataset of the connection named `origin` (none: for any other source):
 /// whichever way the download ends, the add is noted in Recent under that name.
 pub(crate) fn run_add_url(app: &mut RustGisApp, params: Value, origin: Option<&str>) -> Result<Value, String> {
+    with_origin(app, origin, |app| app.run("ui.addUrl", params))
+}
+
+/// Runs `add` (a `ui.addUrl` via `run_add_url`, or an `add_url` call) for a dataset of the connection named `origin`.
+pub(crate) fn with_origin<T>(app: &mut RustGisApp, origin: Option<&str>, add: impl FnOnce(&mut RustGisApp) -> T) -> T {
     app.ui.connection_tree.origin = origin.map(str::to_string);
-    let r = app.run("ui.addUrl", params);
+    let r = add(app);
     app.ui.connection_tree.origin = None;
     r
 }
@@ -77,25 +85,32 @@ pub(crate) fn take_origin_key(params: &mut Value) -> Option<String> {
 /// Runs a command that adds a dataset now, noting it in Recent under the connection's name.
 pub(crate) fn run_named(app: &mut RustGisApp, id: &str, params: Value, origin: Option<&str>) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
-    if id == "service.add" && app.reads_off_frame && params.get("text").and_then(Value::as_str).is_some() {
+    if id == "service.add" && app.reads_off_frame {
         let name = params.get("name").or_else(|| params.get("layer")).and_then(Value::as_str).unwrap_or_default().to_string();
         return crate::readjob::run_service(app, params, &name, origin);
     }
-    let before = app.session.sources.generation;
+    let before = app.session.sources.changes();
     let r = app.run(id, params);
-    if r.is_ok() {
+    if let Ok(answer) = &r {
         name_recent(app, before, origin);
+        // A database is read off the frame, and noted as its layers land.
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "layer.addDatabase" {
+            crate::readjob::keep_origin(app, answer, origin);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = answer;
     }
     r
 }
 
-/// Names the source the session noted since `before` (a [`Sources::generation`]) as Recent
+/// Names the source the session noted since `before` (a [`Sources::changes`]) as Recent
 /// shows it, after the connection it came from. The kind, address and `extra` are the ones noted
 /// (cleaned and redacted), so reopening it targets the same dataset; a name is a snapshot, taken
 /// when added. Nothing noted (a failed add, one still on its way) leaves Recent as it was.
 pub(crate) fn name_recent(app: &mut RustGisApp, before: u64, origin: Option<&str>) {
     let Some(origin) = origin else { return };
-    if app.session.sources.generation == before {
+    if app.session.sources.changes() == before {
         return;
     }
     let Some(mut added) = app.session.sources.recent.first().cloned() else { return };
@@ -212,6 +227,12 @@ fn listing(v: &Value, first: Option<String>, documents: Vec<Value>) -> Listing {
 /// An answer arrived: asks again with it (and what came before). A service's discovery may need
 /// further documents, which are fetched in turn.
 fn advance(app: &mut RustGisApp, id: &str, mut f: Fetch, fetched: cache::Fetched) -> Entry {
+    // A document read from the internet is recorded so, as Add From Service's fetch records it:
+    // the service's discovery, which reads the answer by its address, then holds what it links to
+    // and the layers it lists there.
+    if fetched.origin.reach() == Reach::Public {
+        cache::restrict_to_public(&f.pending);
+    }
     let Ok(text) = crate::service_text(fetched.bytes) else {
         return Entry::Failed(tl!("The answer isn't UTF-8 text").to_string());
     };
@@ -299,7 +320,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
 /// Adds one dataset a listing offers. Each branch is one command, so each is one undo step.
 /// `origin` names the connection in Recent; `connection` is its saved web-service id, kept
 /// through asynchronous discovery, signing and downloads so the resulting layer records it.
-fn add_from(
+pub(crate) fn add_from(
     app: &mut RustGisApp,
     child: &Value,
     source: Option<&ServiceSource>,
@@ -320,7 +341,7 @@ fn add_from(
     }
     match (source, child.get("layer").filter(|l| l.is_object())) {
         (Some(source), Some(layer)) => {
-            serviceui::add_layer_from(app, source, layer, "", None, false, origin, connection)?;
+            serviceui::add_layer_from(app, source, layer, "", None, false, origin, connection, None)?;
         }
         _ => match command {
             "layer.addUrl" => {
@@ -334,6 +355,7 @@ fn add_from(
                     origin,
                     connection,
                     child["fromDocument"] == true,
+                    child["planetaryComputer"] == true,
                 )?;
             }
             _ => {
@@ -354,6 +376,7 @@ fn add_asset(
     origin: Option<&str>,
     connection: Option<&str>,
     public: bool,
+    from_planetary_computer: bool,
 ) -> Result<(), String> {
     let mut p = json!({"url": href, "name": name, "zoom": true});
     if public {
@@ -362,7 +385,7 @@ fn add_asset(
     if let Some(connection) = connection {
         p["connection"] = json!(connection);
     }
-    if !stac::needs_signing(href) {
+    if !stac::needs_signing(href, from_planetary_computer) {
         run_add_url(app, p, origin)?;
         return Ok(());
     }
@@ -423,6 +446,7 @@ fn what_label(what: &str) -> &'static str {
         "schema" => tl!("schema"),
         "table" => tl!("table"),
         "folder" => tl!("folder"),
+        "dataset" => tl!("feature dataset"),
         "service" => tl!("service"),
         "map" => tl!("map"),
         "vectorTiles" => tl!("vector tiles"),
@@ -439,6 +463,41 @@ fn what_label(what: &str) -> &'static str {
         "prefix" => tl!("folder"),
         "object" => tl!("file"),
         _ => "",
+    }
+}
+
+/// The icon a row of an enterprise geodatabase has: a feature class its kind of geometry's, a
+/// registered table and a feature dataset theirs. Other connections' rows have none.
+fn row_icon(child: &Value) -> Option<&'static str> {
+    if child["what"] == "dataset" {
+        return Some("catalog");
+    }
+    match child["item"].as_str()? {
+        "featureClass" => match child["geometry"].as_str()? {
+            "points" => Some("point_layer"),
+            "lines" => Some("line_layer"),
+            "polygons" => Some("polygon_layer"),
+            _ => None,
+        },
+        "table" => Some("table"),
+        _ => None,
+    }
+}
+
+/// A row of an enterprise geodatabase: it has an icon's slot, painted or blank, so the names of
+/// rows with and without an icon line up.
+fn has_icon_slot(child: &Value) -> bool {
+    child["what"] == "dataset" || child.get("item").is_some()
+}
+
+/// Paints a row's icon ([`row_icon`]) at the start of the row, or leaves its slot blank.
+fn paint_row_icon(ui: &mut Ui, t: &Tokens, child: &Value) {
+    if !has_icon_slot(child) {
+        return;
+    }
+    let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 16.0), Sense::hover());
+    if let Some(icon) = row_icon(child) {
+        crate::icons::paint(ui.painter(), r, icon, t.icon, t.accent);
     }
 }
 
@@ -531,7 +590,7 @@ fn level(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, c: &Connection, node: &s
             });
         }
         Some(Err(Some(e))) => {
-            ui.label(RichText::new(crate::connectionui::translated(&e)).small().color(t.red));
+            crate::diagnosticlog::error_line(ui, &crate::connectionui::translated(&e), |text| text.small().color(t.red));
             ui.horizontal(|ui| {
                 if ui.small_button(tl!("Retry")).clicked() {
                     app.ui.connection_tree.entries.remove(&key);
@@ -569,6 +628,7 @@ fn level(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, c: &Connection, node: &s
 fn branch(
     app: &mut RustGisApp,
     ui: &mut Ui,
+    t: &Tokens,
     c: &Connection,
     child: &Value,
     node: Option<&str>,
@@ -580,7 +640,14 @@ fn branch(
     let open = state.is_open();
     let (mut clicked, mut refreshed) = (false, false);
     let mut header = state.show_header(ui, |ui| {
-        ui.label(RichText::new(what_label(child["what"].as_str().unwrap_or(""))).small().weak());
+        // A folder that carries its own children and no node of its own is a group a listing
+        // made up (a geodatabase's Tables): its name says what it is. A service folder, which is
+        // read when opened, says "folder".
+        let what = child["what"].as_str().unwrap_or("");
+        paint_row_icon(ui, t, child);
+        if !(what == "folder" && node.is_none()) {
+            ui.label(RichText::new(what_label(what)).small().weak());
+        }
         let r = ui.add(Label::new(child["name"].as_str().unwrap_or("")).sense(Sense::click()));
         clicked = r.clicked();
         if node.is_some() {
@@ -604,11 +671,11 @@ fn branch(
 fn children(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, c: &Connection, listing: &Listing, list: &[Value]) {
     for child in list {
         if let Some(node) = child["node"].as_str() {
-            branch(app, ui, c, child, Some(node), |app, ui| level(app, ui, t, c, node));
+            branch(app, ui, t, c, child, Some(node), |app, ui| level(app, ui, t, c, node));
             continue;
         }
         if let Some(inline) = child["children"].as_array() {
-            branch(app, ui, c, child, None, |app, ui| {
+            branch(app, ui, t, c, child, None, |app, ui| {
                 children(app, ui, t, c, listing, inline);
                 if inline.is_empty() {
                     ui.label(RichText::new(tl!("Nothing here")).small().weak());
@@ -616,16 +683,17 @@ fn children(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, c: &Connection, listi
             });
             continue;
         }
-        dataset(app, ui, c, listing, child);
+        dataset(app, ui, t, c, listing, child);
     }
 }
 
 /// A dataset: click selects it, double-click adds it, the menu adds it (with options).
-fn dataset(app: &mut RustGisApp, ui: &mut Ui, c: &Connection, listing: &Listing, child: &Value) {
+fn dataset(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, c: &Connection, listing: &Listing, child: &Value) {
     let name = child["name"].as_str().unwrap_or("");
     let is_picked = picked(app, &c.id, child["key"].as_str().unwrap_or(""));
     let r = ui
         .horizontal(|ui| {
+            paint_row_icon(ui, t, child);
             let r = ui.selectable_label(is_picked, name);
             ui.label(RichText::new(what_label(child["what"].as_str().unwrap_or(""))).small().weak());
             r
@@ -690,6 +758,7 @@ fn dataset(app: &mut RustGisApp, ui: &mut Ui, c: &Connection, listing: &Listing,
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,6 +767,87 @@ mod tests {
     use std::io::{Read, Write};
 
     type Harness = egui_kittest::Harness<'static, RustGisApp>;
+
+    /// The first read of the stored data sources, while a connection's add runs, isn't a source
+    /// that add noted: the stored Recent entry keeps its name.
+    #[test]
+    fn a_first_read_meanwhile_does_not_rename_a_stored_recent_source() {
+        let stored = serde_json::json!({"recent": [{"kind": "file", "name": "Stored", "address": "/stored.csv"}]}).to_string();
+        let services = crate::Services { load_pref: Some(Box::new(move |_| Some(stored.clone()))), ..Default::default() };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        let before = app.session.sources.changes();
+        crate::sourcespane::load(&mut app);
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("Stored"));
+        name_recent(&mut app, before, Some("Conn"));
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("Stored"));
+    }
+
+    /// A data sources save left for later that succeeds while a connection's add runs isn't a
+    /// source that add noted: the older Recent entry keeps its name.
+    #[test]
+    fn a_save_meanwhile_does_not_rename_an_older_recent_source() {
+        use std::sync::{Arc, Mutex};
+        let store: Arc<Mutex<Option<String>>> = Arc::default();
+        let busy = Arc::new(Mutex::new(true));
+        let (stored, held) = (store.clone(), busy.clone());
+        let services = crate::Services {
+            update_pref: Some(Box::new(move |_, value| {
+                if *held.lock().unwrap() {
+                    return crate::PrefUpdate::Busy;
+                }
+                let mut stored = stored.lock().unwrap();
+                match value(stored.as_deref()) {
+                    Some(next) => {
+                        *stored = Some(next);
+                        crate::PrefUpdate::Saved
+                    }
+                    None => crate::PrefUpdate::Unchanged,
+                }
+            })),
+            ..Default::default()
+        };
+        let mut app = RustGisApp::with_sample().with_services(services);
+        app.session.note_source(Source { kind: "file".into(), name: "old".into(), address: "/old.csv".into(), extra: Value::Null });
+        // Another copy saving: left to save.
+        crate::sourcespane::save(&mut app);
+        assert!(store.lock().unwrap().is_none());
+        *busy.lock().unwrap() = false;
+        std::thread::sleep(std::time::Duration::from_millis(300)); // test-wait: past the busy retry delay
+        let before = app.session.sources.changes();
+        // The retry succeeds while the add runs, which notes nothing.
+        crate::sourcespane::save(&mut app);
+        assert!(store.lock().unwrap().is_some(), "the retry saved");
+        name_recent(&mut app, before, Some("Conn"));
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("old"));
+        // An add that notes a source is named after its connection, as before.
+        let before = app.session.sources.changes();
+        app.session.note_source(Source { kind: "file".into(), name: "new".into(), address: "/new.csv".into(), extra: Value::Null });
+        name_recent(&mut app, before, Some("Conn"));
+        assert_eq!(app.session.sources.recent.first().map(|s| s.name.as_str()), Some("Conn"));
+    }
+
+    /// A geodatabase's rows have icons: a feature class its kind of geometry's, a table and a
+    /// feature dataset theirs. Other rows keep none.
+    #[test]
+    fn geodatabase_rows_have_their_icons() {
+        let icon = |v: Value| row_icon(&v);
+        assert_eq!(icon(json!({"what": "table", "item": "featureClass", "geometry": "points"})), Some("point_layer"));
+        assert_eq!(icon(json!({"what": "table", "item": "featureClass", "geometry": "lines"})), Some("line_layer"));
+        assert_eq!(icon(json!({"what": "table", "item": "featureClass", "geometry": "polygons"})), Some("polygon_layer"));
+        assert_eq!(icon(json!({"what": "table", "item": "featureClass"})), None);
+        assert_eq!(icon(json!({"what": "table", "item": "table"})), Some("table"));
+        assert_eq!(icon(json!({"what": "dataset", "node": "dataset:V2F0ZXI"})), Some("catalog"));
+        assert_eq!(icon(json!({"what": "table", "detail": "MULTIPOLYGON"})), None);
+        assert_eq!(icon(json!({"what": "folder"})), None);
+        // A geodatabase's row with no icon keeps the slot, so its name lines up with the others;
+        // other connections' rows and the made-up groups have none.
+        let slot = |v: Value| has_icon_slot(&v);
+        assert!(slot(json!({"what": "table", "item": "featureClass", "geometry": null})));
+        assert!(slot(json!({"what": "table", "item": "other"})));
+        assert!(slot(json!({"what": "dataset", "node": "dataset:V2F0ZXI"})));
+        assert!(!slot(json!({"what": "table", "detail": "MULTIPOLYGON"})));
+        assert!(!slot(json!({"what": "folder"})));
+    }
 
     fn harness() -> Harness {
         egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).with_max_steps(64).with_step_dt(0.05).build_ui_state(
@@ -733,6 +883,41 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out waiting");
             h.step();
             std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: legacy polling while driving connection-tree frames
+        }
+    }
+
+    #[test]
+    fn ogc_dataset_url_only_add_runs_off_frame_and_keeps_its_connection_name() {
+        let _turn = crate::fetching::turn();
+        let base = serve(|request| {
+            let body = if request.starts_with("GET /tiles?") {
+                json!({"tileMatrixSetId":"WebMercatorQuad","links":[
+                    {"rel":"item","type":"image/png","href":"/map/{tileMatrix}/{tileRow}/{tileCol}.png"}]})
+            } else {
+                json!({"links":[{"rel":"tilesets-map","href":"/tiles?f=json"}]})
+            };
+            (200, body.to_string().into_bytes())
+        });
+        for named in [false, true] {
+            let mut h = harness();
+            h.state_mut().reads_off_frame = true;
+            let before = h.state().session.map().tiles.len();
+            let bare = h.state_mut().run("service.add", json!({"url":format!("{base}/dataset"),"type":"ogcapi"}));
+            assert_eq!(bare.unwrap_err(), "layer is required", "a call the command refuses is not started");
+            let params = json!({"url":format!("{base}/dataset"),"type":"ogcapi","layer":"map"});
+            let reply = if named {
+                run_named(h.state_mut(), "service.add", params, Some("Fixture connection"))
+            } else {
+                h.state_mut().run("service.add", params)
+            }
+            .unwrap();
+            assert_eq!(reply["started"], "Add Service Layer", "the root desktop entry point must defer URL-only discovery");
+            assert_eq!(h.state().session.map().tiles.len(), before);
+            until(&mut h, |app| app.session.map().tiles.len() > before);
+            assert_eq!(h.state().session.map().tiles.last().unwrap().url, format!("{base}/map/{{z}}/{{y}}/{{x}}.png"));
+            if named {
+                assert_eq!(h.state().session.sources.recent[0].name, "Fixture connection");
+            }
         }
     }
 
@@ -778,9 +963,17 @@ mod tests {
         app.session.run("connection.edit", &json!({"id": id, "name": "Renamed"})).unwrap();
         assert_eq!(app.session.sources.recent[0].name, "Local");
         let name = app.session.connections.find(&id).unwrap().name.clone();
+        let earlier: Vec<String> = app.session.map().tiles.iter().map(|t| t.url.clone()).collect();
         add_from(app, &layer("b"), Some(&wms(url)), Some(&name), Some(&id)).unwrap();
+        // The layer added from the connection records it; the one added before it, from the bare
+        // address, doesn't take it (a connection without a login gives it nothing).
+        let recorded = |earlier_one: bool| {
+            let tiles = &app.session.map().tiles;
+            tiles.iter().filter(|t| earlier.contains(&t.url) == earlier_one).map(|t| t.connection.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(recorded(false), std::slice::from_ref(&id));
+        assert!(recorded(true).iter().all(String::is_empty), "{:?}", recorded(true));
         // One entry per kind and address: the re-add takes the current name and layer.
-        assert_eq!(app.session.map().tiles.last().unwrap().connection, id);
         assert_eq!(app.session.sources.recent.iter().filter(|s| s.address == url).count(), 1);
         assert_eq!(app.session.sources.recent.first(), Some(&expected(url, "b", "Renamed")));
 
@@ -889,7 +1082,7 @@ mod tests {
         app.dialogs.connection = two["id"].as_str().map(str::to_string);
         let src = wms(&url);
         let feature = json!({"name":"points", "offer":{"type":"features", "url":format!("{base}/points.geojson")}});
-        serviceui::add_layer(app, &src, &feature, "", None, true).unwrap();
+        serviceui::add_layer(app, &src, &feature, "", None, true, None).unwrap();
         until(&mut h, |app| app.session.map().layer_by_name("points").is_some());
         assert_eq!(h.state().session.map().layer_by_name("points").unwrap().connection, one["id"].as_str().unwrap());
     }
@@ -1091,6 +1284,48 @@ mod tests {
         assert!(rustgis_engine::render::rustgis_tiles::logins::apply(&address).unwrap().is_none());
     }
 
+    /// A service connection's documents are recorded where they were read: one at a public-looking
+    /// name read from the internet has its link into the local network refused, naming it; read on
+    /// the local network, the link is followed.
+    #[test]
+    fn a_service_connections_documents_hold_their_links_where_they_were_read() {
+        for (n, observed) in [(1, Reach::Public), (2, Reach::Local)] {
+            let _turn = crate::fetching::turn();
+            let linked = format!("http://10.0.{n}.5/collections");
+            let landing = json!({"links":[{"rel":"data","type":"application/json","href":linked}]}).to_string();
+            let collections = json!({"collections":[]}).to_string();
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = asked.clone();
+            cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
+                let clean = cache::split_download_limit(&url).0.to_string();
+                log.lock().unwrap().push((clean.clone(), ceiling));
+                let body = if clean.contains("10.0.") { &collections } else { &landing };
+                let origin = Origin::with_observed_reach(&clean, observed.narrow(ceiling)).unwrap();
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.clone().into_bytes(), origin }));
+            });
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            let address = format!("https://tree-{n}.corp-looks-public.example/ogc");
+            let saved = app.run("connection.new", json!({"kind": "ogcapi", "address": address})).unwrap();
+            let c = app.session.connections.connections.iter().find(|c| c.id == saved["id"].as_str().unwrap()).unwrap().clone();
+            start(&mut app, &c, "");
+            for _ in 0..3 {
+                poll(&mut app, &egui::Context::default());
+            }
+            let asked = asked.lock().unwrap().clone();
+            let entry = app.ui.connection_tree.entries.get(&(c.id.clone(), String::new()));
+            if observed == Reach::Local {
+                assert!(asked.iter().any(|(u, r)| u.starts_with(&linked) && *r == Reach::Local), "{asked:?}");
+                assert!(matches!(entry, Some(Entry::Ready(_))), "the level was read");
+            } else {
+                assert!(!asked.iter().any(|(u, _)| u.starts_with(&linked)), "the link is not fetched: {asked:?}");
+                assert!(
+                    matches!(entry, Some(Entry::Failed(e)) if e.contains(&linked) && e.contains("local network")),
+                    "the refusal is said"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_tileset_step_names_its_layer_and_a_refused_one_is_not_recorded() {
         let _turn = crate::fetching::turn();
@@ -1098,11 +1333,15 @@ mod tests {
         let api = "https://x.org/collections";
         let tiled = r#"{"collections": [{"id": "relief", "links": [{"rel": "tilesets-map", "href": "https://x.org/relief/map/tiles"}]}]}"#;
         let opened = h.state().session.opened;
+        // The service's document was read from the internet (the dialog's fetch records it): a
+        // template into the local network is refused.
+        cache::restrict_to_public(api);
         let step = |fallback: &str, origin: Option<&str>| {
             let slot = Slot::default();
             *slot.lock().unwrap() = Some(Err("unreachable".to_string()));
             let params = json!({"url": api, "layer": "relief (map tiles)", "text": tiled, "name": "Relief"});
             let resolve = crate::TilesResolve {
+                owner: None,
                 params,
                 list: "l".into(),
                 doc: "l".into(),
@@ -1216,7 +1455,7 @@ mod tests {
             });
             let mut app = RustGisApp::with_sample();
             let (text, _) = app.session.project.saved_text(None).unwrap();
-            add_asset(&mut app, &href, "Old asset", None, None, true).unwrap();
+            add_asset(&mut app, &href, "Old asset", None, None, true, true).unwrap();
             assert_eq!(app.ui.connection_tree.tokens.len(), 1);
             assert!(app.ui.connection_tree.tokens[0].public);
             assert_eq!(sent.lock().unwrap().as_slice(), std::slice::from_ref(&token_url));
@@ -1262,6 +1501,38 @@ mod tests {
                 assert!(stac::cached_token(&token_url).is_some());
             }
         }
+    }
+
+    /// An Azure asset of any other catalog is added as it is: no token is asked for (#3752).
+    #[test]
+    fn an_azure_asset_of_another_catalog_asks_for_no_token() {
+        use rustgis_engine::render::rustgis_tiles::cache;
+        use std::sync::Mutex;
+        let _turn = crate::fetching::turn();
+        let href = "https://review3752.blob.core.windows.net/release/points.csv".to_string();
+        let token_url = stac::sas_token_url(&href).unwrap();
+        let (asset, token) = (href.clone(), token_url.clone());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(Mutex::new(Vec::<cache::Done>::new()));
+        let (seen, callbacks) = (sent.clone(), held.clone());
+        cache::set_fetcher(move |url, done| {
+            let plain = cache::split_download_limit(&url).0;
+            // Earlier frames' workers can still reach the process-wide fetcher.
+            if plain != token && plain.split('?').next() != Some(asset.as_str()) {
+                done(Err("outside the fixture".into()));
+                return;
+            }
+            seen.lock().unwrap().push(plain.to_string());
+            callbacks.lock().unwrap().push(done);
+        });
+        let mut app = RustGisApp::with_sample();
+        add_asset(&mut app, &href, "Public asset", None, None, true, false).unwrap();
+        poll(&mut app, &egui::Context::default());
+        assert!(app.ui.connection_tree.tokens.is_empty(), "nothing waits for a token");
+        for done in std::mem::take(&mut *held.lock().unwrap()) {
+            done(Err("test download finished".into()));
+        }
+        assert!(!sent.lock().unwrap().contains(&token_url), "the token service was not asked: {:?}", sent.lock().unwrap());
     }
 
     /// The whole path on screen: open a connection in the Data Sources pane and double-click a

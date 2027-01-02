@@ -8,15 +8,20 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use ab_glyph::{Font, OutlineCurve};
-use base64::Engine;
+use rustgis_data::capped::Limit;
 use rustgis_map::effects::Blend;
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Path, PathSegment, Transform};
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Path, PathSegment, Pixmap, Transform};
 
 use crate::vector::{Brush, GlyphRun, Group, Image, Item, Pixels, Stroke};
 
 /// What the items refer to, written once into the document's `<defs>`.
 #[derive(Default)]
-pub(super) struct Defs {
+pub(super) struct Defs<'a> {
+    /// What the document is held to, if anything: the body written so far and these together.
+    pub limit: Option<&'a Limit>,
+    /// What the places kept for pictures take of that body until they are filled, which isn't the
+    /// document's.
+    pub places: usize,
     pub text: String,
     count: usize,
     /// Glyph outlines by face (its `FontRef`'s address) and glyph id: their ids.
@@ -26,7 +31,27 @@ pub(super) struct Defs {
     images: HashMap<(usize, bool), (Arc<Pixels>, String)>,
 }
 
-impl Defs {
+impl Defs<'_> {
+    /// What is made of the document, its body `body` bytes so far.
+    fn made(&self, body: usize) -> usize {
+        body.saturating_sub(self.places).saturating_add(self.text.len())
+    }
+
+    /// `None` once these and a body of `body` bytes pass the document's limit, which then says so.
+    pub(super) fn fits(&self, body: usize) -> Option<()> {
+        match self.limit {
+            Some(limit) => limit.fits(self.made(body)).ok(),
+            None => Some(()),
+        }
+    }
+
+    /// `pixmap`'s PNG in base64, for a document whose body has `body` bytes so far: stopped as it
+    /// passes what the limit leaves. `None` then, and when it can't be encoded.
+    pub(super) fn picture_base64(&self, pixmap: &Pixmap, body: usize) -> Option<String> {
+        let none = Limit::none();
+        crate::png::base64_within(pixmap, self.limit.unwrap_or(&none), self.made(body)).ok()
+    }
+
     /// A new id for a definition of `kind` (a gradient, a clip).
     fn id(&mut self, kind: &str) -> String {
         self.count += 1;
@@ -39,6 +64,7 @@ impl Defs {
 pub(super) fn items(out: &mut String, defs: &mut Defs, items: &[Item]) -> Option<()> {
     let mut rest = items.iter().peekable();
     while let Some(item) = rest.next() {
+        defs.fits(out.len())?;
         // An opaque fill then an opaque stroke of the same path: one element, filled and stroked.
         if let Item::Fill { path, brush: Brush::Solid(fill), rule, transform } = item
             && let Some(Item::Stroke { path: outline, color, stroke, transform: at }) = rest.peek()
@@ -208,6 +234,35 @@ fn glyphs(out: &mut String, defs: &mut Defs, run: &GlyphRun) {
     let stroke = run.halo.filter(|w| w.is_finite() && *w > 0.0 && k > 0.0).map_or(String::new(), |w| {
         format!(r#"{} stroke-width="{}" stroke-linejoin="round" stroke-linecap="round""#, paint("stroke", run.color), trimmed(w / k, 4))
     });
+    // An outline (#3459), in its own colour and likewise in the glyphs' units, over the fill or
+    // without it; a halo's copy has none.
+    let outline = run.drawn_outline().filter(|_| k > 0.0);
+    let stroke = match outline {
+        Some(o) => format!(
+            r#"{stroke}{} stroke-width="{}" stroke-linejoin="round" stroke-linecap="round""#,
+            paint("stroke", o.color),
+            trimmed(o.width / k, 4)
+        ),
+        None => stroke,
+    };
+    // A hatch (#3459): its lines in the run's colour, clipped to the glyphs' outlines, under the
+    // glyphs (unfilled, so their outline and label stay); not read, the glyphs being. One whose
+    // lines can't be made is a fill, so the letters never vanish.
+    let hatch = run.drawn_hatch().and_then(|h| run.outline().and_then(|p| GlyphRun::hatch_lines(&p, h).map(|l| (h, p, l))));
+    let filled = run.filled() || (run.drawn_hatch().is_some() && hatch.is_none());
+    let fill = if filled { paint("fill", run.color) } else { r#" fill="none""#.to_string() };
+    if let Some((h, path, lines)) = hatch {
+        let id = defs.id("hatch");
+        let _ = writeln!(
+            out,
+            r#"<g aria-hidden="true"{}><clipPath id="{id}"><path d="{}"/></clipPath><path d="{}" fill="none"{} stroke-width="{}" clip-path="url(#{id})"/></g>"#,
+            transform_attr(run.transform),
+            path_data(&path),
+            path_data(&lines),
+            paint("stroke", run.color),
+            trimmed(h.stroke_width(), 4)
+        );
+    }
     // The halo's copy is decoration: hidden from screen readers, which read the label once (as a
     // PDF marks it an artifact).
     let label = if run.halo.is_some() || run.decorative {
@@ -215,7 +270,7 @@ fn glyphs(out: &mut String, defs: &mut Defs, run: &GlyphRun) {
     } else {
         format!(r#" aria-label="{}""#, super::esc(&text))
     };
-    let _ = writeln!(out, r#"<g{label}{}{stroke}{}>"#, paint("fill", run.color), transform_attr(run.transform));
+    let _ = writeln!(out, r#"<g{label}{fill}{stroke}{}>"#, transform_attr(run.transform));
     for g in &run.glyphs {
         let id = match defs.glyphs.get(&(face, g.id.0)) {
             Some(id) => id.clone(),
@@ -275,7 +330,7 @@ fn picture(out: &mut String, defs: &mut Defs, image: &Image) -> Option<()> {
     let opacity = if image.opacity < 1.0 { format!(r#" opacity="{}""#, num(image.opacity)) } else { String::new() };
     let (px, rendering) = (&image.pixels, rendering_attr(image.smooth));
     if !image.shared {
-        let png = png_base64(px)?;
+        let png = defs.picture_base64(&px.pixmap()?, out.len())?;
         let transform = transform_attr(image.transform);
         let _ = writeln!(
             out,
@@ -290,7 +345,7 @@ fn picture(out: &mut String, defs: &mut Defs, image: &Image) -> Option<()> {
     let id = match defs.images.get(&key) {
         Some((_, id)) => id.clone(),
         None => {
-            let png = png_base64(px)?;
+            let png = defs.picture_base64(&px.pixmap()?, out.len())?;
             let id = defs.id("picture");
             let _ = writeln!(
                 defs.text,
@@ -303,12 +358,6 @@ fn picture(out: &mut String, defs: &mut Defs, image: &Image) -> Option<()> {
     };
     let _ = writeln!(out, r##"<use xlink:href="#{id}"{opacity}{}/>"##, transform_attr(image.transform));
     Some(())
-}
-
-/// `px` as a PNG, in base64; `None` if it can't be read back.
-fn png_base64(px: &Pixels) -> Option<String> {
-    let png = px.pixmap()?.encode_png().ok()?;
-    Some(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
 /// ` image-rendering="optimizeSpeed"` for a picture drawn blocky; nothing for a smooth one.
@@ -358,13 +407,19 @@ fn group(out: &mut String, defs: &mut Defs, g: &Group) -> Option<()> {
     Some(())
 }
 
-/// The CSS `mix-blend-mode` of a blend mode.
+/// The CSS `mix-blend-mode` of a blend mode. Additive is `plus-lighter`, newer than the others:
+/// a reader of CSS that doesn't know it drops that declaration and keeps the Screen before it.
 fn blend_name(b: Blend) -> &'static str {
     match b {
         Blend::Normal => "normal",
         Blend::Multiply => "multiply",
         Blend::Screen => "screen",
+        Blend::Add => "screen;mix-blend-mode:plus-lighter",
         Blend::Overlay => "overlay",
+        Blend::SoftLight => "soft-light",
+        Blend::HardLight => "hard-light",
+        Blend::Color => "color",
+        Blend::Luminosity => "luminosity",
         Blend::Darken => "darken",
         Blend::Lighten => "lighten",
         Blend::Difference => "difference",
@@ -432,6 +487,8 @@ mod tests {
             glyphs,
             halo: None,
             decorative: false,
+            outline: None,
+            hatch: None,
         });
         let mut pic = tiny_skia::Pixmap::new(2, 2).unwrap();
         pic.fill(Color::from_rgba8(0, 128, 0, 255));
@@ -486,6 +543,8 @@ mod tests {
             glyphs: glyphs.clone(),
             halo,
             decorative: false,
+            outline: None,
+            hatch: None,
         };
         d.glyphs(run(Color::WHITE, Some(2.0)));
         d.glyphs(run(Color::BLACK, None));
@@ -502,6 +561,73 @@ mod tests {
         assert!(groups[0].starts_with(r#"<g aria-hidden="true""#) && !groups[0].contains("aria-label"), "{svg}");
         assert!(groups[1].starts_with(r#"<g aria-label="H""#) && !groups[1].contains("stroke"), "{svg}");
         assert!(groups[2].starts_with(r#"<g aria-hidden="true""#) && !groups[2].contains("aria-label"), "{svg}");
+    }
+
+    /// An outlined run (#3459) is stroked in its outline's colour, its width in the glyphs' own
+    /// units, and filled in its own colour or not at all; it keeps its label, being the text.
+    #[test]
+    fn an_outlined_run_is_stroked_in_its_outlines_colour() {
+        let font = crate::text::label_font().unwrap();
+        let upm = ab_glyph::Font::units_per_em(font).unwrap();
+        let run = |fill| GlyphRun {
+            font,
+            size: 10.0,
+            color: Color::BLACK,
+            transform: Transform::identity(),
+            glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'H'), x: 0.0, ch: 'H' }],
+            halo: None,
+            decorative: false,
+            outline: Some(crate::vector::GlyphOutline { color: Color::from_rgba8(255, 0, 0, 255), width: 1.5, fill }),
+            hatch: None,
+        };
+        let width = format!(r#"stroke-width="{}""#, trimmed(1.5 / (10.0 / upm), 4));
+        for (fill, painted) in [(true, r##"fill="#000000""##), (false, r#"fill="none""#)] {
+            let mut d = Drawing::new(40.0, 40.0);
+            d.glyphs(run(fill));
+            let (_, _, list) = d.finish();
+            let (mut svg, mut defs) = (String::new(), Defs::default());
+            items(&mut svg, &mut defs, &list).unwrap();
+            let group = svg.lines().find(|l| l.starts_with("<g ")).unwrap();
+            assert!(group.starts_with(r#"<g aria-label="H""#) && group.contains(painted), "{group}");
+            assert!(
+                group.contains(r##"stroke="#ff0000""##) && group.contains(&width) && group.contains(r#"stroke-linejoin="round""#),
+                "{group}"
+            );
+        }
+    }
+
+    /// A hatched run (#3459) is its lines in its colour, clipped to its glyphs' outlines and hidden
+    /// from a reader, then its glyphs unfilled, keeping their label.
+    #[test]
+    fn a_hatched_run_is_lines_clipped_to_its_glyphs() {
+        let font = crate::text::label_font().unwrap();
+        let svg_of = |spacing: f32| {
+            let mut d = Drawing::new(40.0, 40.0);
+            d.glyphs(GlyphRun {
+                font,
+                size: 20.0,
+                color: Color::from_rgba8(0, 0, 255, 255),
+                transform: Transform::from_translate(5.0, 30.0),
+                glyphs: vec![Glyph { id: ab_glyph::Font::glyph_id(font, 'H'), x: 0.0, ch: 'H' }],
+                halo: None,
+                decorative: false,
+                outline: None,
+                hatch: Some(crate::vector::GlyphHatch { angle: 0.0, spacing, width: 0.5, slant: 0.0 }),
+            });
+            let (_, _, list) = d.finish();
+            let (mut svg, mut defs) = (String::new(), Defs::default());
+            items(&mut svg, &mut defs, &list).unwrap();
+            svg
+        };
+        let svg = svg_of(2.0);
+        let groups: Vec<&str> = svg.lines().filter(|l| l.starts_with("<g ")).collect();
+        let [lines, glyphs] = groups.as_slice() else { panic!("{svg}") };
+        assert!(lines.starts_with(r#"<g aria-hidden="true" transform="matrix(1 0 0 1 5 30)"><clipPath id="hatch1">"#), "{lines}");
+        assert!(lines.contains(r##"stroke="#0000ff" stroke-width="0.5" clip-path="url(#hatch1)""##), "{lines}");
+        assert!(glyphs.starts_with(r#"<g aria-label="H""#) && glyphs.contains(r#"fill="none""#), "{glyphs}");
+        // Lines too close to make: the glyphs filled instead, never left blank.
+        let close = svg_of(1e-4);
+        assert!(!close.contains("<clipPath") && close.contains(r##"fill="#0000ff""##) && !close.contains(r#"fill="none""#), "{close}");
     }
 
     /// A blended map layer over another, each in a layer (#1815), blends with the one beneath in
@@ -533,6 +659,38 @@ mod tests {
         assert!(svg.contains(r#"style="mix-blend-mode:multiply;isolation:isolate""#), "{svg}");
         // The multiply's group sits right beside the layer beneath, in the frame's group.
         assert_eq!(svg, draw(false));
+    }
+
+    /// An additive group is `plus-lighter`, after a Screen for what doesn't know that mode (#2521).
+    #[test]
+    fn an_additive_group_is_plus_lighter_or_else_screen() {
+        let mut d = Drawing::new(40.0, 40.0);
+        d.begin_group(1.0, Blend::Add, None);
+        let square = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, 10.0, 10.0).unwrap());
+        d.fill(square, Brush::Solid(Color::from_rgba8(200, 0, 0, 255)), FillRule::Winding, Transform::identity());
+        d.end_group();
+        let (_, _, list) = d.finish();
+        let (mut svg, mut defs) = (String::new(), Defs::default());
+        items(&mut svg, &mut defs, &list).unwrap();
+        assert!(svg.contains(r#"<g style="mix-blend-mode:screen;mix-blend-mode:plus-lighter;isolation:isolate">"#), "{svg}");
+    }
+
+    /// The modes of #3998 by their CSS names.
+    #[test]
+    fn a_group_names_the_light_and_colour_modes_as_css_does() {
+        for (blend, name) in
+            [(Blend::SoftLight, "soft-light"), (Blend::HardLight, "hard-light"), (Blend::Color, "color"), (Blend::Luminosity, "luminosity")]
+        {
+            let mut d = Drawing::new(40.0, 40.0);
+            d.begin_group(1.0, blend, None);
+            let square = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, 10.0, 10.0).unwrap());
+            d.fill(square, Brush::Solid(Color::from_rgba8(200, 0, 0, 255)), FillRule::Winding, Transform::identity());
+            d.end_group();
+            let (_, _, list) = d.finish();
+            let (mut svg, mut defs) = (String::new(), Defs::default());
+            items(&mut svg, &mut defs, &list).unwrap();
+            assert!(svg.contains(&format!(r#"<g style="mix-blend-mode:{name};isolation:isolate">"#)), "{svg}");
+        }
     }
 
     /// Pixels drawn in many places (a picture marker at each point) are one `<image>` in the defs,

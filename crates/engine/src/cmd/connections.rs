@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{b, ps};
+use crate::connections::tile_test::{self, Sample};
 use crate::connections::{Connection, DATABASE_KINDS, DESKTOP_ONLY, KINDS};
 use crate::render::rustgis_tiles::{arcgis_token, s3, stac};
 use crate::s3_keys as keys;
@@ -18,21 +19,29 @@ mod browse;
 #[path = "connection_logins.rs"]
 mod logins;
 
+#[path = "connection_move.rs"]
+mod movement;
+pub use movement::{TokenOffer, token_offer};
+
 #[path = "connection_token.rs"]
 mod token;
 #[cfg(not(target_arch = "wasm32"))]
 use logins::request_password;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use logins::{OpeningDatabase, came_back, given_back, notice_landed};
 pub(crate) use logins::{clear_active, resolve_keys, resolve_project, restore_active};
 #[path = "connection_use.rs"]
 mod connection_use;
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::cmd) use connection_use::{listing_result, sqlserver_listing};
 
 pub fn commands() -> Vec<C> {
     vec![
         C::new("connection.list", "List Connections", "Home › Add › Data Sources", list).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
-            r#"{"kind"?: "postgres"|"mysql"|"sqlserver"|"service"|"wms"|"wmts"|"wfs"|"wcs"|"ogcapi"|"arcgis"|"csw"|"stac"|"s3", "group"?: text}"#,
+            r#"{"kind"?: "postgres"|"mysql"|"sqlserver"|"service"|"xyz"|"wms"|"wmts"|"wfs"|"wcs"|"ogcapi"|"arcgis"|"csw"|"stac"|"s3", "group"?: text}"#,
         ),
         C::new("connection.new", "New Connection", "Home › Add › Data Sources", new).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(
-            r#"{"kind": "postgres"|"mysql"|"sqlserver"|"service"|"wms"|"wmts"|"wfs"|"wcs"|"ogcapi"|"arcgis"|"csw"|"stac"|"s3", "address"?: "as the kind's add command takes it, without its password or token (postgres:host=… dbname=… user=…, mysql://user@host/db, mssql://user@host/db, a service's or STAC API's https:// address, an S3 endpoint: AWS when absent)", "name"?: "unique (default from the address)", "group"?: text, "options"?: {"region"?: text, "buckets"?: "a,b", "credentials"?: "keys"|"profile"|"environment"|"none", "profile"?: text} (S3 only), "auth"?: "none"|"basic"|"header"|"query"|"arcgis": how a web-service connection logs in (basic authentication, an API key in a header, an API key in a query parameter, or an ArcGIS token sent as the request's token parameter, pasted or made by connection.generateToken; the password, key or token is given to connection.login, never kept here), "user"?: "the basic login's user name, or the user connection.generateToken makes an ArcGIS token for", "keyName"?: "the header (auth header, e.g. X-API-Key) or the query parameter (auth query, e.g. api_key) the API key goes in; a query parameter of that name is taken out of the address"} (the result's stripped is true when a password, token or key was left out of the address; strippedParameters names the key parameters left out, to give as keyName with auth query)"#,
+            r#"{"kind": "postgres"|"mysql"|"sqlserver"|"service"|"xyz"|"wms"|"wmts"|"wfs"|"wcs"|"ogcapi"|"arcgis"|"csw"|"stac"|"s3", "address"?: "as the kind's add command takes it, without its password or token (postgres:host=… dbname=… user=…, mysql://user@host/db, mssql://user@host/db, a service's or STAC API's https:// address, an xyz connection's tile template https://…/{z}/{x}/{y}.png, an S3 endpoint: AWS when absent; a service address that is a tile template is saved as kind xyz)", "name"?: "unique (default from the address)", "group"?: text, "options"?: {"region"?: text, "buckets"?: "a,b", "credentials"?: "keys"|"profile"|"environment"|"none", "profile"?: text} (S3 only), "auth"?: "none"|"basic"|"header"|"query"|"arcgis": how a web-service connection logs in (basic authentication, an API key in a header, an API key in a query parameter, or an ArcGIS token sent as the request's token parameter, pasted or made by connection.generateToken; the password, key or token is given to connection.login, never kept here), "user"?: "the basic login's user name, or the user connection.generateToken makes an ArcGIS token for", "keyName"?: "the header (auth header, e.g. X-API-Key) or the query parameter (auth query, e.g. api_key) the API key goes in; a query parameter of that name is taken out of the address"} (the result's stripped is true when a password, token or key was left out of the address; strippedParameters names the key parameters left out, to give as keyName with auth query)"#,
         ),
         C::new("connection.edit", "Edit Connection", "Home › Add › Data Sources", edit).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(
             r#"{"id": "a connection's id or name", "name"?: text, "group"?: text, "address"?: text, "options"?: "as connection.new (replaces them)", "auth"?: "as connection.new", "user"?: text, "keyName"?: text, "kind"?: "its kind (unchanged)"} (another origin, login method, user or key name ends the web connection's login and deletes its saved one; for a connection this session didn't remember, a store that refuses the cleanup only warns that a saved login may remain)"#,
@@ -40,7 +49,7 @@ pub fn commands() -> Vec<C> {
         C::new("connection.duplicate", "Duplicate Connection", "Home › Add › Data Sources", duplicate).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(r#"{"id": "a connection's id or name", "name"?: text}"#),
         C::new("connection.remove", "Remove Connection", "Home › Add › Data Sources", remove).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(r#"{"id": "a connection's id or name"} (deletes its saved password, keys or login, and ends its web-service session login; for a web-service connection this session didn't remember, a store that refuses the cleanup only warns that a saved login may remain)"#),
         C::new("connection.login", "Log In to Connection", "Home › Add › Data Sources", login_command).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(
-            r#"{"id": "a connection's id or name; blank credentials explicitly use this ID's session or saved credentials", "password"?: "a database password, or a web service's basic-authentication password; session-only by default", "apiKey"?: "a web service's API key (auth header or query); session-only by default", "token"?: "an ArcGIS-token connection's (auth arcgis) pasted token, replacing its login; session-only by default (connection.generateToken makes one from the connection's user and a password)", "expiresAt"?: "integer: the pasted token's expiry, Unix milliseconds in the future; none means it isn't known, so it is never renewed here, and the server's refusal ends its use", "allowInsecure"?: "boolean, default false: confirms sending a web service's login to its plain http:// address, unencrypted", "accessKeyId"?: text, "secretAccessKey"?: text, "sessionToken"?: "temporary S3 credentials, never persisted", "remember"?: "boolean, default false: opt into this computer's credential store for a newly typed database password, web-service password, key or ArcGIS token (with its expiry), or complete S3 key pair (saved keys mode only). No credentials are stored in connections or projects; a failed save preserves the session login; an expired saved token is not used and stays until forgotten or replaced"} (a web service's login is sent only with this session's requests bound to that connection and only to its address's origin: the same scheme, host and port; an API key in the query replaces a parameter of the same name in the address, and an ArcGIS token replaces the address's own token parameter; logging in to one of several connections chooses it for unassigned requests to that address)"#,
+            r#"{"id": "a connection's id or name; blank credentials explicitly use this ID's session or saved credentials", "password"?: "a database password, or a web service's basic-authentication password; session-only by default", "apiKey"?: "a web service's API key (auth header or query); session-only by default", "token"?: "an ArcGIS-token connection's (auth arcgis) pasted token, replacing its login; session-only by default (connection.generateToken makes one from the connection's user and a password)", "expiresAt"?: "integer: the pasted token's expiry, Unix milliseconds in the future; none means it isn't known, so it is never renewed here, and the server's refusal ends its use", "moveToken"?: "instead of other credentials: a layer address with one reusable query key or token. Configures a query login (ArcGIS token for token on an ArcGIS connection) only for a saved web connection at the same origin with no login. Does not replace a stored secret. Add the layer without the token, naming this connection.", "allowInsecure"?: "boolean, default false: confirms sending a web service's login to its plain http:// address, unencrypted", "accessKeyId"?: text, "secretAccessKey"?: text, "sessionToken"?: "temporary S3 credentials, never persisted", "remember"?: "boolean, default false: opt into this computer's credential store for a newly typed database password, web-service password, key or ArcGIS token (with its expiry), or complete S3 key pair (saved keys mode only). No credentials are stored in connections or projects; a failed save preserves the session login; an expired saved token is not used and stays until forgotten or replaced"} (a web service's login is sent only with this session's requests bound to that connection and only to its address's origin: the same scheme, host and port; an API key in the query replaces a parameter of the same name in the address, and an ArcGIS token replaces the address's own token parameter; logging in to one of several connections chooses it for unassigned requests to that address)"#,
         ),
         C::new("connection.generateToken", "Generate ArcGIS Token", "Home › Add › Data Sources", token::generate).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Network)).view().params(
             r#"{"id": "a saved ArcGIS-token connection's id or name; its user is who the token is made for", "tokenEndpoint": "the https:// ArcGIS Server token address at the connection's own origin (https://host/arcgis/tokens/generateToken): no user information, query or fragment, and never taken from a service's answer", "password": "the user's password, sent in this one request's form and never kept", "remember"?: "boolean, default false: keep the resulting token and its expiry (never the password) on this computer"} → {id, pending: true}: the request runs in the background (30 seconds at most); poll connection.tokenStatus, stop it with connection.cancelToken. A token is never renewed automatically: generate another once it has expired"#,
@@ -65,10 +74,13 @@ pub fn commands() -> Vec<C> {
         ),
         C::new("connection.forgetPassword", "Forget Saved Password", "Home › Add › Data Sources", forget_password).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(r#"{"id": "a database connection's id or name"}"#),
         C::new("connection.test", "Test Connection", "Home › Add › Data Sources", test).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved)).view().params(
-            r#"{"id"?: "a connection's id or name", "kind"?: "postgres"|"mysql"|"sqlserver"|"service"|"wms"|"wmts"|"wfs"|"wcs"|"ogcapi"|"arcgis"|"csw"|"stac"|"s3", "name"?: text, "group"?: text, "address"?: text, "options"?: "an unsaved connection, as connection.new (when no id)", "auth"?: text, "user"?: text, "keyName"?: "as connection.new (when no id)", "password"?: "for a named database, authentication refusal restores prior session credentials; a later listing failure keeps the new password; never persisted. A saved web service's: as connection.login (logs in first)", "apiKey"?: "a saved web service's, as connection.login (logs in first)", "allowInsecure"?: "as connection.login", "accessKeyId"?: text, "secretAccessKey"?: text, "sessionToken"?: "as connection.login (logs in first)", "probe"?: "true: only the address the test reads, {fetch} (null for databases, which their driver tests)", "answer"?: "non-database kinds only: what that address returned, when the app fetched it (no network request then); databases ignore answer and test through their driver"}"#,
+            r#"{"id"?: "a connection's id or name", "kind"?: "postgres"|"mysql"|"sqlserver"|"service"|"xyz"|"wms"|"wmts"|"wfs"|"wcs"|"ogcapi"|"arcgis"|"csw"|"stac"|"s3", "name"?: text, "group"?: text, "address"?: text, "options"?: "an unsaved connection, as connection.new (when no id)", "auth"?: text, "user"?: text, "keyName"?: "as connection.new (when no id)", "password"?: "for a named database, authentication refusal restores prior session credentials; a later listing failure keeps the new password; never persisted. A saved web service's: as connection.login (logs in first)", "apiKey"?: "a saved web service's, as connection.login (logs in first)", "allowInsecure"?: "as connection.login", "accessKeyId"?: text, "secretAccessKey"?: text, "sessionToken"?: "as connection.login (logs in first)", "probe"?: "true: only the address the test reads, {fetch} (null for databases, which their driver tests), with tile: {zoom, vector} for an XYZ sample", "answer"?: "non-database kinds only, not XYZ tiles: fetched text (including S3 bucket or object listing XML) that address returned, parsed without a request (no network request then); databases ignore answer and test through their driver"} (a direct XYZ test returns result: {kind: "xyz", tile: [z,x,y], status: "received" or "missing"}; missing is not a pass; desktop only: in the browser a direct XYZ test is refused, so pass probe and fetch the tile in the app) → a database's result has {count, layers}, and for an Esri enterprise geodatabase on SQL Server geodatabase: {owner, release, note? (when its catalog or its list of spatial columns was cut short)}, or geodatabaseProblem: why its catalog couldn't be read"#,
         ),
         C::new("connection.browse", "Browse Connection", "Home › Add › Data Sources", browse::browse).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files)).view().params(
-            r#"{"id": "a connection's id or name", "node"?: "a child's node, as a listing gives it (the connection's top level when absent)", "probe"?: "true: only the address this level reads, {fetch} (null: read without a fetch, or by the database driver); an S3 connection logs in first, as connection.test does", "answer"?: "what that address returned, when the app fetched it", "documents"?: [{"url": "a further document a listing asked for (next)", "text": "its answer"}]} → {connection, node, children: [{key, name, what, detail?, node? (browse it), children? (listed already), add? {command, params}: the command that adds it}], truncated?, matched?, notes?, service? {url, type}, next? (fetch it, then ask again with answer and documents)}. Database roots list schemas; open a schema node to list its tables."#,
+            r#"{"id": "a connection's id or name", "node"?: "a child's node, as a listing gives it (the connection's top level when absent)", "probe"?: "true: only the address this level reads, {fetch} (null: read without a fetch, or by the database driver); an S3 connection logs in first, as connection.test does", "answer"?: "what that address returned, when the app fetched it", "documents"?: [{"url": "a further document a listing asked for (next)", "text": "its answer"}]} → {connection, node, children: [{key, name, what, detail?, node? (browse it), children? (listed already), add? {command, params}: the command that adds it}], truncated?, matched?, notes?, service? {url, type}, next? (fetch it, then ask again with answer and documents)}. An XYZ tiles connection lists its tiles, added with map.addTiles, without reading anything (fetch is null). Database roots list schemas; open a schema node to list its tables. A geodatabase's root lists feature datasets, feature classes, tables and other spatial tables (open a feature dataset node to list its classes); if its catalog couldn't be read, the database browses as plain SQL Server, with a note."#,
+        ),
+        C::new("connection.readSde", "Read Connection File", "Home › Add › Data Sources", read_sde).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view().params(
+            r#"{"path"?: "*.sde, an ArcGIS Pro connection file", "data"?: "a .sde file, base64"} → {kind: "sqlserver", server, database, user (null with operating-system authentication), authentication: "database"|"os", version (null when the file names none), address: "the mssql:// address connection.new takes"}. Nothing is saved and the file's password is never read. A file for another database platform is refused, naming it. A version other than Default is named in a notice: layers show the Default version"#,
         ),
     ]
 }
@@ -159,13 +171,26 @@ pub(crate) fn waiting(s: &Session) -> Vec<(Connection, usize)> {
 
 /// Says, once per connection, which layers wait for its login (a project just opened).
 pub(crate) fn note_waiting(s: &mut Session) {
-    for (c, n) in waiting(s) {
+    note_waiting_for(s, None);
+}
+
+/// [`note_waiting`] for the database `only` names (its layers opened off the frame have landed),
+/// or for all.
+fn note_waiting_for(s: &mut Session, only: Option<&(&'static str, String)>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let named =
+        |database: &str| only.is_none_or(|key| crate::connections::database_key(&crate::sources::redact(database)).as_ref() == Some(key));
+    #[cfg(target_arch = "wasm32")]
+    let named = |_: &str| only.is_none();
+    for (c, n) in waiting(s).into_iter().filter(|(c, _)| named(&c.address)) {
         s.notify(format!("{n} layer(s) read the database of the connection '{}' and need its password: right-click the connection in Data Sources › Connections, or one of the layers, and choose Log In…", c.name), false);
     }
     let mut ambiguous = BTreeMap::<Vec<String>, usize>::new();
     for l in s.project.maps.iter().flat_map(|m| &m.layers) {
         let Some(src) = l.source.as_ref().filter(|src| src.login) else { continue };
-        let Some((kind, database)) = crate::connections::layer_database(src) else { continue };
+        let Some((kind, database)) = crate::connections::layer_database(src).filter(|(_, database)| named(database)) else {
+            continue;
+        };
         let candidates = s.connections.matching_database(kind, database);
         if candidates.len() > 1 {
             let labels = candidates.iter().map(|c| format!("{} ({})", c.name, c.id)).collect();
@@ -209,10 +234,25 @@ fn list(s: &mut Session, p: &Value) -> CmdResult {
         }).collect::<Vec<_>>() }))
 }
 
+/// Decodes percent-encoded tile placeholders (`%7Bz%7D` → `{z}`) for an `xyz` connection (or a
+/// `service` connection whose decoded address is an XYZ template). Other connection kinds stay
+/// untouched.
+fn decode_xyz_address(kind: &str, address: &str) -> Option<crate::render::rustgis_tiles::template::DecodedTemplate> {
+    if !matches!(kind, "xyz" | "service") {
+        return None;
+    }
+    let decoded = crate::render::rustgis_tiles::template::decode_placeholders(address.trim())?;
+    (kind == "xyz" || tile_test::is_template(&decoded.url)).then_some(decoded)
+}
+
 fn new(s: &mut Session, p: &Value) -> CmdResult {
+    let kind = ps(p, "kind").ok_or_else(|| format!("kind is required ({})", KINDS.join(", ")))?.trim();
+    let raw_address = ps(p, "address").unwrap_or("");
+    let decoded = decode_xyz_address(kind, raw_address);
+    let address = decoded.as_ref().map_or(raw_address, |d| d.url.as_str());
     let mut c = Connection {
-        kind: ps(p, "kind").ok_or_else(|| format!("kind is required ({})", KINDS.join(", ")))?.trim().into(),
-        address: ps(p, "address").unwrap_or("").into(),
+        kind: crate::connections::saved_kind(kind, address.trim()).into(),
+        address: address.into(),
         name: ps(p, "name").unwrap_or("").into(),
         group: ps(p, "group").unwrap_or("").into(),
         options: p.get("options").map(options).transpose()?.unwrap_or_default(),
@@ -226,9 +266,58 @@ fn new(s: &mut Session, p: &Value) -> CmdResult {
     for said in s.connections.redaction_notices_since(redactions) {
         s.warn(said);
     }
-    resolve_keys(s, &address_keys(&c.address));
-    resolve_origins(s, &[&c]);
-    Ok(shown_stripped(s, &c, stripped, ps(p, "address").unwrap_or(""), key_hint.as_deref()))
+    if let Some(d) = &decoded {
+        s.notify(d.notice(&c.name), false);
+    }
+    // A copy running a command of its session's (#2476) only records the connection: resolving
+    // logins would set the process's database passwords from its own, empty, logins. Its session
+    // makes the connection again when the command lands, and resolves them then.
+    if !s.web_logins.is_borrowing() {
+        resolve_keys(s, &address_keys(&c.address));
+        resolve_origins(s, &[&c]);
+    }
+    if c.kind == "s3" {
+        crate::s3_connections::refresh_pending_candidates(s);
+    }
+    Ok(shown_stripped(s, &c, stripped, address, key_hint.as_deref()))
+}
+
+/// What an ArcGIS Pro `.sde` connection file says: where to connect and as whom, never the
+/// password. Nothing is saved; `connection.new` takes the address.
+fn read_sde(s: &mut Session, p: &Value) -> CmdResult {
+    use rustgis_data::source::sdefile::{self, SdeError};
+
+    let (bytes, shown) = match (ps(p, "data"), ps(p, "path")) {
+        (Some(data), _) => {
+            // Base64 is 4 characters for 3 bytes: a payload past the file limit isn't decoded.
+            if data.len() > sdefile::MAX_BYTES / 3 * 4 + 4 {
+                return Err(SdeError::TooLarge.to_string());
+            }
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|_| "data must be base64".to_string())?;
+            (bytes, "the connection file".to_string())
+        }
+        (None, Some(path)) => {
+            let path = std::path::Path::new(path.trim());
+            let shown = path.file_name().map_or_else(|| "the connection file".into(), |n| n.to_string_lossy().into_owned());
+            (crate::project::read_file(path, sdefile::MAX_BYTES as u64)?, shown)
+        }
+        (None, None) => return Err("path or data is required".into()),
+    };
+    let file = sdefile::parse(&bytes).map_err(|e| format!("{shown}: {e}"))?;
+    let address = sdefile::mssql_address(&file).map_err(|e| format!("{shown}: {e}"))?;
+    if let Some(version) = file.named_version() {
+        s.notify(format!("{shown} names the version {version}: layers from this connection show the Default version"), false);
+    }
+    Ok(json!({
+        "kind": "sqlserver",
+        "server": file.server,
+        "database": file.database,
+        "user": file.user,
+        "authentication": if file.os_auth { "os" } else { "database" },
+        "version": file.version,
+        "address": address,
+    }))
 }
 
 /// A connection as `shown` gives it, and what was left out of its address: `stripped`, and the
@@ -271,6 +360,9 @@ fn shown_stripped(s: &mut Session, c: &Connection, stripped: bool, given: &str, 
             out["strippedParameters"] = json!(names);
         }
     }
+    if web::is_service(c) && tile_test::is_template(&c.address) && tile_test::has_path_key(&c.address) {
+        s.notify_text(NoticeText::format(tile_test::PATH_KEY_WARNING, []), false);
+    }
     out
 }
 
@@ -296,6 +388,11 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             *field = value.as_str().ok_or_else(|| format!("{key} is text"))?.into();
         }
     }
+    let decoded = if p.get("address").is_some() && c.kind == "xyz" { decode_xyz_address(&c.kind, &c.address) } else { None };
+    if let Some(d) = &decoded {
+        c.address = d.url.clone();
+    }
+    let given_address = decoded.as_ref().map_or_else(|| ps(p, "address").unwrap_or(""), |d| d.url.as_str());
     if let Some(v) = p.get("options") {
         c.options = options(v)?;
     }
@@ -356,7 +453,13 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             s3::disconnect(&c.name);
         }
     }
-    Ok(shown_stripped(s, &c, stripped, ps(p, "address").unwrap_or(""), key_hint.as_deref()))
+    if let Some(d) = &decoded {
+        s.notify(d.notice(&c.name), false);
+    }
+    if old.kind == "s3" || c.kind == "s3" {
+        crate::s3_connections::refresh_pending_candidates(s);
+    }
+    Ok(shown_stripped(s, &c, stripped, given_address, key_hint.as_deref()))
 }
 
 fn duplicate(s: &mut Session, p: &Value) -> CmdResult {
@@ -374,6 +477,9 @@ fn duplicate(s: &mut Session, p: &Value) -> CmdResult {
     }
     resolve_keys(s, &address_keys(&c.address));
     resolve_origins(s, &[&c]);
+    if c.kind == "s3" {
+        crate::s3_connections::refresh_pending_candidates(s);
+    }
     Ok(shown(s, &c))
 }
 
@@ -401,6 +507,9 @@ fn remove(s: &mut Session, p: &Value) -> CmdResult {
     if c.kind == "s3" {
         s3::disconnect(&c.name);
         s.s3_bindings.remove(&c.id);
+    }
+    if c.kind == "s3" {
+        crate::s3_connections::refresh_pending_candidates(s);
     }
     Ok(json!({"removed": c.id}))
 }
@@ -554,6 +663,8 @@ struct Reopened {
     /// The server refused this attempt's password: desktop database reopen only.
     #[cfg(not(target_arch = "wasm32"))]
     refused: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    failures: crate::notice_text::SourceFailures,
     password_saved: Option<bool>,
     /// A store save was asked for and failed: the fixed warning belongs to this case only.
     save_failed: bool,
@@ -572,11 +683,14 @@ enum ReopenMode {
 fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: ReopenMode) -> Reopened {
     let Some(key) = crate::connections::database_key(&c.address) else { return Reopened::default() };
     let mut result = Reopened::default();
-    let mut first_error = None;
+    let mut refusal = None;
     for layer in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
         let Some(src) = layer.source.as_mut().filter(|src| match mode {
-            ReopenMode::Automatic => !src.reconnect_required() && !src.is_open(),
-            ReopenMode::Login { all_unopened } => src.login || src.reconnect_required() || all_unopened && !src.is_open(),
+            // One still opening off the frame isn't counted: it says how it opened as it lands.
+            ReopenMode::Automatic => !src.reconnect_required() && !src.is_open() && !src.is_pending(),
+            ReopenMode::Login { all_unopened } => {
+                !src.is_pending() && (src.login || src.reconnect_required() || all_unopened && !src.is_open())
+            }
         }) else {
             continue;
         };
@@ -588,23 +702,50 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
             // The server has already refused this attempt's password: the group's other layers
             // must not send it again (one attempt per database, typed or saved).
             src.login = true;
-            src.error = first_error.clone();
+            src.clear_error();
+            src.error = refusal.clone();
+            if let Some(error) = src.error_unsaid() {
+                result.failures.push(&error, layer.name.clone());
+            }
             result.failed += 1;
             continue;
         }
         if matches!(mode, ReopenMode::Login { .. }) {
             src.allow_reconnect();
         }
-        src.error = None;
+        src.clear_error();
         match src.open() {
             Ok(()) => result.opened += 1,
             Err(e) => {
                 result.failed += 1;
                 result.refused |= src.login;
-                first_error.get_or_insert(e);
+                if src.login {
+                    refusal = Some(e.clone());
+                }
+                // This attempt is reported below; later scans must not report it again.
+                let _ = src.error_unsaid();
+                result.failures.push(&e, layer.name.clone());
             }
         }
     }
+    reopened(s, c, saved, session, &key, result, matches!(mode, ReopenMode::Automatic))
+}
+
+/// Says how a connection's layers reopened and asks again for a password the server refused:
+/// after [`reopen`], or once the layers a window opened off the frame have all landed
+/// ([`logins::notice_landed`]). Failures of an `automatic` reopening are left to the layers' Needs
+/// attention rows; those of a login are its answer, said with a toast too.
+#[cfg(not(target_arch = "wasm32"))]
+fn reopened(
+    s: &mut Session,
+    c: &Connection,
+    saved: bool,
+    session: bool,
+    key: &(&'static str, String),
+    mut result: Reopened,
+    automatic: bool,
+) -> Reopened {
+    let key = key.clone();
     if result.refused {
         use crate::connections::{LoginReason, LoginRequest};
         if saved {
@@ -643,16 +784,14 @@ fn reopen(s: &mut Session, c: &Connection, saved: bool, session: bool, mode: Reo
     if result.opened > 0 {
         s.notify(format!("{} layer(s) from the connection '{}' opened again", result.opened, c.name), false);
     }
-    if result.failed > 0 {
-        s.notify(
-            format!(
-                "{} layer(s) from the connection '{}' still can't be read: {}",
-                result.failed,
-                c.name,
-                first_error.as_deref().unwrap_or("")
-            ),
-            true,
-        );
+    for notice in std::mem::take(&mut result.failures).notices(false) {
+        // The connection subject is kept alongside the actual failed layers.
+        let text = rustgis_data::error::ErrorCode::with_context(&notice.english(), format!("connection '{}'", c.name));
+        if automatic {
+            s.notify_source_attention(text.into());
+        } else {
+            s.notify(text, true);
+        }
     }
     result
 }
@@ -888,6 +1027,9 @@ fn login(s: &mut Session, c: &Connection, p: &Value) -> Result<Reopened, String>
 
 fn login_command(s: &mut Session, p: &Value) -> CmdResult {
     let c = found(s, p)?.clone();
+    if let Some(url) = p.get("moveToken") {
+        return movement::move_token(s, p, c, url);
+    }
     // Logging in is the user's answer to a request waiting at this origin (the login ends it).
     let answers = web::is_service(&c) && web::answers(s, &c);
     if web::is_service(&c) {
@@ -907,6 +1049,7 @@ fn login_command(s: &mut Session, p: &Value) -> CmdResult {
 /// (`connection.tokenStatus`) shares.
 fn finished_login(s: &mut Session, c: Connection, answers: bool, result: Reopened) -> CmdResult {
     if web::is_service(&c) {
+        web::count_change(s, &c.id);
         if answers {
             web::adopt(s, &c);
         }
@@ -1152,9 +1295,13 @@ fn tested(s: &Session, p: &Value) -> Result<Connection, String> {
         }
         return Ok(c.clone());
     }
+    let kind = ps(p, "kind").ok_or_else(|| format!("id, or kind and address, is required ({})", KINDS.join(", ")))?.trim();
+    let raw_address = ps(p, "address").unwrap_or("");
+    let decoded = decode_xyz_address(kind, raw_address);
+    let address = decoded.as_ref().map_or(raw_address, |d| d.url.as_str());
     let mut c = Connection {
-        kind: ps(p, "kind").ok_or_else(|| format!("id, or kind and address, is required ({})", KINDS.join(", ")))?.trim().into(),
-        address: ps(p, "address").unwrap_or("").into(),
+        kind: kind.into(),
+        address: address.into(),
         name: ps(p, "name").unwrap_or("").into(),
         group: ps(p, "group").unwrap_or("").into(),
         options: p.get("options").map(options).transpose()?.unwrap_or_default(),
@@ -1217,20 +1364,10 @@ fn answered(s: &mut Session, c: &Connection, text: &str) -> CmdResult {
 
 fn test(s: &mut Session, p: &Value) -> CmdResult {
     let c = tested(s, p)?;
-    let service = web::is_service(&c);
-    // XYZ addresses name individual tiles, not a document the service test can read.
-    if service {
-        let address = c.address.split('#').next().unwrap_or_default();
-        if (address.contains("{z}") || address.contains("{zoom}"))
-            && address.contains("{x}")
-            && (address.contains("{y}") || address.contains("{-y}"))
-        {
-            return Err(crate::connections::XYZ_TEST.into());
-        }
-    }
     // An unsaved web service reads anonymously, whatever saved connection shares its origin.
-    let anonymous = service && c.id.is_empty();
-    web::anonymously(s, anonymous, |s| test_connection(s, p, c)).unwrap_or_else(|_| Err("connection.test failed unexpectedly".into()))
+    let anonymous = web::is_service(&c) && c.id.is_empty();
+    web::anonymously(s, anonymous, |s| test_connection(s, p, c))
+        .unwrap_or_else(|payload| Err(crate::bug("Test Connection", payload.as_ref())))
 }
 
 fn test_connection(s: &mut Session, p: &Value, c: Connection) -> CmdResult {
@@ -1249,6 +1386,9 @@ fn test_connection(s: &mut Session, p: &Value, c: Connection) -> CmdResult {
             o.remove("remember");
         }
         login(s, &c, &input)?;
+        if web::is_service(&c) && !c.id.is_empty() {
+            web::count_change(s, &c.id);
+        }
     }
     if c.kind == "s3" && !secrets {
         let keys_mode = c.options.get("credentials").is_some_and(|v| v == "keys");
@@ -1265,6 +1405,11 @@ fn test_connection(s: &mut Session, p: &Value, c: Connection) -> CmdResult {
     let mut out = json!({});
     if !c.id.is_empty() {
         out["connection"] = json!(c.id);
+    }
+    if web::is_service(&c)
+        && let Some(sample) = Sample::for_address(&c.address)
+    {
+        return test_xyz(s, p, &c, out, sample);
     }
     if b(p, "probe").unwrap_or(false) {
         out["fetch"] = json!(probe_url(s, &c)?);
@@ -1285,9 +1430,9 @@ fn test_connection(s: &mut Session, p: &Value, c: Connection) -> CmdResult {
                 if c.id.is_empty() {
                     super::layer::database_tables(s, &json!({"database":c.address,"password":ps(p,"password")}))?
                 } else {
-                    let tables = connection_use::tables(s, &c, ps(p, "password").filter(|pw| !pw.is_empty()))?;
-                    let layers: Vec<_> = tables.iter().filter_map(|v| v["label"].as_str()).collect();
-                    json!({"count":layers.len(),"layers":layers})
+                    let (rows, geodatabase, problem) =
+                        connection_use::tables_and_geodatabase(s, &c, ps(p, "password").filter(|pw| !pw.is_empty()))?;
+                    listing_result(&rows, geodatabase, problem)
                 }
             }
         }
@@ -1309,4 +1454,34 @@ fn test_connection(s: &mut Session, p: &Value, c: Connection) -> CmdResult {
     };
     out["result"] = result;
     Ok(out)
+}
+
+fn test_xyz(s: &mut Session, p: &Value, c: &Connection, mut out: Value, sample: Sample) -> CmdResult {
+    use crate::render::rustgis_tiles::logins;
+    let url = sample.address(&c.address)?;
+    if !c.auth.is_empty() && logins::origin(&url) != crate::connections::login_origin(c) {
+        return Err(tile_test::OTHER_ORIGIN.into());
+    }
+    let url = web::request(s, (!c.id.is_empty()).then_some(c.id.as_str()), &url)?;
+    if b(p, "probe").unwrap_or(false) {
+        out["fetch"] = json!(url);
+        out["tile"] = json!(sample);
+        return Ok(out);
+    }
+    if p.get("answer").is_some() {
+        return Err(tile_test::TEXT_ANSWER.into());
+    }
+    #[cfg(target_arch = "wasm32")]
+    return Err("In the browser, an XYZ sample tile must be fetched by the app: test with probe: true".into());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::render::rustgis_tiles::cache;
+        let answer = cache::download_blocking_omitting_within(&url, cache::MAX_BYTES, cache::BLOCKING_TIMEOUT, &[404]);
+        let status = match sample.check(answer)? {
+            tile_test::Outcome::Received => "received",
+            tile_test::Outcome::Missing => "missing",
+        };
+        out["result"] = json!({"kind":"xyz","tile":[sample.zoom,0,0],"status":status});
+        Ok(out)
+    }
 }

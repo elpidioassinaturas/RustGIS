@@ -222,6 +222,11 @@ impl Tokens {
         ctx.data(|d| d.get_temp::<Tokens>(tokens_id()))
             .unwrap_or_else(|| if ctx.global_style().visuals.dark_mode { Tokens::dark() } else { Tokens::light() })
     }
+
+    /// Small grey text on a row: the normal colour on a highlighted one, where grey lacks contrast on the selection bar.
+    pub fn row_dim(&self, highlighted: bool) -> Color32 {
+        if highlighted { self.text } else { self.text_dim }
+    }
 }
 
 /// egui temp data key that lets every widget read the applied colours.
@@ -1017,14 +1022,10 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
 }
 
-/// A face from an installed collection. egui centres fallback line boxes, which can lift the
-/// Han glyphs above neighbouring SF digits on macOS. Move only the ink, preserving row height.
-pub(crate) fn installed_face(bytes: &'static [u8], index: u32, is_cjk: bool) -> FontData {
+/// A face from an installed collection. egui aligns fallback faces on the primary baseline.
+pub(crate) fn installed_face(bytes: &'static [u8], index: u32) -> FontData {
     let mut face = FontData::from_static(bytes);
     face.index = index;
-    if cfg!(target_os = "macos") && is_cjk {
-        face.tweak.y_offset_factor = rustgis_engine::render::fonts::cjk_ui_baseline_offset(bytes, index);
-    }
     face
 }
 
@@ -1035,6 +1036,18 @@ pub fn install_fonts(
     extra: &[(String, Arc<FontData>, Option<rustgis_engine::render::fonts::ScriptFont>)],
     current: Option<rustgis_engine::render::fonts::ScriptFont>,
 ) {
+    crate::i18n::clear_fitted();
+    // Layout tests measure with egui's own faces: an installed face differs from machine to machine.
+    #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        let mut fonts = FontDefinitions::default();
+        let mut regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        regular.push("Hack".into());
+        fonts.families.insert(FontFamily::Proportional, regular.clone());
+        fonts.families.insert(FontFamily::Name("semibold".into()), regular);
+        ctx.set_fonts(fonts);
+        return;
+    }
     let f = rustgis_engine::render::fonts::ui_fonts();
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert("ui".into(), Arc::new(FontData::from_owned(f.regular.clone())));
@@ -1159,7 +1172,7 @@ mod tests {
         let Some((bytes, index)) = cjk_font(region) else { return };
         let ctx = egui::Context::default();
         let script = Some(ScriptFont::Cjk(region));
-        let face = Arc::new(installed_face(bytes, *index, true));
+        let face = Arc::new(installed_face(bytes, *index));
         install_fonts(&ctx, &[("chinese".into(), face, script)], script);
         let mut output = ctx.run_ui(Default::default(), |ui| {
             for font in [regular(24.0), semibold(24.0)] {
@@ -1223,6 +1236,9 @@ mod tests {
             assert!(ratio >= 7.0, "{}: text on a pane is {ratio:.1}:1, below the AAA floor of 7:1", theme.name);
             let ratio = contrast(theme.tokens.text, theme.tokens.ribbon);
             assert!(ratio >= 7.0, "{}: text on the ribbon is {ratio:.1}:1", theme.name);
+            // A highlighted row's small text (#5529).
+            let ratio = contrast(theme.tokens.text, theme.tokens.selection);
+            assert!(ratio >= 4.5, "{}: text on the selection is {ratio:.1}:1", theme.name);
         }
     }
 

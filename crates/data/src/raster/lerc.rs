@@ -14,6 +14,7 @@
 //! no-data. A blob must hold samples of the image's own type: another type is an error, not a cast.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
@@ -36,27 +37,90 @@ pub(crate) fn is_lerc<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
 }
 
 /// Where an image's chunks are in the file: its offsets and byte counts, read once for every chunk
-/// of the image a reader decodes (the `tiff` crate keeps its own copy private).
-#[derive(Default)]
-pub(crate) struct Table {
-    offsets: Vec<u64>,
-    counts: Vec<u64>,
+/// of the image a reader decodes (the `tiff` crate keeps its own copy private), or borrowed from
+/// an already-parsed index such as [`crate::raster::cog::Level`].
+#[derive(Clone, Default)]
+pub(crate) struct Table<'a>(TableData<'a>);
+
+#[derive(Clone, Default)]
+enum TableData<'a> {
+    #[default]
+    Unloaded,
+    Owned {
+        offsets: Arc<Vec<u64>>,
+        counts: Arc<Vec<u64>>,
+    },
+    Borrowed {
+        offsets: &'a [u64],
+        counts: &'a [u64],
+    },
 }
 
-impl Table {
+impl<'a> Table<'a> {
+    /// A table borrowing already-parsed chunk offsets and byte counts (for example
+    /// [`crate::raster::cog::Level::offsets`] and [`crate::raster::cog::Level::counts`]), avoiding
+    /// re-parsing the IFD tags or copying the index on every per-tile decode.
+    pub(crate) fn from_chunks(offsets: &'a [u64], counts: &'a [u64]) -> Self {
+        Self(TableData::Borrowed { offsets, counts })
+    }
+
+    fn slices(&self) -> (&[u64], &[u64]) {
+        match &self.0 {
+            TableData::Unloaded => (&[], &[]),
+            TableData::Owned { offsets, counts } => (offsets, counts),
+            TableData::Borrowed { offsets, counts } => (offsets, counts),
+        }
+    }
+
     /// Chunk `index`'s offset and byte count, the table read from the decoder's current image the
     /// first time.
-    fn get<R: Read + Seek>(&mut self, dec: &mut Decoder<R>, tiled: bool, index: u32) -> Result<(u64, u64)> {
-        if self.offsets.is_empty() {
+    pub(crate) fn get<R: Read + Seek>(&mut self, dec: &mut Decoder<R>, tiled: bool, index: u32) -> Result<(u64, u64)> {
+        if matches!(self.0, TableData::Unloaded) {
             let (offsets, counts) = if tiled { (Tag::TileOffsets, Tag::TileByteCounts) } else { (Tag::StripOffsets, Tag::StripByteCounts) };
-            self.offsets = dec.find_tag_unsigned_vec::<u64>(offsets).ok().flatten().unwrap_or_default();
-            self.counts = dec.find_tag_unsigned_vec::<u64>(counts).ok().flatten().unwrap_or_default();
+            self.0 = TableData::Owned {
+                offsets: Arc::new(dec.find_tag_unsigned_vec::<u64>(offsets).ok().flatten().unwrap_or_default()),
+                counts: Arc::new(dec.find_tag_unsigned_vec::<u64>(counts).ok().flatten().unwrap_or_default()),
+            };
         }
-        match (self.offsets.get(index as usize), self.counts.get(index as usize)) {
+        let (offsets, counts) = self.slices();
+        match (offsets.get(index as usize), counts.get(index as usize)) {
             (Some(o), Some(c)) => Ok((*o, *c)),
             _ => Err(err("no such chunk")),
         }
     }
+
+    /// Whether the file leaves chunk `index` of the decoder's current image out (a sparse file's:
+    /// it has neither an offset nor bytes). A count of 0 alone says so of a compressed chunk, which
+    /// can't be decoded from nothing, but not of an uncompressed one: some writers leave the
+    /// counts of uncompressed chunks out.
+    pub(crate) fn absent<R: Read + Seek>(&mut self, dec: &mut Decoder<R>, index: u32) -> bool {
+        let tiled = dec.find_tag(Tag::TileWidth).ok().flatten().is_some();
+        let compressed = compressed(dec);
+        matches!(self.get(dec, tiled, index), Ok((offset, 0)) if offset == 0 || compressed)
+    }
+
+    /// How many chunks the decoder's current image has, and how many of them the file leaves out.
+    pub(crate) fn chunks<R: Read + Seek>(&mut self, dec: &mut Decoder<R>) -> (usize, usize) {
+        self.absent(dec, 0);
+        let compressed = compressed(dec);
+        let (offsets, counts) = self.slices();
+        let left_out = |(offset, count): (&u64, &u64)| *count == 0 && (*offset == 0 || compressed);
+        (offsets.len(), offsets.iter().zip(counts.iter()).filter(|chunk| left_out(*chunk)).count())
+    }
+}
+
+/// Whether the current image's chunks are compressed (a Compression other than 1, none).
+fn compressed<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
+    dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten().unwrap_or(1) != 1
+}
+
+/// The no-data value the current image's GDAL_NODATA tag gives, if it gives a number.
+pub(crate) fn nodata_tag<R: Read + Seek>(dec: &mut Decoder<R>) -> Option<f64> {
+    dec.find_tag(Tag::Unknown(42113))
+        .ok()
+        .flatten()
+        .and_then(|v| v.into_string().ok())
+        .and_then(|s| s.trim_matches(char::from(0)).trim().parse::<f64>().ok())
 }
 
 /// A decoded chunk: its samples, cropped to the image as `Decoder::read_chunk` returns them, and
@@ -68,7 +132,7 @@ pub(crate) struct Chunk {
 
 /// Chunk `index` (a strip or tile, counting through every plane) of the decoder's current image.
 /// `table` keeps the image's chunk offsets from one call to the next.
-pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32, table: &mut Table) -> Result<Chunk> {
+pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32, table: &mut Table<'_>) -> Result<Chunk> {
     let (w, h) = dec.dimensions().map_err(err)?;
     let tag = |dec: &mut Decoder<R>, t: Tag| dec.find_tag_unsigned::<u32>(t).ok().flatten();
     let tiled = tag(dec, Tag::TileWidth).is_some();
@@ -97,12 +161,7 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32, table: &mu
         && bps == 8
         && format == 1
         && dec.find_tag_unsigned_vec::<u16>(Tag::ExtraSamples).ok().flatten().and_then(|v| v.last().copied()) == Some(2);
-    let nodata = dec
-        .find_tag(Tag::Unknown(42113))
-        .ok()
-        .flatten()
-        .and_then(|v| v.into_string().ok())
-        .and_then(|s| s.trim_matches(char::from(0)).trim().parse::<f64>().ok());
+    let nodata = nodata_tag(dec);
 
     // Where the chunk is in its plane, and how much of it is image.
     let across = w.div_ceil(cw);
@@ -125,12 +184,14 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32, table: &mu
     let expected = data_type(format, bps)?;
     let (offset, count) = table.get(dec, tiled, index)?;
     if count == 0 {
-        // A chunk with no bytes (a sparse file's): all no-data, as GDAL reads it.
+        // A chunk with no bytes (a sparse file's): its no-data value, or 0 where it has none, as
+        // GDAL writes and reads one. With one, every sample is marked no data too: a value the
+        // samples' type can't hold (NaN in bytes) would be read as one.
         let mut out = empty(format, bps, n)?;
         for _ in 0..n {
-            push(&mut out, None, fill);
+            push(&mut out, None, nodata.unwrap_or(0.0));
         }
-        return Ok(Chunk { samples: out, gaps: Some(vec![true; n]) });
+        return Ok(Chunk { samples: out, gaps: nodata.map(|_| vec![true; n]) });
     }
     let count = usize::try_from(count).ok().filter(|n| *n <= MAX_CHUNK_BYTES).ok_or_else(|| err("a chunk is too large"))?;
     // Read as far as the file goes, not allocated from the claim.
@@ -414,6 +475,48 @@ mod tests {
     }
 
     #[test]
+    fn table_from_chunks_returns_seeded_offsets_and_counts() {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingReader<R> {
+            inner: R,
+            reads: Arc<AtomicUsize>,
+        }
+        impl<R: Read> Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.read(buf)
+            }
+        }
+        impl<R: Seek> Seek for CountingReader<R> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let path = format!("{}/tests/data/lerc/lerc_f32_tiles.tif", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(path).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut dec = tiff::decoder::Decoder::new(CountingReader { inner: Cursor::new(bytes), reads: reads.clone() }).unwrap();
+
+        reads.store(0, Ordering::Relaxed);
+        let mut table = super::Table::from_chunks(&[100, 250], &[42, 0]);
+        assert_eq!(table.get(&mut dec, true, 0).unwrap(), (100, 42));
+        assert_eq!(table.get(&mut dec, true, 1).unwrap(), (250, 0));
+        let err = table.get(&mut dec, true, 2).unwrap_err().to_string();
+        assert!(err.contains("no such chunk"), "{err}");
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "seeded table must not read tags from the decoder");
+
+        // An empty seeded table stays empty and does not fall back to re-parsing the IFD.
+        let mut empty = super::Table::from_chunks(&[], &[]);
+        let err = empty.get(&mut dec, true, 0).unwrap_err().to_string();
+        assert!(err.contains("no such chunk"), "{err}");
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "empty seeded table must not read tags from the decoder");
+    }
+
+    #[test]
     fn a_damaged_chunk_is_an_error() {
         let path = format!("{}/tests/data/lerc/lerc_zstd_f64.tif", env!("CARGO_MANIFEST_DIR"));
         let good = std::fs::read(path).unwrap();
@@ -611,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_with_no_bytes_is_no_data() {
+    fn a_chunk_with_no_bytes_is_0_where_the_file_gives_no_no_data_value() {
         // The first tile's byte count set to 0, as a sparse file has it.
         let path = format!("{}/tests/data/lerc/lerc_zstd_f64.tif", env!("CARGO_MANIFEST_DIR"));
         let mut b = std::fs::read(path).unwrap();
@@ -623,11 +726,17 @@ mod tests {
         let size = if u16_at(&b, counts + 2) == 3 { 2 } else { 4 };
         let first = u32_at(&b, counts + 8);
         b[first..first + size].fill(0);
-        let r = geotiff::read(Cursor::new(b), "sparse").unwrap();
-        assert_eq!(r.value(0, 0, 0), None);
-        assert_eq!(r.value(0, 15, 15), None);
+        let r = geotiff::read(Cursor::new(b.clone()), "sparse").unwrap();
+        assert_eq!(r.nodata, None);
+        assert_eq!(r.value(0, 0, 0), Some(0.0));
+        assert_eq!(r.value(0, 15, 15), Some(0.0));
         assert_eq!(r.value(0, 16, 0), Some(4.0), "the next tile reads");
         assert_eq!(r.value(0, 0, 16), Some(-24.0));
+        // Its offset kept, the count of 0 says it is left out of a LERC file: it takes a sidecar's
+        // no-data value as one left out with no offset does.
+        let r = geotiff::read_with_nodata(Cursor::new(b), "sidecar", Some(-9999.0)).unwrap();
+        assert_eq!(r.bands[0].data[0], -9999.0);
+        assert_eq!((r.value(0, 0, 0), r.value(0, 16, 0)), (None, Some(4.0)));
     }
 }
 

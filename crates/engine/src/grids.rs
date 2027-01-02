@@ -6,8 +6,8 @@
 //! is only ever asked for here. The frame path may start a download (the session asks for the
 //! grids of the systems in use), but it runs on a thread of its own: a frame never waits for one.
 //!
-//! A file read on a thread of its own waits for its system's grids before its features are
-//! converted ([`crate::cmd::reads::ReadAhead::run_waiting_for_grids`]), so they land where the grid puts
+//! A file read on a thread of its own waits for its system's grids (and those of a conversion
+//! between two systems it makes) before its features are converted ([`crate::cmd::reads::ReadAhead::run_waiting_for_grids`]), so they land where the grid puts
 //! them. Elsewhere a download starts in the background, and the session says what it brought:
 //! rasters, streamed layers and the map follow at once, while a layer read whole before keeps the places
 //! it was given until it is opened again (it is held in longitude/latitude).
@@ -48,12 +48,21 @@ pub enum News {
     Got { name: String, bytes: usize },
     /// A grid couldn't be had, and why.
     Failed { name: String, error: String },
+    /// A contiguous batch ended; failures have their own notices.
+    Finished { grids: usize, bytes: u64 },
     /// News a session asked for too late to hear, counted ([`news_since`]).
     Missed(u64),
 }
 
 #[derive(Default)]
 struct State {
+    /// Byte counter shared with the download transport, retained until this batch ends.
+    progress: std::sync::Arc<crate::render::rustgis_tiles::cache::Progress>,
+    batch_active: bool,
+    batch_total: usize,
+    batch_done: usize,
+    batch_got: usize,
+    batch_bytes: u64,
     /// Grids being downloaded now.
     busy: HashSet<String>,
     /// Grids whose download failed this run: not tried again until the setting is turned on again.
@@ -102,6 +111,37 @@ impl State {
         out.extend(self.news.iter().filter(|(n, _)| *n > *seen).map(|(_, news)| news.clone()));
         *seen = self.told;
         out
+    }
+
+    /// Records a settled download before waking readers, including its final batch summary.
+    fn finish(&mut self, name: &str, outcome: Result<usize, String>) {
+        self.busy.remove(name);
+        self.batch_done += 1;
+        match outcome {
+            Ok(bytes) => {
+                self.bytes += bytes;
+                self.batch_got += 1;
+                self.batch_bytes += bytes as u64;
+                self.got.insert(name.to_string());
+                self.tell(News::Got { name: name.to_string(), bytes });
+            }
+            Err(error) => {
+                self.failed.insert(name.to_string());
+                self.tell(News::Failed { name: name.to_string(), error });
+            }
+        }
+        self.running = self.running.saturating_sub(1);
+        self.finish_batch();
+    }
+
+    /// Ends a batch only after every queued or running grid has settled.
+    fn finish_batch(&mut self) {
+        if self.batch_active && self.busy.is_empty() {
+            self.batch_active = false;
+            if self.batch_got > 0 {
+                self.tell(News::Finished { grids: self.batch_got, bytes: self.batch_bytes });
+            }
+        }
     }
 
     /// The setting turned on: this run's failures are tried again, and the limits start over.
@@ -159,6 +199,13 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
+/// Current batch progress: settled grids, total grids, bytes received, and whether it is active.
+/// Native downloads count bytes as they arrive; browser downloads count them on completion.
+pub fn progress() -> (usize, usize, u64, bool) {
+    let s = lock();
+    (s.batch_done, s.batch_total, s.progress.received().max(s.batch_bytes), s.batch_active)
+}
+
 /// How many times downloads were turned on this run: a download said before is said again after.
 pub fn turns() -> u64 {
     lock().turns
@@ -196,16 +243,28 @@ pub fn take_news() -> Vec<News> {
 /// gives the names of those it started or that were already on their way: none when downloads are
 /// off, and none for a grid that failed or arrived this run.
 pub fn want(crs: Crs) -> Vec<String> {
-    want_in(crs, false)
+    want_in(&crs::GridsOf::System(crs), false)
 }
 
-/// [`want`]; `first`: ahead of the grids queued before, for a read waiting for them.
-fn want_in(crs: Crs, first: bool) -> Vec<String> {
+/// [`want`] for a direct operation between two systems, whose grids are those a conversion between
+/// them needs beyond each one's own, or for a conversion of heights.
+pub fn want_of(of: &crs::GridsOf) -> Vec<String> {
+    want_in(of, false)
+}
+
+/// [`want_of`]; `first`: ahead of the grids queued before, for a read waiting for them.
+fn want_in(of: &crs::GridsOf, first: bool) -> Vec<String> {
     if !enabled() {
         return Vec::new();
     }
+    want_grids(of.missing(), first)
+}
+
+/// Queues `grids` that aren't on their way or settled, and gives the names of those started or
+/// already on their way; `first`: ahead of the grids queued before.
+fn want_grids(grids: Vec<MissingGrid>, first: bool) -> Vec<String> {
     let mut coming = Vec::new();
-    for grid in crs::missing_grids(crs) {
+    for grid in grids {
         match claim(&grid.name) {
             Claim::Mine => {
                 coming.push(grid.name.clone());
@@ -240,6 +299,7 @@ fn next() {
         let Some(grid) = grid else { break };
         start(grid);
     }
+    lock().finish_batch();
     // Those dropped or refused on the way: their waiters see it.
     state().1.notify_all();
 }
@@ -292,6 +352,15 @@ impl State {
             self.tell(News::Failed { name: name.to_string(), error });
             return Claim::Settled;
         }
+        if !self.batch_active {
+            self.batch_active = true;
+            self.batch_total = 0;
+            self.batch_done = 0;
+            self.batch_got = 0;
+            self.batch_bytes = 0;
+            self.progress = Default::default();
+        }
+        self.batch_total += 1;
         self.started += 1;
         self.busy.insert(name.to_string());
         Claim::Mine
@@ -306,8 +375,10 @@ impl State {
             if !on {
                 self.busy.remove(&grid.name);
                 self.started = self.started.saturating_sub(1);
+                self.batch_total = self.batch_total.saturating_sub(1);
             } else if self.bytes >= MAX_BYTES {
                 self.busy.remove(&grid.name);
+                self.batch_done += 1;
                 self.failed.insert(grid.name.clone());
                 self.tell(News::Failed { name: grid.name, error: limit_text() });
             } else {
@@ -345,19 +416,7 @@ fn limit_text() -> String {
 /// Records how `name`'s download went, and wakes those waiting for it.
 fn finish(name: &str, outcome: Result<usize, String>) {
     let mut s = lock();
-    s.busy.remove(name);
-    match outcome {
-        Ok(bytes) => {
-            s.bytes += bytes;
-            s.got.insert(name.to_string());
-            s.tell(News::Got { name: name.to_string(), bytes });
-        }
-        Err(error) => {
-            s.failed.insert(name.to_string());
-            s.tell(News::Failed { name: name.to_string(), error });
-        }
-    }
-    s.running = s.running.saturating_sub(1);
+    s.finish(name, outcome);
     drop(s);
     state().1.notify_all();
     rustgis_map::source::wake();
@@ -525,10 +584,11 @@ fn start(grid: MissingGrid) {
 fn fetch_now(grid: &MissingGrid) {
     let got = std::panic::catch_unwind(|| {
         let download = *download().read().unwrap_or_else(|e| e.into_inner());
-        let bytes = download(&grid.url, MAX_GRID, DOWNLOAD_TIMEOUT)?;
+        let progress = lock().progress.clone();
+        let bytes = crate::render::rustgis_tiles::cache::with_progress(Some(progress), || download(&grid.url, MAX_GRID, DOWNLOAD_TIMEOUT))?;
         keep(&grid.name, &bytes).map(|()| bytes.len())
     })
-    .unwrap_or_else(|_| Err("the download stopped unexpectedly".into()));
+    .unwrap_or_else(|payload| Err(crate::bug("the download", payload.as_ref())));
     finish(&grid.name, got);
 }
 
@@ -556,13 +616,14 @@ fn start(grid: MissingGrid) {
     );
 }
 
-/// Gets the grids `crs` needs before a file in it is read ([`crs::set_grid_waiter`]): each one
-/// missing is downloaded on a thread of its own, or was already on its way, and the read waits for
-/// them, then asks again, as the next operation's grids come up where the first's don't reach. It
-/// waits at most [`WAIT`] in all, for all the systems of one read, and stops waiting when its read is cancelled; the downloads go
-/// on, and what they bring is said and used from then on.
+/// Gets the grids a system needs before a file in it is read, or a conversion between two systems
+/// needs before it is made ([`crs::set_grid_waiter`]): each one missing is downloaded on a thread
+/// of its own, or was already on its way, and the read waits for them, then asks again, as the
+/// next operation's grids come up where the first's don't reach. It waits at most [`WAIT`] in
+/// all, for all the systems and pairs of one read, and stops waiting when its read is cancelled;
+/// the downloads go on, and what they bring is said and used from then on.
 #[cfg(not(target_arch = "wasm32"))]
-fn wait_for(crs: Crs, read: u64) {
+fn wait_for(of: &crs::GridsOf, read: u64) {
     thread_local! {
         /// The read waited for on this thread, and when its wait ends: one for all its systems.
         static DEADLINE: std::cell::Cell<Option<(u64, web_time::Instant)>> = const { std::cell::Cell::new(None) };
@@ -580,7 +641,7 @@ fn wait_for(crs: Crs, read: u64) {
     let control = rustgis_analysis::control::current();
     // A few rounds at most: each brings the grids the operation chosen after the last needs.
     for _ in 0..4 {
-        let coming = want_in(crs, true);
+        let coming = want_in(of, true);
         if coming.is_empty() {
             return;
         }
@@ -610,8 +671,8 @@ pub fn news_texts(news: &[News]) -> Vec<(String, bool)> {
     let mut count = 0;
     for n in news {
         match n {
-            News::Missed(_) => {}
-            News::Got { name, bytes } => got.push(format!("{name} ({})", size_text(*bytes))),
+            News::Missed(_) | News::Finished { .. } => {}
+            News::Got { name, bytes } => got.push(format!("{name} ({})", size_text(*bytes as u64))),
             News::Failed { name, error } => {
                 count += 1;
                 match why.iter_mut().find(|(e, _)| e == error) {
@@ -659,14 +720,43 @@ pub fn news_texts(news: &[News]) -> Vec<(String, bool)> {
     out
 }
 
-fn size_text(bytes: usize) -> String {
-    let mb = bytes as f64 / 1_000_000.0;
-    if mb >= 1.0 { format!("{mb:.1} MB") } else { format!("{} KB", bytes.div_ceil(1000)) }
+/// Download sizes in decimal units; rounding small amounts up keeps received bytes visible.
+/// Accepts the batch counters directly without narrowing them through `usize`.
+pub fn size_text(bytes: u64) -> String {
+    let kb = bytes.div_ceil(1000);
+    if kb < 1000 { format!("{kb} KB") } else { format!("{:.1} MB", bytes as f64 / 1_000_000.0) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A completion is emitted once per batch, after its last grid settles, with only
+    /// successfully retained bytes counted; a later batch starts with fresh counters.
+    #[test]
+    fn batch_summary_waits_for_all_grids_and_counts_successes() {
+        let mut s = State::default();
+        assert!(matches!(s.claim("a.tif", true), Claim::Mine));
+        assert!(matches!(s.claim("b.tif", true), Claim::Mine));
+        s.finish("a.tif", Ok(123_456));
+        assert_eq!(s.news_since(&mut 0), [News::Got { name: "a.tif".into(), bytes: 123_456 }]);
+        s.finish("b.tif", Err("HTTP 404".into()));
+        s.finish_batch();
+        assert_eq!(
+            s.news_since(&mut 0),
+            [
+                News::Got { name: "a.tif".into(), bytes: 123_456 },
+                News::Failed { name: "b.tif".into(), error: "HTTP 404".into() },
+                News::Finished { grids: 1, bytes: 123_456 }
+            ]
+        );
+        assert!(!s.batch_active);
+        assert!(matches!(s.claim("c.tif", true), Claim::Mine));
+        assert_eq!((s.batch_total, s.batch_done, s.batch_got, s.batch_bytes), (1, 0, 0, 0));
+        let mut seen = s.told;
+        s.finish("c.tif", Err("HTTP 404".into()));
+        assert_eq!(s.news_since(&mut seen), [News::Failed { name: "c.tif".into(), error: "HTTP 404".into() }]);
+    }
 
     #[test]
     fn only_plain_names_are_kept() {
@@ -804,5 +894,11 @@ mod tests {
         );
         assert_eq!(said[0].0.matches("at most 16").count(), 1, "{said:?}");
         assert_eq!(size_text(12_345_678), "12.3 MB");
+        assert_eq!(size_text(13_442), "14 KB");
+        assert_eq!(size_text(999_000), "999 KB");
+        assert_eq!(size_text(999_999), "1.0 MB");
+        assert_eq!(size_text(1), "1 KB");
+        assert_eq!(size_text(0), "0 KB");
+        assert_eq!(size_text(5_000_000_000), "5000.0 MB");
     }
 }

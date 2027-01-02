@@ -218,6 +218,22 @@ fn assistant_note_translations_are_real_when_available() {
     }
 }
 
+/// Provider preset descriptions reach `tl!` as variables, so no literal flags them: when a catalog
+/// has one, it is a translation, not the English kept. Labels are left out: most are product
+/// names (Google Gemini, OpenRouter), which stay in English.
+#[test]
+fn assistant_preset_translations_are_real_when_available() {
+    for l in &LANGUAGES[1..] {
+        let (m, _) = parse(l.source);
+        for preset in rustgis_assistant::provider::PRESETS {
+            let key = preset.description;
+            if let Some(tr) = m.get(key) {
+                assert_ne!(tr, key, "{}: {key:?} isn't translated", l.code);
+            }
+        }
+    }
+}
+
 #[test]
 fn skills_controls_are_in_every_catalog() {
     let keys = [
@@ -365,6 +381,7 @@ fn context_lookup_fallback_macros_and_formatted_values() {
         script: Script::Alphabetic,
         source: "Open\tDefault\nverb\tOpen\tÖffnen\nstate\tOpen\tOffen\ncount\t{n} open\t{n} offen\nrtl\tOpen\tباز RustGIS\n",
         catalog: OnceLock::new(),
+        letters: OnceLock::new(),
         visual: OnceLock::new(),
     };
     let lang = Lang(&INFO);
@@ -384,4 +401,93 @@ fn context_lookup_fallback_macros_and_formatted_values() {
     });
     set_current(previous);
     result.unwrap();
+}
+
+/// Script marks, punctuation and numerals are required even when they are not alphabetic.
+#[test]
+fn catalog_coverage_keeps_script_marks_punctuation_and_numerals() {
+    for (code, marks) in [("bn", "়্।০"), ("lo", "່້໊໋໌ໍ"), ("fa", "ًِٔ،؛؟۰")] {
+        let lang = Lang::from_code(code).unwrap();
+        for mark in marks.chars() {
+            assert!(lang.0.source.contains(mark), "{code}: fixture mark is not in this catalog");
+            assert!(lang.letters().contains(&mark), "{code}: omitted U+{:04X}", u32::from(mark));
+        }
+    }
+}
+
+/// A message that puts a name first in English starts with Persian text, so a Latin name in it
+/// doesn't turn the line left to right, which would lay its Persian out backwards.
+#[test]
+fn persian_messages_with_a_latin_name_first_are_laid_out_right_to_left() {
+    let previous = current();
+    set_current(Lang::from_code("fa").unwrap());
+    let said: Vec<(&str, String)> = [
+        ("{tool} was cancelled", "tool"),
+        ("{what} was left: {why}", "what"),
+        ("{what} failed unexpectedly, a bug in RustGIS (incident {id}). The details are in Messages; please include them in a bug report", "what"),
+        ("{layer}: {added} added, {modified} changed, {deleted} deleted", "layer"),
+        ("{name} (download)", "name"),
+        ("{name} is off: its tab and commands are hidden.", "name"),
+        ("{id} wasn't loaded: {error}", "id"),
+        ("{url}: only HTTPS addresses are allowed", "url"),
+        ("{box}: '{text}' isn't a number", "box"),
+    ]
+    .map(|(template, name)| (template, fmt_raw(template, &[(name, "Buffer")])))
+    .to_vec();
+    set_current(previous);
+    for (template, text) in said {
+        assert!(text.contains("Buffer"), "{template}: {text}");
+        assert!(rustgis_engine::data::display_marks::back_to_front(&text), "{template}: {text}");
+    }
+}
+
+#[test]
+fn fitted_cache_bounds_total_bytes_and_skips_oversized_strings() {
+    let mut cache = FittedCache::default();
+    let keep_key = ("سلام".to_owned(), 200, 1, 0);
+    cache.insert(keep_key.clone(), "سلام".to_owned());
+    assert_eq!(cache.map.len(), 1);
+    let kept_bytes = cache.bytes;
+
+    // Strings larger than FITTED_MAX_ENTRY_BYTES (up to FITTED_MAX_BYTES total) reuse a single
+    // oversized slot without entering or evicting the main map; resizing replaces that one slot.
+    let huge = "س".repeat(FITTED_MAX_ENTRY_BYTES + 16);
+    cache.insert((huge.clone(), 200, 1, 0), huge.clone());
+    assert_eq!(cache.map.len(), 1);
+    assert_eq!(cache.bytes, kept_bytes);
+    assert!(cache.map.contains_key(&keep_key));
+    assert_eq!(cache.get(&huge, 200, 1, 0), Some(&huge));
+    cache.insert((huge.clone(), 208, 1, 0), huge.clone());
+    assert_eq!(cache.get(&huge, 200, 1, 0), None);
+    assert_eq!(cache.get(&huge, 208, 1, 0), Some(&huge));
+
+    // Strings whose key + value exceed FITTED_MAX_BYTES are not cached at all.
+    let giant = "س".repeat(FITTED_MAX_BYTES);
+    cache.insert((giant.clone(), 200, 1, 0), giant.clone());
+    assert_eq!(cache.get(&giant, 200, 1, 0), None);
+    assert_eq!(cache.get(&huge, 208, 1, 0), Some(&huge));
+
+    // Repeated width buckets for a large-but-cacheable string stay within FITTED_MAX_BYTES.
+    let chunk = "ا".repeat(FITTED_MAX_ENTRY_BYTES / 2);
+    for bucket in 0..40u64 {
+        cache.insert((chunk.clone(), bucket * 8, 1, 0), chunk.clone());
+        assert!(cache.bytes <= FITTED_MAX_BYTES, "cache exceeded byte cap: {}", cache.bytes);
+        assert!(cache.map.len() <= FITTED_MAX_ENTRIES, "cache exceeded entry cap: {}", cache.map.len());
+    }
+
+    // Overwriting an existing key when at entry capacity updates in place without evicting others.
+    cache.clear();
+    for i in 0..FITTED_MAX_ENTRIES {
+        cache.insert((format!("سلام {i}"), 200, 1, 0), format!("ردیف {i}"));
+    }
+    assert_eq!(cache.map.len(), FITTED_MAX_ENTRIES);
+    let before_bytes = cache.bytes;
+    let overwrite_key = ("سلام 0".to_owned(), 200, 1, 0);
+    let old_val_len = "ردیف 0".len();
+    let new_val = "ردیف به‌روزشده 0".to_owned();
+    let new_val_len = new_val.len();
+    cache.insert(overwrite_key.clone(), new_val.clone());
+    assert_eq!(cache.map.len(), FITTED_MAX_ENTRIES, "overwrite should not evict other entries");
+    assert_eq!(cache.map.get(&overwrite_key), Some(&new_val));
+    assert_eq!(cache.bytes, before_bytes - old_val_len + new_val_len);
 }

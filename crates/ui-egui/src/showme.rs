@@ -31,11 +31,12 @@ pub struct ShowMe {
 }
 
 /// Ribbon buttons that open a dialog for a command, rather than running it: the dialog's name.
-const DIALOGS: &[(&str, &str)] = &[("select.byAttributes", "selectByAttributes"), ("map.goToXY", "goToXY")];
+const DIALOGS: &[(&str, &str)] =
+    &[("select.byAttributes", "selectByAttributes"), ("map.goToXY", "goToXY"), ("edit.addPoint", "createPointXY")];
 
 /// Starts showing where a step's command is; returns what to tell the user.
 pub fn start(app: &mut RustGisApp, st: &TaskStep) -> String {
-    let id = st.command.as_str();
+    let id = crate::keymap::current_id(&st.command);
     if matches!(id, "layer.color" | "layer.outline" | "layer.lineStrokes" | "layer.fillLayers" | "layer.symbology" | "layer.transparency") {
         // Making the step's layer the active one is what shows its symbology. It runs on the
         // session directly, so a recording doesn't keep it as a step.
@@ -57,7 +58,7 @@ pub fn start(app: &mut RustGisApp, st: &TaskStep) -> String {
         return why;
     }
     let spec = app.session.registry.get(id);
-    let label = spec.map_or_else(|| id.to_string(), |c| tl!(c.label).to_string());
+    let label = crate::keymap::label(app, id, &Value::Null);
     let (target, key, fallback) = match id {
         "gp.run" => {
             let Some(tool) = st.params.get("tool").filter(|t| t.is_string()).cloned() else {

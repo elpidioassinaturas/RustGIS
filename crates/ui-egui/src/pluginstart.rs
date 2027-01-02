@@ -7,6 +7,10 @@
 //!
 //! A command that isn't a plugin's, asked for during the wait, runs first. One that replaces the
 //! project takes the commands waiting with it, and says so: they name the old project's layers.
+//!
+//! A plugin command's `cube.reduce` or `cube.trend` on a STAC collection doesn't hold the frame
+//! for its slices either (#3183): they are read on a thread, shown in the status bar with their
+//! progress and Cancel, and the command runs again once they have landed (`run_again`).
 
 use crate::{RustGisApp, i18n};
 use serde_json::Value;
@@ -97,6 +101,7 @@ pub(crate) fn run_next(app: &mut RustGisApp, ctx: &egui::Context) {
     if dialog {
         crate::plugindialog::answered(app, &start.id, &answer);
     }
+    crate::pluginpanel::open_if_asked(app, &start.id, &answer);
     app.ui.plugin_start.clicks_stale = !held && began.elapsed() >= STALE_AFTER;
 }
 
@@ -115,6 +120,7 @@ pub(crate) fn run_again(app: &mut RustGisApp, ctx: &egui::Context) {
     let ran = app.session.poll_plugin_retries();
     for (id, answer) in &ran {
         crate::plugindialog::answered(app, id, answer);
+        crate::pluginpanel::not_opened_after_waiting(app, id, answer);
     }
     if !ran.is_empty() && !held && began.elapsed() >= STALE_AFTER {
         app.ui.plugin_start.clicks_stale = true;
@@ -140,11 +146,12 @@ pub(crate) fn running(app: &RustGisApp) -> Option<String> {
     Some(i18n::fmt("Running {command}…", &[("command", &title(app, id))]))
 }
 
-/// A plugin command as the user knows it: `BrasilData: Solos`.
-fn title(app: &RustGisApp, id: &str) -> String {
+/// A plugin command as the user knows it: `BrasilData: Solos`; another command by its label.
+pub(crate) fn title(app: &RustGisApp, id: &str) -> String {
     let plugin = rustgis_engine::plugins::split_id(id).and_then(|(plugin, item)| Some((rustgis_engine::plugins::get(plugin)?, item)));
     plugin.map_or_else(
-        || id.to_string(),
+        // A command of the app's own (a data cube summary asked for directly, #3883): its label.
+        || app.session.registry.get(id).map_or_else(|| id.to_string(), |c| tl_raw!(c.label).to_string()),
         |(p, item)| {
             let m = &p.manifest;
             let label = m.commands.iter().find(|c| c.id == item).map_or(item, |c| m.translate(app.lang().code(), &c.label));
@@ -201,9 +208,215 @@ mod tests {
         json!({"op": "layer.rename", "params": {"layer": from, "name": to}})
     }
 
+    #[test]
+    fn separate_downloads_each_frame_their_own_points() {
+        let _turn = crate::fetching::turn();
+        use rustgis_engine::render::rustgis_tiles::cache;
+        use std::sync::{Arc, Mutex};
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let callbacks = held.clone();
+        cache::set_fetcher(move |_, done| callbacks.lock().unwrap().push(done));
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        for (name, rows) in [("West", "-62,0\n-60,2\n-58,0"), ("East", "58,2\n60,0\n62,2\n60,4")] {
+            let url = format!("https://example.org/{name}.csv");
+            app.add_url(&json!({"url":url,"name":name,"x":"east","y":"north","zoom":true}), None, None).unwrap();
+            let done = held.lock().unwrap().pop().unwrap();
+            done(Ok(format!("east,north\n{rows}\n").into_bytes()));
+            app.poll_data_downloads();
+            assert!(app.session.map().layer_by_name(name).is_some());
+            let center = app.session.map().camera.center.x;
+            assert!(if name == "West" { center < 0.0 } else { center > 0.0 }, "{name}: {center}");
+        }
+    }
+
+    #[test]
+    fn link_downloads_frame_once_in_landing_order() {
+        let _turn = crate::fetching::turn();
+        use rustgis_engine::render::rustgis_tiles::cache;
+        use std::sync::{Arc, Mutex};
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let callbacks = held.clone();
+        cache::set_fetcher(move |_, done| callbacks.lock().unwrap().push(done));
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let saved = serde_json::to_string(&app.session.project).unwrap();
+        let west = "https://example.org/west.csv".to_string();
+        let east = "https://example.org/east.csv".to_string();
+        let land = |app: &mut RustGisApp, index: usize, rows: &str| {
+            let done = held.lock().unwrap().remove(index);
+            done(Ok(format!("longitude,latitude\n{rows}\n").into_bytes()));
+            app.poll_data_downloads();
+            app.session.map().camera
+        };
+        app.add_link_data(vec![west.clone(), east.clone()], true);
+        let east_view = land(&mut app, 1, "58,2\n62,4");
+        assert!(east_view.center.x > 0.0);
+        // A separate add of the very same address is not part of the link.
+        app.add_url(&json!({"url":west,"zoom":true}), None, None).unwrap();
+        let west_view = land(&mut app, 1, "-62,0\n-58,2");
+        assert!(west_view.center.x < 0.0);
+        assert_eq!(land(&mut app, 0, "-45,0\n-41,2"), west_view);
+        assert_eq!(app.session.map().layers.len(), 3);
+        app.add_link_data(vec![east.clone()], false);
+        assert_eq!(land(&mut app, 0, "58,2\n62,4"), west_view);
+        app.add_link_data(vec![east.clone(), west.clone()], true);
+        assert_eq!(land(&mut app, 0, "58,2\n62,4"), east_view);
+        assert_eq!(land(&mut app, 0, "-62,0\n-58,2"), east_view);
+
+        assert!(app.ui.data_links.is_empty());
+        app.add_link_data(vec![west.clone(), east.clone()], true);
+        let fail = held.lock().unwrap().remove(0);
+        fail(Err("no data".into()));
+        app.poll_data_downloads();
+        assert_eq!(app.ui.data_links.len(), 1);
+        assert!(land(&mut app, 0, "-62,0\n-58,2").center.x < 0.0);
+        assert!(app.ui.data_links.is_empty());
+        for (command, params) in [("project.new", Value::Null), ("project.openText", json!({"text":saved}))] {
+            app.add_link_data(vec![west.clone(), east.clone()], true);
+            assert!(land(&mut app, 0, "-62,0\n-58,2").center.x < 0.0);
+            app.run(command, params).unwrap();
+            assert!(app.ui.data_links.is_empty());
+            let initial = app.session.map().camera;
+            assert_eq!(land(&mut app, 0, "58,2\n62,4"), initial);
+            assert!(app.session.map().layers.is_empty());
+            app.add_url(&json!({"url":east,"zoom":true}), None, None).unwrap();
+            assert!(land(&mut app, 0, "58,2\n62,4").center.x > 0.0);
+        }
+    }
+
+    /// A file read in place (a COG, a PMTiles archive) is one of its link's files: it zooms the map
+    /// only when none before it did, and none after it does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn files_read_in_place_zoom_with_the_rest_of_their_link() {
+        let _turn = crate::fetching::turn();
+        use rustgis_engine::render::rustgis_tiles::cache;
+        use std::sync::{Arc, Mutex};
+        let cog = rustgis_engine::data::raster::cog::example(512, 256);
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let callbacks = held.clone();
+        cache::set_fetcher(move |url, done| {
+            let url = cache::split_download_limit(&url).0.to_string();
+            let Some((address, range)) = url.split_once("#rustgis-range=") else {
+                return callbacks.lock().unwrap().push(done);
+            };
+            if !address.ends_with(".tif") {
+                return; // The archive's header never comes.
+            }
+            let mut ends = range.split(['-', ',']).filter_map(|n| n.parse::<usize>().ok());
+            let (first, last) = (ends.next().unwrap_or(0), ends.next().unwrap_or(usize::MAX));
+            let end = last.saturating_add(1).min(cog.len());
+            done(Ok(cog.get(first..end).unwrap_or_default().to_vec()));
+        });
+        cache::set_header(|_, _, done| done(Ok(cache::Head::default())));
+        let started = |files: &[&str]| {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.add_link_data(files.iter().map(|f| format!("https://example.org/{f}")).collect(), true);
+            app
+        };
+        let csv = |app: &mut RustGisApp| {
+            let done = held.lock().unwrap().remove(0);
+            done(Ok(b"longitude,latitude\n-62,0\n-58,2\n".to_vec()));
+            app.poll_data_downloads();
+            app.session.map().camera
+        };
+        let in_place = |app: &mut RustGisApp| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !app.ui.cog_probes.is_empty() {
+                assert!(std::time::Instant::now() < deadline, "the raster didn't land: {:?}", app.session.notices);
+                app.poll_data_downloads();
+                std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the probe lands off the frame
+            }
+            app.session.map().camera
+        };
+        // The raster first: the points leave its view.
+        let mut app = started(&["place-a.tif", "west-a.csv"]);
+        let first = app.session.map().camera;
+        let raster = in_place(&mut app);
+        assert_ne!(raster, first, "{:?}", app.session.notices);
+        assert_eq!(csv(&mut app), raster);
+        assert_eq!(app.session.map().layers.len(), 2);
+        assert!(app.ui.data_links.is_empty());
+        // An archive that goes on another map than the one in view, a drawing's, has moved
+        // nothing yet: the points still zoom. A raster there has.
+        let beside_a_drawing = |files: [&str; 2]| {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.run("layer.addDataText", json!({"text": "longitude,latitude\n1,2\n", "fileName": "drawing.csv"})).unwrap();
+            app.session.map_mut().projection = rustgis_engine::map::Projection::Engineering;
+            app.add_link_data(files.map(|f| format!("https://example.org/{f}")).to_vec(), true);
+            app
+        };
+        let mut app = beside_a_drawing(["other.pmtiles", "west-o.csv"]);
+        assert_eq!(app.session.project.maps.len(), 2, "{:?}", app.session.notices);
+        let waiting = app.session.map().camera;
+        assert_ne!(csv(&mut app), waiting);
+        let mut app = beside_a_drawing(["place-o.tif", "west-p.csv"]);
+        let raster = in_place(&mut app);
+        assert_eq!(app.session.project.maps.len(), 2, "{:?}", app.session.notices);
+        assert_eq!(csv(&mut app), raster);
+        // The points first: the raster leaves theirs. (Its probe isn't looked at meanwhile.)
+        let mut app = started(&["place-b.tif", "west-b.csv"]);
+        let waiting = std::mem::take(&mut app.ui.cog_probes);
+        let points = csv(&mut app);
+        assert!(points.center.x < 0.0 && points != raster);
+        app.ui.cog_probes = waiting;
+        assert_eq!(in_place(&mut app), points);
+        assert_eq!(app.session.map().layers.len(), 2);
+
+        // An archive whose header hasn't come leaves the zoom to the next file, and one that has
+        // framed the map meanwhile doesn't.
+        let mut app = started(&["tiles-a.pmtiles", "west-c.csv"]);
+        assert!(csv(&mut app).center.x < 0.0, "{:?}", app.session.notices);
+        let mut app = started(&["tiles-b.pmtiles", "west-d.csv"]);
+        app.session.map_mut().camera.center.x += 1000.0;
+        let framed = app.session.map().camera;
+        assert_eq!(csv(&mut app), framed);
+    }
+
+    #[test]
+    fn link_downloads_keep_their_group_after_a_header_probe() {
+        let _turn = crate::fetching::turn();
+        use rustgis_engine::render::rustgis_tiles::cache;
+        use std::sync::{Arc, Mutex};
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let callbacks = held.clone();
+        cache::set_fetcher(move |_, done| callbacks.lock().unwrap().push(done));
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let west = "https://example.org/probe-west.csv".to_string();
+        // An address with no extension falls back to downloading the whole file.
+        cache::set_header(|_, _, done| done(Ok(cache::Head::default())));
+        app.add_link_data(vec!["https://example.org/probe-east".into(), west.clone()], true);
+        assert_eq!(app.ui.cog_probes.len(), 1);
+        let header = held.lock().unwrap().remove(0);
+        header(Err("no header".into()));
+        app.poll_data_downloads();
+        assert!(app.ui.cog_probes.is_empty());
+        let first = held.lock().unwrap().remove(0);
+        first(Ok(b"longitude,latitude\n-62,0\n-58,2\n".to_vec()));
+        app.poll_data_downloads();
+        let camera = app.session.map().camera;
+        assert!(camera.center.x < 0.0);
+        let second = held.lock().unwrap().remove(0);
+        second(Ok(br#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[60,4]}}"#.to_vec()));
+        app.poll_data_downloads();
+        assert_eq!(app.session.map().layers.len(), 2);
+        assert_eq!(app.session.map().camera, camera);
+        assert!(app.ui.data_links.is_empty());
+
+        app.add_link_data(vec![west.clone(), west], true);
+        app.cancel_download(app.ui.downloads[0].id);
+        let last = held.lock().unwrap().pop().unwrap();
+        last(Err("no data".into()));
+        app.poll_data_downloads();
+        assert!(app.ui.data_links.is_empty());
+    }
+
     /// Queued plugins leave owned URL requests to the app; string zoom options survive delivery.
+    // The engine's hook letting plugins reach the test server exists only in debug test builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn queued_plugin_downloads_keep_their_claim_and_zoom() {
+        // The plugin's downloads come from this computer (a test server or address).
+        rustgis_engine::cmd::plugins::fetch::plugins_reach_this_computer();
         let _turn = crate::fetching::turn();
         use rustgis_engine::render::rustgis_tiles::cache;
         use std::sync::{Arc, Mutex};
@@ -237,9 +450,6 @@ mod tests {
             assert_eq!(request.params(), &expected, "the claim preserves the caller's options, anonymous reads and engine receipt");
             let app = h.state_mut();
             app.session.map_mut().camera = camera;
-            // "yes" lands after a link has zoomed: its claimed text still reads as true, so the
-            // view is kept rather than the download refused (#1600).
-            app.ui.link_zoomed = zoom == "yes";
             app.add_url(request.params(), Some(request), None).unwrap();
             let (asked, done) = held.lock().unwrap().pop().unwrap();
             let (asked, limit) = cache::split_download_limit(&asked);
@@ -256,16 +466,28 @@ mod tests {
             // Text it can't read is read as false and said (#1600); the rest says nothing of it.
             let unread = app.session.notices_since(mark).iter().filter(|n| n.text.contains("zoom = \"auto\" (read as false)")).count();
             assert_eq!(unread, usize::from(zoom == "auto"), "{zoom}: {:?}", app.session.notices_since(mark));
-            if matches!(zoom, "false" | "yes" | "auto") {
-                assert_eq!(app.session.map().camera, camera, "false, unreadable text, and a later link, keep the view");
+            if matches!(zoom, "false" | "auto") {
+                assert_eq!(app.session.map().camera, camera, "false and unreadable text keep the view");
             } else {
-                assert!(app.session.map().camera.res < camera.res, "true and on frame the new points");
-                assert!(app.ui.link_zoomed);
+                assert!(app.session.map().camera.res < camera.res, "true, on and yes frame the new points");
             }
             assert!(app.ui.downloads.is_empty());
             assert!(!app.session.notices_since(mark).iter().any(|n| n.error), "{:?}", app.session.notices_since(mark));
         }
         plugins::unload("ui-queued-url");
+    }
+
+    /// A queued plugin command's parameters are put back in logical order, as any command's are.
+    #[test]
+    fn a_queued_command_keeps_logical_order() {
+        let mut h = launch("ui-pinned-marks");
+        // No Persian font is needed to read the layer's name.
+        h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+        let shown = crate::i18n::display("رود Streams");
+        h.state_mut().run_by_user("plugin:ui-pinned-marks/f", rename("Rivers", &shown)).unwrap();
+        h.run();
+        assert!(h.state().session.map().layer_by_name("رود Streams").is_some());
+        plugins::unload("ui-pinned-marks");
     }
 
     /// The delay never transfers an admitted command to another load with the same plugin id.
@@ -363,6 +585,36 @@ mod tests {
         ask(&mut app, id, json!({"op": "layer.addUrl", "params": {"url": "https://x.org/b.csv"}})).unwrap();
         assert_eq!(app.ui.plugin_start.waiting.len(), 1);
         plugins::unload("ui-again-asked");
+    }
+
+    /// A summary a plugin command left to read off the frame shows in the status bar, naming the
+    /// command, with its progress; its Cancel stops it, and the window answers meanwhile (#3183).
+    #[test]
+    fn a_summary_read_off_the_frame_shows_with_its_cancel() {
+        let mut h = launch("ui-summary");
+        let id = h.state_mut().session.start_test_summary("plugin:ui-summary/f");
+        h.step();
+        h.step();
+        let _ = h.get_by_label_contains("Reading for Test ui-summary: Forward");
+        // Its progress, told from its thread.
+        let started = web_time::Instant::now();
+        while h.state().session.plugin_summaries()[0].done == 0 && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5)); // test-wait: the read's thread tells its progress when it starts
+        }
+        assert_eq!(h.state().session.plugin_summaries()[0].done, 1);
+        h.get_by_label("Cancel").click();
+        h.step();
+        assert!(h.state().session.plugin_summaries().iter().all(|s| s.id == id && s.cancelled));
+        // It stops between slices, and is gone from the status bar.
+        let started = web_time::Instant::now();
+        while !h.state().session.plugin_summaries().is_empty() && started.elapsed() < Duration::from_secs(30) {
+            h.step();
+            std::thread::sleep(Duration::from_millis(5)); // test-wait: the cancelled read ends on its thread, polled as the frame loop polls it
+        }
+        assert!(h.state().session.plugin_summaries().is_empty());
+        h.step();
+        assert!(h.query_by_label_contains("Reading for").is_none());
+        plugins::unload("ui-summary");
     }
 
     /// Clicks are dropped once, after a long run; what the pointer did otherwise stays.
@@ -512,6 +764,46 @@ mod tests {
         }
         plugins::unload("ui-again-net");
         plugins::unload("ui-again");
+    }
+
+    /// A command that adds data by address answers once its download lands, run again: an answer
+    /// asking for its panel then opens nothing (the run may not be the user's), and says so.
+    #[test]
+    fn a_command_run_again_asking_for_its_panel_says_it_did_not_open() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::isolate_account_test("pluginstart::tests::a_command_run_again_asking_for_its_panel_says_it_did_not_open") {
+            return;
+        }
+        let mut h = launch("ui-again-open-host");
+        let id = "ui-again-open";
+        let url = "https://x.org/open.csv";
+        let mut m: Value = serde_json::from_str(&plugins::testing::panel_manifest(id)).unwrap();
+        m["permissions"] = json!(["edit", "network"]);
+        m["commands"].as_array_mut().unwrap().push(json!({"id": "u", "label": "Show Panel"}));
+        let module = plugins::testing::wasm_calling_then_answering(
+            &json!({"op": "layer.addUrl", "params": {"url": url}}),
+            &json!({"panel": {"open": true}}),
+        );
+        let zip = plugins::testing::zip_of(&[("plugin.json", m.to_string().as_bytes()), ("plugin.wasm", &module)]);
+        plugins::load(plugins::Package::from_zip(&zip).unwrap(), "test").unwrap();
+        let first = h.state_mut().run(&plugins::command_id(id, "u"), json!({})).unwrap();
+        assert_eq!(first["pending"], true, "{first}");
+        // Taken before a frame would: it would start the download.
+        let taken = h.state_mut().session.take_url_requests();
+        let [request] = taken.as_slice() else { panic!("one download asked for: {}", taken.len()) };
+        let download = h.state_mut().session.download_started_for(request).unwrap();
+        h.step();
+        let mark = h.state().session.notice_mark();
+        let landed = crate::serviceui::Landed { id: download, url: url.into(), params: request.params().clone(), origin: None };
+        h.state_mut().add_landed(landed, b"name,lon,lat\nA,10,50\n".to_vec());
+        h.step();
+        assert!(!h.state().session.plugin_retries_waiting(), "it ran again");
+        let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        let text = "Test ui-again-open asked to show its panel, but a panel opens only for a command that answers at once, not after waiting for the web: open it from its ribbon button.";
+        assert_eq!(said.iter().filter(|t| t.as_str() == text).count(), 1, "{said:?}");
+        assert_ne!(h.state().ui.right, Some(crate::RightPane::Plugin), "nothing opened");
+        plugins::unload(id);
+        plugins::unload("ui-again-open-host");
     }
 
     /// The frame that runs a command drops the clicks held for it in the next one, which has to

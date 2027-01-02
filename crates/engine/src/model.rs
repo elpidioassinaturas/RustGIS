@@ -1,4 +1,4 @@
-//! ModelBuilder's models as graphs: the ports each node offers, the problems that keep a model
+//! Model Designer's models as graphs: the ports each node offers, the problems that keep a model
 //! from running, the order its nodes run in, an automatic layout, and the run itself.
 //!
 //! A graph has three kinds of node. An **input** names a layer of the map; a **tool** is a
@@ -10,8 +10,13 @@
 use std::collections::{HashMap, HashSet};
 
 use rustgis_analysis::{ParamKind, ToolSpec};
+use rustgis_data::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+mod inputs;
+use inputs::{Input, port_parts, step_reference};
+pub(crate) use inputs::{is_list_port, resolve_step_inputs, step_needs_layer_lists};
 
 use crate::Session;
 use crate::project::{ModelEdge, ModelGraph, ModelNode, ModelNodeKind, ModelStep};
@@ -21,6 +26,8 @@ pub const MAX_NODES: usize = 2000;
 pub const MAX_EDGES: usize = 4000;
 /// Identifier length and canvas coordinate limits used by graph commands and file checks.
 pub(crate) const MAX_NODE_ID: usize = 100;
+/// The most characters an output layer's name takes (matching `layer.rename`).
+const MAX_OUTPUT_NAME: usize = crate::cmd::MAX_NAME;
 const MAX_NODE_POSITION: f32 = 1e6;
 /// The output port of input and tool nodes.
 pub const OUT: &str = "out";
@@ -62,7 +69,7 @@ pub struct Port {
 pub fn port_kind(k: ParamKind) -> Option<(PortKind, bool)> {
     match k {
         ParamKind::Layer => Some((PortKind::Any, false)),
-        ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::VectorLayer => Some((PortKind::Vector, false)),
+        ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer => Some((PortKind::Vector, false)),
         ParamKind::RasterLayer => Some((PortKind::Raster, false)),
         ParamKind::RasterLayers => Some((PortKind::Raster, true)),
         ParamKind::VectorLayers => Some((PortKind::Vector, true)),
@@ -151,6 +158,25 @@ fn is_set(v: Option<&Value>) -> bool {
     }
 }
 
+/// The name an output node asks for, trimmed, or the default when blank.
+fn output_name(node: &ModelNode) -> &str {
+    node.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output")
+}
+
+/// Refuses a result name over [`MAX_OUTPUT_NAME`] characters, naming `who` (an output node or
+/// tool) and the length. Shared by [`validate`], [`run_into`] and [`script`].
+fn check_output_name(who: &str, name: &str) -> Result<(), String> {
+    let len = name.chars().count();
+    if len > MAX_OUTPUT_NAME {
+        return Err(format!("{who}: the name of its result is {len} characters, over {MAX_OUTPUT_NAME} characters"));
+    }
+    Ok(())
+}
+
+fn wired_port_pairs(g: &ModelGraph) -> HashSet<(&str, &str)> {
+    g.edges.iter().map(|e| (e.to.as_str(), e.to_port.as_str())).collect()
+}
+
 /// The problems that keep a graph from running; empty when it can run.
 pub fn validate(s: &Session, g: &ModelGraph) -> Vec<Problem> {
     let mut out = Vec::new();
@@ -170,7 +196,7 @@ pub fn validate(s: &Session, g: &ModelGraph) -> Vec<Problem> {
     // Looked up by id rather than scanned: a graph may have thousands of nodes.
     let by_id: HashMap<&str, &ModelNode> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let node = |id: &str| by_id.get(id).copied();
-    let wired_ports: HashSet<(&str, &str)> = g.edges.iter().map(|e| (e.to.as_str(), e.to_port.as_str())).collect();
+    let wired_ports = wired_port_pairs(g);
     let mut into: HashMap<(&str, &str), usize> = HashMap::new();
     for e in &g.edges {
         let (Some(from), Some(to)) = (node(&e.from), node(&e.to)) else {
@@ -219,6 +245,9 @@ pub fn validate(s: &Session, g: &ModelGraph) -> Vec<Problem> {
                 if !wired(IN) {
                     out.push(problem("missing-input", Some(&n.id), "Connect a result to this output."));
                 }
+                if let Err(msg) = check_output_name(&format!("Output '{}'", n.id), output_name(n)) {
+                    out.push(problem("name-too-long", Some(&n.id), msg));
+                }
             }
             ModelNodeKind::Tool => {
                 let Some(t) = tool_of(n) else {
@@ -239,6 +268,24 @@ pub fn validate(s: &Session, g: &ModelGraph) -> Vec<Problem> {
         out.push(problem("cycle", None, "The model contains a loop."));
     }
     out
+}
+
+/// What a graph does that it may not mean, without keeping it from running (#2307): a tool's
+/// parameter the tool doesn't read, so the step runs with the tool's default (a misspelled `unit`
+/// for `units`). Each step's run says it again. A graph past the size bound has none listed:
+/// [`validate`] refuses it.
+pub fn warnings(g: &ModelGraph) -> Vec<Problem> {
+    if g.nodes.len() > MAX_NODES || g.edges.len() > MAX_EDGES {
+        return Vec::new();
+    }
+    g.nodes
+        .iter()
+        .filter(|n| n.kind == ModelNodeKind::Tool)
+        .filter_map(|n| {
+            let said = crate::cmd::gp::ignored_params(tool_of(n)?, &n.params)?;
+            Some(problem("unknown-param", Some(&n.id), said))
+        })
+        .collect()
 }
 
 impl PortKind {
@@ -274,10 +321,10 @@ pub fn topological_order(g: &ModelGraph) -> Option<Vec<usize>> {
     let mut ready: Vec<usize> = (0..g.nodes.len()).filter(|i| indegree.get(*i) == Some(&0)).collect();
     let mut order = Vec::with_capacity(g.nodes.len());
     while !ready.is_empty() {
-        // The left-most (then top-most) ready node next.
+        // The left-most (then top-most, then earlier in node order) ready node next.
         ready.sort_by(|a, b| {
             let (pa, pb) = (place(a), place(b));
-            pb.0.total_cmp(&pa.0).then(pb.1.total_cmp(&pa.1))
+            pb.0.total_cmp(&pa.0).then(pb.1.total_cmp(&pa.1)).then(b.cmp(a))
         });
         let Some(i) = ready.pop() else { break };
         order.push(i);
@@ -293,22 +340,9 @@ pub fn topological_order(g: &ModelGraph) -> Option<Vec<usize>> {
     (order.len() == g.nodes.len()).then_some(order)
 }
 
-/// Lays the nodes out along the flow: each node in the column of its longest path from an
-/// input, the nodes of a column in their current top-to-bottom order.
-pub fn layout(g: &mut ModelGraph) {
-    let order = topological_order(g).unwrap_or_else(|| (0..g.nodes.len()).collect());
-    let index: HashMap<String, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.clone(), i)).collect();
-    let mut depth = vec![0usize; g.nodes.len()];
-    for &i in &order {
-        let Some(id) = g.nodes.get(i).map(|n| n.id.clone()) else { continue };
-        let d = depth.get(i).copied().unwrap_or(0);
-        for e in g.edges.iter().filter(|e| e.from == id) {
-            if let Some(dj) = index.get(&e.to).and_then(|&j| depth.get_mut(j)) {
-                *dj = (*dj).max(d + 1).min(MAX_NODES);
-            }
-        }
-    }
-    // Outputs line up in the column after their result.
+/// Places nodes into columns from `depth`, keeping each column's current top-to-bottom order
+/// (or `order_pos` for columns that hold tools, when the run order depends on it).
+fn place_columns(g: &mut ModelGraph, depth: &[usize], order_pos: Option<&[usize]>) {
     let mut columns: Vec<Vec<usize>> = Vec::new();
     for (i, d) in depth.iter().enumerate() {
         if columns.len() <= *d {
@@ -319,10 +353,15 @@ pub fn layout(g: &mut ModelGraph) {
         }
     }
     for (c, nodes) in columns.iter_mut().enumerate() {
-        nodes.sort_by(|a, b| {
-            let y = |i: &usize| g.nodes.get(*i).map(|n| n.y).unwrap_or_default();
-            y(a).total_cmp(&y(b))
-        });
+        let by_order = order_pos.filter(|_| nodes.iter().any(|&i| g.nodes.get(i).is_some_and(|n| n.kind == ModelNodeKind::Tool)));
+        if let Some(pos) = by_order {
+            nodes.sort_by_key(|&i| pos.get(i).copied().unwrap_or(usize::MAX));
+        } else {
+            nodes.sort_by(|a, b| {
+                let y = |i: &usize| g.nodes.get(*i).map(|n| n.y).unwrap_or_default();
+                y(a).total_cmp(&y(b))
+            });
+        }
         for (r, &i) in nodes.iter().enumerate() {
             if let Some(n) = g.nodes.get_mut(i) {
                 n.x = MARGIN + c as f32 * COLUMN;
@@ -332,57 +371,308 @@ pub fn layout(g: &mut ModelGraph) {
     }
 }
 
+/// Whether a tool node has no incoming edges or keeps a set input-port value in its parameters.
+fn tool_has_unwired_input(g: &ModelGraph, n: &ModelNode) -> bool {
+    if n.kind != ModelNodeKind::Tool {
+        return false;
+    }
+    !g.edges.iter().any(|e| e.to == n.id)
+        || input_ports(n)
+            .into_iter()
+            .any(|port| !g.edges.iter().any(|e| e.to == n.id && e.to_port == port.id) && is_set(n.params.get(port.id)))
+}
+
+/// The layers each node reads, by node, with whether it changes the layer in the map; `None` when no
+/// tool of the graph changes one. A layer of the project goes by `=` and its name in ASCII lowercase,
+/// as layers are found, and a tool's result by `%` and the tool's id.
+fn layers_read(g: &ModelGraph) -> Option<Vec<Vec<(String, bool)>>> {
+    // The port of the layer a tool changes, rather than making a new one.
+    let changed =
+        |n: &ModelNode| tool_of(n).filter(|_| n.kind == ModelNodeKind::Tool).and_then(|t| crate::cmd::gp::changed_input(t.id, &n.params));
+    if !g.nodes.iter().any(|n| changed(n).is_some()) {
+        return None;
+    }
+    let named = |name: &str| format!("={}", name.trim().to_ascii_lowercase());
+    let input_names: HashMap<&str, String> = g
+        .nodes
+        .iter()
+        .filter(|n| n.kind == ModelNodeKind::Input)
+        .map(|n| (n.id.as_str(), named(n.layer.as_deref().unwrap_or_default())))
+        .collect();
+    let of_node = |n: &ModelNode| {
+        let port_changed = changed(n);
+        let mut reads = Vec::new();
+        for port in input_ports(n) {
+            let changes = port_changed == Some(port.id);
+            let before = reads.len();
+            let wires = g.edges.iter().filter(|e| e.to == n.id && e.to_port == port.id);
+            reads.extend(wires.map(|e| (input_names.get(e.from.as_str()).cloned().unwrap_or_else(|| format!("%{}", e.from)), changes)));
+            // A layer typed in the tool's parameters, which an edge would replace.
+            if reads.len() == before {
+                for input in n.params.get(port.id).into_iter().flat_map(|v| inputs::step_inputs(v, port.many)) {
+                    if let Input::Layer(name) = input {
+                        reads.push((named(name), changes));
+                    }
+                }
+            }
+        }
+        reads
+    };
+    Some(g.nodes.iter().map(of_node).collect())
+}
+
+/// Lays out nodes in `order` along the flow: each wired node sits after its upstream edges, and
+/// unwired tools stay at or after earlier tools' columns so execution order is preserved. No edge
+/// says that a tool reads a layer before or after another one changes it in the map (#6402): the
+/// later of the two stays at or after the other's column, and the tools after it at or after its own.
+fn layout_in_order(g: &mut ModelGraph, order: &[usize]) {
+    let index: HashMap<String, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.clone(), i)).collect();
+    let has_inputs = g.nodes.iter().any(|n| n.kind == ModelNodeKind::Input);
+    let unwired: HashSet<usize> = g.nodes.iter().enumerate().filter(|(_, n)| tool_has_unwired_input(g, n)).map(|(i, _)| i).collect();
+    let mut depth: Vec<usize> = g.nodes.iter().enumerate().map(|(i, _)| usize::from(has_inputs && unwired.contains(&i))).collect();
+    let mut max_tool_depth = 0usize;
+    let mut floor = 0usize;
+    // The deepest column so far of the tools that read each layer, and of those that change it.
+    let mut read: HashMap<&str, usize> = HashMap::new();
+    let mut changed: HashMap<&str, usize> = HashMap::new();
+    let layers = layers_read(g);
+    for &i in order {
+        if g.nodes.get(i).is_some_and(|n| n.kind == ModelNodeKind::Tool) {
+            if unwired.contains(&i) {
+                floor = floor.max(max_tool_depth);
+            }
+            if let Some(d) = depth.get_mut(i) {
+                *d = (*d).max(floor).min(MAX_NODES);
+            }
+            let layers = layers.as_ref().and_then(|l| l.get(i)).map(Vec::as_slice).unwrap_or_default();
+            if let Some(d) = depth.get_mut(i) {
+                for (layer, changes) in layers {
+                    let before = if *changes { read.get(layer.as_str()) } else { changed.get(layer.as_str()) };
+                    if let Some(&before) = before.filter(|before| **before > *d) {
+                        *d = before;
+                        // Any later tool may read by name a table this one makes: that name is a layer of
+                        // the project here, with nothing to say which tool makes it.
+                        floor = floor.max(before);
+                    }
+                }
+                for (layer, changes) in layers {
+                    for columns in [Some(&mut read), changes.then_some(&mut changed)].into_iter().flatten() {
+                        let last = columns.entry(layer.as_str()).or_default();
+                        *last = (*last).max(*d);
+                    }
+                }
+            }
+            max_tool_depth = max_tool_depth.max(depth.get(i).copied().unwrap_or(0));
+        }
+        let Some(id) = g.nodes.get(i).map(|n| n.id.clone()) else { continue };
+        let d = depth.get(i).copied().unwrap_or(0);
+        for e in g.edges.iter().filter(|e| e.from == id) {
+            if let Some(dj) = index.get(&e.to).and_then(|&j| depth.get_mut(j)) {
+                *dj = (*dj).max(d + 1).min(MAX_NODES);
+            }
+        }
+    }
+    let order_pos = (layers.is_some() || !unwired.is_empty()).then(|| {
+        let mut pos = vec![usize::MAX; g.nodes.len()];
+        for (rank, &i) in order.iter().enumerate() {
+            if let Some(slot) = pos.get_mut(i) {
+                *slot = rank;
+            }
+        }
+        pos
+    });
+    // Outputs line up in the column after their result.
+    place_columns(g, &depth, order_pos.as_deref());
+}
+
+/// Lays the nodes out along the flow: each wired node in the column of its longest path from an
+/// input, and any unwired tool at or after earlier tools in the current run order, which tools that
+/// read a layer another one changes keep too.
+pub fn layout(g: &mut ModelGraph) {
+    let order = topological_order(g).unwrap_or_else(|| (0..g.nodes.len()).collect());
+    layout_in_order(g, &order);
+}
+
 /// An id not used by any node: `prefix` and the first free number.
 pub fn new_id(g: &ModelGraph, prefix: &str) -> String {
     (1..).map(|i| format!("{prefix}{i}")).find(|id| !g.nodes.iter().any(|n| &n.id == id)).unwrap_or_else(|| prefix.to_string())
 }
 
-/// A graph from steps run in order (`%n` for step n's output): an input node for each layer
-/// the steps read, a tool node per step, laid out.
-pub fn steps_to_graph(steps: &[ModelStep]) -> ModelGraph {
-    let mut g = ModelGraph::default();
-    let mut inputs: HashMap<String, String> = HashMap::new();
-    for (i, st) in steps.iter().take(MAX_NODES / 2).enumerate() {
-        let id = format!("t{}", i + 1);
-        let mut params = match &st.params {
-            Value::Object(o) => o.clone(),
-            _ => serde_json::Map::new(),
-        };
-        let node = ModelNode { id: id.clone(), kind: ModelNodeKind::Tool, tool: Some(st.tool.clone()), ..Default::default() };
-        for port in input_ports(&node) {
-            let Some(v) = params.get(port.id).and_then(Value::as_str).map(str::to_string) else { continue };
-            let parts: Vec<&str> = if port.many { v.split(';').map(str::trim).filter(|x| !x.is_empty()).collect() } else { vec![v.trim()] };
-            for part in parts {
-                let from = match part.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()) {
-                    Some(n) if (1..=i).contains(&n) => format!("t{n}"),
-                    Some(_) => continue,
-                    None => {
-                        let next = format!("i{}", inputs.len() + 1);
-                        let iid = inputs.entry(part.to_ascii_lowercase()).or_insert_with(|| next.clone()).clone();
-                        if iid == next {
-                            g.nodes.push(ModelNode {
-                                id: iid.clone(),
-                                kind: ModelNodeKind::Input,
-                                layer: Some(part.to_string()),
-                                ..Default::default()
-                            });
-                        }
-                        iid
-                    }
-                };
-                g.edges.push(ModelEdge { from, from_port: OUT.into(), to: id.clone(), to_port: port.id.into() });
+/// Names to keep and flag when a rename could hide or expose a table.
+/// The old input cannot safely follow either collision. An input already
+/// using the destination is affected only if the layer now hides its table.
+pub fn table_conflicts_on_rename<'a>(
+    project: &crate::project::Project,
+    old: &'a str,
+    new: &'a str,
+    collision: bool,
+) -> impl Iterator<Item = &'a str> {
+    let shadows = !collision && crate::project::find_table(&project.tables, new).is_some();
+    let ambiguous = shadows || crate::project::find_table(&project.tables, old).is_some();
+    [ambiguous.then_some(old), shadows.then_some(new)].into_iter().flatten()
+}
+
+/// Rewrite eligible input nodes, return the number of literal tool inputs still
+/// naming the old layer, and add possible matches in unavailable tools to `unchecked`.
+pub(crate) fn follow_layer_rename(
+    model: &mut crate::project::Model,
+    old: &str,
+    unchecked: &mut usize,
+    rename: &mut impl FnMut(&mut String),
+) -> usize {
+    let mut renamed_graph = false;
+    if let Some(graph) = &mut model.graph {
+        for node in &mut graph.nodes {
+            if node.kind != ModelNodeKind::Input {
+                continue;
             }
-            params.remove(port.id);
+            let Some(layer) = &mut node.layer else { continue };
+            // Match validation, but preserve the exact spelling on ambiguous inputs.
+            if layer.trim() == layer.as_str() {
+                let before = layer.clone();
+                rename(layer);
+                renamed_graph |= *layer != before;
+            } else {
+                let mut name = layer.trim().to_owned();
+                rename(&mut name);
+                if name != layer.trim() {
+                    *layer = name;
+                    renamed_graph = true;
+                }
+            }
         }
-        g.nodes.push(ModelNode { params: Value::Object(params), ..node });
+        if renamed_graph {
+            let steps = graph_to_steps(graph);
+            if !steps.is_empty() {
+                model.steps = steps;
+            }
+        }
     }
-    layout(&mut g);
-    g
+    let matches = |name: &str| name.eq_ignore_ascii_case(old);
+    inspect_parameter_inputs(
+        model,
+        |name, _| matches(name),
+        |value, step| {
+            // Without a spec a string could be a single name, a list or ordinary text.
+            let literal = |text: &str| (!step || step_reference(text).is_none()) && matches(text.trim());
+            let possible = match value {
+                Value::String(text) => literal(text) || (text.contains(';') && port_parts(text, true).any(matches)),
+                Value::Array(values) => values.iter().filter_map(Value::as_str).any(literal),
+                _ => false,
+            };
+            *unchecked += usize::from(possible);
+        },
+    )
+}
+
+/// Removal counts both explicit inputs and layer names stored in tool parameters.
+pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: impl FnMut(&str) -> bool) -> usize {
+    let explicit = model
+        .graph
+        .iter()
+        .flat_map(|graph| &graph.nodes)
+        .filter(|node| node.kind == ModelNodeKind::Input)
+        .filter_map(|node| node.layer.as_deref())
+        .filter(|name| matches(name.trim()))
+        .count();
+    explicit + count_parameter_inputs(model, |name, _| matches(name))
+}
+
+/// A connection replaces the whole saved parameter when the graph runs.
+fn count_graph_parameter_inputs(
+    graph: &ModelGraph,
+    mut matches: impl FnMut(&str, PortKind) -> bool,
+    mut unavailable: impl FnMut(&Value, bool),
+) -> usize {
+    let wired = wired_port_pairs(graph);
+    let mut count = 0;
+    for node in graph.nodes.iter().filter(|node| node.kind == ModelNodeKind::Tool) {
+        let Some(spec) = tool_of(node) else {
+            if let Some(params) = node.params.as_object() {
+                for (key, value) in params {
+                    if !wired.contains(&(node.id.as_str(), key.as_str())) {
+                        unavailable(value, false);
+                    }
+                }
+            }
+            continue;
+        };
+        for param in spec.params {
+            let Some((kind, many)) = port_kind(param.kind) else { continue };
+            if wired.contains(&(node.id.as_str(), param.name)) {
+                continue;
+            }
+            let Some(value) = node.params.get(param.name) else { continue };
+            // Graph parameters go straight to the tool, without step substitution.
+            if many {
+                if let Ok(names) = rustgis_analysis::layer_list(value) {
+                    count += names.into_iter().filter(|name| matches(name, kind)).count();
+                }
+            } else if let Some(name) = value.as_str() {
+                count += usize::from(matches(name.trim(), kind));
+            }
+        }
+    }
+    count
+}
+
+/// Count each matching literal on an unwired graph port, including list entries.
+/// Steps share one input per distinct name and can run without graph conversion.
+pub(crate) fn count_parameter_inputs(model: &crate::project::Model, matches: impl FnMut(&str, PortKind) -> bool) -> usize {
+    inspect_parameter_inputs(model, matches, |_, _| {})
+}
+
+fn inspect_parameter_inputs(
+    model: &crate::project::Model,
+    mut matches: impl FnMut(&str, PortKind) -> bool,
+    mut unavailable: impl FnMut(&Value, bool),
+) -> usize {
+    if let Some(graph) = &model.graph {
+        return count_graph_parameter_inputs(graph, matches, unavailable);
+    }
+    let mut inputs = HashSet::new();
+    for step in &model.steps {
+        let Some(tool) = rustgis_analysis::resolve_published(&step.tool) else {
+            if let Some(params) = step.params.as_object() {
+                for value in params.values() {
+                    unavailable(value, true);
+                }
+            }
+            continue;
+        };
+        for param in tool.spec().params {
+            let Some((kind, many)) = port_kind(param.kind) else { continue };
+            // Join Field takes the first nonblank key, even when it names a step
+            // output or a table id. Later aliases cannot supply a layer then.
+            let aliases = rustgis_analysis::param_aliases(tool.spec(), param.name);
+            let keys = if aliases.is_empty() { std::slice::from_ref(&param.name) } else { aliases };
+            let Some(value) = keys.iter().filter_map(|key| step.params.get(*key)).find(|v| is_set(Some(v))) else { continue };
+            for input in inputs::step_inputs(value, many) {
+                if let Input::Layer(name) = input
+                    && !name.is_empty()
+                    && matches(name, kind)
+                {
+                    inputs.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    inputs.len()
 }
 
 /// Converts steps within the graph's supported limits, returning an error instead of truncating.
 /// Referenced steps must be earlier and have a layer output.
 pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String> {
+    checked_steps_to_graph_for(None, steps)
+}
+
+/// Converts steps within the graph's supported limits against `session`, keeping
+/// active project layers wired even when their names look like file paths.
+pub fn checked_steps_to_graph_in(session: &Session, steps: &[ModelStep]) -> Result<ModelGraph, String> {
+    checked_steps_to_graph_for(Some(session), steps)
+}
+
+fn checked_steps_to_graph_for(session: Option<&Session>, steps: &[ModelStep]) -> Result<ModelGraph, String> {
     let limit = MAX_NODES / 2;
     if steps.len() > limit {
         return Err(format!(
@@ -390,27 +680,27 @@ pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String>
             steps.len()
         ));
     }
-    let mut inputs = HashSet::new();
-    let mut edges = 0;
-    for (index, step) in steps.iter().enumerate() {
-        if !step.params.is_null() && !step.params.is_object() {
+    let mut g = ModelGraph::default();
+    let mut input_ids = HashMap::new();
+    for (index, st) in steps.iter().enumerate() {
+        if !st.params.is_null() && !st.params.is_object() {
             return Err(format!("model step {} needs an object for its parameters", index + 1));
         }
-        let node = ModelNode { tool: Some(step.tool.clone()), kind: ModelNodeKind::Tool, ..Default::default() };
+        let id = format!("t{}", index + 1);
+        let mut wired = Vec::new();
+        let node = ModelNode { id: id.clone(), kind: ModelNodeKind::Tool, tool: Some(st.tool.clone()), ..Default::default() };
         for port in input_ports(&node) {
-            let Some(value) = step.params.get(port.id).and_then(Value::as_str) else { continue };
-            for part in value.split(|c| port.many && c == ';').map(str::trim) {
-                if port.many && part.is_empty() {
-                    continue;
-                }
-                match part.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()) {
-                    Some(n) if !(1..=index).contains(&n) => {
+            let Some(value) = st.params.get(port.id) else { continue };
+            let Some(parts) = inputs::connections(session, &node, &port, value, index + 1)? else { continue };
+            for part in parts {
+                let from = match part {
+                    Input::Output(n) if !(1..=index).contains(&n) => {
                         return Err(format!(
                             "model step {} uses %{n}, which is not an earlier step. The original steps have not been changed.",
                             index + 1
                         ));
                     }
-                    Some(n) => {
+                    Input::Output(n) => {
                         let has_no_output = steps.get(n.saturating_sub(1)).is_some_and(|previous| {
                             let node = ModelNode { tool: Some(previous.tool.clone()), kind: ModelNodeKind::Tool, ..Default::default() };
                             output_ports(&node).is_empty()
@@ -421,21 +711,49 @@ pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String>
                                 index + 1
                             ));
                         }
+                        format!("t{n}")
                     }
-                    None => {
-                        inputs.insert(part.to_ascii_lowercase());
+                    Input::Layer(part) => {
+                        let next = input_ids.len() + 1;
+                        input_ids
+                            .entry(part.to_ascii_lowercase())
+                            .or_insert_with(|| {
+                                let id = format!("i{next}");
+                                g.nodes.push(ModelNode {
+                                    id: id.clone(),
+                                    kind: ModelNodeKind::Input,
+                                    layer: Some(part.to_string()),
+                                    ..Default::default()
+                                });
+                                id
+                            })
+                            .clone()
                     }
-                }
-                edges += 1;
-                if steps.len() + inputs.len() > MAX_NODES || edges > MAX_EDGES {
+                };
+                if steps.len() + input_ids.len() > MAX_NODES || g.edges.len() >= MAX_EDGES {
                     return Err(format!(
                         "this model exceeds the graph limits of {MAX_NODES} nodes and {MAX_EDGES} connections. The original steps have not been changed."
                     ));
                 }
+                g.edges.push(ModelEdge { from, from_port: OUT.into(), to: id.clone(), to_port: port.id.into() });
             }
+            wired.push(port.id);
         }
+        // Copy only retained parameters, never an entire list just to discard it.
+        let params = st
+            .params
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| !wired.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        g.nodes.push(ModelNode { params: Value::Object(params), ..node });
     }
-    Ok(steps_to_graph(steps))
+    // All edges point forward, so declaration order preserves the step sequence.
+    let order: Vec<usize> = (0..g.nodes.len()).collect();
+    layout_in_order(&mut g, &order);
+    Ok(g)
 }
 
 /// The graph's tools as steps in run order, edges as layer names (from inputs) and `%n` (from
@@ -464,7 +782,10 @@ pub fn graph_to_steps(g: &ModelGraph) -> Vec<ModelStep> {
                 })
                 .collect();
             if !from.is_empty() {
-                params.insert(port.id.into(), json!(from.join(";")));
+                // A reference needs its own element even alone: the output
+                // name substituted at run time can contain a semicolon.
+                let list = port.many && from.iter().any(|name| name.contains(';') || step_reference(name).is_some());
+                params.insert(port.id.into(), if list { json!(from) } else { json!(from.join(";")) });
             }
         }
         steps.push(ModelStep { tool: n.tool.clone().unwrap_or_default(), params: Value::Object(params) });
@@ -496,6 +817,12 @@ pub struct GraphDropped {
     pub params: usize,
 }
 
+/// The ID used to match inline graph connections.
+fn inline_node_id(id: &str) -> &str {
+    let id = id.trim();
+    id.char_indices().nth(MAX_NODE_ID).and_then(|(end, _)| id.get(..end)).unwrap_or(id)
+}
+
 /// Reads a graph as [`graph_from_json`] does, and counts the nodes and connections it left out
 /// and the nodes it changed, so a command can say so. Errors when `nodes` is missing or either list is too long.
 pub fn graph_from_json_counted(v: &Value) -> Result<(ModelGraph, GraphDropped), String> {
@@ -525,7 +852,7 @@ pub fn graph_from_json_counted(v: &Value) -> Result<(ModelGraph, GraphDropped), 
             }
             continue;
         };
-        let id: String = node.id.trim().chars().take(MAX_NODE_ID).collect();
+        let id = inline_node_id(&node.id).to_owned();
         if id.is_empty() || g.nodes.iter().any(|m| m.id == id) {
             dropped.nodes += 1;
             if !id.is_empty() {
@@ -612,6 +939,9 @@ pub struct RunReport {
     /// Correlates browser acknowledgements with this run only, never a newer report.
     #[serde(skip)]
     pending_files: HashMap<u64, String>,
+    /// What each step's tool ignores, one line per step (#2307): [`run`] says them once per kind.
+    #[serde(skip)]
+    ignored: Vec<String>,
 }
 
 impl RunReport {
@@ -638,6 +968,18 @@ pub(crate) fn run(s: &mut Session, op: crate::policy::Authorized<crate::policy::
     let crate::policy::ModelOp { name, graph: g } = op.op();
     let mut report = RunReport { model: name.to_string(), ..Default::default() };
     let res = run_into(s, g, &mut report);
+    // The parameters the steps ignore are said once for the run. A failed run's notices go back
+    // with its changes, so its error carries them instead.
+    let ignored = ignored_summary(&std::mem::take(&mut report.ignored));
+    let res = match res {
+        Err(e) if !ignored.is_empty() => Err(format!("{e}; {ignored}")),
+        res => {
+            if !ignored.is_empty() {
+                s.warn(ignored);
+            }
+            res
+        }
+    };
     if res.is_err() {
         for node in report.nodes.iter_mut().filter(|node| node.status == "pending") {
             node.status = "error";
@@ -650,6 +992,29 @@ pub(crate) fn run(s: &mut Session, op: crate::policy::Authorized<crate::policy::
     let out = res.map(|ran| json!({"model": name, "ran": ran, "outputs": report.outputs}));
     s.model_run = Some(report);
     out
+}
+
+/// The most kinds of parameter warning a run lists (the rest counted), so a model of many steps
+/// that each ignore something stays within what a notice keeps.
+const IGNORED_KINDS_SAID: usize = 5;
+
+/// The parameter warnings of a run's steps, one per kind with how many steps give it: "Buffer
+/// ignores 'unit' (…) (in 3 steps)". Empty when no step ignores any.
+pub(crate) fn ignored_summary(said: &[String]) -> String {
+    let mut kinds: Vec<(&str, usize)> = Vec::new();
+    for text in said {
+        let text = text.as_str();
+        match kinds.iter_mut().find(|(k, _)| *k == text) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((text, 1)),
+        }
+    }
+    let parts: Vec<String> =
+        kinds.iter().take(IGNORED_KINDS_SAID).map(|&(k, n)| if n > 1 { format!("{k} (in {n} steps)") } else { k.to_string() }).collect();
+    match kinds.len().saturating_sub(IGNORED_KINDS_SAID) {
+        0 => parts.join("; "),
+        more => format!("{}; {more} more kinds", parts.join("; ")),
+    }
 }
 
 /// Validate the graph and reject an imported graph's external tools before executing any node.
@@ -693,14 +1058,20 @@ fn run_into(s: &mut Session, g: &ModelGraph, report: &mut RunReport) -> Result<V
                         return Err(e);
                     }
                     if !from.is_empty() {
-                        params.insert(port.id.into(), json!(from.join(";")));
+                        // A wired layer name may itself contain the list separator.
+                        params.insert(port.id.into(), if port.many { json!(from) } else { json!(from.join(";")) });
                     }
                 }
                 let params = Value::Object(params);
                 let before: HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
                 let history = s.project.gp_history.len();
-                match crate::cmd::gp::run_tool(s, tool, &params) {
+                match crate::cmd::gp::run_step(s, tool, &params) {
                     Ok(r) => {
+                        // Which of its parameters the tool ignores is said by `run`, once for the
+                        // model (#2307). A failing step's error names its own keys already.
+                        if let Some(said) = tool_of(n).and_then(|spec| crate::cmd::gp::ignored_params(spec, &params)) {
+                            report.ignored.push(said);
+                        }
                         let ids: Vec<u32> = s.map().layers.iter().filter(|l| !before.contains(&l.id)).map(|l| l.id).collect();
                         // The first layer it added (else the first output it recorded: a table).
                         let first_id = ids.iter().rev().copied().find(|id| s.map().layer(*id).is_some());
@@ -727,7 +1098,7 @@ fn run_into(s: &mut Session, g: &ModelGraph, report: &mut RunReport) -> Result<V
                         ran.push(json!({"step": ran.len() + 1, "node": n.id, "tool": tool, "result": r}));
                     }
                     Err(e) => {
-                        let e = format!("{}: {e}", title(n));
+                        let e = ErrorCode::with_context(&e, title(n));
                         report.nodes.push(NodeRun { node: n.id.clone(), status: "error", message: e.clone(), layer: None });
                         return Err(e);
                     }
@@ -739,13 +1110,16 @@ fn run_into(s: &mut Session, g: &ModelGraph, report: &mut RunReport) -> Result<V
                     report.nodes.push(NodeRun { node: n.id.clone(), status: "error", message: e.clone(), layer: None });
                     return Err(e);
                 };
-                let wanted = n.name.as_deref().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Model output");
-                let wanted: String = wanted.chars().take(200).collect();
+                let wanted = output_name(n);
+                if let Err(e) = check_output_name(&format!("Output '{}'", n.id), wanted) {
+                    report.nodes.push(NodeRun { node: n.id.clone(), status: "error", message: e.clone(), layer: None });
+                    return Err(e);
+                }
                 // A tool's own layer is renamed; an input passed straight through (or a tool's
                 // table) stays as it is.
                 let source = g.edges.iter().find(|e| e.to == n.id && e.to_port == IN).and_then(|e| handed.get(e.from.as_str()).copied());
                 let kept = match source {
-                    Some(id) => rename(s, id, &wanted).unwrap_or(layer),
+                    Some(id) => rename(s, id, wanted).unwrap_or(layer),
                     None => layer,
                 };
                 // Tools after the renamed one read it by its new name.
@@ -779,9 +1153,7 @@ fn run_into(s: &mut Session, g: &ModelGraph, report: &mut RunReport) -> Result<V
         s.active_layer = s.map().layers.first().map(|l| l.id);
     }
     // Queued bytes alone are request-only; completed tools still need the model's undo step.
-    if tool_completed && file_pending {
-        s.request_only = false;
-    }
+    s.request_only = file_pending && !tool_completed;
     Ok(ran)
 }
 
@@ -806,6 +1178,201 @@ fn rename(s: &mut Session, id: u32, wanted: &str) -> Option<String> {
     Some(name)
 }
 
+/// Tools whose result is one new layer named as `output` says (a test runs each), so a script can
+/// name it and read it.
+pub(crate) const SCRIPT_NAMED: &[&str] = &[
+    "a5Aggregate",
+    "a5Grid",
+    "bendLines",
+    "buffer",
+    "checkGeometry",
+    "clip",
+    "contour",
+    "convexHull",
+    "countPoints",
+    "dissolve",
+    "erase",
+    "featureEnvelopeToPolygon",
+    "featureToPoint",
+    "featureVerticesToPoints",
+    "identity",
+    "idwInterpolation",
+    "intersect",
+    "kernelDensity",
+    "merge",
+    "near",
+    "pointsAlongLines",
+    "polygonToLine",
+    "repairGeometry",
+    "serviceArea",
+    "simplify",
+    "spatialJoin",
+    "splitLineAtVertices",
+    "symmetricalDifference",
+    "textureShading",
+    "tissot",
+    "union",
+    "unsplitLine",
+    "update",
+    "xyTableToPoint",
+    "zonalStats",
+];
+
+/// Tools that add no layer (a selection, a change in place, a table): written as they are, and
+/// refused when another tool reads them.
+pub(crate) const SCRIPT_NO_LAYER: &[&str] = &[
+    "calculateGeometry",
+    "compareRepairs",
+    "odCostMatrix",
+    "pivotTable",
+    "selectByAttributes",
+    "selectByLocation",
+    "summaryStatistics",
+    "tabulateArea",
+    "tabulateIntersection",
+];
+
+/// A graph written as Script pane lines.
+pub(crate) struct Script {
+    pub text: String,
+    /// The layer each tool node's line makes, by node id.
+    pub layers: serde_json::Map<String, Value>,
+    /// How many names asked for were taken, and so written numbered.
+    pub numbered: usize,
+}
+
+/// The graph as Script pane lines, one `gp.run` per tool in run order, without running anything.
+/// Every layer a line makes is named by the line, a name free on the map, so what reads it is
+/// certain; what a script can't be certain of is refused. The intermediate results a run removes
+/// are kept, their `layer.remove` lines commented out.
+pub(crate) fn script(s: &Session, g: &ModelGraph) -> Result<Script, String> {
+    if let Some(p) = validate(s, g).first() {
+        return Err(p.message.clone());
+    }
+    let order = topological_order(g).ok_or("The model contains a loop.")?;
+    let steps = || order.iter().filter_map(|&i| g.nodes.get(i));
+    // Names no line may take, lowercased as they are matched: the map's layers, and what the
+    // inputs read (a table's name too, which a layer of that name would hide).
+    let mut taken: HashSet<String> = s.map().layers.iter().map(|l| l.name.to_ascii_lowercase()).collect();
+    taken.extend(g.nodes.iter().filter_map(|n| n.layer.as_ref().map(|l| l.to_ascii_lowercase())));
+    // The layers typed into a tool rather than wired.
+    let typed = |n: &ModelNode| -> Vec<String> {
+        let mut out = Vec::new();
+        for port in input_ports(n) {
+            match n.params.get(port.id) {
+                _ if g.edges.iter().any(|e| e.to == n.id && e.to_port == port.id) => {}
+                Some(Value::String(v)) => out.extend(port_parts(v, port.many).filter(|x| !x.is_empty()).map(str::to_string)),
+                Some(Value::Array(a)) => out.extend(a.iter().filter_map(Value::as_str).map(str::trim).map(str::to_string)),
+                _ => {}
+            }
+        }
+        out
+    };
+    taken.extend(g.nodes.iter().flat_map(&typed).map(|x| x.to_ascii_lowercase()));
+    // Each named tool's name, from a replay of the run: a tool's own `output` is taken when it
+    // runs (numbered "x (2)", as a new layer is) and held until an output node renames it
+    // ("x 2"). Results nothing named go last, so none takes a name asked for.
+    let mut names: HashMap<&str, (String, bool)> = HashMap::new();
+    let mut free = |wanted: &str, new_layer: bool, held: Option<&String>| {
+        if let Some(held) = held {
+            taken.remove(&held.to_ascii_lowercase());
+        }
+        let mut name = wanted.to_string();
+        let mut k = 1;
+        while !taken.insert(name.to_ascii_lowercase()) {
+            k += 1;
+            name = if new_layer { format!("{wanted} ({k})") } else { format!("{wanted} {k}") };
+        }
+        let numbered = name != wanted;
+        (name, numbered)
+    };
+    let named = |n: &ModelNode| tool_of(n).filter(|t| n.kind == ModelNodeKind::Tool && SCRIPT_NAMED.contains(&t.id));
+    for n in steps() {
+        if named(n).is_some() {
+            if let Some(own) = n.params.get("output").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()) {
+                names.insert(n.id.as_str(), free(own, true, None));
+            }
+        } else if n.kind == ModelNodeKind::Output
+            && let Some(from) = g.edges.iter().find(|e| e.to == n.id).and_then(|e| steps().find(|m| m.id == e.from))
+            && named(from).is_some()
+        {
+            let wanted = output_name(n);
+            let name = free(wanted, false, names.get(from.id.as_str()).map(|(held, _)| held));
+            names.insert(from.id.as_str(), name);
+        }
+    }
+    for n in steps() {
+        if let Some(tool) = named(n) {
+            let (name, _) = names.entry(n.id.as_str()).or_insert_with(|| free(tool.name, false, None));
+            // Checked as numbered: a tool that cuts a name would cut the number off.
+            check_output_name(tool.name, name)?;
+        }
+    }
+    let numbered = names.values().filter(|(_, numbered)| *numbered).count();
+    // What each node hands on.
+    let mut value: HashMap<&str, String> = HashMap::new();
+    let (mut lines, mut intermediate) = (Vec::new(), Vec::new());
+    let mut layers = serde_json::Map::new();
+    for n in steps() {
+        if n.kind == ModelNodeKind::Input {
+            value.insert(n.id.as_str(), n.layer.clone().unwrap_or_default());
+            continue;
+        }
+        let Some(tool) = tool_of(n).filter(|_| n.kind == ModelNodeKind::Tool) else { continue };
+        let mut params = match &n.params {
+            Value::Object(o) => o.clone(),
+            _ => serde_json::Map::new(),
+        };
+        for port in input_ports(n) {
+            let from: Vec<&str> = g
+                .edges
+                .iter()
+                .filter(|e| e.to == n.id && e.to_port == port.id)
+                .filter_map(|e| value.get(e.from.as_str()).map(String::as_str))
+                .collect();
+            if !from.is_empty() {
+                // A list for many layers, as a layer's name may hold the `;` that joins them.
+                params.insert(port.id.into(), if port.many { json!(from) } else { json!(from.join(";")) });
+            }
+        }
+        // A layer typed in, not wired, may be one a run makes under a name the script doesn't.
+        let missing = |x: &String| s.map().layer_by_name(x).is_none() && crate::project::find_table(&s.project.tables, x).is_none();
+        if let Some(x) = typed(n).into_iter().find(missing) {
+            return Err(format!("{}: \"{x}\" isn't on the map, so a script can't tell which layer it reads", tool.name));
+        }
+        let feeds = |kind: ModelNodeKind| g.edges.iter().any(|e| e.from == n.id && g.nodes.iter().any(|m| m.id == e.to && m.kind == kind));
+        let read = feeds(ModelNodeKind::Tool);
+        if let Some((name, _)) = names.remove(n.id.as_str()) {
+            if read && !feeds(ModelNodeKind::Output) {
+                intermediate.push(format!("# layer.remove {}", json!({"layer": name})));
+            }
+            params.insert("output".into(), json!(name));
+            layers.insert(n.id.clone(), json!(name));
+            value.insert(n.id.as_str(), name);
+        } else if crate::cmd::gp::writes_files(tool) {
+            // So no script of a model, one passed from a file's included, writes a file.
+            return Err(format!("{}: it writes a file, which a script from a model doesn't", tool.name));
+        } else if SCRIPT_NO_LAYER.contains(&tool.id) {
+            // A run fails at an output node with no layer to name.
+            if read || feeds(ModelNodeKind::Output) {
+                return Err(format!("{}: it makes no new layer, so a script can't say what the next node reads", tool.name));
+            }
+        } else {
+            return Err(format!("{}: a script can't write it, as the name of its result isn't known before it runs", tool.name));
+        }
+        lines.push(format!("gp.run {}", json!({"tool": tool.id, "params": params})));
+    }
+    if !intermediate.is_empty() {
+        lines.push("# Intermediate layers, which Run Model removes:".into());
+        lines.append(&mut intermediate);
+    }
+    let tool = |id: &str| g.nodes.iter().any(|n| n.id == id && n.kind == ModelNodeKind::Tool);
+    if g.edges.iter().any(|e| tool(&e.from) && tool(&e.to)) {
+        lines.insert(0, "# Lines read each other's layers by name: on a map that already has them, rename or remove those first.".into());
+    }
+    Ok(Script { text: lines.join("\n"), layers, numbered })
+}
+
 /// The JSON a model file holds (`*.model.json`).
 pub const SCHEMA: &str = "https://rustgis.app/schemas/model-graph-v1.json";
 
@@ -823,6 +1390,9 @@ struct ImportItem<T> {
     extra: HashMap<String, Value>,
 }
 
+/// What a file that is no model or web tool is refused with.
+pub(crate) const NOT_A_MODEL: &str = "not a RustGIS model or web tool (no graph or steps)";
+
 /// Check declared versions, required capabilities (`requires`, as a project's; see
 /// [`crate::project::CAPABILITIES`]) and model contents before import can discard data. Missing
 /// versions are legacy files. The stricter field checks apply only to file import.
@@ -834,7 +1404,7 @@ pub(crate) fn check_file(v: &Value) -> Result<(), String> {
     let tool = v.get("steps").is_some() || v.get("format").and_then(Value::as_str) == Some("RustGIS web tool");
     // Some other file (GeoJSON, a project) is said to be one, not told to update RustGIS.
     if !model && !tool {
-        return Err("not a RustGIS model or web tool (no graph or steps)".into());
+        return Err(NOT_A_MODEL.into());
     }
     if let Some(version) = v.get("version") {
         let supported = if model { version.as_str() == Some(FILE_VERSION) } else { version.as_u64() == Some(WEB_TOOL_VERSION) };
@@ -844,7 +1414,8 @@ pub(crate) fn check_file(v: &Value) -> Result<(), String> {
     }
     crate::project::check_requires(v.get("requires"), "model or web tool", "import")?;
     if graph.is_none() && v.get("steps").is_none() {
-        return Err("not a RustGIS model or web tool (no graph or steps)".into());
+        // Identified as one by its schema or format above, but holding neither.
+        return Err("a RustGIS model or web tool with neither graph nor steps".into());
     }
     if graph.is_some() && v.get("steps").is_some() {
         return Err("a model file cannot contain both a graph and steps. Choose one representation before importing it.".into());
@@ -929,12 +1500,10 @@ pub(crate) fn check_file(v: &Value) -> Result<(), String> {
                     )
                 })?;
                 if by_id.get(edge.to.as_str()).is_some_and(|n| n.kind == ModelNodeKind::Tool)
-                    && (layer.trim() != layer
-                        || to_port.as_ref().is_some_and(|port| port.many && layer.contains(';'))
-                        || layer.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()).is_some())
+                    && (layer.trim() != layer || layer.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()).is_some())
                 {
                     return Err(format!(
-                        "model connection {} has an input layer name that cannot be represented in steps. Rename the layer to avoid surrounding whitespace, numeric %n references, or semicolons on multi-input ports before importing this model.",
+                        "model connection {} has an input layer name that cannot be represented in steps. Rename the layer to avoid surrounding whitespace or numeric %n references before importing this model.",
                         index + 1
                     ));
                 }
@@ -979,6 +1548,58 @@ pub fn to_file(name: &str, g: &ModelGraph) -> Value {
     file
 }
 
+/// Web tools have only steps. A graph input wired to a tool port or an unwired
+/// tool layer parameter named like a step output cannot be published without
+/// changing the selected data.
+pub(crate) fn check_web_tool_inputs(graph: &ModelGraph) -> Result<(), String> {
+    let err =
+        |name: &str| Err(format!("Web tools read '{name}' as a step output. Rename the input layer and save the model before sharing it."));
+    let tool_ports: HashSet<(&str, &str)> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == ModelNodeKind::Tool)
+        .flat_map(|n| input_ports(n).into_iter().map(move |p| (n.id.as_str(), p.id)))
+        .collect();
+    let wired_to_tool: HashSet<&str> =
+        graph.edges.iter().filter(|e| tool_ports.contains(&(e.to.as_str(), e.to_port.as_str()))).map(|e| e.from.as_str()).collect();
+    let wired_ports = wired_port_pairs(graph);
+    for node in &graph.nodes {
+        match node.kind {
+            ModelNodeKind::Input => {
+                if wired_to_tool.contains(node.id.as_str())
+                    && let Some(name) = node.layer.as_deref().filter(|name| step_reference(name).is_some())
+                {
+                    return err(name);
+                }
+            }
+            ModelNodeKind::Tool => {
+                let Some(obj) = node.params.as_object() else { continue };
+                let check_val =
+                    |value: &Value, many: bool| -> Result<(), String> { inputs::first_reference(value, many).map_or(Ok(()), err) };
+                if let Some(spec) = tool_of(node) {
+                    for p in spec.params {
+                        let Some((_, many)) = port_kind(p.kind) else { continue };
+                        if wired_ports.contains(&(node.id.as_str(), p.name)) {
+                            continue;
+                        }
+                        if let Some(value) = obj.get(p.name) {
+                            check_val(value, many)?;
+                        }
+                    }
+                } else {
+                    for (key, value) in obj {
+                        if !wired_ports.contains(&(node.id.as_str(), key.as_str())) {
+                            check_val(value, true)?;
+                        }
+                    }
+                }
+            }
+            ModelNodeKind::Output => {}
+        }
+    }
+    Ok(())
+}
+
 /// Web tools save only steps and their exposed defaults, with capabilities of those steps.
 pub(crate) fn to_web_tool_file(name: &str, steps: &[ModelStep]) -> Value {
     let params: Vec<Value> = steps
@@ -999,6 +1620,19 @@ pub(crate) fn to_web_tool_file(name: &str, steps: &[ModelStep]) -> Value {
 mod tests {
     use super::*;
     use crate::Project;
+
+    /// A run's ignored-parameter warning lists at most five kinds, and counts the rest, so a long
+    /// model's warning still fits a notice; a kind given by several steps says how many.
+    #[test]
+    fn ignored_summary_lists_five_kinds_and_counts_the_rest() {
+        assert_eq!(ignored_summary(&[]), "");
+        let mut said: Vec<String> = (0..7).map(|i| format!("Tool{i} ignores 'x'")).collect();
+        said.push("Tool0 ignores 'x'".to_string());
+        let text = ignored_summary(&said);
+        assert!(text.starts_with("Tool0 ignores 'x' (in 2 steps); Tool1 ignores 'x'; "), "{text}");
+        assert!(text.ends_with("Tool4 ignores 'x'; 2 more kinds"), "{text}");
+        assert!(!text.contains("Tool5"), "{text}");
+    }
 
     /// Graph and web-tool envelopes reflect only their saved executable payload, and default
     /// km² remains readable without the capability even if the omitted representation needs it.
@@ -1316,5 +1950,34 @@ mod tests {
         assert!(report.ok);
         assert!(report.nodes.iter().all(|n| n.status == "done"));
         assert_eq!(report.error, None);
+    }
+
+    #[test]
+    fn web_tool_input_check_covers_tool_ports_and_unwired_params() {
+        // An input named "%1" connected only to an output node does not enter any step, so sharing allows it.
+        let output_only = graph_from_json(&json!({
+            "nodes": [
+                {"id": "i1", "kind": "input", "layer": "%1"},
+                {"id": "o1", "kind": "output", "name": "Keep"},
+                {"id": "t1", "kind": "tool", "tool": "buffer", "params": {"input": "Points", "distance": 10}}
+            ],
+            "edges": [{"from": "i1", "fromPort": "out", "to": "o1", "toPort": "in"}]
+        }))
+        .unwrap();
+        assert!(check_web_tool_inputs(&output_only).is_ok());
+
+        // An unwired bare "%1" on a tool layer port is refused, while a padded " %1 " stays literal.
+        let unwired_ref = graph_from_json(&json!({
+            "nodes": [{"id": "t1", "kind": "tool", "tool": "buffer", "params": {"input": "%1", "distance": 10}}],
+            "edges": []
+        }))
+        .unwrap();
+        assert!(check_web_tool_inputs(&unwired_ref).unwrap_err().contains("step output"));
+        let unwired_padded = graph_from_json(&json!({
+            "nodes": [{"id": "t1", "kind": "tool", "tool": "merge", "params": {"inputs": [" %1 "]}}],
+            "edges": []
+        }))
+        .unwrap();
+        assert!(check_web_tool_inputs(&unwired_padded).is_ok());
     }
 }

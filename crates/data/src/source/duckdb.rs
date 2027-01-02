@@ -2,10 +2,12 @@
 //! addresses and the tables of a DuckDB database) and the tables of DuckDB database files, run
 //! through the `duckdb` program when it is installed.
 //!
-//! A query's result is written as GeoParquet in the cache folder, in longitude/latitude, sorted
-//! along a Hilbert curve and with a bounding-box covering, so the GeoParquet provider reads a large
-//! one a view at a time. A result mixing geometry types becomes one file per type. Nothing links to
-//! DuckDB: without the program, queries report how to get it.
+//! A query's result is written as GeoParquet in the cache folder, in longitude/latitude or kept in
+//! its own coordinate system, sorted along a Hilbert curve and with a bounding-box covering, so the
+//! GeoParquet provider reads a large one a view at a time. The system is said both in the `geo`
+//! metadata and on the geometry column's Parquet type (`GEOPARQUET_VERSION 'BOTH'`, DuckDB 1.5),
+//! so readers of either find it. A result mixing geometry types becomes one file per type. Nothing
+//! links to DuckDB: without the program, queries report how to get it.
 //!
 //! The SQL reaches DuckDB only as a string literal handed to its `query()` table function, which
 //! runs a single SELECT: it can't end the statement, run other statements (`COPY`, `ATTACH`,
@@ -15,14 +17,15 @@
 
 use super::Family;
 pub use super::external::ReloadWorkspace;
-use super::external::{self, TempFile, fnv1a, output, stamp, touch};
+use super::external::{self, TempFile, fnv1a, stamp, touch};
 use crate::secrets::Secret;
 use crate::{DataError, Result};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// DuckDB database files.
-pub const EXTENSIONS: &[&str] = &["duckdb", "ddb"];
+pub const EXTENSIONS: &[&str] = &crate::formats::ExtensionList::DuckDb.extensions::<{ crate::formats::ExtensionList::DuckDb.count() }>();
 
 /// Longest SQL accepted (the command line it travels on is limited, on Windows to 32K characters).
 pub const MAX_SQL: usize = 12_000;
@@ -44,9 +47,10 @@ const KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600)
 const DIM: &str = "__rustgis_dim";
 
 /// What a converted table is written as: raised when that changes (dates as dates in 2, nanosecond
-/// timestamps as timestamps in 3), so a table converted before is converted again rather than
-/// kept as it was.
-const CONVERSION: u32 = 3;
+/// timestamps as timestamps in 3, kept in its own coordinate system in 5, that system on the
+/// geometry column's Parquet type too in 6, heights and measures kept in 7), so a table converted
+/// before is converted again rather than kept as it was.
+const CONVERSION: u32 = 7;
 
 /// A database named by commands: DuckDB files, PostgreSQL connections (also queryable through
 /// DuckDB's `postgres` extension), or live-only MySQL, MariaDB and SQL Server connections.
@@ -68,18 +72,22 @@ impl Database {
     /// `postgresql://`, `mysql://`, `mariadb://` or `mssql://` address, or a file path.
     /// A password in it is taken out and remembered for the session.
     pub fn parse(s: &str) -> Database {
+        let (db, password) = Self::parse_secret(s);
+        if let (Database::Postgres(public) | Database::Mysql(public) | Database::Sqlserver(public), Some(p)) = (&db, password) {
+            remember_password(public, &p);
+        }
+        db
+    }
+
+    /// [`Database::parse`] without remembering anything: the database, and the password its
+    /// address held, if any.
+    pub fn parse_secret(s: &str) -> (Database, Option<String>) {
         let t = s.trim();
         if let Some((public, password)) = super::msconn::split_password(t) {
-            if let Some(p) = password {
-                remember_password(&public, &p);
-            }
-            return Database::Sqlserver(public);
+            return (Database::Sqlserver(public), password);
         }
         if let Some((public, password)) = super::myconn::split_password(t) {
-            if let Some(p) = password {
-                remember_password(&public, &p);
-            }
-            return Database::Mysql(public);
+            return (Database::Mysql(public), password);
         }
         let lower = t.to_ascii_lowercase();
         let dsn = if let Some(rest) =
@@ -94,12 +102,9 @@ impl Database {
         match dsn {
             Some(d) => {
                 let (public, password) = split_password(&d);
-                if let Some(p) = password {
-                    remember_password(&public, &p);
-                }
-                Database::Postgres(public)
+                (Database::Postgres(public), password)
             }
-            None => Database::File(PathBuf::from(t)),
+            None => (Database::File(PathBuf::from(t)), None),
         }
     }
 
@@ -148,23 +153,104 @@ type Passwords = std::collections::HashMap<String, Entry>;
 
 static PASSWORDS: std::sync::LazyLock<std::sync::Mutex<Passwords>> = std::sync::LazyLock::new(Default::default);
 
-fn lock() -> std::sync::MutexGuard<'static, Passwords> {
-    PASSWORDS.lock().unwrap_or_else(|e| e.into_inner())
+/// A project read's own password cache, shared with the threads it opens databases on.
+type Isolated = std::sync::Arc<std::sync::Mutex<Passwords>>;
+
+thread_local! {
+    static ISOLATED_PASSWORDS: RefCell<Option<Isolated>> = const { RefCell::new(None) };
+}
+
+/// The password cache this thread's connections use, for a thread it starts to use too
+/// ([`PasswordScope::enter`]): a project read's own ([`with_isolated_passwords`]), so a worker
+/// opening its databases never falls back to the session's saved connections' logins.
+#[derive(Clone, Default)]
+pub struct PasswordScope(Option<Isolated>);
+
+/// This thread's password cache, to hand to a thread it starts ([`PasswordScope`]).
+pub fn password_scope() -> PasswordScope {
+    PasswordScope(ISOLATED_PASSWORDS.with(|cache| cache.borrow().clone()))
+}
+
+/// Restores a thread's own password cache when a [`PasswordScope::enter`] ends.
+pub struct EnteredPasswords(Option<Isolated>);
+
+impl Drop for EnteredPasswords {
+    fn drop(&mut self) {
+        ISOLATED_PASSWORDS.with(|cache| *cache.borrow_mut() = self.0.take());
+    }
+}
+
+impl PasswordScope {
+    /// Uses this cache on this thread until the guard goes.
+    pub fn enter(&self) -> EnteredPasswords {
+        EnteredPasswords(ISOLATED_PASSWORDS.with(|cache| cache.replace(self.0.clone())))
+    }
+}
+
+/// Runs a project-file read with a password cache of its own on this thread, holding only the
+/// passwords typed for an address: the open project's saved connections' logins stay its own,
+/// as the project read hasn't landed. Passwords parsed during the read stay local to it.
+/// Database opens started after the project lands choose their logins separately.
+pub fn with_isolated_passwords<T>(read: impl FnOnce() -> T) -> T {
+    let typed: Passwords = with_passwords(|all| {
+        all.iter()
+            .filter(|(_, e)| e.connection_id.is_none())
+            .map(|(dsn, e)| (dsn.clone(), Entry { password: e.password.clone(), connection_id: None }))
+            .collect()
+    });
+    let _restore = PasswordScope(Some(std::sync::Arc::new(std::sync::Mutex::new(typed)))).enter();
+    read()
+}
+
+/// Runs `work` on this thread with a private copy of the current password cache: passwords
+/// remembered during `work` stay available to later queries in the same ordered run (such as
+/// sequential `layer.addSql` steps in a task or script) without mutating global session state
+/// until the commands land (#4846).
+pub fn with_local_passwords<T>(work: impl FnOnce() -> T) -> T {
+    let scoped: Passwords = with_passwords(|all| {
+        all.iter().map(|(k, e)| (k.clone(), Entry { password: e.password.clone(), connection_id: e.connection_id.clone() })).collect()
+    });
+    let _restore = PasswordScope(Some(std::sync::Arc::new(std::sync::Mutex::new(scoped)))).enter();
+    work()
+}
+
+/// Whether this thread currently uses an isolated password cache ([`with_isolated_passwords`],
+/// [`with_local_passwords`], or [`with_given_password`]).
+pub fn has_local_passwords() -> bool {
+    ISOLATED_PASSWORDS.with(|cache| cache.borrow().is_some())
+}
+
+/// Runs `work` on this thread with `password` supplied for `dsn`, without adding it to the
+/// session's global password cache: a background `layer.addSql` read uses the command's password
+/// while leaving global session state unchanged until the command lands (#4846).
+pub fn with_given_password<T>(dsn: &str, password: &str, work: impl FnOnce() -> T) -> T {
+    with_local_passwords(|| {
+        remember_password(dsn, password);
+        work()
+    })
+}
+
+fn with_passwords<T>(use_cache: impl FnOnce(&mut Passwords) -> T) -> T {
+    match ISOLATED_PASSWORDS.with(|cache| cache.borrow().clone()) {
+        Some(isolated) => use_cache(&mut isolated.lock().unwrap_or_else(|e| e.into_inner())),
+        None => use_cache(&mut PASSWORDS.lock().unwrap_or_else(|e| e.into_inner())),
+    }
 }
 
 /// Remembers a connection's password for this session, as typed for its address (the saved
 /// connections' own are activated by [`set_connection_password`]): projects name connections
 /// without them, and libpq's `PGPASSWORD` or `~/.pgpass` serve when it isn't remembered.
 pub fn remember_password(dsn: &str, password: &str) {
-    lock().insert(dsn.to_string(), Entry { password: Secret::new(password), connection_id: None });
+    with_passwords(|all| {
+        all.insert(dsn.to_string(), Entry { password: Secret::new(password), connection_id: None });
+    });
 }
 
 /// Makes saved connection `id`'s password the one connections to `dsn` use (`Some`), replacing
 /// whatever was remembered for the address; or takes away a password a saved connection
 /// activated there, whichever one (`None`), leaving one typed for the address.
 pub fn set_connection_password(dsn: &str, id: &str, password: Option<&str>) {
-    let mut all = lock();
-    match password {
+    with_passwords(|all| match password {
         Some(p) => {
             all.insert(dsn.to_string(), Entry { password: Secret::new(p), connection_id: Some(id.to_string()) });
         }
@@ -173,48 +259,50 @@ pub fn set_connection_password(dsn: &str, id: &str, password: Option<&str>) {
                 all.remove(dsn);
             }
         }
-    }
+    });
 }
 
 /// Whether this driver's exact address slot is currently owned by saved connection `id`.
 /// Unlike runtime selection, this also accounts for a later explicitly typed address password.
 pub fn has_connection_password(dsn: &str, id: &str) -> bool {
-    lock().get(dsn).is_some_and(|entry| entry.connection_id.as_deref() == Some(id))
+    with_passwords(|all| all.get(dsn).is_some_and(|entry| entry.connection_id.as_deref() == Some(id)))
 }
 
 /// Tries an explicitly supplied password, restoring the previous address slot and its ownership
 /// when `refused` classifies the outcome as an authentication refusal. Other failures retain
 /// the new password. Never holds the cache lock during network I/O.
 pub fn try_connection_password<T>(dsn: &str, id: &str, password: &str, run: impl FnOnce() -> T, refused: impl FnOnce(&T) -> bool) -> T {
-    let previous = lock().insert(dsn.to_string(), Entry { password: Secret::new(password), connection_id: Some(id.to_string()) });
+    let previous =
+        with_passwords(|all| all.insert(dsn.to_string(), Entry { password: Secret::new(password), connection_id: Some(id.to_string()) }));
     let result = run();
     if refused(&result) {
-        let mut all = lock();
-        // A concurrent login or Forget supersedes this attempt, even if the server refused it.
-        if all.get(dsn).is_some_and(|entry| entry.connection_id.as_deref() == Some(id) && entry.password.expose() == password) {
-            if let Some(previous) = previous {
-                all.insert(dsn.to_string(), previous);
-            } else {
-                all.remove(dsn);
+        with_passwords(|all| {
+            // A concurrent login or Forget supersedes this attempt, even if the server refused it.
+            if all.get(dsn).is_some_and(|entry| entry.connection_id.as_deref() == Some(id) && entry.password.expose() == password) {
+                if let Some(previous) = previous {
+                    all.insert(dsn.to_string(), previous);
+                } else {
+                    all.remove(dsn);
+                }
             }
-        }
+        });
     }
     result
 }
 
 /// Takes away every password saved connection `id` activated.
 pub fn forget_connection_password(id: &str) {
-    lock().retain(|_, e| e.connection_id.as_deref() != Some(id));
+    with_passwords(|all| all.retain(|_, e| e.connection_id.as_deref() != Some(id)));
 }
 
 /// Takes away every password a saved connection activated, leaving the typed ones.
 pub fn forget_connection_passwords() {
-    lock().retain(|_, e| e.connection_id.is_none());
+    with_passwords(|all| all.retain(|_, e| e.connection_id.is_none()));
 }
 
 /// The password remembered for a connection this session, if any.
 pub(crate) fn remembered_password(dsn: &str) -> Option<String> {
-    lock().get(dsn).map(|e| e.password.expose().to_string())
+    with_passwords(|all| all.get(dsn).map(|e| e.password.expose().to_string()))
 }
 
 /// The password a database client's own environment variable gives for `kind` (`postgres`:
@@ -223,6 +311,13 @@ pub(crate) fn remembered_password(dsn: &str) -> Option<String> {
 /// password ranks the same wherever it is asked for.
 pub fn ambient_password(kind: &str) -> Option<String> {
     ambient_password_in(kind, |name| std::env::var(name).ok())
+}
+
+/// The password a MySQL or SQL Server connection to `address` signs in with: the one `given` for
+/// this add, else the one remembered for the address this session, else, when `ask` (the user is
+/// adding the database), the client's own ([`ambient_password`]).
+pub(super) fn password_for(kind: &str, address: &str, ask: bool, given: Option<&str>) -> Option<String> {
+    given.map(str::to_string).or_else(|| remembered_password(address)).or_else(|| if ask { ambient_password(kind) } else { None })
 }
 
 fn ambient_password_in(kind: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -237,12 +332,12 @@ fn ambient_password_in(kind: &str, get: impl Fn(&str) -> Option<String>) -> Opti
 
 /// Whether a password is remembered for a connection this session, typed or activated.
 pub fn has_password(dsn: &str) -> bool {
-    lock().contains_key(dsn)
+    with_passwords(|all| all.contains_key(dsn))
 }
 
 /// Whether a password typed for this address (not one a saved connection activated) is remembered.
 pub fn has_explicit_password(dsn: &str) -> bool {
-    lock().get(dsn).is_some_and(|e| e.connection_id.is_none())
+    with_passwords(|all| all.get(dsn).is_some_and(|e| e.connection_id.is_none()))
 }
 
 /// The remembered password of a query's database, handed to DuckDB's PostgreSQL client in its
@@ -272,6 +367,12 @@ pub fn program() -> Option<PathBuf> {
 /// Whether DuckDB is installed.
 pub fn available() -> bool {
     program().is_some()
+}
+
+/// Whether a test that needs DuckDB runs: skipped without it, unless `RUSTGIS_REQUIRE_DUCKDB` is
+/// set, when it fails on the `Err` instead.
+pub fn test_runs() -> std::result::Result<bool, String> {
+    external::test_runs("RUSTGIS_REQUIRE_DUCKDB", "DuckDB (the duckdb program)", available())
 }
 
 /// A live-only database named for a query: add its tables instead.
@@ -550,7 +651,7 @@ fn prelude(dir: &Path, database: Option<&Database>, confined: bool) -> Result<St
             if !full.is_file() {
                 return Err(DataError::Format(format!("{}: no such database", db.display())));
             }
-            crate::provenance::path(&full);
+            crate::provenance::duckdb(&full);
             s.push_str(&format!(" ATTACH {} AS src (READ_ONLY); USE src;", literal(&full.display().to_string())));
         }
         // PostGIS geometry columns come through as DuckDB geometries with their coordinate system.
@@ -571,20 +672,63 @@ fn prelude(dir: &Path, database: Option<&Database>, confined: bool) -> Result<St
     Ok(s)
 }
 
+/// Whether `script` breaks a line only inside a quoted string or name. DuckDB reads a script given
+/// on its standard input line by line, and a line that starts a statement with `.` is one of its
+/// own commands (`.shell` among them): the user's SQL and every path and name are quoted
+/// ([`literal`], [`ident`]), so none can start one. A doubled quote closes and reopens the quote.
+/// What DuckDB would read as a quote or a comment that this doesn't follow (`--`, `/*`, `$$`, a
+/// backtick, `E'…'`) is refused outside quotes too: the scripts RustGIS writes use none of them.
+fn breaks_only_in_quotes(script: &str) -> bool {
+    let mut quote = None;
+    let mut before = ' ';
+    for c in script.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') if before.is_alphanumeric() || before == '_' => return false,
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '\n' | '\r' | '$' | '`') => return false,
+            (None, '-') if before == '-' => return false,
+            (None, '*') if before == '/' => return false,
+            _ => {}
+        }
+        before = if quote.is_some() { ' ' } else { c };
+    }
+    true
+}
+
 /// Runs a script.
 fn run_script(dir: &Path, script: &str, database: Option<&Database>, timeout: std::time::Duration) -> Result<()> {
-    let duckdb = program().ok_or_else(missing)?;
+    run_script_with(&program().ok_or_else(missing)?, dir, script, database, timeout)
+}
+
+fn run_script_with(duckdb: &Path, dir: &Path, script: &str, database: Option<&Database>, timeout: std::time::Duration) -> Result<()> {
+    if !breaks_only_in_quotes(script) {
+        return Err(DataError::Format("DuckDB: the script breaks a line outside a quoted text".into()));
+    }
     // An empty start-up file, so the user's own (~/.duckdbrc) can't change what runs.
     let init = dir.join("init.sql");
     if !init.is_file() {
         std::fs::write(&init, b"")?;
     }
     let mut c = Command::new(duckdb);
-    c.arg("-init").arg(&init).arg("-c").arg(script);
     if let Some(p) = password(database) {
         c.env("PGPASSWORD", p);
     }
-    let out = output(c, timeout, "DuckDB")?;
+    // The script goes to its standard input, never its arguments: the user's SQL can hold a signed
+    // address, a secret's keys or a password, and any user of a Unix machine can list a program's
+    // arguments while it runs. `-bail` stops at the first error, as `-c` does. Windows doesn't show
+    // one user's arguments to another, and reads a pipe as text there (a CR LF in a quoted value
+    // would become LF), so it keeps `-c`.
+    #[cfg(not(windows))]
+    let out = {
+        c.arg("-init").arg(&init).arg("-bail");
+        external::output_with_input(c, timeout, "DuckDB", script.as_bytes().to_vec())?
+    };
+    #[cfg(windows)]
+    let out = {
+        c.arg("-init").arg(&init).arg("-c").arg(script);
+        external::output(c, timeout, "DuckDB")?
+    };
     if !out.status.success() {
         return Err(DataError::Format(format!("DuckDB: {}", message(&String::from_utf8_lossy(&out.stderr), &out.status))));
     }
@@ -674,18 +818,34 @@ fn type_crs(ty: &str) -> Option<&str> {
     ty.strip_prefix("GEOMETRY('").and_then(|r| r.strip_suffix("')")).filter(|c| !c.is_empty())
 }
 
+/// The system a result's geometry is kept in rather than converted to longitude/latitude: the one
+/// given or the one its type says, when RustGIS reads its EPSG code (as the GeoParquet DuckDB
+/// writes says it, [`select`]). `None` for longitude/latitude or one it can't read.
+fn own_system(columns: &[Column], crs: Option<&str>) -> Option<crate::raster::Crs> {
+    let ty = columns.iter().find(|c| is_geometry(&c.ty)).and_then(|c| type_crs(&c.ty));
+    let code = crs.or(ty)?;
+    let (authority, number) = code.split_once(':')?;
+    let crs = crate::raster::Crs::from_epsg(number.trim().parse().ok()?)
+        .filter(|_| authority.trim().eq_ignore_ascii_case("EPSG"))
+        .filter(|c| *c != crate::raster::Crs::LonLat)?;
+    crs.transformer().is_ok().then_some(crs)
+}
+
 /// The SELECT that turns a result into what is written: the first geometry column in
-/// longitude/latitude, other geometry columns as WKT, types the provider doesn't read as text, and
-/// each row's geometry family; and the geometry column's name.
-fn select(columns: &[Column], crs: Option<&str>, from: &str) -> Result<(String, String)> {
+/// longitude/latitude, or kept in its own system when `own` ([`own_system`]), with its heights and measures
+/// (unchanged by a conversion), other geometry columns as WKT, types the provider doesn't read as
+/// text, and each row's geometry family; and the geometry column's name.
+fn select(columns: &[Column], crs: Option<&str>, from: &str, own: bool) -> Result<(String, String)> {
     let geom = columns
         .iter()
         .find(|c| is_geometry(&c.ty))
         .ok_or_else(|| DataError::Format("the query returns no geometry column: select one (such as ST_Point(lon, lat) AS geom)".into()))?;
     let g = ident(&geom.name);
     // A geometry that says no coordinate system (the usual case for longitude/latitude) is taken
-    // as it is.
+    // as it is. One kept in its own is given it, so the GeoParquet says it.
     let geom_expr = match (crs, type_crs(&geom.ty)) {
+        (Some(c), _) if own => format!("ST_SetCRS({g}::GEOMETRY, {})", literal(c)),
+        (None, Some(_)) if own => g.clone(),
         (Some(c), _) => format!("ST_Transform({g}::GEOMETRY, {}, 'EPSG:4326')", literal(c)),
         (None, Some(t)) if t.eq_ignore_ascii_case("EPSG:4326") || t.eq_ignore_ascii_case("OGC:CRS84") => g.clone(),
         (None, Some(_)) => format!("ST_Transform({g}, 'EPSG:4326')"),
@@ -696,7 +856,7 @@ fn select(columns: &[Column], crs: Option<&str>, from: &str) -> Result<(String, 
         .map(|c| {
             let n = ident(&c.name);
             if std::ptr::eq(c, geom) {
-                format!("ST_Force2D({geom_expr}) AS {n}")
+                format!("{geom_expr} AS {n}")
             } else if is_geometry(&c.ty) {
                 format!("ST_AsText({n}) AS {n}")
             } else if kept_as_is(&c.ty) {
@@ -735,6 +895,159 @@ pub struct Preview {
     pub geometry: bool,
     /// Whether there are rows past those returned.
     pub more: bool,
+}
+
+/// Advances past SQL whitespace, `--` line comments and `/* ... */` block comments (nested as in
+/// DuckDB).
+fn skip_sql_space_and_comments(mut rest: &str) -> &str {
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.find(['\r', '\n']).and_then(|i| after.get(i + 1..)).unwrap_or("");
+        } else if let Some(mut after) = rest.strip_prefix("/*") {
+            let mut depth = 1usize;
+            while depth > 0 {
+                let open = after.find("/*");
+                let close = after.find("*/");
+                match (open, close) {
+                    (Some(o), Some(c)) if o < c => {
+                        depth += 1;
+                        after = after.get(o + 2..).unwrap_or("");
+                    }
+                    (_, Some(c)) => {
+                        depth -= 1;
+                        after = after.get(c + 2..).unwrap_or("");
+                    }
+                    _ => return "",
+                }
+            }
+            rest = after;
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// Reads a SQL quoted literal or identifier (`quote` doubled inside) from the start of `rest`,
+/// returning its unescaped text and the remaining SQL, or `None` if unclosed.
+fn take_sql_quoted(rest: &str, quote: char) -> Option<(String, &str)> {
+    let mut after = rest.strip_prefix(quote)?;
+    let mut out = String::new();
+    while let Some(at) = after.find(quote) {
+        out.push_str(after.get(..at).unwrap_or_default());
+        after = after.get(at + quote.len_utf8()..).unwrap_or("");
+        if let Some(escaped) = after.strip_prefix(quote) {
+            out.push(quote);
+            after = escaped;
+        } else {
+            return Some((out, after));
+        }
+    }
+    None
+}
+
+/// Skips a SQL escape string (`E'...'`, honoring both `\` and `''` escapes) starting at its
+/// opening `'`, returning the remaining SQL or `None` if unclosed.
+fn skip_sql_escape_string(rest: &str) -> Option<&str> {
+    let after = rest.strip_prefix('\'')?;
+    let mut chars = after.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == '\'' {
+            let next = after.get(i + 1..).unwrap_or("");
+            if next.starts_with('\'') {
+                chars.next();
+            } else {
+                return Some(next);
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether `rest` starts with a DuckDB/PostgreSQL dollar-quote delimiter (`$$` or `$tag$`).
+/// Returns `None` if not a dollar-quote opener, `Some(Some(next))` after the closing delimiter, or
+/// `Some(None)` if unclosed.
+fn skip_sql_dollar_quoted(rest: &str) -> Option<Option<&str>> {
+    let after = rest.strip_prefix('$')?;
+    let end_tag = after.find('$')?;
+    let tag = after.get(..end_tag)?;
+    if let Some(first) = tag.chars().next()
+        && (!(first.is_alphabetic() || first == '_') || !tag.chars().all(|c| c.is_alphanumeric() || c == '_'))
+    {
+        return None;
+    }
+    let delim = rest.get(..end_tag + 2)?;
+    let body = rest.get(end_tag + 2..)?;
+    Some(body.find(delim).and_then(|i| body.get(i + delim.len()..)))
+}
+
+fn is_kml_or_kmz_path(path: &str) -> bool {
+    // An address's query and fragment aren't its name; a local file's `?` and `#` are.
+    let path = if path.contains("://") { path.split(['?', '#']).next().unwrap_or(path) } else { path };
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".kml") || lower.ends_with(".kmz")
+}
+
+/// Whether `sql` reads a KML or KMZ file with `ST_Read`, named as a text literal. The GDAL built
+/// into DuckDB's spatial extension may give only such a file's name and description, without
+/// saying that its ExtendedData fields were left out (#5517).
+pub fn reads_kml(sql: &str) -> bool {
+    let part_of_a_name = |c: char| c.is_alphanumeric() || c == '_';
+    let mut rest = sql;
+    loop {
+        rest = skip_sql_space_and_comments(rest);
+        let Some(first) = rest.chars().next() else {
+            return false;
+        };
+        if first == '\'' {
+            let Some((_, next)) = take_sql_quoted(rest, '\'') else {
+                return false;
+            };
+            rest = next;
+            continue;
+        }
+        if first == '$'
+            && let Some(after_dollar) = skip_sql_dollar_quoted(rest)
+        {
+            let Some(next) = after_dollar else {
+                return false;
+            };
+            rest = next;
+            continue;
+        }
+        let is_st_read = if first == '"' {
+            let Some((ident, next)) = take_sql_quoted(rest, '"') else {
+                return false;
+            };
+            rest = next;
+            ident.eq_ignore_ascii_case("st_read")
+        } else if part_of_a_name(first) {
+            let end = rest.find(|c: char| !part_of_a_name(c)).unwrap_or(rest.len());
+            let word = rest.get(..end).unwrap_or("");
+            rest = rest.get(end..).unwrap_or("");
+            if word.eq_ignore_ascii_case("e") && rest.starts_with('\'') {
+                let Some(next) = skip_sql_escape_string(rest) else {
+                    return false;
+                };
+                rest = next;
+                continue;
+            }
+            word.eq_ignore_ascii_case("st_read")
+        } else {
+            rest = rest.get(first.len_utf8()..).unwrap_or("");
+            false
+        };
+        if is_st_read
+            && let Some(after_open) = skip_sql_space_and_comments(rest).strip_prefix('(')
+            && let Some((path, after_path)) = take_sql_quoted(skip_sql_space_and_comments(after_open), '\'')
+            && matches!(skip_sql_space_and_comments(after_path).chars().next(), Some(',' | ')'))
+            && is_kml_or_kmz_path(&path)
+        {
+            return true;
+        }
+    }
 }
 
 /// Checks a query before it runs: one statement, not empty, not too long.
@@ -854,6 +1167,13 @@ fn run_in(dir: &Path, q: &Query<'_>, confined: bool) -> Result<Output> {
 /// A manual table replacement keeps only its original family and permits a zero-row geometry
 /// column. Ordinary adds retain their existing nonempty-result behavior.
 fn run_selected_in(dir: &Path, q: &Query<'_>, confined: bool, selected: Option<Family>) -> Result<Output> {
+    run_kept_in(dir, q, confined, selected, true)
+}
+
+/// As [`run_selected_in`]; with `keep`, a result in a system RustGIS reads is kept in it, and run
+/// again in longitude/latitude, as before, when its file doesn't read back in it or the run fails
+/// on a DuckDB too old to give a geometry its system.
+fn run_kept_in(dir: &Path, q: &Query<'_>, confined: bool, selected: Option<Family>, keep: bool) -> Result<Output> {
     let sql = checked(q.sql)?;
     check_crs(q.crs)?;
     if !available() {
@@ -867,18 +1187,21 @@ fn run_selected_in(dir: &Path, q: &Query<'_>, confined: bool, selected: Option<F
     let from = format!("query({})", literal(sql));
 
     // The result's columns, from DuckDB binding the query (not running it).
+    crate::progress::check()?;
     let described =
         fetch(dir, &prelude, q.database, &format!("SELECT column_name, column_type FROM (DESCRIBE FROM {from})"), QUERY_TIMEOUT)?;
+    crate::progress::check()?;
     let columns: Vec<Column> = described
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|c| Some(Column { name: c.get("column_name")?.as_str()?.to_string(), ty: c.get("column_type")?.as_str()?.to_string() }))
         .collect();
-    if columns.iter().any(|c| c.name == DIM) {
-        return Err(DataError::Format(format!("the query returns a column named {DIM}")));
+    if let Some(c) = columns.iter().find(|c| c.name.eq_ignore_ascii_case(DIM)) {
+        return Err(DataError::Format(format!("the query returns a column named {}", c.name)));
     }
-    let (select, geom) = select(&columns, q.crs, &from)?;
+    let own = if keep { own_system(&columns, q.crs) } else { None };
+    let (select, geom) = select(&columns, q.crs, &from, own.is_some())?;
     let g = ident(&geom);
     // The bounding-box covering, unless the result already has a column of its name.
     let bbox_name = format!("{geom}_bbox");
@@ -899,15 +1222,36 @@ fn run_selected_in(dir: &Path, q: &Query<'_>, confined: bool, selected: Option<F
     let tmp = |f: Family| dir.join(format!("{run_tag}.{}.{n}.{}.tmp.parquet", std::process::id(), f.label()));
     let mut guards: Vec<TempFile> = Family::ALL.iter().map(|f| TempFile(Some(tmp(*f)))).collect();
     let mut script = format!("{prelude} CREATE TEMP TABLE r AS {select};");
+    // Rows in order along a curve over the world, or over the result's own extent in its system.
+    let hilbert = if own.is_some() {
+        format!("(SELECT ST_Extent(ST_Extent_Agg({g})) FROM r)")
+    } else {
+        "{'min_x': -180, 'min_y': -90, 'max_x': 180, 'max_y': 90}::BOX_2D".to_string()
+    };
     for f in Family::ALL {
         script.push_str(&format!(
-            " COPY (SELECT * EXCLUDE ({DIM}){bbox} FROM r WHERE {DIM} = {} ORDER BY ST_Hilbert({g}, {{'min_x': -180, 'min_y': -90, 'max_x': 180, 'max_y': 90}}::BOX_2D)) TO {} (FORMAT parquet, ROW_GROUP_SIZE 16384);",
+            " COPY (SELECT * EXCLUDE ({DIM}){bbox} FROM r WHERE {DIM} = {} ORDER BY ST_Hilbert({g}, {hilbert})) TO {} (FORMAT parquet, ROW_GROUP_SIZE 16384, GEOPARQUET_VERSION 'BOTH');",
             dimension(f),
             literal(&tmp(f).display().to_string())
         ));
     }
-    let counts =
-        fetch(dir, &script, q.database, &format!("SELECT {DIM} AS dim, count(*)::BIGINT AS n FROM r GROUP BY ALL"), QUERY_TIMEOUT)?;
+    let counts = match fetch(
+        dir,
+        &script,
+        q.database,
+        &format!("SELECT {DIM} AS dim, count(*)::BIGINT AS n FROM r GROUP BY {DIM}"),
+        QUERY_TIMEOUT,
+    ) {
+        Ok(counts) => counts,
+        // A DuckDB without `ST_SetCRS` (its error names the function): in longitude/latitude, as
+        // before. Any other failure is the query's own.
+        Err(e) if own.is_some() && q.crs.is_some() && e.to_string().to_ascii_lowercase().contains("st_setcrs") => {
+            drop(guards);
+            crate::progress::check()?;
+            return run_kept_in(dir, q, confined, selected, false);
+        }
+        Err(e) => return Err(e),
+    };
 
     let mut out = Output::default();
     for row in counts.as_array().into_iter().flatten() {
@@ -943,8 +1287,21 @@ fn run_selected_in(dir: &Path, q: &Query<'_>, confined: bool, selected: Option<F
             NO_ROWS.into()
         }));
     }
+    // Kept in its own system only when each part reads back in it: else in longitude/latitude.
+    if let Some(crs) = own {
+        let read_back = |p: &Part| {
+            crate::provenance::without(|| super::parquet::ParquetSource::open_path(&tmp(p.family), "check"))
+                .is_ok_and(|s| super::FeatureSource::coord_crs(&s) == crs)
+        };
+        if !out.parts.iter().filter(|p| p.count > 0).all(read_back) {
+            drop(guards);
+            crate::progress::check()?;
+            return run_kept_in(dir, q, confined, selected, false);
+        }
+    }
     // The parts take their final names; the families not in the result are removed with their
-    // guards.
+    // guards. Check Cancel before publishing so a cancelled run leaves no files behind (#4846).
+    crate::progress::check()?;
     for p in &out.parts {
         let from = tmp(p.family);
         std::fs::rename(&from, &p.path)?;
@@ -972,27 +1329,40 @@ pub fn tables(database: &Path) -> Result<Vec<Table>> {
 
 /// The tables (and views) of a database, file or connection, that have a geometry column.
 pub fn tables_of(database: &Database) -> Result<Vec<Table>> {
+    Ok(tables_and_others(database)?.0)
+}
+
+/// As [`tables_of`], with how many of the database's tables (and views) have no geometry column;
+/// 0 when none has one.
+pub fn tables_and_others(database: &Database) -> Result<(Vec<Table>, usize)> {
     let dir = cache_dir().ok_or_else(|| DataError::Format("no cache folder for DuckDB results".into()))?;
     tables_in(&dir, database)
 }
 
-fn tables_in(dir: &Path, database: &Database) -> Result<Vec<Table>> {
+fn tables_in(dir: &Path, database: &Database) -> Result<(Vec<Table>, usize)> {
     if !available() {
         return Err(missing());
     }
     std::fs::create_dir_all(dir)?;
     let select = format!(
-        "SELECT DISTINCT schema_name, table_name FROM duckdb_columns() WHERE database_name = 'src' AND starts_with(data_type, 'GEOMETRY') ORDER BY ALL LIMIT {LIST_LIMIT}"
+        "WITH t AS (SELECT schema_name, table_name, bool_or(starts_with(data_type, 'GEOMETRY')) AS spatial FROM duckdb_columns() \
+         WHERE database_name = 'src' GROUP BY schema_name, table_name) \
+         SELECT schema_name, table_name, (SELECT count(*) FROM t WHERE NOT spatial) AS others FROM t WHERE spatial ORDER BY ALL LIMIT {LIST_LIMIT}"
     );
     let rows = fetch(dir, &prelude(dir, Some(database), true)?, Some(database), &select, LIST_TIMEOUT)?;
-    Ok(rows
+    let others = match rows.get(0) {
+        Some(r) => r.get("others").and_then(|n| n.as_u64()).ok_or_else(|| DataError::Format("DuckDB gave no count of tables".into()))?,
+        None => 0,
+    };
+    let tables = rows
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|r| {
             Some(Table { schema: r.get("schema_name")?.as_str()?.to_string(), name: r.get("table_name")?.as_str()?.to_string() })
         })
-        .collect())
+        .collect();
+    Ok((tables, others as usize))
 }
 
 /// The table of a database named `name` (`table` or `schema.table`, any case).
@@ -1058,7 +1428,7 @@ fn convert_table_fresh_in(dir: &Path, database: &Path, table: &Table, family: Fa
 fn convert_table_in(dir: &Path, database: &Path, table: &Table, crs: Option<&str>) -> Result<Output> {
     let full = std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf());
     let (len, modified) = stamp(&full)?;
-    crate::provenance::path(&full);
+    crate::provenance::duckdb(&full);
     // Changes not yet checkpointed are in the write-ahead log beside the file.
     let mut wal = full.clone().into_os_string();
     wal.push(".wal");
@@ -1101,9 +1471,9 @@ fn cached(dir: &Path, key: &str, stored: &str) -> Option<Output> {
     let mut out = Output::default();
     for line in rest.lines() {
         let mut w = line.split(' ');
-        match (w.next(), w.next(), w.next(), w.next()) {
+        match (w.next(), w.next(), w.next(), w.next(), w.next()) {
             // Only a file of this module's, in the cache folder.
-            (Some("part"), Some(f), Some(n), Some(file)) if ours(file) && file.ends_with(&format!(".{f}.parquet")) => {
+            (Some("part"), Some(f), Some(n), Some(file), None) if ours(file) && file.ends_with(&format!(".{f}.parquet")) => {
                 let family = Family::ALL.into_iter().find(|x| x.label() == f)?;
                 let path = dir.join(file);
                 if !path.is_file() {
@@ -1111,7 +1481,7 @@ fn cached(dir: &Path, key: &str, stored: &str) -> Option<Output> {
                 }
                 out.parts.push(Part { path, family, count: n.parse().ok()? });
             }
-            (Some("skipped"), Some(n), None, None) => out.skipped = n.parse().ok()?,
+            (Some("skipped"), Some(n), None, None, None) => out.skipped = n.parse().ok()?,
             _ => return None,
         }
     }
@@ -1144,10 +1514,164 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_kml_read_with_st_read_is_recognised() {
+        for sql in [
+            "SELECT * FROM ST_Read('big.kml')",
+            "select * from st_read ( 'C:/data/It''s here.KMZ', layer='a')",
+            "SELECT * FROM ST_Read('survey#1.kml')",
+            "SELECT * FROM ST_Read('/vsizip/survey#1.kmz/doc.kml')",
+            "SELECT * FROM ST_Read('https://example.org/a.kml?v=2#layer')",
+            "SELECT * FROM ST_Read(/* source */ 'big.kml')",
+            "SELECT * FROM ST_Read /* fn */ (/* arg */ 'big.kmz')",
+            "SELECT * -- source\rFROM ST_Read('big.kml')",
+            "SELECT E'It\\'s' AS note, * FROM ST_Read('big.kml')",
+            "SELECT $$It's$$ AS note, * FROM ST_Read('big.kml')",
+            "SELECT $tag$It's$tag$ AS note, * FROM ST_Read('big.kml')",
+            "SELECT * FROM ST_Read('a.shp') UNION ALL SELECT * FROM ST_Read('b.kml')",
+        ] {
+            assert!(reads_kml(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM ST_Read('big.gpkg')",
+            "SELECT * FROM ST_Read('big.kml.geojson')",
+            "SELECT * FROM ST_Read('a.kml' || '.gpkg')",
+            "SELECT * FROM ST_Read_Meta('big.kml')",
+            "SELECT * FROM my_st_read('big.kml')",
+            "SELECT 'big.kml' AS geom",
+            "SELECT 'ST_Read(''big.kml'')' AS note, ST_Point(1, 2) AS geom",
+            "SELECT E'ST_Read(\\'big.kml\\')' AS note, ST_Point(1, 2) AS geom",
+            "SELECT $$ST_Read('big.kml')$$ AS note, ST_Point(1, 2) AS geom",
+            "SELECT ST_Point(1, 2) AS geom /* ST_Read('big.kml') */",
+            "SELECT ST_Point(1, 2) AS geom /* outer /* inner */ ST_Read('big.kml') */",
+            "SELECT ST_Point(1, 2) AS geom -- ST_Read('big.kml')",
+            "SELECT * FROM ST_Read('big.kml",
+        ] {
+            assert!(!reads_kml(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_project_reads_own_passwords_reach_the_threads_it_starts() {
+        // A cache of the test's own, so another test that clears the session's can't clear it.
+        let _own = PasswordScope(Some(Default::default())).enter();
+        let (saved, typed) = ("host=scope-test-saved dbname=a", "host=scope-test-typed dbname=a");
+        set_connection_password(saved, "scope-test", Some("saved"));
+        remember_password(typed, "typed");
+        let seen = with_isolated_passwords(|| {
+            let scope = password_scope();
+            std::thread::scope(|threads| {
+                std::thread::Builder::new()
+                    .spawn_scoped(threads, || {
+                        let _passwords = scope.enter();
+                        (has_password(saved), has_password(typed))
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap()
+            })
+        });
+        // Outside the read, the session's own cache is back.
+        let after = has_password(saved);
+        assert_eq!(seen, (false, true));
+        assert!(after);
+    }
+
+    /// A stand-in `duckdb` that writes its arguments and its standard input to files beside it.
+    #[cfg(unix)]
+    fn recording_duckdb(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let exe = dir.join("duckdb");
+        std::fs::write(&exe, "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" > \"$here/args.txt\"\ncat > \"$here/input.txt\"\n")
+            .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        exe
+    }
+
+    /// Runs `script` with a stand-in just written, which can be "busy" a moment while another test
+    /// starts a program.
+    #[cfg(unix)]
+    fn run_with_stand_in(exe: &Path, dir: &Path, script: &str) -> Result<()> {
+        let mut ran = run_script_with(exe, dir, script, None, std::time::Duration::from_secs(30));
+        for _ in 0..100 {
+            if !matches!(&ran, Err(DataError::Io(e)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: a just-written stand-in program is briefly busy
+            ran = run_script_with(exe, dir, script, None, std::time::Duration::from_secs(30));
+        }
+        ran
+    }
+
+    /// A query's text, credentials and all, reaches DuckDB on its standard input, never in its
+    /// arguments, which every user of the machine can list while it runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_querys_credentials_stay_out_of_duckdbs_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = recording_duckdb(dir.path());
+        let secret = "dummy";
+        let sql = format!("SELECT * FROM read_parquet('https://bucket.example/data.parquet?{secret}')\nWHERE 'line;\n.shell no' <> ''");
+        let script =
+            format!("{} CREATE TEMP TABLE r AS SELECT * FROM query({});", prelude(dir.path(), None, false).unwrap(), literal(&sql));
+        run_with_stand_in(&exe, dir.path(), &script).unwrap();
+        let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+        let input = std::fs::read_to_string(dir.path().join("input.txt")).unwrap();
+        // A path may contain the dummy value too. Only these arguments are allowed; all SQL,
+        // including its test credential, must arrive on standard input instead.
+        assert_eq!(args.lines().collect::<Vec<_>>(), ["-init", dir.path().join("init.sql").to_str().unwrap(), "-bail"]);
+        assert_eq!(input, script, "the whole script, as it was");
+    }
+
+    /// A script longer than Linux takes in one argument (128 KiB) reaches DuckDB.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_longer_than_an_argument_can_be_reaches_duckdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = recording_duckdb(dir.path());
+        let script = format!("SELECT {};", literal(&"x".repeat(1 << 20)));
+        run_with_stand_in(&exe, dir.path(), &script).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("input.txt")).unwrap().len(), script.len());
+    }
+
+    /// Line breaks only inside quotes: outside, a line starting with `.` would be one of DuckDB's
+    /// own commands.
+    #[test]
+    fn a_script_breaks_lines_only_inside_quotes() {
+        assert!(breaks_only_in_quotes("SELECT * FROM query('SELECT 1;\n.shell x\n');"));
+        assert!(breaks_only_in_quotes("SELECT \"a\nb\" FROM t WHERE c = 'it''s\n';"));
+        assert!(!breaks_only_in_quotes("SELECT 1;\n.shell x"));
+        assert!(!breaks_only_in_quotes("SELECT 'a''' ;\r.shell x"));
+        // What DuckDB reads as a comment or a quote of another kind, outside quotes.
+        for other in ["SELECT 1 -- '", "SELECT 1 /* ' */", "SELECT $$a'$$", "SELECT `'`", "SELECT E'\\''", "SELECT x'1'"] {
+            assert!(!breaks_only_in_quotes(other), "{other}");
+        }
+        assert!(breaks_only_in_quotes(
+            "SELECT 'a--b /* $ ` E''' AS \"x--\" FROM \"s\".\"t\" WHERE n = -1 AND m = 2 - -3 AND d IN ['a', ('b')];"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let e =
+            run_script_with(Path::new("/nonexistent/duckdb"), dir.path(), "SELECT 1;\n.shell x", None, std::time::Duration::from_secs(1))
+                .unwrap_err();
+        assert!(e.to_string().contains("outside a quoted text"), "{e}");
+    }
+
+    #[test]
     fn where_programs_cant_run_the_message_says_so_instead_of_asking_for_an_install() {
         assert!(missing_text("").contains("install it"));
         let phone = missing_text("a phone");
         assert!(phone.contains("a phone can't run") && !phone.contains("install"), "{phone}");
+    }
+
+    /// The password typed for an add serves it, whatever is remembered for the address, and isn't
+    /// remembered by that.
+    #[test]
+    fn the_password_given_for_an_add_is_the_one_used() {
+        let address = "mysql://me@password-for.test:3306/gis";
+        assert_eq!(password_for("mysql", address, false, Some("typed")).as_deref(), Some("typed"));
+        assert_eq!(password_for("mysql", address, false, None), None);
+        remember_password(address, "remembered");
+        assert_eq!(password_for("mysql", address, true, Some("typed")).as_deref(), Some("typed"));
+        assert_eq!(password_for("mysql", address, true, None).as_deref(), Some("remembered"));
     }
 
     /// Each kind reads only its own client's variable, and an empty one is none (a fake
@@ -1213,7 +1737,7 @@ mod tests {
         assert!(!has_password(b));
         assert_eq!(remembered_password(a).as_deref(), Some("explicit"));
         assert_eq!(password(Some(&Database::Postgres(a.into()))).as_deref(), Some("explicit"));
-        lock().remove(a);
+        with_passwords(|all| all.remove(a));
     }
 
     #[test]
@@ -1354,7 +1878,7 @@ mod tests {
     fn select_list() {
         let cols = |v: &[(&str, &str)]| v.iter().map(|(n, t)| Column { name: n.to_string(), ty: t.to_string() }).collect::<Vec<_>>();
         // No geometry column.
-        let e = select(&cols(&[("a", "INTEGER")]), None, "x").unwrap_err();
+        let e = select(&cols(&[("a", "INTEGER")]), None, "x", false).unwrap_err();
         assert!(e.to_string().contains("no geometry column"), "{e}");
         // Types the provider doesn't read become text; dates stay dates; a second geometry, WKT.
         let (s, g) = select(
@@ -1370,21 +1894,35 @@ mod tests {
             ]),
             None,
             "x",
+            false,
         )
         .unwrap();
         assert_eq!(g, "geom");
-        assert!(s.contains("(SELECT \"d\", ") && s.contains(", \"t\", ") && s.contains("ST_Force2D(\"geom\") AS \"geom\""), "{s}");
+        assert!(s.contains("(SELECT \"d\", ") && s.contains(", \"t\", ") && s.contains("\"geom\" AS \"geom\""), "{s}");
         assert!(s.contains("\"ns\",") && !s.contains("CAST(\"ns\""), "{s}");
         assert!(s.contains("CAST(\"l\" AS VARCHAR)"), "{s}");
         assert!(s.contains("CAST(\"s\" AS TIMESTAMP) AS \"s\""), "{s}");
         assert!(s.contains(", \"n\",") && s.contains("ST_AsText(\"g2\")"), "{s}");
-        // A geometry that says its coordinate system is converted; one given is used.
-        let (s, _) = select(&cols(&[("g", "GEOMETRY('EPSG:3857')")]), None, "x").unwrap();
+        // A geometry that says its coordinate system is kept in it when RustGIS reads it, and
+        // converted when not; one given is given to it, or converted from.
+        let typed = cols(&[("g", "GEOMETRY('EPSG:3857')")]);
+        assert_eq!(own_system(&typed, None), Some(crate::raster::Crs::WebMercator));
+        let (s, _) = select(&typed, None, "x", true).unwrap();
+        assert!(!s.contains("ST_Transform") && s.contains("SELECT \"g\" AS \"g\""), "{s}");
+        let (s, _) = select(&typed, None, "x", false).unwrap();
         assert!(s.contains("ST_Transform(\"g\", 'EPSG:4326')"), "{s}");
-        let (s, _) = select(&cols(&[("g", "GEOMETRY('OGC:CRS84')")]), None, "x").unwrap();
+        let (s, _) = select(&cols(&[("g", "GEOMETRY('OGC:CRS84')")]), None, "x", false).unwrap();
         assert!(!s.contains("ST_Transform"), "{s}");
-        let (s, _) = select(&cols(&[("g", "GEOMETRY")]), Some("EPSG:2263"), "x").unwrap();
+        let plain = cols(&[("g", "GEOMETRY")]);
+        assert_eq!(own_system(&plain, Some("EPSG:2263")), crate::raster::Crs::from_epsg(2263));
+        let (s, _) = select(&plain, Some("EPSG:2263"), "x", true).unwrap();
+        assert!(s.contains("ST_SetCRS(\"g\"::GEOMETRY, 'EPSG:2263')") && !s.contains("ST_Transform"), "{s}");
+        let (s, _) = select(&plain, Some("EPSG:2263"), "x", false).unwrap();
         assert!(s.contains("ST_Transform(\"g\"::GEOMETRY, 'EPSG:2263', 'EPSG:4326')"), "{s}");
+        // Longitude/latitude, no system, or one that isn't an EPSG code: converted as before.
+        assert_eq!(own_system(&plain, None), None);
+        assert_eq!(own_system(&cols(&[("g", "GEOMETRY('EPSG:4326')")]), None), None);
+        assert_eq!(own_system(&cols(&[("g", "GEOMETRY('ESRI:54008')")]), None), None);
     }
 
     #[test]
@@ -1403,7 +1941,7 @@ mod tests {
     #[test]
     fn previews_rows() {
         assert!(checked("  ;").is_err() && checked("SELECT 1\0").is_err());
-        if !available() {
+        if !test_runs().unwrap() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("rustgis-duckdb-preview-{}", std::process::id()));
@@ -1440,7 +1978,7 @@ mod tests {
     /// Queries and a database through DuckDB when it is installed (skipped otherwise).
     #[test]
     fn runs_queries_when_duckdb_is_installed() {
-        if !available() {
+        if !test_runs().unwrap() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("rustgis-duckdb-test-{}", std::process::id()));
@@ -1462,8 +2000,29 @@ mod tests {
         let lines = out.parts.iter().find(|p| p.family == Family::Lines).unwrap();
         assert_eq!(points.count, 2);
         assert_eq!(lines.count, 1);
+        // Heights and measures are kept, each row's own: one without them has none (#726).
+        let sql = "SELECT ST_GeomFromText('POINT Z (1 2 3)') AS geom UNION ALL SELECT ST_GeomFromText('POINT M (1 2 4)') \
+            UNION ALL SELECT ST_Point(5, 6) UNION ALL SELECT ST_GeomFromText('LINESTRING Z (0 0 1, 1 1 2)')";
+        let zm = run_in(&cache, &Query { sql, ..Query::default() }, false).unwrap();
+        let kept = |f: Family| {
+            let part = zm.parts.iter().find(|p| p.family == f).unwrap();
+            let (ds, report) = crate::source::materialize(open(&part.path).as_ref()).unwrap();
+            assert!(!ds.zm_dropped && !report.messages.iter().any(|n| n.loss.is_some()), "{:?}", report.messages);
+            let mut rows: Vec<_> = (0..ds.features.len())
+                .map(|k| {
+                    let zm = ds.features.zm(k);
+                    let list = |v: Option<&[f64]>| v.map(<[f64]>::to_vec);
+                    let x = ds.features.geometry(k).unwrap().extent().min_x;
+                    (x, list(zm.as_deref().and_then(crate::Zm::z)), list(zm.as_deref().and_then(crate::Zm::m)))
+                })
+                .collect();
+            rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            rows
+        };
+        assert_eq!(kept(Family::Points), [(1.0, None, Some(vec![4.0])), (1.0, Some(vec![3.0]), None), (5.0, None, None)]);
+        assert_eq!(kept(Family::Lines), [(0.0, Some(vec![1.0, 2.0]), None)]);
         let line_source = open(&lines.path);
-        let line_batch = line_source.read(&crate::source::Request { extent: None, limit: 10 }).unwrap();
+        let line_batch = line_source.read(&crate::source::Request { extent: None, limit: 10, own: None }).unwrap();
         assert_eq!(line_batch.features.len(), 1);
         assert_eq!(line_batch.features[0].geometry.as_ref().unwrap().kind(), crate::GeometryType::Polyline);
         assert_eq!(line_batch.features[0].geometry.as_ref().unwrap().extent(), rustgis_geom::Extent::new(0.0, 0.0, 1.0, 1.0));
@@ -1474,10 +2033,12 @@ mod tests {
         assert_eq!(info.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["id", "name", "day", "seen"]);
         assert_eq!(info.fields[2].ty, crate::FieldType::Date);
         assert_eq!(info.fields[3].ty, crate::FieldType::DateTime);
-        let b = pts.read(&crate::source::Request { extent: Some(rustgis_geom::Extent::new(10.5, 20.5, 12.0, 22.0)), limit: 10 }).unwrap();
+        let b = pts
+            .read(&crate::source::Request { extent: Some(rustgis_geom::Extent::new(10.5, 20.5, 12.0, 22.0)), limit: 10, own: None })
+            .unwrap();
         assert_eq!(b.features.len(), 1, "the extent query reads the covering");
         assert_eq!(b.features[0].geometry.as_ref().unwrap().extent(), rustgis_geom::Extent::new(11.0, 21.0, 11.0, 21.0));
-        let all_points = pts.read(&crate::source::Request { extent: None, limit: 10 }).unwrap();
+        let all_points = pts.read(&crate::source::Request { extent: None, limit: 10, own: None }).unwrap();
         assert_eq!(all_points.features.len(), 2);
         assert!(all_points.features.iter().all(|f| f.geometry.as_ref().unwrap().kind() == crate::GeometryType::Point));
         let days: Vec<String> = all_points.features.iter().map(|f| f.attrs[2].to_string()).collect();
@@ -1488,7 +2049,7 @@ mod tests {
         let sql = "SELECT 1 AS id, DATE 'infinity' AS d, TIMESTAMP 'infinity' AS t, TIMESTAMP_S '-infinity' AS s, \
             TIMESTAMP_MS 'infinity' AS ms, TIMESTAMPTZ 'infinity' AS tz, ST_Point(1, 2) AS geom";
         let out = run_in(&cache, &Query { sql, ..Query::default() }, false).unwrap();
-        let infinite = open(&out.parts[0].path).read(&crate::source::Request { extent: None, limit: 10 }).unwrap();
+        let infinite = open(&out.parts[0].path).read(&crate::source::Request { extent: None, limit: 10, own: None }).unwrap();
         assert_eq!(infinite.features.len(), 1);
         assert_eq!(infinite.unread_dates, [0, 1, 1, 1, 1, 1]);
         // A nanosecond timestamp is a timestamp, rounded to the microsecond and counted.
@@ -1500,7 +2061,7 @@ mod tests {
             nanos.info().fields.iter().map(|f| f.ty).collect::<Vec<_>>(),
             [crate::FieldType::Integer, crate::FieldType::DateTime, crate::FieldType::DateTime]
         );
-        let batch = nanos.read(&crate::source::Request { extent: None, limit: 10 }).unwrap();
+        let batch = nanos.read(&crate::source::Request { extent: None, limit: 10, own: None }).unwrap();
         assert!(batch.unread_dates.is_empty());
         assert_eq!(batch.rounded_dates, [0, 1]);
         assert_eq!(batch.features[0].attrs[1].to_string(), "2026-03-05T12:34:56.123457");
@@ -1510,15 +2071,46 @@ mod tests {
             std::fs::read_dir(&cache).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert!(names.iter().all(|n| !n.contains(".tmp.")), "{names:?}");
 
-        // A projected geometry that says its coordinate system comes out in longitude/latitude.
+        // A projected geometry that says its coordinate system is kept in it, as stored, and
+        // placed where it is in longitude/latitude…
+        let first = |path: &Path| {
+            let source = open(path);
+            // Read back with nothing assumed, and the system said on the column's type as well as
+            // in the `geo` metadata.
+            assert!(source.info().notes.is_empty(), "{:?}", source.info().notes);
+            let md = parquet::file::reader::FileReader::metadata(
+                &parquet::file::reader::SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap(),
+            )
+            .clone();
+            let column = md.file_metadata().schema_descr().columns().iter().find(|c| c.name() == "g").unwrap().clone();
+            let Some(parquet::basic::LogicalType::Geometry(native)) = column.logical_type_ref() else { panic!("{column:?}") };
+            let geo: serde_json::Value = serde_json::from_str(
+                md.file_metadata().key_value_metadata().unwrap().iter().find(|kv| kv.key == "geo").unwrap().value.as_deref().unwrap(),
+            )
+            .unwrap();
+            let projected = source.coord_crs() != crate::raster::Crs::LonLat;
+            assert_eq!((native.crs.is_some(), geo["columns"]["g"].get("crs").is_some()), (projected, projected), "{native:?} {geo}");
+            let batch = source.read(&crate::source::Request { extent: None, limit: 1, own: None }).unwrap();
+            let Some(crate::Geometry::Point(c)) = batch.features.into_iter().next().unwrap().geometry else { panic!() };
+            (source.coord_crs(), c, source.info().extent)
+        };
         let out =
             run_in(&cache, &Query { sql: "SELECT ST_Point(1113194.9, 0)::GEOMETRY('EPSG:3857') AS g", ..Query::default() }, false).unwrap();
-        let e = open(&out.parts[0].path).info().extent;
+        let (crs, c, e) = first(&out.parts[0].path);
+        assert_eq!((crs, c), (crate::raster::Crs::WebMercator, rustgis_geom::Coord::new(1113194.9, 0.0)));
         assert!((e.min_x - 10.0).abs() < 1e-3 && e.min_y.abs() < 1e-6, "{e:?}");
-        // …and so does one given with "crs".
-        let q = Query { sql: "SELECT ST_Point(1113194.9, 0) AS g", crs: Some("EPSG:3857"), ..Query::default() };
-        let e = open(&run_in(&cache, &q, false).unwrap().parts[0].path).info().extent;
-        assert!((e.min_x - 10.0).abs() < 1e-3, "{e:?}");
+        // …and so is one given with "crs".
+        let q = Query { sql: "SELECT ST_Point(2600000, 1200000) AS g", crs: Some("EPSG:2056"), ..Query::default() };
+        let (crs, c, e) = first(&run_in(&cache, &q, false).unwrap().parts[0].path);
+        assert_eq!((crs, c), (crate::raster::Crs::from_epsg(2056).unwrap(), rustgis_geom::Coord::new(2_600_000.0, 1_200_000.0)));
+        assert!((e.min_x - 7.4386).abs() < 1e-3 && (e.min_y - 46.9511).abs() < 1e-3, "{e:?}");
+        // One given in longitude/latitude, or by a code RustGIS doesn't read, comes out in
+        // longitude/latitude, as before.
+        let q = Query { sql: "SELECT ST_Point(10, 20) AS g", crs: Some("EPSG:4326"), ..Query::default() };
+        assert_eq!(first(&run_in(&cache, &q, false).unwrap().parts[0].path).0, crate::raster::Crs::LonLat);
+        let q = Query { sql: "SELECT ST_Point(1000000, 2000000) AS g", crs: Some("ESRI:54008"), ..Query::default() };
+        let (crs, c, _) = first(&run_in(&cache, &q, false).unwrap().parts[0].path);
+        assert!(crs == crate::raster::Crs::LonLat && c.x.abs() <= 180.0 && c.y.abs() <= 90.0, "{crs:?} {c:?}");
 
         // Invalid SQL, empty query results and non-spatial results are errors. DuckDB versions
         // format their diagnostics differently; their prose is not the command contract.
@@ -1544,8 +2136,9 @@ mod tests {
             .status()
             .unwrap();
         assert!(st.success());
-        let tables = tables_in(&cache, &Database::File(db.clone())).unwrap();
+        let (tables, others) = tables_in(&cache, &Database::File(db.clone())).unwrap();
         assert_eq!(tables.iter().map(Table::label).collect::<Vec<_>>(), vec!["leak", "pts", "s2.polys"]);
+        assert_eq!(others, 1);
         // A view reaching outside the database is refused: tables are read confined to the cache.
         assert!(convert_table_in(&cache, &db, &tables[0], None).is_err());
         let tables = &tables[1..];

@@ -13,13 +13,19 @@ rustgis-geom = { workspace = true }
 rustgis-data = { workspace = true }
 geo = { workspace = true }
 a5 = { workspace = true }
+h3o = { workspace = true }
+s2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+foldhash = "0.2"
+unicode-normalization = "0.1"
 
 [features]
 # `Control::cancelled_at_look`, for the tests of crates that run the tools (not built otherwise).
 testing = []
 
 [dev-dependencies]
+# A layer's rows as a slice, for tests written before they became columns (#2431).
+rustgis-data = { workspace = true, features = ["row-slice"] }
 proptest = { workspace = true }

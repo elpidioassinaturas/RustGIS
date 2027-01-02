@@ -25,7 +25,7 @@ pub fn commands() -> Vec<C> {
             r#"{"dataset": "a Hugging Face dataset, owner/name, or an ArcGIS web map's item id (portal.search lists them)", "portal"?: "huggingface" (the default) | "arcgis-portal" | "earthdata-gis", "url"?: "the ArcGIS portal"}"#,
         ),
         C::new("portal.add", "Add Open Data", "Home › Add › Web Data", portal_add).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "a resource's address, as portal.search lists it", "use"?: "file" (read by address, the default) | "zarr" (a store: its variable, or the first, at "index"'s steps, as layer.addZarr) | "wms" | "wfs" | "arcgis" (a service), "variable"?: "a Zarr store's variable", "index"?: {"time": 0}, "layer"?: "a service's layer (default: its first)", "name"?: text, "portal"?: "the portal's address the resource came from (an address it gives may not reach into the local network)"}"#,
+            r#"{"url": "a resource's address, as portal.search lists it", "use"?: "file" (read by address, the default) | "features" (a web service's features by their address, read page by page as service.add reads them) | "zarr" (a store: its variable, or the first, at "index"'s steps, as layer.addZarr) | "wms" | "wfs" | "arcgis" (a service), "variable"?: "a Zarr store's variable", "index"?: {"time": 0}, "layer"?: "a service's layer (default: its first)", "name"?: text, "portal"?: "the portal's address the resource came from (an address it gives may not reach into the local network)"}"#,
         ),
     ]
 }
@@ -63,7 +63,7 @@ fn osm_download(s: &mut Session, p: &Value) -> CmdResult {
     let url = q.url(ps(p, "url"))?;
     let bytes = match ps(p, "answer") {
         Some(a) => a.as_bytes().to_vec(),
-        None => fetch(&url)?,
+        None => fetch(&url)?.0,
     };
     let answer = overpass::parse(&bytes)?;
     let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| q.title());
@@ -74,11 +74,14 @@ fn osm_download(s: &mut Session, p: &Value) -> CmdResult {
         counts.insert(kind.to_string(), json!(ds.features.len()));
         layers.push(super::layer::add_dataset(s, ds));
     }
-    for n in answer.notes {
-        s.notify(format!("{name}: {n}"), false);
-    }
     if layers.is_empty() {
-        return Err(format!("{name}: nothing found in the area"));
+        // Its notices would go with the failed command, so the error says why.
+        let why: Vec<&str> = answer.notes.iter().map(|note| note.text.as_str()).collect();
+        let why = if why.is_empty() { String::new() } else { format!(": {}", why.join("; ")) };
+        return Err(format!("{name}: nothing found in the area{why}"));
+    }
+    for note in answer.notes {
+        s.say(note.prefixed(&name));
     }
     Ok(json!({"layers": layers, "features": counts}))
 }
@@ -92,8 +95,10 @@ fn boundaries_add(s: &mut Session, p: &Value) -> CmdResult {
     let (text, title) = match ps(p, "text") {
         Some(t) => (t.to_string(), None),
         None => {
-            let meta = boundaries::parse_meta(&fetch(&boundaries::meta_url(&country, &level))?)?;
-            let bytes = fetch(&meta.geojson)?;
+            let (meta, reach) = fetch(&boundaries::meta_url(&country, &level))?;
+            let meta = boundaries::parse_meta(&meta)?;
+            // The answer names where the boundaries are: they are read no further than it was.
+            let (bytes, _) = fetch_within(&meta.geojson, reach)?;
             (String::from_utf8(bytes).map_err(|_| "the boundaries aren't UTF-8 text".to_string())?, Some(meta.name))
         }
     };
@@ -113,7 +118,7 @@ fn boundaries_add(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 fn boundaries_countries(_s: &mut Session, _p: &Value) -> CmdResult {
-    let list = boundaries::parse_countries(&fetch(&boundaries::countries_url())?)?;
+    let list = boundaries::parse_countries(&fetch(&boundaries::countries_url())?.0)?;
     Ok(json!({"count": list.len(), "countries": list.iter().map(|(iso, name)| json!({"iso": iso, "name": name})).collect::<Vec<_>>()}))
 }
 
@@ -140,6 +145,7 @@ pub fn dataset_json(d: &portal::Dataset) -> Value {
         .iter()
         .map(|r| match &r.using {
             Use::File => json!({"format": r.format, "url": r.url, "use": "file"}),
+            Use::Features => json!({"format": r.format, "url": r.url, "use": "features"}),
             Use::Zarr => json!({"format": r.format, "url": r.url, "use": "zarr"}),
             Use::Service { kind, layer } => json!({"format": r.format, "url": r.url, "use": kind, "layer": layer}),
         })
@@ -154,7 +160,10 @@ pub fn dataset_json(d: &portal::Dataset) -> Value {
 fn portal_search(s: &mut Session, p: &Value) -> CmdResult {
     let (portal, query, area, limit) = portal_query(s, p)?;
     let url = portal.search_url(&query, area, limit);
-    let found = portal.parse(&url, &fetch(&url)?, area, &query)?;
+    let (bytes, reach) = fetch(&url)?;
+    let mut refused = portal::Refused::default();
+    let found = portal.parse(reach, &mut refused, &bytes, area, &query)?;
+    say_refused(s, &refused);
     Ok(json!({"portal": portal.label(), "count": found.len(), "datasets": found.iter().map(dataset_json).collect::<Vec<_>>()}))
 }
 
@@ -167,13 +176,17 @@ pub fn files_query(p: &Value) -> Result<(Portal, String), String> {
     Ok((portal, url))
 }
 
-fn portal_files(_s: &mut Session, p: &Value) -> CmdResult {
+fn portal_files(s: &mut Session, p: &Value) -> CmdResult {
     let (portal, url) = files_query(p)?;
-    let files = portal.parse_listing(&url, &fetch(&url)?)?;
+    let (bytes, reach) = fetch(&url)?;
+    let mut refused = portal::Refused::default();
+    let files = portal.parse_listing(&url, reach, &mut refused, &bytes)?;
+    say_refused(s, &refused);
     let list: Vec<Value> = files
         .iter()
         .map(|r| match &r.using {
             Use::File => json!({"path": r.format, "url": r.url, "use": "file"}),
+            Use::Features => json!({"path": r.format, "url": r.url, "use": "features"}),
             Use::Zarr => json!({"path": r.format, "url": r.url, "use": "zarr"}),
             Use::Service { kind, layer } => json!({"title": r.format, "url": r.url, "use": kind, "layer": layer}),
         })
@@ -190,8 +203,11 @@ fn portal_add(s: &mut Session, p: &Value) -> CmdResult {
     crate::render::rustgis_tiles::address::check(url, from)?;
     let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
     match ps(p, "use").unwrap_or("file") {
-        "file" => {
+        using @ ("file" | "features") => {
             let mut q = json!({"url": url});
+            if using == "features" {
+                q["service"] = json!(true);
+            }
             if let Some(n) = name {
                 q["name"] = json!(n);
             }
@@ -224,7 +240,7 @@ fn portal_add(s: &mut Session, p: &Value) -> CmdResult {
             }
             super::service::add(s, &q)
         }
-        other => Err(format!("'{other}': a resource is used as a file, or a wms, wfs or arcgis service")),
+        other => Err(format!("'{other}': a resource is used as a file, as a service's features, or as a wms, wfs or arcgis service")),
     }
 }
 
@@ -245,23 +261,85 @@ fn first_layer(s: &mut Session, url: &str, kind: &str) -> Result<String, String>
         .ok_or_else(|| crate::sources::message_with_address(url, "the service lists no layer RustGIS can add"))
 }
 
+/// Says how many addresses a portal's answer gave that were left out for pointing where RustGIS
+/// won't fetch for it (into the local network from an answer read from the internet, or a
+/// forbidden address from any answer), with the first and why.
+pub fn refused_notice(refused: &portal::Refused) -> Option<String> {
+    let first = refused.first.as_deref()?;
+    Some(match refused.count {
+        1 => format!("1 address the portal listed is left out: {first}"),
+        n => format!("{n} addresses the portal listed are left out, such as {first}"),
+    })
+}
+
+fn say_refused(s: &mut Session, refused: &portal::Refused) {
+    if let Some(notice) = refused_notice(refused) {
+        s.notify(notice, false);
+    }
+}
+
 /// A fetch the command waits for (the command line and the assistant; the app fetches off the
-/// frame and passes the answer).
+/// frame and passes the answer), with the reach it was read at: the addresses the answer gives are
+/// judged by it.
+fn fetch(url: &str) -> Result<(Vec<u8>, crate::render::rustgis_tiles::address::Reach), String> {
+    fetch_within(url, crate::render::rustgis_tiles::address::Reach::Local)
+}
+
+/// [`fetch`], connecting no wider than `ceiling` (the reach of the answer that named `url`).
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    crate::render::rustgis_tiles::cache::download_blocking(url).map_err(|e| {
-        if e.contains("timeout") || e.contains("timed out") {
-            "the server didn't answer within a minute (it may be busy): try again later, or a smaller area".to_string()
-        } else if e.contains("504") || e.contains("429") {
-            format!("{e}: the server is busy, try again in a minute")
-        } else {
-            e
-        }
+fn fetch_within(
+    url: &str,
+    ceiling: crate::render::rustgis_tiles::address::Reach,
+) -> Result<(Vec<u8>, crate::render::rustgis_tiles::address::Reach), String> {
+    use crate::render::rustgis_tiles::cache;
+    let fetched = cache::download_blocking_with_origin_within(url, cache::MAX_DOWNLOAD, cache::BLOCKING_TIMEOUT, &[], ceiling)
+        .map_err(cache::large_file_hint);
+    fetched.map(|f| (f.bytes, f.origin.reach())).map_err(fetch_failed)
+}
+
+/// What a portal's fetch that failed says: a timeout or a busy server plainly, the transport's
+/// code, if any, kept first. A coded failure is a timeout only by its code; uncoded text (the
+/// browser's) by its words.
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_failed(e: String) -> String {
+    use crate::render::rustgis_tiles::cache;
+    use rustgis_data::error::ErrorCode;
+    // A refusal's text holds what the server said: its words are no timeout, its status is read as one.
+    let status = cache::http_status(&e);
+    let code = ErrorCode::from_message(&e);
+    let timed_out = match code {
+        Some(code) => code == ErrorCode::NetworkTimeout,
+        None => status.is_none() && (e.contains("timeout") || e.contains("timed out")),
+    };
+    if timed_out {
+        let said = "the server didn't answer within a minute (it may be busy): try again later, or a smaller area";
+        code.map_or_else(|| said.to_string(), |code| code.message(said))
+    } else if matches!(status, Some(504 | 429))
+        || (code.is_none() && status.is_none() && (says_number(&e, "504") || says_number(&e, "429")))
+    {
+        format!("{e}: the server is busy, try again in a minute")
+    } else {
+        e
+    }
+}
+
+/// Whether `text` holds `number` as a whole number, not inside a longer one (port 4290) or right
+/// after `:` or `/` (a port `:504` or path segment `/429`).
+#[cfg(not(target_arch = "wasm32"))]
+fn says_number(text: &str, number: &str) -> bool {
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    text.match_indices(number).any(|(at, _)| {
+        let before = text.get(..at).and_then(|t| t.chars().next_back());
+        let after = text.get(at + number.len()..).and_then(|t| t.chars().next());
+        !digit(before) && !matches!(before, Some(':' | '/')) && !digit(after)
     })
 }
 
 #[cfg(target_arch = "wasm32")]
-fn fetch(_url: &str) -> Result<Vec<u8>, String> {
+fn fetch_within(
+    _url: &str,
+    _: crate::render::rustgis_tiles::address::Reach,
+) -> Result<(Vec<u8>, crate::render::rustgis_tiles::address::Reach), String> {
     Err("in the web app, use Home › Add › Web Data › OpenStreetMap…, Boundaries… or Search Open Data…".into())
 }
 
@@ -284,6 +362,39 @@ mod tests {
             json!({"portal": "arcgis-portal", "dataset": "a b"}),
         ] {
             assert!(files_query(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A portal fetch that timed out says so plainly and keeps the transport's code first (#4972);
+    /// one without a code stays uncoded, and another failure passes as it came.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_timed_out_portal_fetch_keeps_its_network_code_first() {
+        let said = "the server didn't answer within a minute (it may be busy): try again later, or a smaller area";
+        let coded = "[error.network-timeout] https://portal.example.invalid/api: timeout: global";
+        assert_eq!(fetch_failed(coded.into()), format!("[error.network-timeout] {said}"));
+        assert_eq!(fetch_failed("timeout: global".into()), said);
+        let unreachable = "[error.network-unreachable] https://portal.example.invalid/api: io: Connection refused (os error 111)";
+        assert_eq!(fetch_failed(unreachable.into()), unreachable);
+        // Another network failure whose words hold "timeout" isn't said as one.
+        let named = "[error.network-unreachable] https://timeout.example.invalid/api: io: Connection refused (os error 111)";
+        assert_eq!(fetch_failed(named.into()), named);
+        // A coded failure whose address holds 429 or 504 isn't read as a busy HTTP status.
+        let port = "[error.network-unreachable] http://127.0.0.1:4290/a.json: io: Connection refused (os error 111)";
+        assert_eq!(fetch_failed(port.into()), port);
+        // Nor does an uncoded one whose numbers only hold those digits, or puts 504/429 in a port
+        // or path segment; a whole 504 or 429 is busy.
+        for uncoded in [
+            "http://127.0.0.1:4290/a.json: io: Connection reset",
+            "http://host:504/a.json: io: Connection reset",
+            "https://host/429/a.json: io: Connection reset",
+            "item 15041: io: Connection reset",
+            "error 4291",
+        ] {
+            assert_eq!(fetch_failed(uncoded.into()), uncoded);
+        }
+        for busy in ["Gateway 504", "error 429: slow down", "(504)"] {
+            assert_eq!(fetch_failed(busy.into()), format!("{busy}: the server is busy, try again in a minute"));
         }
     }
 }

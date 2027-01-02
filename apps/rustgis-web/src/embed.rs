@@ -44,6 +44,11 @@ pub enum Msg {
     Run { id: Value, command: String, params: Value },
 }
 
+/// Whether a `MessageEvent` origin identifies a real embedding page (never empty or opaque `"null"`).
+pub fn valid_origin(origin: &str) -> bool {
+    !origin.is_empty() && origin != "null"
+}
+
 /// Reads a message from the page; anything else (another script's messages) is `None`.
 pub fn parse(v: &Value) -> Option<Msg> {
     match v.get("rustgis")?.as_str()? {
@@ -63,6 +68,8 @@ pub fn parse(v: &Value) -> Option<Msg> {
 /// `load_pref` empty when `embedded`, so `localStorage` on the RustGIS origin is never read or
 /// written). Commands that fetch web addresses, open or export files, print, open pages, touch the
 /// clipboard, record tasks or recover autosaves stay out.
+///
+/// Keep the permission list here so changes to embedding access are visible in review.
 const UI_EMBED: &[&str] = &[
     "ui.about",
     "ui.animationPlay",
@@ -123,7 +130,7 @@ pub fn runnable(command: &str) -> bool {
 }
 
 /// Whether startup query links (`?project=`, `?data=`, `?stac=`, `?style=`, `?tiles=`, `?zarr=`,
-/// `?registry=`) run on page load: never in `?embed`, which starts blank and receives its
+/// `?registry=`, `?setup=`) run on page load: never in `?embed`, which starts blank and receives its
 /// project through `postMessage`.
 pub const fn startup_links_allowed(embedded: bool) -> bool {
     !embedded
@@ -204,6 +211,20 @@ pub fn pref_pair(
     save_persistent: impl Fn(&str, &str) + 'static,
 ) -> (PrefLoad, PrefSave) {
     if embedded { (Box::new(|_| None), Box::new(|_, _| {})) } else { (Box::new(load_persistent), Box::new(save_persistent)) }
+}
+
+/// A pull request preview's `(load_pref, save_pref)`: preferences kept in memory for the visit
+/// (an AI provider's model and address among them), never read from or written to browser storage,
+/// which every preview shares with unreviewed ones.
+pub fn visit_prefs() -> (PrefLoad, PrefSave) {
+    let kept = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::<String, String>::new()));
+    let read = kept.clone();
+    (
+        Box::new(move |key: &str| read.borrow().get(key).cloned()),
+        Box::new(move |key: &str, value: &str| {
+            kept.borrow_mut().insert(key.to_string(), value.to_string());
+        }),
+    )
 }
 
 pub fn ready() -> Value {
@@ -299,6 +320,11 @@ mod tests {
 
     #[test]
     fn the_page_runs_only_safe_interface_commands() {
+        let registered: std::collections::HashSet<_> = rustgis_ui_egui::ui_command_ids().collect();
+        for &id in UI_EMBED {
+            assert!(registered.contains(id), "embedded command {id} is missing from the UI command registry");
+        }
+
         for safe in [
             "ui.language",
             "ui.theme",
@@ -366,6 +392,11 @@ mod tests {
             "ui.recover",
             "ui.autosave",
             "ui.startup",
+            "ui.setup",
+            "ui.setup.open",
+            "ui.setup.save",
+            "ui.setup.leave",
+            "ui.jupyterLab",
             "ui.mcpRelay",
             "ui.dialog",
             "ui.pane.assistant",
@@ -441,6 +472,29 @@ mod tests {
         let notices: Vec<String> = undecodable.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("1 ?data="), "{notices:?}");
+    }
+
+    #[test]
+    fn a_preview_keeps_its_preferences_for_the_visit() {
+        let (load_pref, save_pref) = visit_prefs();
+        assert_eq!(load_pref("assistant_url_openai"), None);
+        save_pref("assistant_url_openai", "https://example.test/v1");
+        save_pref("assistant_model_openai", "a-model");
+        assert_eq!(load_pref("assistant_url_openai").as_deref(), Some("https://example.test/v1"));
+        save_pref("assistant_url_openai", "");
+        assert_eq!(load_pref("assistant_url_openai").as_deref(), Some(""));
+        assert_eq!(load_pref("assistant_model_openai").as_deref(), Some("a-model"));
+        // Another visit starts empty.
+        let (load_again, _) = visit_prefs();
+        assert_eq!(load_again("assistant_model_openai"), None);
+    }
+
+    #[test]
+    fn valid_origin_rejects_empty_and_opaque_null() {
+        assert!(!valid_origin(""));
+        assert!(!valid_origin("null"));
+        assert!(valid_origin("https://example.org"));
+        assert!(valid_origin("http://127.0.0.1:8888"));
     }
 
     #[test]

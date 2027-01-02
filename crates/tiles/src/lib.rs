@@ -18,6 +18,10 @@ pub mod cubes;
 mod dem;
 pub mod draw;
 pub mod earthdata;
+pub mod ee_auth;
+pub mod ee_composite;
+pub mod ee_maps;
+pub mod ee_pixels;
 pub mod embeddings;
 pub mod failure;
 pub mod geocode;
@@ -31,6 +35,7 @@ pub mod overture;
 mod picture;
 pub mod pmtiles;
 pub mod portal;
+pub mod protomaps;
 pub mod remote;
 pub mod routing;
 pub mod s3;
@@ -40,6 +45,7 @@ pub mod source;
 pub mod sourcecoop;
 pub mod sprite;
 pub mod stac;
+pub mod status;
 pub mod style;
 pub mod symbols;
 pub mod template;
@@ -47,7 +53,11 @@ pub mod usgis;
 pub mod vector_export;
 pub mod warp;
 
-pub use draw::{Drawn, Frame, PlacedTiles, Placement, draw, place, place_raster};
-pub use picture::{Pace, Unfinished, pace, paced, unfinished};
+pub use draw::{
+    Drawn, ElevationGapCounts, ElevationGaps, Frame, PlacedTiles, Placement, draw, draw_without_status, none_on_the_server, place,
+    place_raster, prefetch_raster,
+};
+pub use picture::{Pace, Unfinished, lacking, pace, paced, unfinished};
 pub use source::{Kind, Spec};
+pub use status::{FetchOutcome, fetch_error};
 pub use symbols::{Collide, Label, LabelIcon};

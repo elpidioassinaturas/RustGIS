@@ -66,6 +66,7 @@ fn layer_changed(ui: &Ui, l: &Layer) -> f32 {
     } else {
         ui.data_mut(|d| {
             d.remove_temp::<String>(name_key(shown));
+            d.remove_temp::<String>(credit_key(shown));
             d.remove_temp::<(String, String)>(query_key(shown));
         });
         now
@@ -95,7 +96,7 @@ fn header(ui: &mut Ui, l: &Layer, lit: f32, t: &Tokens) {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
             crate::icons::paint(ui.painter(), r, icon, t.icon, t.accent);
-            ui.add(egui::Label::new(RichText::new(&l.name).font(semibold(14.0))).truncate());
+            ui.add(egui::Label::new(RichText::new(crate::i18n::shaped(&l.name)).font(semibold(14.0))).truncate());
         });
     });
 }
@@ -217,66 +218,106 @@ fn name_key(instance: u64) -> egui::Id {
     egui::Id::unique(("layer_properties_name", instance))
 }
 
+/// Where the credit being typed for the layer `instance` is kept.
+fn credit_key(instance: u64) -> egui::Id {
+    egui::Id::unique(("layer_properties_credit", instance))
+}
+
 /// The most characters `layer.rename` takes of a name: the box takes no more (a longer paste is
-/// cut to fit, and a note under the box says so), so the command refuses none.
+/// cut to fit, and a note under the box says so), so a name typed here is never refused.
 const NAME_LIMIT: usize = rustgis_engine::cmd::layer::MAX_LAYER_NAME;
 
-/// The layer's name, renamed (`layer.rename`) when the box is left (a click elsewhere, another
-/// layer's included) or Enter is pressed, and put back as it was with Escape or when left empty. A
-/// press on the Layers pane lets go of the box before the pane is drawn
+/// The layer's name, renamed (`layer.rename`) when the box is left (see [`committed_text`]); an
+/// empty name puts it back as it was.
+fn name_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
+    let typed = ui.horizontal(|ui| {
+        let input_label = ui.label(tl!("Name"));
+        committed_text(ui, name_key(l.instance_id()), &l.name, NAME_LIMIT, input_label.id)
+    });
+    if let Some(name) = typed.inner.text.filter(|n| !n.is_empty() && *n != l.name) {
+        run(app, "layer.rename", json!({"layer": l.id, "name": name}));
+    }
+    // The box takes no more, and cuts a longer paste to fit: said, not done unseen.
+    if typed.inner.full {
+        ui.weak(tl!("Names keep up to 200 characters."));
+    }
+}
+
+/// What a box of [`committed_text`] gives back: the text when the box was left to keep it, and
+/// whether it holds as many characters as it takes.
+struct Typed {
+    text: Option<String>,
+    full: bool,
+}
+
+/// A box for a layer's text `now`, its draft kept under `key`, given back (trimmed) when the box
+/// is left (a click elsewhere, another layer's included) or Enter is pressed, and put back as it
+/// was with Escape. A press on the Layers pane lets go of the box before the pane is drawn
 /// (`widgets::let_go_on_panel_press`), so on that frame the box has lost its focus but the draft,
 /// kept the frame before, still names the layer it was typed for. A draft is kept only while the
-/// box has focus, so a rename from elsewhere (undo, a script) shows at once, and one older than the
-/// last frame (the pane was hidden mid-edit) is dropped, not shown as if it were the name. A draft
-/// begun from another name than the layer's (a script or the assistant renamed it meanwhile) is
-/// dropped too, so leaving the box never undoes that rename. The box is the layer's own: when the
+/// box has focus, so a change from elsewhere (undo, a script) shows at once, and one older than the
+/// last frame (the pane was hidden mid-edit) is dropped, not shown as if it were the text. A draft
+/// begun from other text than the layer's (a script or the assistant changed it meanwhile) is
+/// dropped too, so leaving the box never undoes that change. The box is the layer's own: when the
 /// layer changes without the box being left (a script, the assistant), the draft is dropped (see
 /// [`layer_changed`]).
-fn name_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
-    let key = name_key(l.instance_id());
+fn committed_text(ui: &mut Ui, key: egui::Id, now: &str, limit: usize, label: egui::Id) -> Typed {
     let (kept_at, from) = (key.with("pass"), key.with("from"));
     let pass = ui.ctx().cumulative_pass_nr();
     let fresh = ui.data(|d| d.get_temp::<u64>(kept_at)).is_some_and(|at| at + 1 >= pass)
-        && ui.data(|d| d.get_temp::<String>(from)).is_some_and(|n| n == l.name);
-    let mut draft = ui.data(|d| d.get_temp::<String>(key)).filter(|_| fresh).unwrap_or_else(|| l.name.clone());
+        && ui.data(|d| d.get_temp::<String>(from)).is_some_and(|n| n == now);
+    let mut draft = ui.data(|d| d.get_temp::<String>(key)).filter(|_| fresh).unwrap_or_else(|| now.to_string());
     // Read before the box, which may take the key for itself.
     let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    let full = ui.horizontal(|ui| {
-        let input_label = ui.label(tl!("Name"));
-        let edit = egui::TextEdit::singleline(&mut draft)
-            .id_salt(("layer_properties_name", l.instance_id()))
-            .char_limit(NAME_LIMIT)
-            .desired_width(f32::INFINITY);
-        let r = ui.add(edit).labelled_by(input_label.id);
-        let full = draft.chars().count() >= NAME_LIMIT;
-        if r.has_focus() {
-            ui.data_mut(|d| {
-                d.insert_temp(key, draft);
-                d.insert_temp(kept_at, pass);
-                d.insert_temp(from, l.name.clone());
-            });
-        } else {
-            ui.data_mut(|d| {
-                d.remove_temp::<String>(key);
-                d.remove_temp::<u64>(kept_at);
-                d.remove_temp::<String>(from);
-            });
-            let name = draft.trim();
-            if r.lost_focus() && !escape && !name.is_empty() && name != l.name {
-                run(app, "layer.rename", json!({"layer": l.id, "name": name}));
-            }
-        }
-        full
+    let edit = egui::TextEdit::singleline(&mut draft).id_salt(key).char_limit(limit).desired_width(f32::INFINITY);
+    let r = ui.add(edit).labelled_by(label);
+    let full = draft.chars().count() >= limit;
+    if r.has_focus() {
+        ui.data_mut(|d| {
+            d.insert_temp(key, draft);
+            d.insert_temp(kept_at, pass);
+            d.insert_temp(from, now.to_string());
+        });
+        return Typed { text: None, full };
+    }
+    ui.data_mut(|d| {
+        d.remove_temp::<String>(key);
+        d.remove_temp::<u64>(kept_at);
+        d.remove_temp::<String>(from);
     });
-    // The box takes no more, and cuts a longer paste to fit: said, not done unseen.
-    if full.inner {
-        ui.weak(tl!("Names keep up to 200 characters."));
+    let text = (r.lost_focus() && !escape).then(|| draft.trim().to_string());
+    Typed { text, full }
+}
+
+/// Who the layer's data is from (`layer.credit`), as the map's credit line, map exports and a
+/// publication layout's sources show it: the file's own (a GeoTIFF's copyright) until one is
+/// typed, and none once the box is left empty. A typed credit can be set back to the file's.
+fn credit_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
+    let shown = l.credit_shown().unwrap_or("").to_string();
+    let typed = ui.horizontal(|ui| {
+        let input_label = ui.label(tl!("Credit")).on_hover_text(tl!("Who the data is from, shown in the map's credits"));
+        committed_text(ui, credit_key(l.instance_id()), &shown, rustgis_engine::map::MAX_CREDIT, input_label.id)
+    });
+    if let Some(credit) = typed.inner.text.filter(|c| *c != shown) {
+        run(app, "layer.credit", json!({"layer": l.id, "credit": credit}));
+    }
+    // The box takes no more than `layer.credit` keeps, and cuts a longer paste to fit: said.
+    if typed.inner.full {
+        ui.weak(tl!("Credits keep up to 500 characters."));
+    }
+    if l.credit.is_some()
+        && l.file_credit().is_some()
+        && ui.button(tl!("Use the File's Credit")).on_hover_text(tl!("Show the credit the file gives")).clicked()
+    {
+        run(app, "layer.credit", json!({"layer": l.id, "credit": null}));
     }
 }
 
 /// What the layer is read from, and the actions on its source: those the layer's menu has, each
 /// where the menu shows it, and Define Projection…, which is here only (#1803).
 fn source(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
+    credit_row(app, ui, l);
+    ui.add_space(8.0);
     crate::panes::source_details(ui, l, t);
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
@@ -294,14 +335,15 @@ fn source(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         if crate::reloaddata::supported(l) && ui.button(tl!("Reload Data")).on_hover_text(tl!(crate::reloaddata::HELP)).clicked() {
             run(app, "ui.reloadData", json!({"layer": l.id}));
         }
+        crate::panes::units_button(app, ui, l);
         if !l.is_raster() && ui.button(tl!("Define Projection…")).clicked() {
             run(app, "ui.dialog", json!({"name": "defineProjection"}));
         }
     });
 }
 
-/// When and how the layer draws: its visibility range, transparency, masking, a raster's blend or
-/// a feature layer's reference scale, its depth priority and, for a polygon layer, its extrusion.
+/// When and how the layer draws: its visibility range, transparency, blend, masking, a raster's
+/// tone or a feature layer's reference scale, its depth priority and, for a polygon layer, its extrusion.
 fn display(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     heading(ui, "Visibility Range", t);
     crate::ribbon::scale_range_rows(app, ui, l, "layer_properties_scale", 12.5);
@@ -312,8 +354,14 @@ fn display(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     }
     heading(ui, "Effects", t);
     crate::panes::transparency_row(app, ui, l);
+    blend_rows(app, ui, l);
     if l.is_raster() {
-        blend_row(app, ui, l);
+        egui::CollapsingHeader::new(tl!("Tone")).id_salt(("layer_properties_tone", l.id)).default_open(l.tone.is_some()).show(ui, |ui| {
+            if let Some(mut p) = crate::ribbon::tone_rows(ui, ("properties", l.instance_id()), l.tone.clone()) {
+                p["layer"] = json!(l.id);
+                run(app, "layer.tone", p);
+            }
+        });
     }
     mask_row(app, ui, l);
     if !l.is_raster() && !l.graphics {
@@ -347,7 +395,7 @@ fn extrusion(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
             .selected_text(shown)
             .width(160.0)
             .show_ui(ui, |ui| {
-                crate::ribbon::extrusion_type_choices(ui, app, l.id, x, &fields);
+                crate::ribbon::extrusion_type_choices(ui, app, l.id, x, &fields, |ui, on, label| ui.radio(on, label));
             })
             .response
             .labelled_by(input_label.id);
@@ -368,7 +416,7 @@ fn extrusion(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
             .selected_text(shown)
             .width(160.0)
             .show_ui(ui, |ui| {
-                crate::ribbon::extrusion_base_choices(ui, app, l.id, x, &fields);
+                crate::ribbon::extrusion_base_choices(ui, app, l.id, x, &fields, |ui, on, label| ui.radio(on, label));
             })
             .response
             .labelled_by(input_label.id)
@@ -429,43 +477,54 @@ fn priority_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
     });
 }
 
-/// How a raster's colours combine with what's beneath (`layer.blend`), as the ribbon's Layer
-/// Blend menu offers it.
-fn blend_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
-    ui.horizontal(|ui| {
-        let input_label = ui.label(tl!("Layer Blend"));
-        egui::ComboBox::from_id_salt("layer_properties_blend")
-            .selected_text(tl!(l.blend.label()))
-            .width(130.0)
-            .show_ui(ui, |ui| {
-                for b in rustgis_engine::map::effects::Blend::ALL {
-                    if ui.selectable_label(l.blend == b, tl!(b.label())).clicked() && l.blend != b {
-                        run(app, "layer.blend", json!({"layer": l.id, "mode": b.code()}));
+/// How the layer's colours combine with what's beneath (`layer.blend`), and a feature layer's
+/// features with each other, as the ribbon's Layer Blend menu offers them.
+fn blend_rows(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
+    let mut row = |label: &str, tip: &str, key: &str, now: rustgis_engine::map::effects::Blend| {
+        ui.horizontal(|ui| {
+            let input_label = ui.label(label).on_hover_text(tip);
+            egui::ComboBox::from_id_salt(("layer_properties_blend", key))
+                .selected_text(tl!(now.label()))
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    for b in rustgis_engine::map::effects::Blend::ALL {
+                        if ui.selectable_label(now == b, tl!(b.label())).clicked() && now != b {
+                            run(app, "layer.blend", json!({"layer": l.id, key: b.code()}));
+                        }
                     }
-                }
-            })
-            .response
-            .labelled_by(input_label.id);
-    });
+                })
+                .response
+                .labelled_by(input_label.id);
+        });
+    };
+    row(tl!("Layer Blend"), tl!("How the layer's colours combine with what's beneath."), "mode", l.blend);
+    if !l.is_raster() {
+        row(tl!("Feature Blend"), tl!("How the layer's features combine with each other where they overlap."), "features", l.feature_blend);
+    }
 }
 
-/// The polygon layer the layer shows only inside (`layer.mask`), as the ribbon's Masking menu
-/// offers it.
+/// The polygon layer the layer shows only inside, or the raster whose values it shows by
+/// (`layer.mask`), as the ribbon's Masking menu offers them.
 fn mask_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
     let choices = crate::ribbon::mask_choices(app, l);
+    let unmasked = l.mask.is_none() && l.raster_mask.is_none();
     ui.horizontal(|ui| {
         let input_label = ui.label(tl!("Masking"));
         let none = tl!("No mask").to_string();
-        egui::ComboBox::from_id_salt("layer_properties_mask")
-            .selected_text(l.mask.clone().unwrap_or_else(|| none.clone()))
+        let shown = match (&l.mask, &l.raster_mask) {
+            (Some(n), _) => n.clone(),
+            (None, Some(m)) => crate::i18n::fmt("{raster} values", &[("raster", &m.raster)]),
+            (None, None) => none.clone(),
+        };
+        crate::widgets::wrapped_combo(ui, "layer_properties_mask", &shown)
             .width(130.0)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(l.mask.is_none(), none).clicked() && l.mask.is_some() {
+                if ui.selectable_label(unmasked, none).clicked() && !unmasked {
                     run(app, "layer.mask", json!({"layer": l.id, "mask": null}));
                 }
                 for n in &choices {
                     let on = l.mask.as_deref() == Some(n.as_str());
-                    if ui.selectable_label(on, n.as_str()).clicked() && !on {
+                    if ui.selectable_label(on, crate::i18n::shaped(n)).clicked() && !on {
                         run(app, "layer.mask", json!({"layer": l.id, "mask": n}));
                     }
                 }
@@ -473,6 +532,10 @@ fn mask_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
             .response
             .labelled_by(input_label.id);
     });
+    egui::CollapsingHeader::new(tl!("Mask by a raster's values"))
+        .id_salt(("layer_properties_raster_mask", l.id))
+        .default_open(l.raster_mask.is_some())
+        .show(ui, |ui| crate::ribbon::raster_mask_form(ui, app, l));
 }
 
 /// The layer's binding to the time slider (`time.bind`, `time.unbind`), as the slider's Layers
@@ -499,7 +562,7 @@ fn time(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
                 // Read only while the list is open: finding date fields reads every field's values.
                 let fields = rustgis_engine::map::time::time_fields(&l.dataset);
                 if fields.is_empty() {
-                    ui.label(tl!("No field of this layer holds dates."));
+                    ui.label(crate::timebar::no_dates(l));
                 }
                 for (f, share) in &fields {
                     let on = bound.as_deref() == Some(f.as_str());
@@ -512,6 +575,81 @@ fn time(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
             .labelled_by(input_label.id);
     });
     ui.weak(tl!("The slider's span, step and playback are on View › Time."));
+    time_zones(app, ui, l);
+}
+
+/// The time zone of each date-time field's values without one (`edit.fieldTimeZone`, #1994).
+fn time_zones(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
+    let fields: Vec<_> = l.dataset.fields.iter().enumerate().filter(|(_, f)| f.ty == rustgis_engine::data::FieldType::DateTime).collect();
+    if fields.is_empty() {
+        return;
+    }
+    heading(ui, "Time zones of date-times without one", &Tokens::get(ui.ctx()));
+    let mut chosen = None;
+    for (i, field) in fields {
+        // The command finds a field by its exact name, of which only the first can be changed.
+        let named = l.dataset.fields.iter().position(|f| f.name == field.name) == Some(i);
+        ui.add_enabled_ui(named, |ui| {
+            if let Some(zone) = zone_picker(ui, egui::Id::unique(("layer_properties_zone", l.instance_id(), i)), field) {
+                chosen = Some((field.name.clone(), zone));
+            }
+        });
+    }
+    ui.weak(tl!(
+        "Read where a date-time has to be one moment: beside date-times that have a zone, on the time slider and when saved to PostGIS. The values stay as written."
+    ));
+    if let Some((field, zone)) = chosen {
+        run(app, "edit.fieldTimeZone", json!({"layer": l.id, "field": field, "zone": zone}));
+    }
+}
+
+/// A field's name beside the list of zones it can be in, and with none set this computer's own to
+/// take in one click. Returns the zone picked (`Some(None)` for none).
+fn zone_picker(ui: &mut Ui, id: egui::Id, field: &rustgis_engine::data::Field) -> Option<Option<rustgis_engine::data::Zone>> {
+    use rustgis_engine::data::Zone;
+    let mut picked = None;
+    let own = rustgis_engine::cmd::edit::system_time_zone();
+    ui.horizontal_wrapped(|ui| {
+        let input_label = ui.label(crate::i18n::shaped(field.display()));
+        let search_id = id.with("search");
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(field.zone.map_or_else(|| tl!("Not set (UTC)"), Zone::name))
+            .width(180.0)
+            .height(320.0)
+            .close_behavior(crate::labelpane::SEARCHED_LIST_CLOSES)
+            .show_ui(ui, |ui| {
+                let search = crate::labelpane::list_search(ui, search_id, tl!("Search time zones"));
+                if ui.selectable_label(field.zone.is_none(), tl!("Not set (UTC)")).clicked() {
+                    picked = field.zone.is_some().then_some(None);
+                    crate::labelpane::end_search(ui, search_id);
+                }
+                // `new york` finds `America/New_York`.
+                let search = search.trim().replace(' ', "_");
+                let mut matching = own
+                    .into_iter()
+                    .chain(Zone::all().filter(|z| Some(*z) != own))
+                    .filter(|z| z.name().to_lowercase().contains(&search))
+                    .peekable();
+                if matching.peek().is_none() {
+                    ui.weak(tl!("No time zones match"));
+                }
+                for zone in matching {
+                    let on = field.zone == Some(zone);
+                    if ui.selectable_label(on, zone.name()).clicked() {
+                        picked = (!on).then_some(Some(zone));
+                        crate::labelpane::end_search(ui, search_id);
+                    }
+                }
+            })
+            .response
+            .labelled_by(input_label.id);
+        if let Some(own) = own.filter(|_| field.zone.is_none())
+            && ui.button(crate::i18n::fmt("Use {zone}", &[("zone", own.name())])).on_hover_text(tl!("This computer's time zone")).clicked()
+        {
+            picked = Some(Some(own));
+        }
+    });
+    picked
 }
 
 /// Binds the layer to the time slider (by `field`, or the one most of whose values read as dates),
@@ -553,26 +691,64 @@ fn query(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
     ui.label(RichText::new(tl!("Only the features matching this clause draw. Ctrl+Enter applies it.")).weak());
     let input_label = ui.label(RichText::new(tl!("Where")).font(semibold(12.5)));
-    let r = ui
-        .add(
-            egui::TextEdit::multiline(&mut text)
-                .id_salt(("layer_properties_query", l.instance_id()))
-                .hint_text(tl!("e.g. continent = 'Europe'"))
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .font(egui::TextStyle::Monospace),
-        )
-        .labelled_by(input_label.id);
+    // Suggestions as it's typed: the fields, functions, variables and keywords (#1240). Escape with
+    // the list or a call's signature shown closes it, and the box keeps the focus and the clause.
+    let id = key.with("box");
+    let r = crate::exprcomplete::expr_edit_lines(ui, id, &mut text, Some(&l.dataset), |text| {
+        egui::TextEdit::multiline(text)
+            .hint_text(tl!("e.g. continent = 'Europe'"))
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .font(egui::TextStyle::Monospace)
+    })
+    .labelled_by(input_label.id);
     if escape && r.lost_focus() {
         text = current.clone();
     }
     crate::dialogs::field_chips(ui, &l.dataset.fields, &mut text);
     let clause = text.trim();
-    let invalid = if clause.is_empty() { None } else { rustgis_engine::data::query::parse(clause, &l.dataset).err() };
-    if let Some(e) = &invalid {
-        ui.label(RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", e)])).small().color(t.red));
+    use crate::matchcount::Shown;
+    let offering = crate::exprcomplete::offering(ui, id);
+    let windowed = l.dataset.windowed;
+    // In-place reads may already have applied the previous query and may use source row numbers.
+    // Counting that window would give the wrong total for a replacement query.
+    let shown = if clause.is_empty() {
+        app.definition_query_count = None;
+        None
+    } else {
+        // The main window's pass, which the cleanup after the frame compares: a pane's own system
+        // window counts its passes apart.
+        let pass = ui.ctx().cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        let (last_pass, count) = app.definition_query_count.get_or_insert_with(|| (pass, Default::default()));
+        *last_pass = pass;
+        count.definition_query(ui.ctx(), clause, &l.name, &l.dataset, !offering && !windowed)
+    };
+    if !offering {
+        match &shown {
+            Some(Shown::Rows(n)) => {
+                let total = l.dataset.features.len().to_string();
+                ui.label(
+                    RichText::new(crate::i18n::fmt("{n} of {total} features match", &[("n", &n.to_string()), ("total", &total)]))
+                        .small()
+                        .color(t.green),
+                );
+            }
+            Some(Shown::Invalid(e)) => {
+                crate::diagnosticlog::invalid_expression(ui, e, t);
+            }
+            Some(Shown::Failed(e)) => {
+                ui.label(RichText::new(e).small().color(t.red));
+            }
+            Some(Shown::Counting) => {
+                ui.label(RichText::new(tl!("Counting matching rows…")).small().weak());
+            }
+            None if windowed && !clause.is_empty() => {
+                ui.label(RichText::new(tl!("Use Load All Features to preview the match count.")).small().weak());
+            }
+            None => {}
+        }
     }
-    let can_apply = invalid.is_none() && clause != current;
+    let can_apply = clause != current && !matches!(shown, Some(Shown::Invalid(_)));
     let ctrl_enter = r.has_focus() && ui.input(|i| crate::sqlpane::run_pressed(&i.events));
     let mut done = false;
     ui.add_space(4.0);
@@ -597,7 +773,7 @@ fn query(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
 #[cfg(test)]
 mod tests {
     use egui::accesskit::Role;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use serde_json::json;
 
     use crate::{RightPane, RustGisApp};
@@ -804,6 +980,36 @@ mod tests {
         assert_eq!(x.height, 200.0, "the height is kept: {kind} {x:?}");
     }
 
+    /// A feature layer's blend is set here too, the additive one by its own name (#2521): "Add" is
+    /// what the interface says of adding something.
+    #[test]
+    fn a_feature_layers_blend_is_set_in_the_pane() {
+        let mut h = harness(with_cities());
+        h.run();
+        open_tab(&mut h, "Display");
+        h.get_by_role_and_label(Role::ComboBox, "Layer Blend").click();
+        h.run();
+        h.get_by_label("Additive").click();
+        h.run();
+        let cities = layer_id(h.state(), "Cities");
+        assert_eq!(h.state().session.map().layer(cities).unwrap().blend, rustgis_engine::map::effects::Blend::Add);
+    }
+
+    /// How a feature layer's features blend with each other is set under it (#2521).
+    #[test]
+    fn a_feature_layers_features_are_blended_in_the_pane() {
+        use rustgis_engine::map::effects::Blend;
+        let mut h = harness(with_cities());
+        h.run();
+        open_tab(&mut h, "Display");
+        h.get_by_role_and_label(Role::ComboBox, "Feature Blend").click();
+        h.run();
+        h.get_by_label("Additive").click();
+        h.run();
+        let l = h.state().session.map().layer(layer_id(h.state(), "Cities")).unwrap();
+        assert_eq!((l.blend, l.feature_blend), (Blend::Normal, Blend::Add));
+    }
+
     /// Each tab's inputs are reachable by their row labels.
     #[test]
     fn inputs_are_reachable_by_their_row_labels() {
@@ -813,16 +1019,65 @@ mod tests {
         assert!(h.query_by_role_and_label(Role::CheckBox, "Visible").is_some());
         assert!(h.query_by_role_and_label(Role::CheckBox, "Selectable").is_some());
         open_tab(&mut h, "Display");
-        for label in ["Out Beyond", "In Beyond", "Masking", "Reference scale"] {
+        for label in ["Out Beyond", "In Beyond", "Layer Blend", "Masking", "Reference scale"] {
             assert!(h.query_by_role_and_label(Role::ComboBox, label).is_some(), "missing input: {label}");
         }
         assert!(h.query_by_role_and_label(Role::SpinButton, "Depth priority").is_some());
-        assert!(h.query_by_role_and_label(Role::ComboBox, "Layer Blend").is_none(), "blend is a raster's");
         open_tab(&mut h, "Source");
         assert!(h.query_by_label("Geometry").is_some(), "the Details rows");
         assert!(h.query_by_role_and_label(Role::Button, "Define Projection…").is_some(), "here, not in the layer menu");
         open_tab(&mut h, "Query");
         assert!(h.query_by_role_and_label(Role::MultilineTextInput, "Where").is_some());
+    }
+
+    /// #2678: the Source tab gives a layer read in place its source's feature count, not the
+    /// view's (none is read here).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_source_tab_counts_a_layer_read_in_place_by_its_source() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V, raster::Crs, source::gpkg};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("places.gpkg");
+        let mut data = Dataset::new("places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        for i in 0..7 {
+            data.push(Some(Geometry::Point(Coord::new(f64::from(i), 20.0))), vec![V::Text("a".into())]);
+        }
+        gpkg::write_in(&data, &path, Crs::LonLat).unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.addData", json!({"path": &path, "stream": true, "name": "Places"})).unwrap();
+        let places = layer_id(&app, "Places");
+        app.session.run("layer.select", &json!({"layer": places})).unwrap();
+        assert!(app.session.map().layer(places).is_some_and(|l| l.is_streamed() && l.dataset.features.is_empty()));
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Source");
+        assert!(h.query_by_label("7").is_some(), "the Features row doesn't say 7");
+    }
+
+    /// #6323: the date field list of a layer read in place with nothing read yet doesn't say its
+    /// fields hold no dates.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_time_tab_of_an_unread_layer_says_it_is_read_in_place() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V, raster::Crs, source::gpkg};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.gpkg");
+        let mut data = Dataset::new("events", GeometryType::Point, vec![Field::new("when", FieldType::Text)]);
+        data.push(Some(Geometry::Point(Coord::new(1.0, 20.0))), vec![V::Text("2024-01-05".into())]);
+        gpkg::write_in(&data, &path, Crs::LonLat).unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.addData", json!({"path": &path, "stream": true, "name": "Events"})).unwrap();
+        let events = layer_id(&app, "Events");
+        app.session.run("layer.select", &json!({"layer": events})).unwrap();
+        let layer = app.session.map().layer(events).unwrap();
+        assert!(crate::timebar::no_dates(layer).starts_with("No date among the features read"));
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Time");
+        h.get_by_role_and_label(Role::ComboBox, "Date field").click();
+        h.run();
+        assert!(h.query_by_label("No field of this layer holds dates.").is_none());
+        assert!(h.query_by_label_contains("No date among the features read").is_some());
     }
 
     /// A raster layer of 2 × 2 cells, added to the map; its id.
@@ -833,15 +1088,75 @@ mod tests {
         app.session.map_mut().add_raster("dem", rustgis_engine::map::RasterLayer::from_path(r, "dem.tif"))
     }
 
+    /// A raster read from the rows of a box of a GRIB record (#3055) shows its address, range and
+    /// box on the Source tab, in degrees as the extent rows give them (edges a tenth of a degree
+    /// apart past 100° stay apart), and still does when its cells can't be read.
+    #[test]
+    fn the_source_tab_shows_where_a_grib_records_rows_came_from() {
+        let mut app = with_cities();
+        let raster = add_raster(&mut app);
+        let rows = rustgis_engine::map::RowsOf {
+            url: "https://data.example.org/PREC.grb".into(),
+            bytes: [88, 4971],
+            bbox: [120.1, 10.0, 120.4, 12.0],
+        };
+        app.session.map_mut().layer_mut(raster).and_then(|l| l.raster.as_mut()).unwrap().rows = Some(rows);
+        app.run("ui.pane.layerProperties", json!({"layer": raster, "tab": "source"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        for shown in ["https://data.example.org/PREC.grb", "octets 88 to 4971", "120.1000°, 10.0000°, 120.4000°, 12.0000°"] {
+            assert!(h.query_by_label(shown).is_some(), "{shown} isn't shown");
+        }
+        // Its cells unread: the source is shown still.
+        let r = h.state_mut().session.map_mut().layer_mut(raster).and_then(|l| l.raster.as_mut()).unwrap();
+        (r.data, r.error) = (None, Some("unreadable".into()));
+        h.run();
+        assert!(h.query_by_label("The raster's data couldn't be read.").is_some());
+        assert!(h.query_by_label("octets 88 to 4971").is_some(), "the source is hidden when the cells can't be read");
+    }
+
+    /// A raster whose file couldn't be read with a coded error says the cause on the Source tab,
+    /// without the code, and keeps the whole message under Technical details.
+    #[test]
+    fn the_source_tab_says_a_coded_raster_read_error_without_the_code() {
+        let mut app = with_cities();
+        let raster = add_raster(&mut app);
+        let coded = "[error.file-not-found] /data/dem.tif: i/o: No such file or directory (os error 2)";
+        let r = app.session.map_mut().layer_mut(raster).and_then(|l| l.raster.as_mut()).unwrap();
+        (r.data, r.error) = (None, Some(coded.into()));
+        app.run("ui.pane.layerProperties", json!({"layer": raster, "tab": "source"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        assert!(h.query_by_label("The raster's data couldn't be read.").is_some());
+        let cause = crate::diagnosticlog::plain_cause(coded).unwrap();
+        assert!(h.query_by_label(&cause).is_some(), "{cause} isn't shown");
+        assert!(h.query_by_label_contains("[error.").is_none(), "the code is shown");
+        h.get_by_label("Technical details").click();
+        h.run();
+        assert!(h.query_by_label(coded).is_some(), "the whole message isn't under Technical details");
+    }
+
     fn query_box(h: &egui_kittest::Harness<'static, RustGisApp>) -> String {
         h.get_by_role_and_label(Role::MultilineTextInput, "Where").value().unwrap_or_default()
     }
 
+    /// Handle the input, start its count on the next frame, then wait for the answer to land.
+    fn finish_query_count(h: &mut egui_kittest::Harness<'static, RustGisApp>) {
+        h.run_steps(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.state().definition_query_count.as_ref().is_some_and(|(_, count)| count.counting()) {
+            assert!(std::time::Instant::now() < deadline, "query count did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: wait for the background query count to land
+            h.step();
+        }
+        h.run();
+    }
+
     fn type_query(h: &mut egui_kittest::Harness<'static, RustGisApp>, text: &str) {
         h.get_by_role_and_label(Role::MultilineTextInput, "Where").click();
-        h.run();
+        finish_query_count(h);
         h.get_by_role_and_label(Role::MultilineTextInput, "Where").type_text(text);
-        h.run();
+        finish_query_count(h);
     }
 
     /// `{"tab"}` shows that tab, and shows the pane even when it is already in view; the Query tab
@@ -919,6 +1234,56 @@ mod tests {
         assert_eq!(field.as_deref(), Some("when"));
     }
 
+    /// The Time tab lists each date-time field with its time zone: found by typing, set, and taken
+    /// back to none, an undo step each. A field of whole dates has none to set.
+    #[test]
+    fn the_time_tab_sets_a_fields_time_zone() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value, Zone};
+        let mut app = with_cities();
+        let fields = vec![Field::new("seen", FieldType::DateTime), Field::new("day", FieldType::Date)];
+        let mut ds = Dataset::new("Sightings", GeometryType::Point, fields);
+        ds.push(None, vec![Value::parse("2026-03-05T14:30:00", FieldType::DateTime), Value::Null]);
+        let id = app.session.map_mut().add_dataset(ds);
+        app.session.run("layer.select", &json!({"layer": id})).unwrap();
+        let steps = app.session.undo_depth();
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Time");
+        assert!(h.query_by_role_and_label(Role::ComboBox, "day").is_none());
+        let zone = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().session.map().layer(id).unwrap().dataset.fields[0].zone;
+        h.get_by_role_and_label(Role::ComboBox, "seen").click();
+        h.run();
+        h.get_by_role(Role::TextInput).click();
+        h.run();
+        h.event(egui::Event::Text("new york".into()));
+        h.run();
+        assert!(h.query_by_label("Asia/Tokyo").is_none(), "filtered out");
+        h.get_by_label("America/New_York").click();
+        h.run();
+        settle(&mut h);
+        assert_eq!(zone(&h), Zone::find("America/New_York"));
+        assert_eq!(h.state().session.undo_depth(), steps + 1);
+        assert!(h.query_by_label_contains("Use ").is_none(), "one is set: none to suggest");
+        h.get_by_role_and_label(Role::ComboBox, "seen").click();
+        h.run();
+        h.get_by_label("Not set (UTC)").click();
+        h.run();
+        settle(&mut h);
+        assert_eq!(zone(&h), None);
+        assert_eq!(h.state().session.undo_depth(), steps + 2);
+    }
+
+    /// Lets the count of clock times, made off the frame, land.
+    fn settle(h: &mut egui_kittest::Harness<'static, RustGisApp>) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::readjob::under_way(h.state()).is_some() {
+            assert!(std::time::Instant::now() < end, "the time zone never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the harness draws only the pane, so the result is landed by hand
+            crate::readjob::land(h.state_mut());
+        }
+        h.run();
+    }
+
     /// A layer with no dates isn't bound, and the notice says why.
     #[test]
     fn a_layer_without_dates_says_so() {
@@ -932,6 +1297,40 @@ mod tests {
         h.run();
         assert!(h.state().session.map().layer(id).unwrap().time.is_none());
         assert!(h.state().session.notices_since(mark).iter().any(|n| n.text.contains("no field of this layer holds dates")));
+    }
+
+    /// Tone on a raster's Display tab (#5200): one setting a change, one undo step, and Reset; a
+    /// feature layer has none.
+    #[test]
+    fn the_display_tab_sets_a_rasters_tone() {
+        let mut app = with_cities();
+        let raster = add_raster(&mut app);
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Display");
+        assert!(h.query_by_label("Tone").is_none(), "a feature layer takes no tone");
+        h.state_mut().session.run("layer.select", &json!({"layer": raster})).unwrap();
+        h.run_steps(2);
+        h.get_by_label("Tone").click();
+        h.run();
+        let tone = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().session.map().layer(raster).unwrap().tone.clone();
+        assert!(h.get_by_role_and_label(Role::Button, "Reset").accesskit_node().is_disabled(), "nothing to take off");
+        let steps = h.state().session.undo_depth();
+        let track = h.get_by_role_and_label(Role::Slider, "Brightness").rect();
+        let at = track.right_center() - egui::vec2(1.0, 0.0);
+        h.event(egui::Event::PointerMoved(at));
+        h.run();
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            h.event(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });
+            h.run();
+        }
+        let set = tone(&h).expect("the track click sets a tone");
+        assert!(set.brightness > 80.0 && set.saturation == 0.0 && set.contrast == 0.0, "{set:?}");
+        assert_eq!(h.state().session.undo_depth(), steps + 1);
+        h.get_by_role_and_label(Role::Button, "Reset").click();
+        h.run();
+        assert_eq!(tone(&h), None);
     }
 
     /// A raster has no Query or Time tab: the pane shows General instead, and the tab comes back
@@ -960,6 +1359,69 @@ mod tests {
         assert!(h.query_by_role_and_label(Role::CheckBox, "Bound to the time slider").is_some(), "Time in view again");
     }
 
+    #[test]
+    fn the_query_tab_counts_matches_before_applying() {
+        let mut app = RustGisApp::with_sample();
+        let id = layer_id(&app, "Countries");
+        let total = app.session.map().layer(id).unwrap().dataset.features.len();
+        app.run("ui.pane.layerProperties", json!({"layer": id, "tab": "query"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        type_query(&mut h, "pop_est > 100000000");
+        let finished = format!("14 of {total} features match");
+        for _ in 0..400 {
+            if h.query_by_label("Counting matching rows…").is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the count runs off the frame
+            h.step();
+        }
+        assert!(h.query_by_label(&finished).is_some(), "the preview shows the matches and total");
+        assert!(h.state().session.map().layer(id).unwrap().definition_query.is_none(), "typing leaves the layer alone");
+    }
+
+    #[test]
+    fn the_query_tab_rejects_ambiguous_areas_for_a_windowed_layer() {
+        assert_ambiguous_area_disables_apply(true);
+    }
+
+    #[test]
+    fn the_query_tab_validates_once_per_clause_before_counting() {
+        let mut h = assert_ambiguous_area_disables_apply(false);
+        let validations = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().definition_query_count.as_ref().unwrap().1.validations;
+        assert_eq!(validations(&h), 1);
+        h.run_steps(4);
+        assert_eq!(validations(&h), 1, "redraws reuse the validation result");
+        type_query(&mut h, "0");
+        assert_eq!(query_box(&h), "$area > 50");
+        assert_eq!(validations(&h), 2, "the new clause is validated");
+    }
+
+    fn assert_ambiguous_area_disables_apply(windowed: bool) -> egui_kittest::Harness<'static, RustGisApp> {
+        use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+        use rustgis_engine::geom::Coord;
+
+        let c = Coord::new;
+        let ring = vec![c(-180.0, 90.0), c(180.0, 90.0), c(-90.0, -90.0), c(90.0, -80.0)];
+        let mut dataset = Dataset::new("Polar", GeometryType::Polygon, vec![]);
+        dataset.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        dataset.windowed = windowed;
+
+        let mut app = RustGisApp::with_sample();
+        let id = layer_id(&app, "Countries");
+        app.session.map_mut().layer_mut(id).unwrap().dataset = dataset;
+        app.run("ui.pane.layerProperties", json!({"layer": id, "tab": "query"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        type_query(&mut h, "$area > 5");
+
+        assert_eq!(h.state().definition_query_count.as_ref().unwrap().1.starts, 0, "the invalid clause never starts a count");
+        assert!(h.query_by_label_contains("Invalid:").is_some(), "the clause is invalid");
+        assert!(h.query_by_label_contains("area is ambiguous").is_some(), "the area ambiguity is explained");
+        assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+        h
+    }
+
     /// Apply sets the clause typed, Clear removes it, each a step of its own; a clause the layer
     /// can't read says why and isn't applied.
     #[test]
@@ -968,28 +1430,34 @@ mod tests {
         let id = app.session.active_layer.unwrap();
         let steps = app.session.undo_depth();
         let mut h = harness(app);
-        h.run();
+        finish_query_count(&mut h);
         open_tab(&mut h, "Query");
+        type_query(&mut h, "(1");
+        h.get_by_label("Invalid: The expression is missing a closing parenthesis.");
+        assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+        h.get_by_role_and_label(Role::MultilineTextInput, "Where").click();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
         type_query(&mut h, "no_such_field > 1");
         assert!(h.query_by_label_contains("Invalid:").is_some(), "the error is shown");
         h.get_by_role_and_label(Role::Button, "Apply").click();
-        h.run();
+        finish_query_count(&mut h);
         assert_eq!(h.state().session.map().layer(id).unwrap().definition_query, None, "not applied");
         h.get_by_role_and_label(Role::MultilineTextInput, "Where").click();
-        h.run();
+        finish_query_count(&mut h);
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.key_press(egui::Key::Backspace);
-        h.run();
+        finish_query_count(&mut h);
         h.get_by_role_and_label(Role::MultilineTextInput, "Where").type_text("pop_max > 1000000");
-        h.run();
+        finish_query_count(&mut h);
         assert!(h.query_by_label_contains("Invalid:").is_none());
         h.get_by_role_and_label(Role::Button, "Apply").click();
-        h.run();
+        finish_query_count(&mut h);
         assert_eq!(h.state().session.map().layer(id).unwrap().definition_query.as_deref(), Some("pop_max > 1000000"));
         assert_eq!(h.state().session.undo_depth(), steps + 1, "one step");
         assert_eq!(query_box(&h), "pop_max > 1000000", "the box shows the layer's query");
         h.get_by_role_and_label(Role::Button, "Clear").click();
-        h.run();
+        finish_query_count(&mut h);
         assert_eq!(h.state().session.map().layer(id).unwrap().definition_query, None);
         assert_eq!(h.state().session.undo_depth(), steps + 2);
         assert_eq!(query_box(&h), "");
@@ -1088,6 +1556,82 @@ mod tests {
         assert_eq!(h.state().session.map().layer(id).unwrap().definition_query.as_deref(), Some("pop_max > 1000000"));
     }
 
+    /// The box suggests as the clause is typed: Enter takes the field offered rather than break
+    /// the line; no error while a word is still being chosen; Escape with the list open closes it
+    /// and keeps the clause, and the next one drops it.
+    #[test]
+    fn the_query_box_suggests_as_the_clause_is_typed() {
+        let app = with_cities();
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Query");
+        // Counted, as the field buttons under the box name them too.
+        let shown = |h: &egui_kittest::Harness<'static, RustGisApp>, name: &str| h.query_all_by_role_and_label(Role::Button, name).count();
+        let (pop, name) = (shown(&h, "pop_max"), shown(&h, "name"));
+        h.get_by_role_and_label(Role::MultilineTextInput, "Where").click();
+        h.run();
+        h.event(egui::Event::Text("pop_m".into()));
+        h.run();
+        assert_eq!(shown(&h, "pop_max"), pop + 1, "the field offered");
+        assert!(h.query_by_label_contains("Invalid:").is_none(), "no error while it is offered");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(query_box(&h), "pop_max", "Enter took the field, with no line break");
+        h.event(egui::Event::Text(" > 1 AND na".into()));
+        h.run();
+        assert_eq!(shown(&h, "name"), name + 1, "offered on");
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert_eq!(shown(&h, "name"), name, "the list closed");
+        assert_eq!(query_box(&h), "pop_max > 1 AND na", "the clause kept");
+        assert!(h.query_by_label_contains("Invalid:").is_some(), "the error once the list is closed");
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert_eq!(query_box(&h), "", "the next Escape drops it");
+    }
+
+    /// In the box of several lines, the list shows under the cursor's line and a call's signature
+    /// over its own line, not both by the box's first line.
+    #[test]
+    fn the_query_box_suggests_on_the_cursors_line() {
+        let mut h = harness(with_cities());
+        h.run();
+        open_tab(&mut h, "Query");
+        // The field buttons under the box are named too: the list's is the one not among them.
+        let chips: Vec<egui::Rect> = h.query_all_by_role_and_label(Role::Button, "name").map(|n| n.rect()).collect();
+        let listed = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+            h.query_all_by_role_and_label(Role::Button, "name").map(|n| n.rect()).find(|r| !chips.contains(r)).expect("the field offered")
+        };
+        // The signature's first line: the help under it is the description.
+        let signature = |h: &mut egui_kittest::Harness<'static, RustGisApp>| {
+            h.key_press(egui::Key::ArrowLeft);
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Label, "sqrt(x)").rect()
+        };
+        h.get_by_role_and_label(Role::MultilineTextInput, "Where").click();
+        h.run();
+        h.event(egui::Event::Text("na".into()));
+        h.run();
+        let first = listed(&h);
+        h.key_press(egui::Key::Escape);
+        h.event(egui::Event::Text(" + sqrt()".into()));
+        h.run();
+        let over_first = signature(&mut h);
+        h.key_press(egui::Key::End);
+        h.event(egui::Event::Text("\n\nAND na".into()));
+        h.run();
+        let third = listed(&h);
+        assert!(third.top() > first.top() + first.height(), "the list {third:?} under the third line, not the first {first:?}");
+        h.key_press(egui::Key::Escape);
+        h.event(egui::Event::Text(" AND sqrt()".into()));
+        h.run();
+        let over_third = signature(&mut h);
+        assert!(
+            over_third.top() > over_first.top() + first.height(),
+            "the signature {over_third:?} over the third line, not the first {over_first:?}"
+        );
+    }
+
     /// The field and operator buttons add to the clause; it is kept while another tab is looked
     /// at, and dropped when another layer is chosen or the query changes from elsewhere.
     #[test]
@@ -1150,6 +1694,53 @@ mod tests {
         assert_eq!(h.state().session.undo_depth(), steps + 1);
         // Escape lets go of the box, so no later click away can set what was escaped.
         assert!(!h.get_by_role_and_label(Role::TextInput, "Name").is_focused(), "Escape lets go of the box");
+    }
+
+    /// A credit typed on the Source tab is one `layer.credit`, on Enter; left empty, the layer
+    /// shows none.
+    #[test]
+    fn the_credit_box_sets_the_layers_credit() {
+        let app = with_cities();
+        let id = app.session.active_layer.unwrap();
+        let steps = app.session.undo_depth();
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Source");
+        h.get_by_role_and_label(Role::TextInput, "Credit").click();
+        h.run();
+        h.get_by_role_and_label(Role::TextInput, "Credit").type_text("Example Agency");
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().session.map().layer(id).unwrap().credit.as_deref(), Some("Example Agency"));
+        assert_eq!(h.state().session.undo_depth(), steps + 1, "one step");
+        h.get_by_role_and_label(Role::TextInput, "Credit").click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().session.map().layer(id).unwrap().credit.as_deref(), Some(""), "none shown");
+        assert!(h.query_by_label("Use the File's Credit").is_none(), "Cities' file gives no credit");
+    }
+
+    /// A credit with bars in it is in the box whole, and left as it is by Enter there.
+    #[test]
+    fn the_credit_box_shows_a_credit_with_bars_whole() {
+        let mut app = with_cities();
+        let id = app.session.active_layer.unwrap();
+        let credit = "Survey | Registry |";
+        app.session.run("layer.credit", &json!({"layer": id, "credit": credit})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Source");
+        assert_eq!(h.get_by_role_and_label(Role::TextInput, "Credit").value().as_deref(), Some(credit));
+        h.get_by_role_and_label(Role::TextInput, "Credit").click();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().session.map().layer(id).unwrap().credit_shown(), Some(credit));
     }
 
     /// The box takes no more characters than `layer.rename` keeps, and says so once it is full, so

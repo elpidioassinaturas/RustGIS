@@ -34,8 +34,10 @@ struct Opts {
     sql: bool,
     /// Its description, when not the usual one.
     description: Option<&'static str>,
-    /// Its points have Z values (100).
+    /// Its points have Z values (1, sent as 100), given when asked for (`returnZ`).
     z: bool,
+    /// With `z`, only pages at or past this offset carry Z values.
+    z_from_offset: usize,
     /// It answers every page from the start, whatever its offset.
     ignores_offset: bool,
     /// An empty page names no fields.
@@ -56,6 +58,15 @@ struct Opts {
     over: usize,
     /// An answer of no features is no bytes at all.
     empty_body: bool,
+    /// Its layer is in Web Mercator (its description says so), and it answers in the system
+    /// asked for (`outSR`), Web Mercator or longitude/latitude.
+    mercator: bool,
+    /// With `mercator`, its first feature asked for in Web Mercator is an answer too large to
+    /// take.
+    probe_too_large: bool,
+    /// With `mercator`, it answers the first feature asked for in Web Mercator with an empty page
+    /// in longitude/latitude.
+    probe_empty_lonlat: bool,
 }
 
 impl Default for Opts {
@@ -65,6 +76,7 @@ impl Default for Opts {
             sql: true,
             description: None,
             z: false,
+            z_from_offset: 0,
             ignores_offset: false,
             empty_without_fields: false,
             padded: false,
@@ -75,6 +87,9 @@ impl Default for Opts {
             hidden: 0,
             over: 0,
             empty_body: false,
+            mercator: false,
+            probe_too_large: false,
+            probe_empty_lonlat: false,
         }
     }
 }
@@ -94,6 +109,7 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
         sql,
         description,
         z,
+        z_from_offset,
         ignores_offset,
         empty_without_fields,
         padded,
@@ -104,6 +120,9 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
         hidden,
         over,
         empty_body,
+        mercator,
+        probe_too_large,
+        probe_empty_lonlat,
     } = opts;
     let layer = format!("https://{host}/arcgis/rest/services/P/FeatureServer/0");
     let asked = Arc::new(Asked::default());
@@ -111,13 +130,15 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
     remote::testing::handle(&format!("https://{host}/"), move |url| {
         a.count.fetch_add(1, Ordering::Relaxed);
         a.urls.lock().unwrap().push(url.to_string());
-        let value = |k: &str| crate::ogc::query_value(url, k).map(crate::address::percent_decode);
+        // A blank parameter is none to the service too.
+        let value = |k: &str| crate::ogc::given(url, k).map(crate::address::percent_decode);
         if !url.contains("/query") {
             return Some(match description {
                 Some(d) => d.as_bytes().to_vec(),
                 None => format!(
                     r#"{{"name":"Points","objectIdField":"OBJECTID","maxRecordCount":{page},"supportedQueryFormats":"JSON, geoJSON, PBF","geometryType":"esriGeometryPoint",
-                    "useStandardizedQueries":{sql},"advancedQueryCapabilities":{{"supportsPagination":true}}}}"#
+                    "useStandardizedQueries":{sql},"advancedQueryCapabilities":{{"supportsPagination":true}}{}}}"#,
+                    if mercator { r#","extent":{"xmin":0,"ymin":0,"xmax":1,"ymax":1,"spatialReference":{"wkid":102100,"latestWkid":3857}}"# } else { "" }
                 )
                 .into_bytes(),
             });
@@ -153,7 +174,16 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
             return Some(Vec::new());
         }
         let geometry_too = value("returnGeometry").as_deref() != Some("false");
-        let mut parts = vec![number(7, 0), lonlat(), transform(false, 0.01, 0.0, 0.0)];
+        let in_mercator = mercator && value("outSR").as_deref() == Some("3857");
+        let probe = in_mercator && value("resultRecordCount").as_deref() == Some("1") && value("resultOffset").is_none();
+        if probe && probe_too_large {
+            return Some(vec![0; usize::try_from(remote::MAX_ANSWER).unwrap() + 1]);
+        }
+        if probe && probe_empty_lonlat {
+            return Some(answer(&[number(7, 0), lonlat(), transform(false, 0.01, 0.0, 0.0), field("OBJECTID", 6)]));
+        }
+        let reference = if in_mercator { message(8, &number(1, 3857)) } else { lonlat() };
+        let mut parts = vec![number(7, 0), reference, transform(false, 0.01, 0.0, 0.0)];
         if !(sent.is_empty() && empty_without_fields) {
             parts.push(field("OBJECTID", 6));
             if padded {
@@ -163,6 +193,7 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
                 parts.push(field("BAD", 4));
             }
         }
+        let z = z && offset >= z_from_offset && value("returnZ").as_deref() == Some("true");
         if z {
             parts.insert(1, number(10, 1));
         }
@@ -171,6 +202,12 @@ fn service_with(host: &str, opts: Opts) -> (String, Arc<Asked>) {
         }
         for id in sent {
             let (x, y) = position(id);
+            let (x, y) = if in_mercator {
+                let m = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(x, y));
+                (m.x, m.y)
+            } else {
+                (x, y)
+            };
             let mut at = vec![(x * 100.0).round() as i64, (y * 100.0).round() as i64];
             if z {
                 at.push(100);
@@ -215,7 +252,7 @@ fn a_view_is_read_whole_over_several_pages_with_object_ids_as_ids() {
     let src = open_blocking(&query).unwrap();
     assert_eq!((src.info.format, src.info.count, src.info.crs.as_str()), (FORMAT, Some(FEATURES), "EPSG:4326"));
     assert_eq!(src.info.extent, Extent::new(-100.0, 40.0, -99.05, 40.95));
-    let b = read(&src, Request { extent: Some(small_view()), limit: 1000 }).unwrap();
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
     let want: Vec<u64> = (3..=6).flat_map(|row| (2..=5).map(move |col| row * 20 + col + 1)).collect();
     assert_eq!(ids(&b), want);
     assert!(b.complete && b.matched == 16);
@@ -225,7 +262,7 @@ fn a_view_is_read_whole_over_several_pages_with_object_ids_as_ids() {
 fn a_view_holding_more_than_the_limit_reads_every_kth_feature_spread_over_it() {
     let (query, _) = service("live-sample.test", 30, true, None);
     let src = open_blocking(&query).unwrap();
-    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 50 }).unwrap();
+    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 50, own: None }).unwrap();
     assert!(!b.complete && b.matched == FEATURES);
     // 400 over 50 is 8: every 8th object id, across the whole grid.
     assert!(b.features.len() == 50 && b.features.iter().all(|f| f.id % 8 == 0), "{:?}", ids(&b));
@@ -240,7 +277,7 @@ fn a_view_holding_more_than_the_limit_reads_every_kth_feature_spread_over_it() {
 fn a_view_read_again_asks_the_service_nothing() {
     let (query, asked) = service("live-again.test", 5, true, None);
     let src: Arc<dyn FeatureSource> = Arc::new(open_blocking(&query).unwrap());
-    let req = Request { extent: Some(small_view()), limit: 1000 };
+    let req = Request { extent: Some(small_view()), limit: 1000, own: None };
     let first = super::super::read_blocking(&src, &req).unwrap();
     let before = asked.count.load(Ordering::Relaxed);
     let again = super::super::read_blocking(&src, &req).unwrap();
@@ -253,10 +290,10 @@ fn a_service_that_cant_sample_gives_its_first_features_and_says_so() {
     let (query, _) = service("live-nosql.test", 30, false, None);
     let src = open_blocking(&query).unwrap();
     assert!(src.info.notes.iter().any(|n| n.contains("standardized SQL")), "{:?}", src.info.notes);
-    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 50 }).unwrap();
+    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 50, own: None }).unwrap();
     assert!(!b.complete && b.matched == FEATURES && !b.features.is_empty() && b.features.len() <= 50);
     // A view within the limit is read whole, whatever its cells hold.
-    let all = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000 }).unwrap();
+    let all = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000, own: None }).unwrap();
     assert!(all.complete && all.features.len() == FEATURES as usize, "{}", all.features.len());
 }
 
@@ -302,6 +339,11 @@ fn layers_that_cant_be_read_a_view_at_a_time_are_refused_to_be_downloaded() {
         let e = open_blocking(&format!("{query}{extra}")).unwrap_err();
         assert!(e.to_string().contains(NOT_LIVE), "{extra}: {e}");
     }
+    // The query form's blank parameters ask for nothing (#4307).
+    let blank = "&resultOffset=&resultRecordCount=&objectIds=&geometry=&maxAllowableOffset=&quantizationParameters=&returnIdsOnly=false&returnCountOnly=false&returnExtentOnly=false";
+    assert!(open_blocking(&format!("{query}{blank}")).is_ok());
+    // A switch turned on still asks for another answer.
+    assert!(open_blocking(&format!("{query}&returnIdsOnly=true")).is_err());
 }
 
 #[test]
@@ -329,7 +371,7 @@ fn views_anywhere_never_panic_and_ask_for_a_few_cells() {
     ];
     for v in views {
         let before = asked.count.load(Ordering::Relaxed);
-        let b = super::super::read_blocking(&src, &Request { extent: Some(v), limit: 100 });
+        let b = super::super::read_blocking(&src, &Request { extent: Some(v), limit: 100, own: None });
         assert!(b.is_ok(), "{v:?}: {b:?}");
         assert!(asked.count.load(Ordering::Relaxed) - before <= 64, "{v:?}");
     }
@@ -337,12 +379,13 @@ fn views_anywhere_never_panic_and_ask_for_a_few_cells() {
         assert!(cells(&v).len() <= 25, "{v:?}");
     }
     // Outside the world: nothing, said to be all of it.
-    let outside = super::super::read_blocking(&src, &Request { extent: Some(Extent::new(200.0, 0.0, 210.0, 10.0)), limit: 100 }).unwrap();
+    let outside =
+        super::super::read_blocking(&src, &Request { extent: Some(Extent::new(200.0, 0.0, 210.0, 10.0)), limit: 100, own: None }).unwrap();
     assert!(outside.complete && outside.features.is_empty());
     // No view at all: an error, never an empty answer, and nothing asked.
     let before = asked.count.load(Ordering::Relaxed);
     for v in [Extent::new(f64::NAN, 0.0, 1.0, 1.0), Extent::new(0.0, f64::INFINITY, 1.0, 1.0), Extent::new(5.0, 5.0, -5.0, -5.0)] {
-        assert!(super::super::read_blocking(&src, &Request { extent: Some(v), limit: 100 }).is_err(), "{v:?}");
+        assert!(super::super::read_blocking(&src, &Request { extent: Some(v), limit: 100, own: None }).is_err(), "{v:?}");
         let mut visit = |_: Vec<Feature>| Ok(());
         assert!(src.visit_chunks(Some(v), 4 << 10, &mut visit).is_err(), "{v:?}");
     }
@@ -350,17 +393,100 @@ fn views_anywhere_never_panic_and_ask_for_a_few_cells() {
 }
 
 #[test]
-fn what_pages_lose_is_said_by_each_read_and_none_when_nothing_is() {
-    // Z values: said once, by the layer, as other sources say them; not again by its reads.
+fn heights_are_asked_for_and_kept_by_views_and_visits() {
     let (query, _) = service_with("live-z.test", Opts { z: true, ..Opts::default() });
     let src = open_blocking(&query).unwrap();
-    assert!(src.info.zm_dropped && src.info.notes == vec![crate::zm_note(None)], "{:?}", src.info.notes);
-    assert!(read(&src, Request { extent: Some(small_view()), limit: 1000 }).unwrap().notes.is_empty());
+    assert!(src.info.notes.is_empty() && !src.info.zm_dropped, "{:?}", src.info.notes);
+    let high = |f: &Feature| f.zm().and_then(|zm| zm.z()).is_some_and(|z| z.len() == 1);
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
+    assert!(b.notes.is_empty() && b.features.len() == 16 && b.features.iter().all(high), "{:?}", b.notes);
+    let mut kept = 0;
+    let mut visit = |chunk: Vec<Feature>| {
+        kept += chunk.iter().filter(|f| high(f)).count();
+        Ok(())
+    };
+    src.visit_chunks(None, 4 << 10, &mut visit).unwrap();
+    assert_eq!(kept as u64, FEATURES);
+    // A query that says it wants none gets none.
+    let flat = open_blocking(&format!("{query}&returnZ=false")).unwrap();
+    let b = read(&flat, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
+    assert!(b.features.len() == 16 && !b.features.iter().any(high));
+}
+
+/// The vertical system the layer's description names goes with its heights into a copy of it (#726);
+/// one EPSG doesn't have is said once.
+#[test]
+fn the_vertical_system_of_the_description_is_recorded() {
+    let layer = |says: &str| -> &'static str {
+        Box::leak(
+            format!(
+                r#"{{"name":"Points","objectIdField":"OBJECTID","maxRecordCount":30,"supportedQueryFormats":"JSON, PBF","geometryType":"esriGeometryPoint","useStandardizedQueries":true,"advancedQueryCapabilities":{{"supportsPagination":true}}{says}}}"#
+            )
+            .into_boxed_str(),
+        )
+    };
+    let nap = crate::crs_block::CrsBlock::of_epsg(5709);
+    let unknown = Some(crate::crs_block::CrsBlock::unknown());
+    let cases = [
+        (r#","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":5709}"#, true, nap.clone(), nap.clone(), 0),
+        (r#","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, true, unknown.clone(), unknown.clone(), 1),
+        (r#","sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, true, unknown.clone(), unknown.clone(), 1),
+        (r#","sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, false, unknown.clone(), None, 0),
+        (r#","hasZ":true"#, true, None, unknown.clone(), 0),
+        (r#","hasZ":false,"sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, false, None, None, 0),
+    ];
+    for (i, (says, z, given, recorded, said)) in cases.into_iter().enumerate() {
+        let opts = Opts { z, description: Some(layer(says)), ..Opts::default() };
+        let (query, _) = service_with(&format!("arcgis-vertical-{i}.test"), opts);
+        let src = open_blocking(&query).unwrap();
+        assert_eq!(src.info().crs_block, given, "{says}");
+        let (ds, report) = crate::source::materialize(&src).unwrap();
+        assert_eq!(ds.crs_block, recorded, "{says}");
+        let losses = report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count();
+        assert_eq!(losses, said, "{says}: {:?}", report.messages);
+    }
+    // `features_query` forces `returnGeometry=true`, so a query with `returnGeometry=false` still
+    // records the description's vertical system for the fetched heights.
+    let (query, _) = service_with(
+        "arcgis-vertical-retgeom.test",
+        Opts {
+            z: true,
+            description: Some(layer(r#","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":5709}"#)),
+            ..Opts::default()
+        },
+    );
+    let src = open_blocking(&format!("{query}&returnGeometry=false")).unwrap();
+    assert_eq!(src.info().crs_block, nap);
+    let (ds, _) = crate::source::materialize(&src).unwrap();
+    assert_eq!(ds.crs_block, nap);
+    // When `hasZ` is omitted and heights appear only on a later page, the unsupported vertical
+    // system notice is emitted when a read or chunk visit encounters those heights.
+    let (query, _) = service_with(
+        "arcgis-vertical-late-z.test",
+        Opts {
+            z: true,
+            z_from_offset: 30,
+            description: Some(layer(r#","sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#)),
+            ..Opts::default()
+        },
+    );
+    let src = open_blocking(&query).unwrap();
+    assert_eq!(src.info().crs_block, unknown);
+    assert_eq!(src.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count(), 0);
+    let batch = read(&src, Request { extent: None, limit: 1000, own: None }).unwrap();
+    assert_eq!(batch.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count(), 1);
+    let (ds, report) = crate::source::materialize(&src).unwrap();
+    assert_eq!(ds.crs_block, unknown);
+    assert_eq!(report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count(), 1);
+}
+
+#[test]
+fn what_pages_lose_is_said_by_each_read_and_none_when_nothing_is() {
     // Values each page loses: said by each read, a view's counted in its pages.
     let (query, _) = service_with("live-utf8.test", Opts { bad_text: true, ..Opts::default() });
     let src = open_blocking(&query).unwrap();
     assert!(src.info.notes.is_empty(), "{:?}", src.info.notes);
-    let b = read(&src, Request { extent: Some(small_view()), limit: 1000 }).unwrap();
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
     assert!(
         b.notes.len() == 1 && b.notes[0].contains("UTF-8") && b.notes[0].ends_with("counted in the pages read for the view"),
         "{:?}",
@@ -373,7 +499,7 @@ fn what_pages_lose_is_said_by_each_read_and_none_when_nothing_is() {
     let (query, _) = service("live-clean.test", 30, true, None);
     let src = open_blocking(&query).unwrap();
     assert!(src.info.notes.is_empty(), "{:?}", src.info.notes);
-    assert!(read(&src, Request { extent: Some(small_view()), limit: 1000 }).unwrap().notes.is_empty());
+    assert!(read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap().notes.is_empty());
 }
 
 #[test]
@@ -401,7 +527,7 @@ fn sampling_steps_are_powers_of_two() {
 fn a_query_without_geometry_still_reads_its_views() {
     let (query, _) = service("live-nogeometry.test", 30, true, None);
     let src = open_blocking(&format!("{query}&returnGeometry=false")).unwrap();
-    let b = read(&src, Request { extent: Some(small_view()), limit: 1000 }).unwrap();
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
     assert!(b.complete && b.features.len() == 16 && b.features.iter().all(|f| f.geometry.is_some()));
 }
 
@@ -410,7 +536,7 @@ fn empty_pages_naming_no_fields_are_read_as_empty() {
     let (query, _) = service_with("live-emptypages.test", Opts { empty_without_fields: true, ..Opts::default() });
     let src = open_blocking(&query).unwrap();
     // Every 256th: one feature (256) in all, so most cells' sampled pages are empty.
-    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 2 }).unwrap();
+    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 2, own: None }).unwrap();
     assert_eq!(ids(&b), vec![256]);
     assert!(!b.complete);
 }
@@ -419,8 +545,8 @@ fn empty_pages_naming_no_fields_are_read_as_empty() {
 fn a_budgeted_view_stays_within_its_bytes_as_it_is_read_and_spread_over_it() {
     let (query, _) = service("live-budget.test", 30, true, None);
     let src = open_blocking(&query).unwrap();
-    let whole = Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000 };
-    let all = read(&src, Request { extent: whole.extent, limit: 1000 }).unwrap();
+    let whole = Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000, own: None };
+    let all = read(&src, Request { extent: whole.extent, limit: 1000, own: None }).unwrap();
     let bytes = super::super::memory::features_bytes(&all.features) / 5;
     let shared: Arc<dyn FeatureSource> = Arc::new(open_blocking(&query).unwrap());
     // Fetched first, as the map's reads are, then read within the budget.
@@ -437,6 +563,7 @@ fn a_budgeted_view_stays_within_its_bytes_as_it_is_read_and_spread_over_it() {
     );
     let rows: HashSet<u64> = b.features.iter().map(|f| (f.id - 1) / 20).collect();
     assert!(rows.len() >= 10, "{rows:?}");
+    assert!(src.read_to_fit(&whole, 1).is_err(), "a feature larger than the budget");
 }
 
 #[test]
@@ -445,7 +572,7 @@ fn a_layer_matching_nothing_opens_and_reads_empty() {
     let src = open_blocking(&query.replace("where=1%3D1", "where=1%3D0")).unwrap();
     // Its geometry from the layer's description, as no feature says it.
     assert_eq!((src.info.count, src.info.geometry_type), (Some(0), crate::GeometryType::Point));
-    let b = read(&src, Request { extent: Some(small_view()), limit: 1000 }).unwrap();
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
     assert!(b.complete && b.features.is_empty() && b.matched == 0);
     let mut visited = 0;
     let all = src
@@ -467,14 +594,14 @@ fn a_view_larger_than_the_answers_kept_is_read_in_part_without_running_out_of_ro
         let (query, _) = service_with(host, Opts { page: 30, padded: true, sql, ..Opts::default() });
         let src = open_blocking(&query).unwrap();
         assert!(src.page() < 30 && src.page() * 10_600 < remote::MAX_ANSWER as usize, "{}", src.page());
-        let whole = Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000 };
+        let whole = Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000, own: None };
         let b = read(&src, whole).unwrap();
         assert!(!b.complete && b.matched == FEATURES && !b.features.is_empty() && b.features.len() < FEATURES as usize, "{host}");
         assert_eq!(b.features.iter().map(|f| f.id).collect::<HashSet<_>>().len(), b.features.len());
         // Read again, it asks for what it read before.
         assert_eq!(ids(&read(&src, whole).unwrap()), ids(&b), "{host}");
         // A view whose answers fit (its cells hold a few of the large features) is read whole.
-        let fits = read(&src, Request { extent: Some(small_view()), limit: 1000 }).unwrap();
+        let fits = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
         assert!(fits.complete && fits.features.len() == 16, "{host}: {}", fits.features.len());
     }
 }
@@ -506,7 +633,7 @@ fn pages_whose_answers_are_too_large_are_asked_for_again_shorter() {
     assert_eq!(src.page(), 30);
     // The whole grid: cells of many features, whose pages of 30 are too large (read by a source
     // of its own, which shortens its own pages).
-    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000 }).unwrap();
+    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000, own: None }).unwrap();
     assert!(!b.features.is_empty());
     let mut visited = Vec::new();
     src.visit_chunks(None, 64 << 10, &mut |c| {
@@ -520,17 +647,15 @@ fn pages_whose_answers_are_too_large_are_asked_for_again_shorter() {
 
 #[test]
 fn a_materialized_layer_says_each_loss_once() {
-    for (host, opts, want) in [
-        ("live-once-z.test", Opts { z: true, ..Opts::default() }, "Z or M"),
-        ("live-once-utf8.test", Opts { bad_text: true, ..Opts::default() }, "UTF-8"),
-    ] {
-        let (query, _) = service_with(host, opts);
-        let src = open_blocking(&query).unwrap();
-        let (ds, report) = crate::source::materialize(&src).unwrap();
-        assert_eq!(ds.features.len(), FEATURES as usize);
-        let said: Vec<&String> = report.messages.iter().filter(|m| m.contains(want)).collect();
-        assert_eq!(said.len(), 1, "{host}: {:?}", report.messages);
-    }
+    let (query, _) = service_with("live-once-utf8.test", Opts { bad_text: true, ..Opts::default() });
+    let (ds, report) = crate::source::materialize(&open_blocking(&query).unwrap()).unwrap();
+    assert_eq!(ds.features.len(), FEATURES as usize);
+    assert_eq!(report.messages.iter().filter(|m| m.contains("UTF-8")).count(), 1, "{:?}", report.messages);
+    // Heights are kept, so there is nothing to say of them.
+    let (query, _) = service_with("live-once-z.test", Opts { z: true, ..Opts::default() });
+    let (ds, report) = crate::source::materialize(&open_blocking(&query).unwrap()).unwrap();
+    assert!(report.messages.is_empty(), "{:?}", report.messages);
+    assert!(ds.features.rows().all(|r| r.zm().as_deref().and_then(crate::Zm::z).is_some()));
     let (query, _) = service("live-once-clean.test", 30, true, None);
     let (_, report) = crate::source::materialize(&open_blocking(&query).unwrap()).unwrap();
     assert!(report.messages.is_empty(), "{:?}", report.messages);
@@ -540,8 +665,9 @@ fn a_materialized_layer_says_each_loss_once() {
 fn a_visit_reads_short_pages_in_order() {
     // Pages of 30 asked for a window at a time, 7 sent: each window starts again where a short
     // page ended.
-    let (query, _) = service_with("live-short.test", Opts { caps: Some(7), ..Opts::default() });
+    let (query, asked) = service_with("live-short.test", Opts { caps: Some(7), ..Opts::default() });
     let src = open_blocking(&query).unwrap();
+    let before = asked.urls.lock().unwrap().len();
     let mut seen = Vec::new();
     src.visit_chunks(None, 4 << 10, &mut |c| {
         seen.extend(c.iter().map(|f| f.id));
@@ -549,6 +675,11 @@ fn a_visit_reads_short_pages_in_order() {
     })
     .unwrap();
     assert!(seen.into_iter().eq(1..=FEATURES));
+    // After the first short page, pages are asked for as long as the service sends them: only the
+    // first window's answers past it are thrown away (#2639).
+    let pages = asked.since(before).iter().filter(|u| u.contains("resultOffset")).count();
+    let needed = (FEATURES as usize).div_ceil(7);
+    assert!(pages < needed + remote::ROUND_ANSWERS / 2, "{pages} pages asked for, {needed} needed");
 }
 
 #[test]
@@ -557,7 +688,7 @@ fn counts_past_any_layer_never_overflow() {
     let src = open_blocking(&query).unwrap();
     assert_eq!(src.info.count, Some(u64::MAX));
     // An answer, read or refused, whatever it is: never a panic.
-    let _ = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000 });
+    let _ = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000, own: None });
     let _ = src.visit_chunks(None, 4 << 10, &mut |_| Ok(()));
 }
 
@@ -575,7 +706,7 @@ fn features_counted_but_not_sent_are_said_and_leave_the_read_incomplete() {
     assert!(!all.complete && visited == 390, "{visited}");
     assert!(all.notes.iter().any(|n| n.contains("10 features more than it sent")), "{:?}", all.notes);
     // A view read whole, but for what the service didn't send.
-    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000 }).unwrap();
+    let b = read(&src, Request { extent: Some(Extent::new(-101.0, 39.0, -99.0, 41.0)), limit: 1000, own: None }).unwrap();
     assert!(!b.complete && b.features.len() == 390, "{}", b.features.len());
     assert!(b.notes.iter().any(|n| n.contains("more than it sent")), "{:?}", b.notes);
 }
@@ -599,6 +730,57 @@ fn a_layer_matching_nothing_may_answer_with_no_bytes() {
     let (query, _) = service_with("live-nobytes.test", Opts { empty_body: true, ..Opts::default() });
     let src = open_blocking(&query.replace("where=1%3D1", "where=1%3D0")).unwrap();
     assert_eq!(src.info.count, Some(0));
-    let b = read(&src, Request { extent: Some(small_view()), limit: 1000 }).unwrap();
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
     assert!(b.complete && b.features.is_empty());
+}
+
+/// A layer in a system RustGIS reads is asked for and held in it (`outSR` its code), each feature
+/// as the service sends it, and a view still takes the features it holds; one in a system RustGIS
+/// can't read is asked for in longitude/latitude, as before.
+#[test]
+fn a_layer_is_read_in_its_own_system() {
+    let (query, asked) = service_with("own-system.test", Opts { page: 30, mercator: true, ..Opts::default() });
+    let src = open_blocking(&query).unwrap();
+    assert_eq!((src.coord_crs(), src.info.crs.as_str()), (crate::raster::Crs::WebMercator, "EPSG:3857"));
+    let before = asked.count.load(Ordering::Relaxed);
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
+    let want: Vec<u64> = (3..=6).flat_map(|row| (2..=5).map(move |col| row * 20 + col + 1)).collect();
+    assert_eq!(ids(&b), want);
+    let pages: Vec<String> = asked.since(before).into_iter().filter(|u| u.contains("resultOffset")).collect();
+    assert!(!pages.is_empty() && pages.iter().all(|u| u.contains("outSR=3857")), "{pages:?}");
+    for f in &b.features {
+        let (x, y) = position(f.id);
+        let m = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(x, y));
+        let Some(crate::Geometry::Point(c)) = &f.geometry else { panic!() };
+        assert!((c.x - m.x).abs() < 0.01 && (c.y - m.y).abs() < 0.01, "{c:?} vs {m:?}");
+    }
+    // A whole-layer read within the view takes the same features, tested in longitude/latitude.
+    let mut inside = Vec::new();
+    src.visit_chunks(Some(small_view()), 4 << 10, &mut |c| {
+        inside.extend(c.iter().map(|f| f.id));
+        Ok(())
+    })
+    .unwrap();
+    inside.sort_unstable();
+    assert_eq!(inside, want);
+    // A first page in Web Mercator too large to take, or empty and in another system: asked for
+    // in longitude/latitude, as before.
+    for (host, opts) in [
+        ("probe-large.test", Opts { page: 30, mercator: true, probe_too_large: true, ..Opts::default() }),
+        ("probe-empty.test", Opts { page: 30, mercator: true, probe_empty_lonlat: true, ..Opts::default() }),
+    ] {
+        let (query, _) = service_with(host, opts);
+        let src = open_blocking(&query).unwrap();
+        assert_eq!(src.coord_crs(), crate::raster::Crs::LonLat, "{host}");
+        assert_eq!(ids(&read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap()), want, "{host}");
+    }
+    // A code RustGIS doesn't read: longitude/latitude, as before.
+    let description = r#"{"name":"Points","objectIdField":"OBJECTID","maxRecordCount":30,"supportedQueryFormats":"PBF","geometryType":"esriGeometryPoint",
+        "useStandardizedQueries":true,"advancedQueryCapabilities":{"supportsPagination":true},"extent":{"spatialReference":{"wkid":999999}}}"#;
+    let (query, asked) = service("unknown-system.test", 30, true, Some(description));
+    let src = open_blocking(&query).unwrap();
+    assert_eq!(src.coord_crs(), crate::raster::Crs::LonLat);
+    let b = read(&src, Request { extent: Some(small_view()), limit: 1000, own: None }).unwrap();
+    assert_eq!(ids(&b), want);
+    assert!(asked.since(0).iter().filter(|u| u.contains("resultOffset")).all(|u| u.contains("outSR=4326")));
 }

@@ -325,6 +325,10 @@ fn live(entry: &Entry, now: Option<i64>) -> Result<(), &'static str> {
 
 pub use rustgis_data::login_address::inner;
 
+/// What binding or applying a login says of an address its origin does not cover, such as one
+/// that has no readable origin.
+pub const NOT_COVERED: &str = "The service login does not cover this address.";
+
 const REVOKED: &str = "The service login is no longer active. Sign in to this connection again.";
 
 /// Binds a same-origin address to a live login generation.
@@ -338,7 +342,7 @@ fn bind_at(binding: &str, url: &str, now: Option<i64>) -> Result<String, &'stati
     live(entry, now)?;
     let url = inner(url);
     if origin(url).as_deref() != Some(entry.origin.as_str()) {
-        return Err("The service login does not cover this address.");
+        return Err(NOT_COVERED);
     }
     rustgis_data::login_address::bind(binding, &entry.origin, url)
 }
@@ -358,7 +362,7 @@ fn check_at(address: &str, now: Option<i64>) -> Result<(), &'static str> {
     let entry = entries.get(b.binding).ok_or(REVOKED)?;
     live(entry, now)?;
     if entry.origin != b.origin || origin(b.url).as_deref() != Some(b.origin) {
-        return Err("The service login does not cover this address.");
+        return Err(NOT_COVERED);
     }
     Ok(())
 }
@@ -389,7 +393,7 @@ fn apply_at(address: &str, now: Option<i64>) -> Result<Option<Applied>, &'static
     let entry = entries.get(b.binding).ok_or(REVOKED)?;
     live(entry, now)?;
     if entry.origin != b.origin || origin(b.url).as_deref() != Some(b.origin) {
-        return Err("The service login does not cover this address.");
+        return Err(NOT_COVERED);
     }
     let applied = match &entry.method {
         Method::Header(name) => {
@@ -498,23 +502,62 @@ pub fn scrub(text: &str) -> String {
     scrub_patterns(text, &patterns)
 }
 
+/// [`scrub`] of what starts in the first `stop` bytes of `text`: a match or wrapper that starts
+/// there is taken out whole (when `text` holds it whole), and nothing that starts at or past
+/// `stop` is in the result. Also gives the length in bytes of the longest active pattern in the
+/// same snapshot of the logins (0 with none), matched or not: a caller that cut `text` short
+/// checks that it kept at least that much past `stop`, as [`longest_redaction`] read earlier may
+/// miss a login activated since, so that no credential crossing `stop` was cut.
+pub fn scrub_until(text: &str, stop: usize) -> (String, usize) {
+    let entries = entries();
+    let longest = longest_in(&entries);
+    let mut patterns: Vec<_> = entries.values().flat_map(|entry| &entry.redactions).collect();
+    patterns.sort_unstable_by_key(|pattern| std::cmp::Reverse(pattern.value.expose().len()));
+    (scrub_patterns_until(text, &patterns, stop), longest)
+}
+
+/// The length in bytes of the longest pattern [`scrub`] takes out now (0 with no active login).
+/// A caller that cuts a text before scrubbing it keeps at least this much past its bound, so a
+/// credential that crosses the bound is still whole when it is matched.
+pub fn longest_redaction() -> usize {
+    longest_in(&entries())
+}
+
+/// The length in bytes of the longest pattern among `entries` (0 with none).
+fn longest_in(entries: &BTreeMap<String, Entry>) -> usize {
+    entries.values().flat_map(|entry| &entry.redactions).map(|pattern| pattern.value.expose().len()).max().unwrap_or(0)
+}
+
 /// Cleans generated error text before active values can obscure its address syntax.
+/// A leading RustGIS error code is kept intact while the rest is scrubbed, so an active credential
+/// overlapping its words (such as `network`) cannot alter the failure's code.
 /// Runtime request bindings and successful data values must not use this output projection.
 pub fn scrub_error(text: &str) -> String {
-    let unbound = scrub_patterns(text, &[]);
-    if let Some(strict) = rustgis_data::diagnostics::secret_continuation_cut(&unbound) {
-        return scrub(&strict);
+    let failure = rustgis_data::error::Fail::from_legacy(text);
+    let unbound = scrub_patterns(failure.body(), &[]);
+    let scrubbed = if let Some(strict) = rustgis_data::diagnostics::secret_continuation_cut(&unbound) {
+        scrub(&strict)
+    } else {
+        let (public, _) = rustgis_data::address::scrub_addresses(&unbound);
+        scrub(&public)
+    };
+    match failure.code() {
+        Some(code) => code.message(scrubbed),
+        None => scrubbed,
     }
-    let (public, _) = rustgis_data::address::scrub_addresses(&unbound);
-    scrub(&public)
 }
 
 /// Removes runtime capability headers and the supplied active patterns in one pass.
 fn scrub_patterns(text: &str, patterns: &[&Redaction]) -> String {
+    scrub_patterns_until(text, patterns, text.len())
+}
+
+/// [`scrub_patterns`] of what starts before byte `stop` of `text` ([`scrub_until`]).
+fn scrub_patterns_until(text: &str, patterns: &[&Redaction], stop: usize) -> String {
     // Strip capabilities even after revocation, when there are no active credential patterns.
-    let mut result = String::with_capacity(text.len());
+    let mut result = String::with_capacity(text.len().min(stop));
     let mut rest = text;
-    while !rest.is_empty() {
+    while !rest.is_empty() && text.len().saturating_sub(rest.len()) < stop {
         if let Some(wrapper) = rest.strip_prefix(rustgis_data::login_address::PREFIX) {
             // The hex token and length-prefixed origin precede the ordinary URL.
             let url = wrapper
@@ -567,6 +610,26 @@ fn encoded_matches(actual: &[u8], expected: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only what starts before `stop` is in the result: a match starting there comes out whole,
+    /// and a credential cut at the text's end stays out, however redactions change the length.
+    #[test]
+    fn scrubbing_until_a_stop_keeps_nothing_past_it() {
+        let long = format!("{}{}{}", "C".repeat(1_000), "a".repeat(2_000), "B".repeat(1_000));
+        let (long_r, short_r) =
+            (Redaction { value: Secret::new(long.clone()), encoded: false }, Redaction { value: Secret::new("a"), encoded: false });
+        let patterns = [&long_r, &short_r];
+        // Two whole values, x's, then a value cut at the end of the text: 1,000 C's and 1,096 a's.
+        let text = format!("{long}{long}{}{}{}", "x".repeat(2_000), "C".repeat(1_000), "a".repeat(1_096));
+        let stop = 10_000;
+        let out = scrub_patterns_until(&text, &patterns, stop);
+        assert_eq!(out, format!("[redacted][redacted]{}", "x".repeat(2_000)));
+        // A match that starts before the stop and ends past it is taken out whole.
+        let crossing = format!("{}{long}tail", "x".repeat(10));
+        assert_eq!(scrub_patterns_until(&crossing, &patterns, 20), format!("{}[redacted]", "x".repeat(10)));
+        // With the stop at the end, it is the whole scrub.
+        assert_eq!(scrub_patterns_until(&crossing, &patterns, crossing.len()), scrub_patterns(&crossing, &patterns));
+    }
 
     #[test]
     fn canonical_origins() {
@@ -1047,5 +1110,29 @@ mod tests {
         assert_eq!(entries().values().filter(|entry| entry.owner == "arcgis-refusals").count(), 0, "a refusal installs nothing");
         let ok = live("Ab-_.~+/=09", Some(EXPIRES), Some(EXPIRES - 1)).unwrap();
         assert!(deactivate(&ok));
+    }
+
+    #[test]
+    fn scrub_error_preserves_leading_error_code_through_overlapping_credential() {
+        let _turn = crate::cache::turn();
+        let origin = "https://network-code-scrub.example";
+        let binding = activate(origin, "code-scrub", Method::Header("X-Key".into()), "network", false).unwrap();
+        let scrubbed = scrub_error("[error.network-timeout] https://network-code-scrub.example/network?token=secret: network stalled");
+        let cut = scrub_error("[error.network-timeout] https://network-code-scrub.example/a?api_key=network secret tail");
+        assert!(deactivate(&binding));
+
+        assert_eq!(
+            rustgis_data::error::ErrorCode::from_message(&scrubbed),
+            Some(rustgis_data::error::ErrorCode::NetworkTimeout),
+            "{scrubbed}"
+        );
+        let scrubbed_failure = rustgis_data::error::Fail::from_legacy(scrubbed.as_str());
+        let detail = scrubbed_failure.body();
+        assert!(!detail.contains("network") && !detail.contains("secret") && detail.contains("[redacted]"), "{scrubbed}");
+
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&cut), Some(rustgis_data::error::ErrorCode::NetworkTimeout), "{cut}");
+        let cut_failure = rustgis_data::error::Fail::from_legacy(cut.as_str());
+        let cut_detail = cut_failure.body();
+        assert!(!cut_detail.contains("network") && !cut_detail.contains("secret"), "{cut}");
     }
 }

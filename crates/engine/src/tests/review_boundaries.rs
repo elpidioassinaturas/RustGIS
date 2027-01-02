@@ -15,6 +15,35 @@ fn agent(access: AgentAccess) -> Scope {
     Scope::agent(access, true, "review-boundaries", None, Arc::new(Live))
 }
 
+/// Remembered script approval must bind the coordinate system even at its unchanged origin.
+#[test]
+fn permission_review_coordinate_points_bind_the_resolved_system() {
+    use rustgis_data::raster::Crs;
+    use rustgis_data::{Dataset, GeometryType};
+    for system in ["map", "Reference"] {
+        let mut s = Session::new(crate::Project::default());
+        s.run("edit.enable", &json!({"on":true})).unwrap();
+        s.run("layer.template", &json!({"template":"points", "name":"Pins"})).unwrap();
+        let pins = s.active_layer.unwrap();
+        let reference = s.map_mut().add_dataset(Dataset::new("Reference", GeometryType::Point, vec![]));
+        let call = Call::script(&format!("edit.addPoint {}\nproject.connections {{}}", json!({"layer":"Pins","x":0,"y":0,"crs":system})));
+        let scope = Scope::assistant(2571, Arc::new(Live));
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("the file-reading script needs review") };
+        let remembered = approved.remember().unwrap();
+        let Outcome::NeedsApproval(unchanged) = s.review(&scope, &call) else { panic!("unchanged script needs review") };
+        assert!(unchanged.covered_by(&remembered));
+        if system == "map" {
+            s.map_mut().projection = rustgis_map::globe::Projection::Custom("robinson".into());
+        } else {
+            s.map_mut().layer_mut(reference).unwrap().dataset.crs = Some(Crs::WebMercator);
+        }
+        let Outcome::NeedsApproval(changed) = s.review(&scope, &call) else { panic!("changed script needs review") };
+        assert!(!changed.covered_by(&remembered), "coordinate-system changes invalidate approval: {system}");
+        assert!(s.run_remembered(scope, &remembered, &call).is_err());
+        assert!(s.map().layer(pins).unwrap().dataset.features.is_empty());
+    }
+}
+
 #[test]
 fn permission_review_authentication_changes_are_reserved() {
     let s = world();
@@ -23,6 +52,9 @@ fn permission_review_authentication_changes_are_reserved() {
         ("arcgis.token", json!({"url":"https://auth-review.example.invalid/arcgis/rest/services","token":"RGSYNTH_review_auth"})),
         ("arcgis.signOut", json!({})),
         ("arcgis.cancelSignIn", json!({})),
+        ("ee.signIn", json!({"project":"review-project","clientId":"1-review.apps.googleusercontent.com"})),
+        ("ee.signOut", json!({})),
+        ("ee.cancelSignIn", json!({})),
         ("copernicus.login", json!({"username":"review@example.invalid","password":"RGSYNTH_review_auth"})),
         ("copernicus.logout", json!({})),
     ] {
@@ -34,6 +66,57 @@ fn permission_review_authentication_changes_are_reserved() {
         );
         assert!(matches!(s.review(&agent(AgentAccess::Full), &call), Outcome::Allowed), "full native-client access remains explicit");
     }
+}
+
+/// A card never shows an exclusion the command would refuse, or one whose reason or layer it
+/// couldn't show: the Assistant's, and a connected agent's in a script it asks about for its files
+/// (an agent's exclusion alone runs unasked, as its client approved it).
+#[test]
+fn permission_review_exclusions_are_whole_on_the_card() {
+    use crate::policy::AssistantAccess;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    let mut s = world();
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 42.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let grid = Raster::new("Grid", 2, 2, vec![vec![1.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    s.map_mut().add_raster("Grid", rustgis_map::RasterLayer::from_path(grid, "grid.tif"));
+    let connected = || agent(AgentAccess::Level(AssistantAccess::Ask));
+    let alone = |s: &Session, params: &Value| {
+        s.review(&Scope::assistant(5245, Arc::new(Live)), &Call::command("attention.exclude", params.clone()))
+    };
+    let scripted = |s: &Session, params: &Value| {
+        s.review(&connected(), &Call::script(&format!("attention.exclude {params}\nproject.connections {{}}")))
+    };
+    let shape = "00000000000000000000000000000001";
+    let good = json!({"layer":"Cities","kind":"geometry-invalid","scope":"feature","fingerprints":[shape],"reason":" surveyed "});
+    for outcome in [alone(&s, &good), scripted(&s, &good)] {
+        let Outcome::NeedsApproval(pending) = outcome else { panic!("needs approval") };
+        let why = &pending.review().why;
+        assert!(why.ends_with("the features with 1 shape out of Needs attention and saves this as your reason: surveyed"), "{why}");
+    }
+    assert!(matches!(s.review(&connected(), &Call::command("attention.exclude", good.clone())), Outcome::Allowed));
+    let with = |key: &str, value: Value| {
+        let mut params = good.clone();
+        params[key] = value;
+        params
+    };
+    for (key, value, said) in [
+        ("fingerprints", Value::Null, "fingerprints is required"),
+        ("fingerprints", json!(["zz"]), "32 hexadecimal digits"),
+        ("reason", json!(" "), "reason is required"),
+        ("reason", json!("see https://example.invalid/a?token=RGSYNTH_reason"), "give the reason without it"),
+        ("layer", Value::Null, "layer is required"),
+        // The command would read these as the active layer.
+        ("layer", json!(["Countries"]), "layer is required"),
+        ("layer", json!(true), "layer is required"),
+    ] {
+        let params = with(key, value);
+        for outcome in [alone(&s, &params), scripted(&s, &params)] {
+            let Outcome::Refused(e) = outcome else { panic!("{said}: not refused") };
+            assert!(e.contains(said), "{said}: {e}");
+        }
+    }
+    let Outcome::Refused(e) = alone(&s, &with("layer", json!("Grid"))) else { panic!("a raster layer has no features to exclude") };
+    assert!(e.contains("Grid is a raster layer"), "{e}");
 }
 
 #[test]
@@ -190,9 +273,9 @@ fn permission_review_render_owners_require_tile_network_access() {
     let scope = without_effect(Effect::Network);
     let mut admitted = Vec::new();
     for (id, params) in [
-        ("time.export", json!({"path":"review-frames.zip"})),
-        ("animation.export", json!({"path":"review-camera.zip"})),
-        ("map.exportOrbit", json!({"path":"review-orbit.zip","frames":2})),
+        ("time.export", json!({"path": temp_path("review-frames.zip")})),
+        ("animation.export", json!({"path": temp_path("review-camera.zip")})),
+        ("map.exportOrbit", json!({"path": temp_path("review-orbit.zip"),"frames":2})),
         ("project.thumbnail", json!({"create":true})),
         ("map.thumbnail", json!({"create":true})),
     ] {
@@ -215,10 +298,10 @@ fn permission_review_render_owners_require_tile_network_access() {
 #[test]
 fn permission_review_render_owners_count_terrain_elevation_tiles() {
     let calls = [
-        ("time.export", json!({"path":"review-frames.zip"})),
-        ("animation.export", json!({"path":"review-camera.zip"})),
-        ("map.exportOrbit", json!({"path":"review-orbit.zip","frames":2})),
-        ("share.exportMap", json!({"path":"review-map.png"})),
+        ("time.export", json!({"path": temp_path("review-frames.zip")})),
+        ("animation.export", json!({"path": temp_path("review-camera.zip")})),
+        ("map.exportOrbit", json!({"path": temp_path("review-orbit.zip"),"frames":2})),
+        ("share.exportMap", json!({"path": temp_path("review-map.png")})),
         ("map.thumbnail", json!({"create":true})),
     ];
     let mut s = rendering_session();
@@ -260,9 +343,9 @@ fn permission_review_render_owners_count_terrain_elevation_tiles() {
 fn permission_review_render_owners_bind_raw_tile_routes() {
     let mut unchanged = Vec::new();
     for (id, params) in [
-        ("time.export", json!({"path":"review-frames.zip"})),
-        ("animation.export", json!({"path":"review-camera.zip"})),
-        ("map.exportOrbit", json!({"path":"review-orbit.zip","frames":2})),
+        ("time.export", json!({"path": temp_path("review-frames.zip")})),
+        ("animation.export", json!({"path": temp_path("review-camera.zip")})),
+        ("map.exportOrbit", json!({"path": temp_path("review-orbit.zip"),"frames":2})),
         ("project.thumbnail", json!({"create":true})),
         ("map.thumbnail", json!({"create":true})),
     ] {
@@ -299,7 +382,7 @@ fn permission_review_time_export_includes_only_selected_frame_routes() {
     s.map_mut().tiles.push(tile);
     s.run("time.goTo", &json!({"step":0})).unwrap();
     assert!(!s.map().tiles[0].draws(), "the current frame has no imagery");
-    let call = |date| Call::command("time.export", json!({"path":"review-time.zip","from":date,"to":date}));
+    let call = |date| Call::command("time.export", json!({"path": temp_path("review-time.zip"),"from":date,"to":date}));
     assert!(
         matches!(s.review(&without_effect(Effect::Network), &call("2020-01-01")), Outcome::Allowed),
         "excluded imagery adds no network reach"

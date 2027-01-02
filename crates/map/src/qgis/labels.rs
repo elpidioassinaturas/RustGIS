@@ -31,11 +31,16 @@ pub(super) fn read(l: Node, geometry: Option<&str>, layer: &str, report: &mut Re
                 flatten(root, Vec::new(), (None, None), Vec::new(), &mut rules, 0, &mut left);
             }
             if left > 0 {
-                report.skipped(
+                report.lost(
                     layer,
+                    super::NoteKind::Skipped,
+                    rustgis_data::loss::LossCode::DroppedOverLimit,
                     format!("{left} of its label rules, past the {} RustGIS reads or nested more than 32 deep", MAX_LABEL_CLASSES * 4),
                 );
             }
+            // The filters of the rules that became classes, and of the siblings an else rule takes
+            // the rest of (they shape its class too): only those are noted, one list per class.
+            let mut kept: Vec<Vec<&str>> = Vec::new();
             for (i, r) in rules.iter().enumerate() {
                 let Some(settings) = child(r.node, "settings") else { continue };
                 // Switched off: never drawn, so nothing about it is noted.
@@ -77,8 +82,18 @@ pub(super) fn read(l: Node, geometry: Option<&str>, layer: &str, report: &mut Re
                     );
                     continue;
                 };
-                classes.extend(class(settings, &name, where_, r.scales, geometry, layer, report));
+                if let Some(c) = class(settings, &name, where_, r.scales, geometry, layer, report) {
+                    classes.push(c);
+                    let mut own: Vec<&str> = r.filters.iter().map(String::as_str).collect();
+                    for siblings in &r.else_of {
+                        super::renderer::sibling_filters(siblings.as_ref().as_deref().unwrap_or_default(), &mut own);
+                    }
+                    kept.push(own);
+                }
             }
+            kept.truncate(MAX_LABEL_CLASSES);
+            let f: Vec<(&str, expr::Dialect)> = kept.iter().flatten().map(|f| (*f, expr::Dialect::Qgis)).collect();
+            super::note_matching(layer, "its label rules", &f, report);
         }
         Some(other) => {
             report.skipped(layer, format!("its {other} labels"));
@@ -90,7 +105,12 @@ pub(super) fn read(l: Node, geometry: Option<&str>, layer: &str, report: &mut Re
         return None;
     }
     if classes.len() > MAX_LABEL_CLASSES {
-        report.skipped(layer, format!("label rules past the first {MAX_LABEL_CLASSES}"));
+        report.lost(
+            layer,
+            super::NoteKind::Skipped,
+            rustgis_data::loss::LossCode::DroppedOverLimit,
+            format!("label rules past the first {MAX_LABEL_CLASSES}"),
+        );
         classes.truncate(MAX_LABEL_CLASSES);
     }
     // A simple labeling is the Default class; rules are classes of their own, Default off.
@@ -101,7 +121,7 @@ pub(super) fn read(l: Node, geometry: Option<&str>, layer: &str, report: &mut Re
         LabelClass { name: DEFAULT_LABEL_CLASS.into(), visible: false, where_: None, ..first }
     };
     let classes = if l.attribute("type") == Some("simple") { Vec::new() } else { classes };
-    Some(Labeling { enabled: true, default, classes })
+    Some(Labeling { enabled: true, default, classes, obstacle_weight: 0 })
 }
 
 fn is_else(f: &str) -> bool {
@@ -264,6 +284,7 @@ fn class(
     let (wrap_char, wrap_length, line_align) =
         child(settings, "text-format").map_or((None, 0, follow_placement(placement)), |f| wrapping(f, placement, layer, report));
     let repeat = child(settings, "placement").and_then(|p| repeat(p, placement, geometry, layer, report));
+    let overrun = child(settings, "placement").and_then(|p| overrun(p, placement, geometry, layer, report));
     unread(settings, geometry, layer, report);
     // Within the settings' own scale range and the rule's (and its parents').
     let rendering = child(settings, "rendering");
@@ -294,6 +315,9 @@ fn class(
         farthest: None,
         placement,
         other_positions: false,
+        slide: false,
+        stack: false,
+        min_size: None,
         italic,
         font,
         halo_color,
@@ -306,9 +330,20 @@ fn class(
         line_align,
         repeat,
         line_offset: 0.0,
+        overrun,
         show_all: false,
+        weight: crate::symbology::DEFAULT_LABEL_WEIGHT,
+        priority: None,
+        priority_reversed: false,
+        clearance: crate::symbology::DEFAULT_LABEL_CLEARANCE,
+        remove_duplicates: None,
         callout: None,
+        repel: None,
+        callout_from: None,
+        callout_dot: false,
+        line_style: Default::default(),
         square_to: None,
+        guide: None,
         fit: Default::default(),
         abbreviations: Default::default(),
         stretch: None,
@@ -353,6 +388,14 @@ fn data_defined(settings: Node, size_unit: &str, by: &mut LabelBy, layer: &str, 
         };
         if slot.is_none() {
             *slot = Some(text);
+            if super::symbol::curved(property) {
+                report.lost(
+                    layer,
+                    super::NoteKind::Approximated,
+                    rustgis_data::loss::LossCode::ApproximatedQgisImport,
+                    super::symbol::CURVED,
+                );
+            }
         } else {
             // Both rotations set: the first is kept, the other noted.
             left.push(name);
@@ -425,6 +468,37 @@ fn repeat(p: Node, placement: LabelPlacement, geometry: Option<&str>, layer: &st
         _ => "MM",
     });
     crate::symbology::label_repeat(points(d, unit, "label repeat distances", layer, report))
+}
+
+/// How far a label may run past its line's ends, in points: QGIS's overrun distance in its units,
+/// for a label placed along a line. QGIS's 0, its default, is left unset.
+fn overrun(p: Node, placement: LabelPlacement, geometry: Option<&str>, layer: &str, report: &mut Report) -> Option<f32> {
+    let d = p.attribute("overrunDistance").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)?;
+    // QGIS uses it on line layers only (polygons, their outlines too, and points ignore it), and
+    // not for horizontal labels ("4").
+    // (A style file names it in `<layerGeometryType>`, not on its root.)
+    let of_style = || {
+        let kind = p.document().root_element().children().find(|c| c.has_tag_name("layerGeometryType"))?;
+        match kind.text()?.trim() {
+            "0" => Some("Point"),
+            "2" => Some("Polygon"),
+            _ => None,
+        }
+    };
+    if matches!(geometry.or_else(of_style), Some("Polygon" | "Point")) || p.attribute("placement") == Some("4") {
+        return None;
+    }
+    if !placement.along_line() {
+        report.approximated(layer, "label overrun distances off parallel and curved labels, left out");
+        return None;
+    }
+    let unit = p.attribute("overrunDistanceUnit").unwrap_or("MM");
+    let d = points(d, unit, "label overrun distances", layer, report);
+    if d > *crate::symbology::LABEL_OVERRUN.end() {
+        report.approximated(layer, "label overrun distances past 200 points, held to 200");
+    }
+    // (A huge value can overflow to infinity in the conversion, which would read as unset.)
+    crate::symbology::label_overrun(d.min(*crate::symbology::LABEL_OVERRUN.end()))
 }
 
 /// A label's background as RustGIS's rectangle: QGIS's rectangle (its square, ellipse and circle

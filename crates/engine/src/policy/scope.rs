@@ -30,6 +30,16 @@ impl RuntimeAccounts {
     pub(super) fn restored_since(&self) -> bool {
         self.arcgis.is_current() && self.copernicus.is_current() && self.web.is_current() && self.earthdata.restored_since()
     }
+    /// Refreshes only this session's web login snapshot after an export's `opens` step activated
+    /// a remembered login; every other store stays bound to admission.
+    pub(super) fn with_current_web(&self, s: &crate::Session) -> Result<Self, String> {
+        Ok(Self {
+            arcgis: self.arcgis.clone(),
+            earthdata: self.earthdata.clone(),
+            copernicus: self.copernicus.clone(),
+            web: crate::render::rustgis_tiles::logins::account_identity(s.web_logins.session_id())?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +56,24 @@ pub enum AgentAccess {
     Refuse,
     Review,
     Allow,
+    /// Standalone MCP’s original --yes grant, subject to the level policy’s file and SQL limits.
+    CliYes,
+    Full,
+    /// Apply the same levels as the built-in assistant, with agent undo ownership.
+    Level(AssistantAccess),
+}
+/// How much an assistant or connected agent does through RustGIS without asking.
+/// Never saved with a project; a new [`Scope::assistant`] asks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssistantAccess {
+    /// Project edits run; files and the internet ask, and may be remembered; the rest asks.
+    #[default]
+    Ask,
+    /// Also adds data from files in the saved project's folder and exports to new files there
+    /// ([`crate::Session::assistant_project_folder`]); without a folder, as [`Self::Ask`].
+    ProjectFolder,
+    /// Files, the internet, scripts and installed plugins run too. SQL and protected files still ask. Installing plugins and
+    /// other programs, sign-ins, saved credentials, app settings and replacing the project still ask.
     Full,
 }
 /// Live authority, checked at dispatch and at the actual start and application of late work.
@@ -62,7 +90,7 @@ pub struct Scope {
 #[derive(Clone)]
 pub(super) enum Kind {
     User,
-    Assistant,
+    Assistant(AssistantAccess),
     Agent { access: AgentAccess, users_project: bool, actor: Option<String> },
     Plugin { pin: PluginPin, within: Box<Kind> },
     Item { kind: &'static str, name: String, within: Box<Kind> },
@@ -73,7 +101,42 @@ pub(super) struct Owner {
     pub kind: &'static str,
     pub id: String,
 }
+impl Kind {
+    /// Whether this caller is an agent (the assistant, an MCP client or the relay), through any
+    /// plugin or item it runs: one whose working folder the user doesn't see (#3390).
+    pub(super) fn is_agent(&self) -> bool {
+        match self {
+            Kind::Assistant(_) | Kind::Agent { .. } => true,
+            Kind::Plugin { within, .. } | Kind::Item { within, .. } => within.is_agent(),
+            Kind::User | Kind::Peer => false,
+        }
+    }
+    /// Whether a model wrote this caller's calls itself: the Assistant's or an MCP agent's (any
+    /// access level), not a plugin or saved item it runs, whose calls their authors wrote.
+    pub(super) fn model_written(&self) -> bool {
+        matches!(self, Kind::Assistant(_) | Kind::Agent { .. })
+    }
+    /// Whether a scope of this kind may exercise reserved connection/account authority in the
+    /// operation `node` it is running (an Assistant or an agent below full access only in one it
+    /// was approved for it).
+    pub(super) fn allows_reserved(&self, node: Option<&Node>) -> bool {
+        match self {
+            Kind::User | Kind::Agent { access: AgentAccess::Full, .. } => true,
+            Kind::Assistant(_) | Kind::Agent { access: AgentAccess::Level(_), .. } => {
+                node.is_some_and(|n| n.effects.contains(super::Effect::Reserved))
+            }
+            Kind::Peer | Kind::Agent { .. } | Kind::Item { .. } | Kind::Plugin { .. } => false,
+        }
+    }
+}
 impl Scope {
+    /// The access level shared by assistant and agent ingress.
+    pub(super) fn access_level(&self) -> Option<AssistantAccess> {
+        match self.kind {
+            Kind::Assistant(level) | Kind::Agent { access: AgentAccess::Level(level), .. } => Some(level),
+            _ => None,
+        }
+    }
     /// Undo attribution follows the initiating agent through plugin/item narrowing.
     pub(super) fn actor(&self) -> Option<String> {
         fn actor(kind: &Kind) -> Option<&str> {
@@ -85,9 +148,19 @@ impl Scope {
         }
         actor(&self.kind).map(str::to_owned)
     }
-    /// Names one assistant conversation and its revocable lifetime.
+    /// Names one assistant conversation and its revocable lifetime. It asks
+    /// ([`AssistantAccess::Ask`]) unless [`Scope::with_access`] says otherwise.
     pub fn assistant(conversation: u64, live: Arc<dyn Revocation>) -> Self {
-        Self { kind: Kind::Assistant, owner: Owner { kind: "assistant", id: conversation.to_string() }, live: Some(live) }
+        let kind = Kind::Assistant(AssistantAccess::Ask);
+        Self { kind, owner: Owner { kind: "assistant", id: conversation.to_string() }, live: Some(live) }
+    }
+    /// The assistant's scope at the access the user has chosen, read afresh for each call. Other
+    /// callers' scopes are left as they are.
+    pub fn with_access(mut self, access: AssistantAccess) -> Self {
+        if let Kind::Assistant(held) = &mut self.kind {
+            *held = access;
+        }
+        self
     }
     /// Names an explicit ingress grant, actor and access setting; payload JSON cannot create it.
     pub fn agent(access: AgentAccess, users_project: bool, grant: &str, actor: Option<String>, live: Arc<dyn Revocation>) -> Self {
@@ -101,7 +174,7 @@ impl Scope {
     pub fn principal(&self) -> Principal {
         match &self.kind {
             Kind::User => Principal::User,
-            Kind::Assistant => Principal::Assistant,
+            Kind::Assistant(_) => Principal::Assistant,
             Kind::Agent { access, users_project, .. } => Principal::Agent { access: *access, users_project: *users_project },
             Kind::Plugin { pin, .. } => Principal::Plugin { id: pin.0.manifest.id.clone() },
             Kind::Item { kind, name, .. } => Principal::Item { kind, name: name.clone() },
@@ -162,7 +235,7 @@ pub struct Permit {
     pub(super) plan: Arc<Plan>,
     pub(super) request: String,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Remembered {
     pub(super) plan: Arc<Plan>,
 }
@@ -185,9 +258,20 @@ impl Pending {
     pub fn remember(&self) -> Option<Remembered> {
         self.review.remember.then(|| Remembered { plan: self.plan.clone() })
     }
-    /// Compares the complete raw plan, independently of the queued request id.
+    /// Reuses an exact remembered plan only when this review still offers remembered consent.
     pub fn covered_by(&self, remembered: &Remembered) -> bool {
-        self.plan == remembered.plan
+        self.review.remember && self.plan == remembered.plan
+    }
+    /// [`Self::covered_by`], and when it is covered, runs the remembered plan in place of this
+    /// review's: the same plan, with the guards its first review fixed on its files. So a file
+    /// swapped into RustGIS's own folders since that approval is refused as it is opened, where this
+    /// review, seeing it there now, would fix none (#4128).
+    pub fn adopt_remembered(&mut self, remembered: &Remembered) -> bool {
+        let covered = self.covered_by(remembered);
+        if covered {
+            self.plan = remembered.plan.clone();
+        }
+        covered
     }
 }
 /// Engine-owned authority for an already authorized operation. Never reconstructed from JSON.
@@ -202,9 +286,60 @@ pub(crate) struct Continuation {
     pub(super) sources: Vec<(super::plan::LayerKey, serde_json::Value)>,
     pub(super) tables: Vec<(u32, serde_json::Value)>,
     pub(super) time_sources: Option<Vec<(u64, u32, String)>>,
+    /// For a tool: the credits of the layers it reads, for those it makes (#5081).
+    pub(crate) credits: Vec<String>,
     pub(super) s3: Option<Vec<crate::render::rustgis_tiles::s3::AccountIdentity>>,
 }
+
 impl Continuation {
+    pub(crate) fn started_on(&self) -> crate::StartedOn {
+        crate::StartedOn::new(self.opened, self.map, self.node.only_layer())
+    }
+}
+
+/// A deferred local source open belongs to the project installed by its own command.
+/// While evaluating its captured predicate, recognize that command's generation only.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct ReplacementEpoch {
+    pub(super) epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) previous: u64,
+    pub(super) replacement: u64,
+    pub(super) nodes: Vec<Arc<Node>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static REPLACEMENT_EPOCH: std::cell::RefCell<Option<Arc<ReplacementEpoch>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn replacement_still(
+    replacement: ReplacementEpoch,
+    still: rustgis_data::source::remote::Still,
+) -> rustgis_data::source::remote::Still {
+    use std::sync::atomic::Ordering;
+
+    let replacement = Arc::new(replacement);
+    Arc::new(move || {
+        if replacement.epoch.load(Ordering::SeqCst) != replacement.replacement {
+            return false;
+        }
+        struct Restore(Option<Arc<ReplacementEpoch>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REPLACEMENT_EPOCH.with(|epoch| *epoch.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore = Restore(REPLACEMENT_EPOCH.replace(Some(replacement.clone())));
+        still()
+    })
+}
+
+impl Continuation {
+    /// Whether the operation this continues may exercise reserved connection/account authority.
+    pub(super) fn allows_reserved(&self) -> bool {
+        self.scope.kind.allows_reserved(Some(&*self.node))
+    }
     /// Only an engine-created root native User may deliver owned tool snapshots this way.
     pub(crate) fn native_tool_owner(&self) -> bool {
         matches!(self.scope.kind, Kind::User)
@@ -222,6 +357,11 @@ impl Continuation {
         .iter()
         .any(|held| held.contains(text))
     }
+    /// The open guard its admission fixed (#4005), for work it runs on another thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_guard(&self) -> Option<rustgis_data::open_guard::Guard> {
+        self.node.open_guard.0.clone()
+    }
     /// Distinguishes two invocations of the same command without exposing their raw nodes.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn same_run(&self, other: &Self) -> bool {
@@ -229,7 +369,8 @@ impl Continuation {
     }
     /// Checks adapter revocation and every plugin load in the narrowing chain.
     pub(crate) fn check(&self) -> Result<(), String> {
-        if self.epoch.load(std::sync::atomic::Ordering::SeqCst) != self.opened {
+        let current = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        if current != self.opened && !self.in_replacement(current) {
             return Err("this run belongs to a replaced project".into());
         }
         if self.s3.as_ref().is_some_and(|identities| identities.iter().any(|identity| !identity.is_current())) {
@@ -237,6 +378,25 @@ impl Continuation {
         }
         self.scope.check(self.node.effects)?;
         self.node.current()
+    }
+
+    fn in_replacement(&self, current: u64) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            REPLACEMENT_EPOCH.with(|epoch| {
+                epoch.borrow().as_ref().is_some_and(|replacement| {
+                    Arc::ptr_eq(&self.epoch, &replacement.epoch)
+                        && self.opened == replacement.previous
+                        && current == replacement.replacement
+                        && replacement.nodes.iter().any(|node| Arc::ptr_eq(node, &self.node))
+                })
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = current;
+            false
+        }
     }
 }
 /// One-use completion for a native adapter's admitted asynchronous operation.

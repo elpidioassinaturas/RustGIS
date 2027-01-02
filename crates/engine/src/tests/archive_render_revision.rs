@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 use crate::{data, map, render};
 use data::source::{Batch, FeatureSource, Request, SourceInfo};
 use data::{Dataset, Feature, Geometry, GeometryType};
@@ -113,8 +114,9 @@ fn paused_map(path: &std::path::Path, kind: TileKind) -> (Map, render::View, mps
         count: Some(1),
         crs: "EPSG:4326".into(),
         indexed: true,
-        notes: Vec::new(),
+        notes: Default::default(),
         zm_dropped: false,
+        crs_block: None,
     };
     let id = map.add_dataset(ds.clone());
     let (paused, receive) = mpsc::sync_channel(1);
@@ -143,9 +145,18 @@ fn page(map: &Map) -> map::layout::Layout {
             scale: 300_000_000.0,
             shape: FrameShape::Rectangle,
             grid: None,
+            grids: Vec::new(),
+            sections: Vec::new(),
             extent_of: None,
             extent_color: map::Rgba::rgb(0, 0, 0),
             extent_width: 1.0,
+            extent_fill: None,
+            more_extents: Vec::new(),
+            extent_numbers: false,
+            hide_graticule: false,
+            theme: None,
+            border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
+            border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
             pitch: 0.0,
         },

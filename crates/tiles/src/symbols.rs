@@ -94,12 +94,22 @@ pub struct Collide {
     /// Its feature's place, where a callout's line starts: an offset (points) from where the
     /// label is drawn (`x`, `y`), so it moves with the label until it's placed.
     pub callout_anchor: Option<[f32; 2]>,
-    /// Once moved off its spot, its callout's line: from its feature to the edge of its text, as
+    /// Once moved off its spot, its callout's line: from its feature to its text, as
     /// offsets (points) from where the label is drawn (`x`, `y`), so it moves with the label.
     pub callout: Option<[f32; 4]>,
+    /// Its callout's line starts at a dot: its feature is a polygon, with no marker of its own there.
+    pub callout_dot: bool,
+    /// Its name is underlined where it has a callout's line and its feature isn't above it.
+    pub callout_underline: bool,
+    /// That underline as placed, from its left end to its right, as offsets from `x`, `y`: the line
+    /// then ends at it.
+    pub underline: Option<[f32; 4]>,
     /// Locked after a callout moved it: how far (points) it stays moved from its place, its line
     /// drawn back to its feature.
     pub callout_offset: Option<[f32; 2]>,
+    /// Its feature's place was kept with it (a converted annotation, #4558): the label stays where
+    /// it is and its line is drawn from that place, however far, as for a label moved by hand.
+    pub callout_kept: bool,
     /// Moved by hand (the Move Label tool): placed where it was put, whatever is under it, and
     /// placed first, so the others keep off it.
     pub pinned: bool,
@@ -122,7 +132,11 @@ impl Default for Collide {
             callout_reach: 0.0,
             callout_anchor: None,
             callout: None,
+            callout_dot: false,
+            callout_underline: false,
+            underline: None,
             callout_offset: None,
+            callout_kept: false,
             pinned: false,
             source: None,
         }
@@ -554,7 +568,7 @@ fn signed_area(r: &[(f32, f32)]) -> f32 {
 /// The point inside a polygon (outer ring, then holes) farthest from its edges, to within
 /// `precision` (after Mapbox's polylabel, ISC; see `INCLUDED` in `xtask/src/notices.rs`): where a
 /// label sits best in an area. `None` for a polygon with no area.
-pub(crate) fn pole_of_inaccessibility(poly: &[Vec<(f32, f32)>], precision: f32) -> Option<(f32, f32)> {
+pub fn pole_of_inaccessibility(poly: &[Vec<(f32, f32)>], precision: f32) -> Option<(f32, f32)> {
     let outer = poly.first()?;
     let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
     for p in outer.iter().filter(|p| p.0.is_finite() && p.1.is_finite()) {
@@ -643,11 +657,11 @@ fn centroid(r: &[(f32, f32)]) -> Option<(f32, f32)> {
         cy += (f64::from(p.1) + f64::from(q.1)) * f;
         a += f * 3.0;
     }
-    (a.abs() > 1e-12).then(|| ((cx / a) as f32, (cy / a) as f32))
+    (a.abs() > 1e-12).then_some(((cx / a) as f32, (cy / a) as f32))
 }
 
 /// The distance from `p` to a polygon's edges: positive inside, negative outside.
-fn signed_distance(p: (f32, f32), poly: &[Vec<(f32, f32)>]) -> f32 {
+pub fn signed_distance(p: (f32, f32), poly: &[Vec<(f32, f32)>]) -> f32 {
     let mut inside = false;
     let mut best = f32::INFINITY;
     for ring in poly {

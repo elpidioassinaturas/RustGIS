@@ -13,9 +13,13 @@ use rustgis_map::{Camera, Map, Rgba};
 use rustgis_tiles::cache::{self, Payload, State, Want};
 use rustgis_tiles::template::{self, TileId};
 
+mod outline;
 mod water;
 
-pub(crate) use water::{Glint, Water, paint_shore};
+pub(crate) use outline::Around;
+pub use outline::{Outline, Picks};
+pub use water::relief_sun;
+pub(crate) use water::{Glint, SHORE_PX, Water, paint_shore};
 
 /// Cells along each side of a tilted view's band laid over the relief while the map moves (the
 /// drape, `tilt_drape` in the app): few enough to lay out every frame.
@@ -92,12 +96,17 @@ enum Heights {
         pending: RefCell<bool>,
         /// Tiles found on their way, not asked for again while this view is drawn.
         waiting: RefCell<std::collections::HashSet<TileId>>,
+        /// The detail tiles under a point the ground's own height was asked at ([`Ground::height`]'s
+        /// terrain, not a water body's level or a shore's, nor a block's base) that gave none: the
+        /// only ones a failed fetch can leave drawn at 0 m ([`Ground::failed_tiles`]).
+        unheighted: RefCell<std::collections::HashSet<TileId>>,
     },
 }
 
 /// A map's block diagram as a frame draws it (#1914, `TerrainBlock`): the box the ground is cut
-/// to (Web Mercator) and the height of its base.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// to (Web Mercator; for a round block the square round its circle, for one cut to polygons the
+/// box round their outline) and the height of its base.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub x0: f64,
     pub y0: f64,
@@ -113,6 +122,13 @@ pub struct Block {
     /// A round block (#2318): its circle's centre and radius (Web Mercator), the box above being
     /// the one round it. None: the box.
     pub circle: Option<(Coord, f64)>,
+    /// A block cut to polygons (#2318): their outline, the box above being the one round it.
+    /// None: the box, or the circle.
+    pub outline: Option<Arc<Outline>>,
+    /// The share (0 to 1) of the ground read for the base that had no height (off the DEM, its
+    /// nodata, an elevation tile that failed) and was taken as 0, as it is drawn; 0 while the
+    /// base isn't settled.
+    pub without_height: f64,
 }
 
 impl Block {
@@ -122,6 +138,19 @@ impl Block {
     pub fn walls_stand(&self, ground: &Ground) -> bool {
         self.settled && !ground.pending()
     }
+
+    /// What to say of the ground in it with no height ([`Block::without_height`]), taken as 0;
+    /// `None` when all of it has a height.
+    pub fn without_height_notice(&self) -> Option<String> {
+        (self.without_height > 0.0).then(|| crate::approximations::ground_without_height_text(self.without_height))
+    }
+}
+
+/// The zoom whose elevation tiles' pixels are no larger than `spacing` Web Mercator units, a tenth
+/// over counting as no larger.
+fn zoom_for(spacing: f64) -> f64 {
+    let world = 2.0 * std::f64::consts::PI * MERCATOR_R;
+    (world / (256.0 * 1.1 * spacing.max(1e-9))).log2().ceil()
 }
 
 /// Points along each side of the grid of heights read for a block's lowest and highest ground.
@@ -147,6 +176,58 @@ impl Ground {
         Some(ground)
     }
 
+    /// [`Ground::of`] for a ground whose points are `spacing` Web Mercator units apart, whatever the
+    /// view's scale (#3895): elevation tiles at the zoom whose pixels are no larger, a tenth over
+    /// counting as no larger, or the deepest read. Its water keeps the levels of the view's, read at
+    /// the view's zoom: a shore reaches far past a block, at a finer zoom over thousands of tiles.
+    pub fn at_spacing(map: &Map, camera: &Camera, spacing: f64) -> Option<Ground> {
+        let mut ground = Ground::of(map, camera)?;
+        if let Heights::Tiles { zoom, .. } = &mut ground.heights {
+            let z = zoom_for(spacing);
+            *zoom = if z.is_finite() { z.clamp(0.0, f64::from(MAX_TILE_ZOOM)) as u8 } else { 0 };
+        }
+        Some(ground)
+    }
+
+    /// The zoom of the elevation tiles read and the size of their pixels (Web Mercator units), when
+    /// points `spacing` units apart ask for a deeper one than is read; `None` over a DEM.
+    pub fn coarser_than(&self, spacing: f64) -> Option<(u8, f64)> {
+        let Heights::Tiles { zoom, .. } = &self.heights else { return None };
+        let pixel = 2.0 * std::f64::consts::PI * MERCATOR_R / (256.0 * f64::from(1u32 << *zoom));
+        (zoom_for(spacing) > f64::from(*zoom)).then_some((*zoom, pixel))
+    }
+
+    /// Asks for the elevation tiles over the box `[x0, y0, x1, y1]` (Web Mercator) not read yet,
+    /// so that they come together; [`Ground::pending`] until they have. Nothing over a DEM.
+    pub fn ask_for(&self, [x0, y0, x1, y1]: [f64; 4]) {
+        let Heights::Tiles { url, encoding, zoom, read, pending, waiting, .. } = &self.heights else { return };
+        let half = std::f64::consts::PI * MERCATOR_R;
+        let tile = 2.0 * half / f64::from(1u32 << *zoom);
+        let last = (1u32 << *zoom) - 1;
+        let (col, row) = (|x: f64| (((x + half) / tile) as u32).min(last), |y: f64| (((half - y) / tile) as u32).min(last));
+        for y in row(y1)..=row(y0) {
+            for x in col(x0)..=col(x1) {
+                let centre = Coord::new((f64::from(x) + 0.5) * tile - half, half - (f64::from(y) + 0.5) * tile);
+                tile_height(url, *encoding, *zoom, read, pending, waiting, centre);
+            }
+        }
+    }
+
+    /// How many of the elevation tiles looked up at the detail read failed, how many were looked
+    /// up, and their zoom; `None` when none failed. A coarser tile stands in for one where it can.
+    pub fn tiles_failed(&self) -> Option<(usize, usize, u8)> {
+        let Heights::Tiles { zoom, read, .. } = &self.heights else { return None };
+        let read = read.borrow();
+        let asked = read.keys().filter(|id| id.z == *zoom).count();
+        let failed = read.iter().filter(|(id, t)| id.z == *zoom && t.is_none()).count();
+        (failed > 0).then_some((failed, asked, *zoom))
+    }
+
+    /// The level (metres, exaggerated) of the water body at a Web Mercator point, when in one.
+    pub fn water_height(&self, m: Coord) -> Option<f64> {
+        self.water.as_ref()?.level(m).map(|h| h * self.exaggeration).filter(|h| h.is_finite())
+    }
+
     /// Sets the water of `map`'s terrain over these heights. A water read while shore tiles were
     /// on their way, taken again from its cache, leaves these heights pending too: inside its
     /// lakes no tile is read, and a frame or an export waiting for tiles must still wait for the
@@ -161,10 +242,17 @@ impl Ground {
     }
 
     /// How many polygons of `map`'s water layer have their shore read at wider steps than half a
-    /// cell of the heights a view of `camera` reads (#1915; see [`Ground::water_coarse`]), from
-    /// their shapes alone: nothing is read, no elevation tile asked for. 0 without water.
+    /// cell of the heights a view of `camera` reads, to keep a long shore's reading bounded, so
+    /// their level may lie a little above their lowest shore (#1915). From their shapes alone:
+    /// nothing is read, no elevation tile asked for. 0 without water.
     pub fn water_coarse_unread(map: &Map, camera: &Camera) -> usize {
         Ground::heights_of(map, camera).map_or(0, |g| water::coarse_shores(map, camera, &g))
+    }
+
+    /// Whether a view of `camera` has terrain on `map` ([`Ground::of`] is `Some`), without reading
+    /// its water.
+    pub(crate) fn has_heights(map: &Map, camera: &Camera) -> bool {
+        Ground::heights_of(map, camera).is_some()
     }
 
     /// [`Ground::of`] without its water.
@@ -173,10 +261,10 @@ impl Ground {
         if map.projection != rustgis_map::Projection::WebMercator {
             return None;
         }
-        let exaggeration = if t.exaggeration.is_finite() { t.exaggeration.clamp(0.0, rustgis_map::view::MAX_EXAGGERATION) } else { 1.0 };
+        let exaggeration = rustgis_map::view::drawn_exaggeration(t.exaggeration);
         let heights = match &t.source {
             TerrainSource::Layer(name) => {
-                let raster = map.layer_by_name(name)?.raster.as_ref()?.data.clone()?;
+                let raster = map.layer_by_name(name)?.raster.as_ref()?.preview_ok("drawing terrain at scene resolution").cloned()?;
                 let wrap_width = crate::raster::full_turn_width(&raster);
                 Heights::Raster { raster, wrap_width }
             }
@@ -192,6 +280,7 @@ impl Ground {
                     read: RefCell::new(HashMap::new()),
                     pending: RefCell::new(false),
                     waiting: RefCell::new(std::collections::HashSet::new()),
+                    unheighted: RefCell::new(std::collections::HashSet::new()),
                 }
             }
         };
@@ -208,11 +297,17 @@ impl Ground {
 
     /// The heights' own height (metres, before exaggeration, water left out) at a Web Mercator
     /// point.
-    fn raw_height(&self, m: Coord) -> Option<f64> {
+    pub fn raw_height(&self, m: Coord) -> Option<f64> {
         match &self.heights {
             Heights::Raster { raster, wrap_width } => raster_height(raster, m, *wrap_width),
-            Heights::Tiles { url, encoding, zoom, read, pending, waiting } => {
-                tile_height(url, *encoding, *zoom, read, pending, waiting, m).0
+            Heights::Tiles { url, encoding, zoom, read, pending, waiting, unheighted } => {
+                let h = tile_height(url, *encoding, *zoom, read, pending, waiting, m).0;
+                if h.is_none()
+                    && let Some((id, _, _)) = tile_at(m, *zoom)
+                {
+                    unheighted.borrow_mut().insert(id);
+                }
+                h
             }
         }
     }
@@ -222,7 +317,9 @@ impl Ground {
     fn shore_height(&self, m: Coord) -> (Option<f64>, bool) {
         match &self.heights {
             Heights::Raster { raster, wrap_width } => (raster_height(raster, m, *wrap_width), true),
-            Heights::Tiles { url, encoding, zoom, read, pending, waiting } => tile_height(url, *encoding, *zoom, read, pending, waiting, m),
+            Heights::Tiles { url, encoding, zoom, read, pending, waiting, .. } => {
+                tile_height(url, *encoding, *zoom, read, pending, waiting, m)
+            }
         }
     }
 
@@ -238,13 +335,6 @@ impl Ground {
         self.water.as_ref().map_or(0, |w| w.unlevelled)
     }
 
-    /// How many polygons of the terrain's water layer had their shore read at wider steps than
-    /// half the ground's cell, to keep a long shore's reading bounded: their level may lie a
-    /// little above their lowest shore (#1915). 0 without water.
-    pub fn water_coarse(&self) -> usize {
-        self.water.as_ref().map_or(0, |w| w.coarse)
-    }
-
     /// How high the ground stands at `m` in a view of `cam`, in logical pixels at the centre's
     /// scale (what `Camera::project_raised` takes): its height over the metres a map unit spans
     /// there (Web Mercator stretches the ground toward the poles). 0 where nothing is known.
@@ -257,6 +347,11 @@ impl Ground {
     /// ground toward the poles): a height over it is in map units.
     pub fn per_unit(&self, m: Coord) -> f64 {
         per_unit(m, self.body)
+    }
+
+    /// How much the heights are stretched (`Terrain::exaggeration`, as read).
+    pub(crate) fn exaggeration(&self) -> f64 {
+        self.exaggeration
     }
 
     /// Where the Web Mercator point `m` falls on the ground's grid, in its cells (column, row):
@@ -337,9 +432,11 @@ impl Ground {
     }
 
     /// The block diagram `map`'s terrain is cut to, when it has one: its box (the DEM's extent
-    /// when none is given; none over elevation tiles then) or the circle in it, and its base
-    /// `depth` metres below the lowest ground read in it (on a grid of [`BLOCK_SAMPLES`] cells a
-    /// side, inside the circle for a round block; where a DEM has no
+    /// when none is given; none over elevation tiles then) or the circle in it, or the outline of
+    /// its polygons ([`Outline::of`]; none when they can't be read) and the box round it, and its
+    /// base `depth` metres below the lowest ground read in it (on a grid of [`BLOCK_SAMPLES`]
+    /// cells a side, inside the circle or the outline, and at the outline's corners; where a DEM
+    /// has no
     /// height, 0, as the ground is drawn there; while elevation tiles are on their way, not
     /// [`Block::settled`]), or
     /// half its relief, at least `BLOCK_MIN_DEPTH`, both exaggerated as the heights are.
@@ -349,7 +446,11 @@ impl Ground {
     /// base, which a coarser tile serves.
     pub fn block(&self, map: &Map) -> Option<Block> {
         let b = map.view.terrain.as_ref()?.block.as_ref()?;
-        let [x0, y0, x1, y1] = match (b.extent, &self.heights) {
+        let outline = match &b.shape {
+            rustgis_map::view::BlockShape::Polygon { layer, filter } => Some(Outline::of(map, layer, filter.as_deref())?),
+            _ => None,
+        };
+        let [x0, y0, x1, y1] = match (b.extent.or(outline.as_ref().map(|o| o.extent())), &self.heights) {
             (Some(e), _) => e,
             (None, Heights::Raster { raster, .. }) => raster_box(raster)?,
             (None, Heights::Tiles { .. }) => return None,
@@ -357,7 +458,7 @@ impl Ground {
         // A round block (#2318): the largest circle in the box, or a smaller one, centred in it;
         // the box is then the one round the circle.
         let circle = match b.shape {
-            rustgis_map::view::BlockShape::Box => None,
+            rustgis_map::view::BlockShape::Box | rustgis_map::view::BlockShape::Polygon { .. } => None,
             rustgis_map::view::BlockShape::Circle { radius } => {
                 let r = (x1 - x0).min(y1 - y0) / 2.0;
                 Some((Coord::new((x0 + x1) / 2.0, (y0 + y1) / 2.0), radius.map_or(r, |q| q.min(r))))
@@ -371,7 +472,7 @@ impl Ground {
             Heights::Raster { .. } => self.height(m),
             // A water body's level first, as `height` takes it, so the ground drawn in a lake
             // counts at its level.
-            Heights::Tiles { url, encoding, zoom, read, pending, waiting } => {
+            Heights::Tiles { url, encoding, zoom, read, pending, waiting, .. } => {
                 let raw = self
                     .water
                     .as_ref()
@@ -382,23 +483,36 @@ impl Ground {
             }
         };
         let n = BLOCK_SAMPLES as f64;
-        let (mut lo, mut hi, mut missing) = (f64::INFINITY, f64::NEG_INFINITY, false);
-        for (i, j) in (0..=BLOCK_SAMPLES).flat_map(|j| (0..=BLOCK_SAMPLES).map(move |i| (i as f64, j as f64))) {
-            let m = Coord::new(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * j / n);
-            // A round block's ground off its circle isn't drawn, so doesn't set its base.
+        let (mut lo, mut hi, mut missing, mut read) = (f64::INFINITY, f64::NEG_INFINITY, 0usize, 0usize);
+        // A thin polygon can slip between the grid's points: its corners count too (a few
+        // hundred of them, and each ring's first, so a small ring is never left out).
+        let corners = outline.iter().flat_map(|o| {
+            let step = (o.sides().len() / (4 * BLOCK_SAMPLES)).max(1);
+            o.sides().iter().enumerate().filter(move |(i, s)| i % step == 0 || s.along == 0.0).map(|(_, s)| s.a)
+        });
+        let grid = (0..=BLOCK_SAMPLES).flat_map(|j| (0..=BLOCK_SAMPLES).map(move |i| (i as f64, j as f64)));
+        let grid = grid.map(|(i, j)| (Coord::new(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * j / n), false));
+        for (m, on_outline) in grid.chain(corners.map(|m| (m, true))) {
+            // A round block's ground off its circle isn't drawn, so doesn't set its base; nor
+            // ground off a polygon block's outline.
             if circle.is_some_and(|(c, r)| (m.x - c.x).hypot(m.y - c.y) > r * (1.0 + 1e-9)) {
                 continue;
             }
+            if !on_outline && outline.as_ref().is_some_and(|o| !o.contains(m)) {
+                continue;
+            }
+            read += 1;
             match sample(m) {
                 Some(h) => (lo, hi) = (lo.min(h), hi.max(h)),
-                None => missing = true,
+                None => missing += 1,
             }
         }
         // Elevation tiles still on their way: the base would move with each one that arrives.
         let settled = !self.pending();
         // Ground with no height (a DEM's nodata or ground off it, a tile that failed) is drawn at
         // 0 (`up_px`): once settled, the base goes below it too.
-        if missing && settled {
+        let without_height = if missing > 0 && settled { missing as f64 / read.max(1) as f64 } else { 0.0 };
+        if without_height > 0.0 {
             lo = lo.min(0.0);
         }
         if lo > hi {
@@ -409,7 +523,43 @@ impl Ground {
             Some(d) => d * self.exaggeration,
             None => (0.5 * (hi - lo)).max(rustgis_map::view::BLOCK_MIN_DEPTH * self.exaggeration),
         };
-        Some(Block { x0, y0, x1, y1, base: lo - depth, settled, walls: b.walls, circle })
+        Some(Block { x0, y0, x1, y1, base: lo - depth, settled, walls: b.walls, circle, outline, without_height })
+    }
+
+    /// The elevation tiles of the view's detail whose fetch failed, that the ground drawn needed a
+    /// height from, with no coarser tile read (or still on its way) to stand in for them: their
+    /// ground has no height and is drawn at 0 m (#3282), in order. A tile still on its way is not
+    /// one: that is the normal state while tiles load; nor is one only a lake's shore or a
+    /// block's base was read from ([`Heights::Tiles::unheighted`]), or a lake with a level
+    /// covers. Counted from the tiles looked up so far, so ask after the view's heights were read;
+    /// none over a DEM, whose gaps are the block diagram's ([`Block::without_height`]).
+    pub fn failed_tiles(&self) -> Vec<TileId> {
+        let Heights::Tiles { zoom, read, waiting, unheighted, .. } = &self.heights else { return Vec::new() };
+        let read = read.borrow();
+        let waiting = waiting.borrow();
+        let unheighted = unheighted.borrow();
+        // A tile at the detail zoom is only ever fetched, never just looked up in the cache, so
+        // one read as nothing there is one that failed.
+        let mut failed: Vec<TileId> = read
+            .iter()
+            .filter(|(id, t)| id.z == *zoom && t.is_none() && unheighted.contains(id))
+            .filter(|(id, _)| {
+                !(1..=STAND_IN_LEVELS.min(*zoom))
+                    .filter_map(|k| id.ancestor(k))
+                    .any(|a| waiting.contains(&a) || matches!(read.get(&a), Some(Some(p)) if matches!(**p, Payload::Image(_))))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        failed.sort_unstable();
+        failed
+    }
+
+    /// What to say of the ground whose elevation tiles failed ([`Ground::failed_tiles`]), with
+    /// those tiles; `None` when every tile in view was read or is still on its way.
+    pub fn failed_tiles_notice(&self) -> Option<(Vec<TileId>, String)> {
+        let failed = self.failed_tiles();
+        let text = (!failed.is_empty()).then(|| crate::approximations::terrain_tiles_failed_text(failed.len()))?;
+        Some((failed, text))
     }
 
     /// Whether elevation tiles are still on their way (drawing again later shows more).
@@ -449,6 +599,12 @@ pub fn raster_footprint(r: &Raster) -> Option<[f64; 4]> {
     let (xs, ys) = raster_corners(r)?;
     let b = [xs[0], ys[0], xs[3], ys[3]];
     (b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3]).then_some(b)
+}
+
+/// Whether the box `e` (`[xmin, ymin, xmax, ymax]`, Web Mercator) lies off a DEM's `footprint`
+/// ([`raster_footprint`]), touching it at most: such a box reaches none of the DEM's heights.
+pub fn box_off_footprint(e: [f64; 4], footprint: [f64; 4]) -> bool {
+    e[2] <= footprint[0] || e[0] >= footprint[2] || e[3] <= footprint[1] || e[1] >= footprint[3]
 }
 
 /// The x and the y of a DEM's four corners in Web Mercator, each sorted; `None` when a corner
@@ -648,6 +804,8 @@ mod tests {
             depth: Some(1000.0),
             walls: rustgis_map::view::BLOCK_WALLS,
             walls_layer: None,
+            walls_top: None,
+            water: None,
             shape: rustgis_map::view::BlockShape::Box,
         };
         m.view.terrain = Some(rustgis_map::view::Terrain {
@@ -659,6 +817,18 @@ mod tests {
         let camera = Camera { center: Coord::new(100.0, 50.0), res: 1.0, bearing: 0.0, pitch: 60.0 };
         let b = Ground::of(&m, &camera).and_then(|g| g.block(&m)).expect("a block");
         assert!((b.base + 1000.0).abs() < 1e-6, "{}", b.base);
+        // Said, with how much of it (#2639): the grid's points the nodata cell leaves without a
+        // height (a quarter of them, the cells' heights blended between their centres).
+        assert!((0.2..0.3).contains(&b.without_height), "{}", b.without_height);
+        let said = b.without_height_notice().unwrap_or_default();
+        assert!(said.starts_with("Block diagram: about 26%") && said.contains("taken as 0 m"), "{said}");
+        // Ground with a height everywhere says nothing.
+        let whole =
+            Raster::new("dem", 2, 1, vec![vec![5000.0, 4000.0]], gt, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+        m.layers.clear();
+        m.add_raster("dem", rustgis_map::RasterLayer::from_path(whole, "dem.tif"));
+        let b = Ground::of(&m, &camera).and_then(|g| g.block(&m)).expect("a block");
+        assert_eq!((b.without_height, b.without_height_notice()), (0.0, None));
     }
 
     #[test]
@@ -681,6 +851,7 @@ mod tests {
                 read: RefCell::new(read.clone()),
                 pending: RefCell::new(pending),
                 waiting: RefCell::new(std::collections::HashSet::new()),
+                unheighted: RefCell::new(std::collections::HashSet::new()),
             },
             exaggeration: 1.0,
             body: 1.0,
@@ -692,6 +863,8 @@ mod tests {
             depth: Some(300.0),
             walls: rustgis_map::view::BLOCK_WALLS,
             walls_layer: None,
+            walls_top: None,
+            water: None,
             shape: rustgis_map::view::BlockShape::Box,
         };
         m.view.terrain = Some(rustgis_map::view::Terrain {
@@ -704,7 +877,8 @@ mod tests {
             water: None,
         });
         let waiting = ground(true).block(&m).expect("a block");
-        assert!(!waiting.settled);
+        // Not said while the tiles are on their way: they may bring the heights.
+        assert!(!waiting.settled && waiting.without_height_notice().is_none());
         let done = ground(false).block(&m).expect("a block");
         assert!(done.settled && (done.base + 300.0).abs() < 1e-6, "{done:?}");
         // The block read from cached tiles, then finer mesh samples asking for tiles on their way:
@@ -716,6 +890,66 @@ mod tests {
             *pending.borrow_mut() = true;
         }
         assert!(cached.settled && !cached.walls_stand(&flat));
+    }
+
+    /// Elevation tiles at zoom 2 as a frame has looked them up: `read` as given, `waiting` the
+    /// tiles on their way.
+    fn looked_up(read: &[(TileId, Option<Arc<Payload>>)], waiting: &[TileId]) -> Ground {
+        Ground {
+            heights: Heights::Tiles {
+                url: "https://example.invalid/{z}/{x}/{y}.png".into(),
+                encoding: TerrainEncoding::Terrarium,
+                zoom: 2,
+                read: RefCell::new(read.iter().cloned().collect()),
+                pending: RefCell::new(!waiting.is_empty()),
+                waiting: RefCell::new(waiting.iter().copied().collect()),
+                unheighted: RefCell::new(read.iter().filter(|(_, t)| t.is_none()).map(|(id, _)| *id).collect()),
+            },
+            exaggeration: 1.0,
+            body: 1.0,
+            water: None,
+        }
+    }
+
+    #[test]
+    fn elevation_tiles_that_failed_with_nothing_to_stand_in_are_counted_and_said() {
+        // #3282: a tile whose fetch failed, and no coarser one read, leaves its ground at 0 m.
+        let tile = |z, x, y| TileId { z, x, y };
+        let image = || {
+            let mut pm = tiny_skia::Pixmap::new(1, 1).unwrap();
+            pm.fill(tiny_skia::Color::from_rgba8(128, 0, 0, 255));
+            Some(Arc::new(Payload::Image(pm)))
+        };
+        let failed = looked_up(&[(tile(2, 1, 1), None), (tile(2, 2, 1), None), (tile(2, 0, 0), image())], &[]);
+        assert_eq!(failed.failed_tiles(), [tile(2, 1, 1), tile(2, 2, 1)]);
+        let (ids, said) = failed.failed_tiles_notice().unwrap_or_default();
+        assert_eq!(ids.len(), 2);
+        assert!(said.starts_with("3D terrain: 2 elevation tiles in view couldn't be read") && said.ends_with("drawn at 0 m"), "{said}");
+        let one = looked_up(&[(tile(2, 1, 1), None)], &[]).failed_tiles_notice().unwrap_or_default().1;
+        assert!(one.starts_with("3D terrain: 1 elevation tile in view couldn't be read"), "{one}");
+        // Every tile read: nothing to say.
+        let read = looked_up(&[(tile(2, 1, 1), image()), (tile(2, 2, 1), image())], &[]);
+        assert_eq!((read.failed_tiles(), read.failed_tiles_notice()), (vec![], None));
+        // A tile still on its way is the normal state, not a failure.
+        let loading = looked_up(&[], &[tile(2, 1, 1)]);
+        assert_eq!((loading.failed_tiles(), loading.failed_tiles_notice()), (vec![], None));
+        // A failed tile whose coarser tile is read gets its heights from it; one whose coarser
+        // tile is still on its way may yet.
+        let stood_in = looked_up(&[(tile(2, 1, 1), None), (tile(1, 0, 0), image())], &[]);
+        assert_eq!((stood_in.failed_tiles(), stood_in.failed_tiles_notice()), (vec![], None));
+        let coming = looked_up(&[(tile(2, 1, 1), None)], &[tile(0, 0, 0)]);
+        assert!(coming.failed_tiles().is_empty());
+        // A coarser tile that failed too stands in for nothing.
+        assert_eq!(looked_up(&[(tile(2, 1, 1), None), (tile(1, 0, 0), None)], &[]).failed_tiles().len(), 1);
+        // Failed tiles only a lake's shore (or a block's base) was read from, not the drawn
+        // ground, say nothing; the ground's own lookups do (`raw_height`).
+        let shore = looked_up(&[(tile(2, 1, 1), None)], &[]);
+        if let Heights::Tiles { unheighted, .. } = &shore.heights {
+            unheighted.borrow_mut().clear();
+        }
+        assert_eq!((shore.failed_tiles(), shore.failed_tiles_notice()), (vec![], None));
+        // A DEM's gaps are not tiles that failed.
+        assert!(raster_ground(90.0, Crs::LonLat, Some(30.0)).failed_tiles().is_empty());
     }
 
     #[test]
@@ -902,6 +1136,7 @@ mod tests {
                 read: RefCell::new(HashMap::new()),
                 pending: RefCell::new(false),
                 waiting: RefCell::new(std::collections::HashSet::new()),
+                unheighted: RefCell::new(std::collections::HashSet::new()),
             },
             exaggeration: 1.0,
             body: 1.0,

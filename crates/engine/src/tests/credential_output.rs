@@ -125,7 +125,7 @@ fn durable_identifier_addresses_are_cleaned_and_counted() {
     project.notebooks.push(Notebook {
         name: "Identifiers".into(),
         jupyter: None,
-        cells: vec![Cell { kind: CellKind::Code, source, output: None, error: false, jupyter: None }],
+        cells: vec![Cell { kind: CellKind::Code, source, output: None, error: false, jupyter: None, ran: None }],
     });
     project.tasks.push(Task {
         name: "Identifiers".into(),
@@ -232,18 +232,18 @@ fn marked() -> Session {
             output: Some(format!("source {url}")),
             error: true,
             jupyter: None,
+            ran: None,
         }],
     });
-    s.project.presentations.push(Presentation {
-        name: "Credentials".into(),
-        pages: vec![Page {
-            title: DATA.into(),
-            kind: PageKind::Video { source: url, poster: None, caption: DATA.into() },
-            notes: DATA.into(),
-            seconds: 5.0,
-        }],
-        ..Default::default()
-    });
+    let mut pres = Presentation::default();
+    pres.name = "Credentials".into();
+    pres.pages = vec![Page {
+        title: DATA.into(),
+        kind: PageKind::Video { source: url, poster: None, caption: DATA.into() },
+        notes: DATA.into(),
+        seconds: 5.0,
+    }];
+    s.project.presentations.push(pres);
     s
 }
 
@@ -360,7 +360,7 @@ fn durable_clean_and_opaque_content_keep_their_meaning() {
     let notebook = Notebook {
         name: "Python".into(),
         jupyter: Some(std::sync::Arc::new(json!({"metadata":{"kernelspec":{"language":"python"}}}))),
-        cells: vec![Cell { kind: CellKind::Code, source: source.clone(), output: None, error: false, jupyter: None }],
+        cells: vec![Cell { kind: CellKind::Code, source: source.clone(), output: None, error: false, jupyter: None, ran: None }],
     };
     let (text, report) = durable::output_owned(notebook, |n| serde_json::to_string(n).map_err(|e| e.to_string())).unwrap();
     assert!(text.contains(SECRET) && report.notices().is_empty());
@@ -519,8 +519,8 @@ fn durable_future_documents_keep_their_exact_text_unchecked() {
         let kept = clean.map_or(text.clone(), |c| c["text"].as_str().unwrap_or_default().to_string());
         assert_eq!(kept.contains(SECRET), unchecked == 1, "{kept}");
     }
-    // A task document's reader doesn't look at `requires`, so listing one doesn't keep it unchecked;
-    // a future format stays as written because its typed copy could lose new fields.
+    // A task document's reader looks at `requires`, and its cleaned copy keeps the list (so listing one
+    // doesn't keep it unchecked); a future format stays as written because the reader refuses it.
     for (task, unchecked) in [
         (json!({"name": "t", "requires": ["z-values"], "steps": []}), 0),
         (json!({"format": crate::project::READ_FORMAT + 1, "name": "t", "steps": []}), 1),
@@ -532,6 +532,46 @@ fn durable_future_documents_keep_their_exact_text_unchecked() {
     let (clean, report) = crate::roles::command("project.openText", &json!({"text":malformed}), 0);
     assert_eq!(clean.unwrap()["text"], "[parameters withheld]", "malformed credential-bearing text keeps its existing handling");
     assert_eq!((report.withheld, report.unchecked), (1, 0));
+}
+
+/// A cleaned notebook or presentation keeps the header its typed copy hasn't, or an older reader
+/// would open it and drop what the header is there to say (#2008).
+#[test]
+fn a_cleaned_notebook_or_presentation_keeps_what_it_requires() {
+    let s = marked();
+    for (id, written) in [
+        ("notebook.open", serde_json::to_value(&s.project.notebooks[0]).unwrap()),
+        ("presentation.import", serde_json::to_value(&s.project.presentations[0]).unwrap()),
+    ] {
+        let mut document = written.clone();
+        assert!(document.to_string().contains(SECRET), "{id}");
+        document["format"] = json!(1);
+        document["requires"] = json!(["layout-text-statistics"]);
+        let clean = |document: &Value| {
+            let (clean, report) = crate::roles::command(id, &json!({"text": document.to_string()}), 0);
+            (clean.unwrap()["text"].as_str().unwrap().to_owned(), report)
+        };
+        let (text, _) = clean(&document);
+        let cleaned: Value = serde_json::from_str(&text).unwrap();
+        assert!(!text.contains(SECRET), "{id}: {text}");
+        assert_eq!((&cleaned["format"], &cleaned["requires"]), (&document["format"], &document["requires"]), "{id}");
+        // None where it had none; and one that holds a credential isn't written.
+        let cleaned: Value = serde_json::from_str(&clean(&written).0).unwrap();
+        assert!(cleaned.get("format").is_none() && cleaned.get("requires").is_none(), "{id}");
+        document["requires"] = json!([format!("https://u:{SECRET}@x.example/")]);
+        assert!(!clean(&document).0.contains(SECRET), "{id}");
+    }
+}
+
+/// A script line that doesn't read and holds a secret keeps only its command id, read as Run
+/// reads it: a line written `id={…` with no space keeps `id`, not the secret after the `=` (#2794).
+#[test]
+fn a_withheld_script_line_keeps_only_its_command_id() {
+    let secret = "RGSYNTH_glued_20261123";
+    let (clean, report) = crate::roles::script(&format!(r#"layer.rename={{"token":"{secret}""#), 0);
+    let clean = clean.unwrap();
+    assert_eq!(clean, "layer.rename [parameters withheld]");
+    assert_eq!(report.withheld, 1);
 }
 
 #[test]
@@ -719,16 +759,15 @@ fn peer_video_credential_losses_are_counted() {
         (Peer::Bridge, private.as_str(), "https://h.invalid/other.mp4", 1),
     ] {
         let mut project = Project::default();
-        project.presentations.push(Presentation {
-            name: "Video".into(),
-            pages: vec![Page {
-                title: "Video".into(),
-                kind: PageKind::Video { source: source.into(), poster: None, caption: String::new() },
-                notes: String::new(),
-                seconds: 5.0,
-            }],
-            ..Default::default()
-        });
+        let mut pres = Presentation::default();
+        pres.name = "Video".into();
+        pres.pages = vec![Page {
+            title: "Video".into(),
+            kind: PageKind::Video { source: source.into(), poster: None, caption: String::new() },
+            notes: String::new(),
+            seconds: 5.0,
+        }];
+        project.presentations.push(pres);
         let mut s = Session::new(project);
         let (text, _) = s.peer_text(peer).unwrap();
         assert!(!text.contains(SECRET));
@@ -969,7 +1008,7 @@ fn bridge_round_trip_reopens_its_protected_reader() {
     assert_eq!(report.lost, 0, "the unchanged streamed source retains its address");
     let source = s.map_mut().layer_mut(id).unwrap().source.as_mut().unwrap();
     assert_eq!(source.path.as_deref(), Some(full), "the exact source keeps its protected address");
-    source.wait_open(std::time::Duration::from_secs(5));
+    source.wait_open(std::time::Duration::from_secs(5)).unwrap();
     assert!(source.is_open(), "retained reader failed to open: {:?}", source.error);
     let (read, _) = source.read_all().unwrap();
     assert_eq!(read.features.len(), 1);
@@ -1049,4 +1088,43 @@ fn copernicus_sign_in_secrets_stay_out_of_history_and_errors() {
     let status = s.run("copernicus.status", &Value::Null).unwrap();
     assert_eq!(status, json!({"signedIn": false, "remembered": false, "expired": false}));
     assert_eq!(s.run("copernicus.logout", &Value::Null).unwrap(), status);
+}
+
+/// Report a Problem's command lines take a login in use out of a logged parameter even when it
+/// has a quote in it, which the line's JSON writes escaped, and say the line no longer runs as it
+/// ran.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_problem_report_masks_a_login_in_use_with_a_quote_in_it() {
+    if isolate_process_test("tests::credential_output::the_problem_report_masks_a_login_in_use_with_a_quote_in_it") {
+        return;
+    }
+    use crate::render::rustgis_tiles::logins;
+    let login = "p\"ass-X7-synthetic";
+    let mut s = Session::new(Project::default());
+    s.log.clear();
+    s.log.push(crate::project_log::LogEntry { command: "map.new".into(), params: json!({"name": login}), ok: true, ..Default::default() });
+    // A number can be a login too.
+    s.log.push(crate::project_log::LogEntry {
+        command: "map.zoomTo".into(),
+        params: json!({"scale": 9_073_640_215_u64}),
+        ok: true,
+        ..Default::default()
+    });
+    let binding =
+        logins::activate("https://report-quote.invalid", "synthetic-report-quote", logins::Method::Header("X-Key".into()), login, false)
+            .unwrap();
+    let number = logins::activate(
+        "https://report-number.invalid",
+        "synthetic-report-number",
+        logins::Method::Header("X-Pin".into()),
+        "9073640215",
+        false,
+    )
+    .unwrap();
+    let report = s.problem_report(&crate::problem_report::About::default());
+    let (quoted, numeric) = (logins::deactivate(&binding), logins::deactivate(&number));
+    assert!(quoted && numeric);
+    assert!(!report.contains("ass-X7-synthetic") && !report.contains("9073640215"), "{report}");
+    assert!(report.contains("may not run as it ran\nmap.new"), "{report}");
 }

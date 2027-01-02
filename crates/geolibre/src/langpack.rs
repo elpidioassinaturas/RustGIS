@@ -264,7 +264,10 @@ fn english_to_pack(pack: &Pack, tools: &[ToolSpec]) -> HashMap<String, String> {
         }
         let Some(text) = pack.tools.get(spec.id.trim_start_matches(crate::PREFIX)) else { continue };
         put(spec.name, text.name.as_deref());
-        put(spec.summary, text.description.as_deref());
+        // RustGIS's own summary isn't the runner's the pack translates (#4239).
+        if !crate::is_own_summary(spec.summary) {
+            put(spec.summary, text.description.as_deref());
+        }
         // RustGIS's own output name field isn't the manifest's `output` file the pack describes.
         for p in spec.params.iter().filter(|p| !crate::is_output_name(p)) {
             let Some((label, help)) = text.params.get(p.name) else { continue };
@@ -524,11 +527,11 @@ fn keep(pack: Pack, text: &str) -> Result<usize, String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download(locale: &str) -> Result<usize, String> {
     let url = url(locale).ok_or_else(|| format!("GeoLibre publishes no tool translations for '{locale}'"))?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .tls_config(rustgis_data::http::tls_config())
-        .build()
-        .into();
+        .build();
+    let agent = rustgis_data::http::agent(config);
     let mut resp = agent
         .get(&url)
         .header("User-Agent", concat!("RustGIS/", env!("CARGO_PKG_VERSION")))
@@ -580,6 +583,7 @@ pub fn remove(locale: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +679,34 @@ mod tests {
         assert!(!map.contains_key("SAR Info"), "a tool the pack doesn't name stays in English");
         // RustGIS's output name field isn't the output file the pack describes (#2224).
         assert!(!map.contains_key(crate::OUTPUT_LABEL) && !map.contains_key(crate::OUTPUT_HELP), "{map:?}");
+    }
+
+    /// A pack translates the runner's summary, so RustGIS's own in its place stays in English, as
+    /// the pack's text would say what the tool doesn't do (#4239).
+    #[test]
+    fn a_pack_gives_no_text_for_rustgis_own_summary() {
+        let text = serde_json::json!({
+            "format": "geolibre-language-pack", "formatVersion": 1, "scope": "whitebox", "locale": "pt",
+            "translations": {"processing": {"toolMeta": {"whitebox": {"mosaic": {
+                "name": "Mosaico", "description": "Mescla as sobreposições com pesos."
+            }}}}}
+        });
+        let pack = parse(&text.to_string()).unwrap();
+        let own = crate::OWN_SUMMARIES[0].2;
+        let mosaic = |summary: &'static str| ToolSpec {
+            id: "geolibre:mosaic",
+            name: "Mosaic",
+            toolbox: "GeoLibre › Remote Sensing",
+            summary,
+            params: &[],
+            run: no_run,
+        };
+        let map = english_to_pack(&pack, &[mosaic(own)]);
+        assert_eq!(map.get("Mosaic").map(String::as_str), Some("Mosaico"));
+        assert!(!map.contains_key(own), "{map:?}");
+        // The runner's own summary is still translated.
+        let map = english_to_pack(&pack, &[mosaic("Blends the overlaps.")]);
+        assert_eq!(map.get("Blends the overlaps.").map(String::as_str), Some("Mescla as sobreposições com pesos."));
     }
 
     #[test]

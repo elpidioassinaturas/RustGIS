@@ -43,7 +43,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSButton", "NSControl", "NSView", "NSResponder", "NSPasteboard"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSUserDefaults", "NSObject", "NSNotification", "NSAppleEventDescriptor", "NSAppleEventManager", "NSURL", "NSData", "NSError", "NSArray"] }
 # The native menu bar (#1077). Its own unsafe code stays in the crate.
-muda = { version = "0.21", default-features = false }
+muda = { version = "0.22", default-features = false }
 # Turns winit's default menu off: keep the version in step with eframe's, as for Linux below.
 winit = { version = "0.30", default-features = false }
 
@@ -53,3 +53,9 @@ winit = { version = "0.30", default-features = false }
 # winit` lists one winit). A different one would build a second winit and lose the title bar.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
+
+[dev-dependencies]
+egui_kittest = { workspace = true }
+tempfile = "3"
+# A layer's rows as a slice, for tests written before they became columns (#2431).
+rustgis-data = { workspace = true, features = ["row-slice"] }

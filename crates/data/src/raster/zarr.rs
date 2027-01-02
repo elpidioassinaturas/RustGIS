@@ -7,6 +7,8 @@
 //! with byte shuffle), zlib, gzip, zstd and LZ4. Every count, size and length in a store is
 //! hostile input and bounded.
 
+mod cells;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -40,6 +42,12 @@ pub const MAX_CHUNK_FILE: u64 = MAX_CHUNK_BYTES;
 /// Most bytes of chunk files one read takes from a folder.
 pub const MAX_READ: u64 = 4 << 30;
 
+/// `path` and a colon to begin a message about the array there; nothing for the root array,
+/// whose path is empty.
+fn path_said(path: &str) -> String {
+    if path.is_empty() { String::new() } else { format!("{path}: ") }
+}
+
 fn bad(m: impl Into<String>) -> DataError {
     DataError::Format(m.into())
 }
@@ -48,8 +56,8 @@ fn bad(m: impl Into<String>) -> DataError {
 fn read_error(path: &str, error: DataError) -> DataError {
     match error {
         DataError::Cancelled => DataError::Cancelled,
-        DataError::Format(message) => bad(format!("{path}: {message}")),
-        error => bad(format!("{path}: {error}")),
+        DataError::Format(message) => bad(format!("{}{message}", path_said(path))),
+        error => bad(format!("{}{error}", path_said(path))),
     }
 }
 
@@ -230,6 +238,15 @@ pub enum Codec {
     Lz4,
     /// numcodecs' byte shuffle of `n`-byte elements.
     Shuffle(usize),
+    /// numcodecs' `fixedscaleoffset` filter: each value stored as `astype`, written as
+    /// `round((v - offset) * scale)` and read back as `stored / scale + offset` in `out` (the
+    /// filter's `dtype`, the array's own type in its byte order).
+    FixedScaleOffset {
+        scale: f64,
+        offset: f64,
+        astype: DType,
+        out: DType,
+    },
     /// Zarr 3's checksum after the data, dropped.
     Crc32c,
     /// Zarr 3's `bytes` codec: the values' byte order.
@@ -341,25 +358,48 @@ fn unsupported(codecs: &[Codec]) -> Option<String> {
     })
 }
 
+/// Whether what `codec` decodes to isn't sized by what it encodes: a compressor, or a shard.
+fn varies(codec: &Codec) -> bool {
+    !matches!(codec, Codec::Bytes { .. } | Codec::Shuffle(_) | Codec::Crc32c | Codec::FixedScaleOffset { .. })
+}
+
+/// Whether undoing `codecs` can hold a stage larger than the chunk, up to [`MAX_CHUNK_FILE`]: with
+/// one compressor inside another, only the inner one's output is sized by the chunk.
+fn unsized_stage(codecs: &[Codec]) -> bool {
+    codecs.iter().filter(|c| varies(c)).count() > 1
+        || codecs.iter().any(|c| matches!(c, Codec::Sharding { codecs, .. } if unsized_stage(codecs)))
+}
+
+/// Byte length after a fixed-size encoding step.
+fn fixed_stage_bytes(bytes: usize, codec: &Codec) -> Option<usize> {
+    match codec {
+        Codec::Crc32c => bytes.checked_add(4),
+        Codec::FixedScaleOffset { astype, out, .. } => (bytes / out.size).checked_mul(astype.size),
+        _ => Some(bytes),
+    }
+}
+
 /// Undoes `codecs` on a chunk of `shape` values of type `dtype`: its values' bytes (as many as
 /// the shape holds, never more) and their byte order. `fill` stands for a shard's missing chunks.
-/// Size-preserving steps and CRC32C's four bytes give the exact limit before the first variable-size
-/// encoder. Other intermediate stages use the existing chunk-file limit, since encoded data can
-/// be larger than the final values. Limits apply to each decompressor, not just Zstandard.
+/// Size-preserving steps, CRC32C's four bytes and a fixed scale and offset (its `astype` for its
+/// `dtype`, value for value) give the exact limit before the first variable-size encoder. Other
+/// intermediate stages use the existing chunk-file limit, since encoded data can be larger than
+/// the final values. Limits apply to each decompressor, not just Zstandard.
 /// Zlib, gzip, LZ4 and Blosc's non-Zstandard decoding have no internal Cancel checks: a whole
 /// stage can finish before its caller observes cancellation. Zstandard checks between reads
 /// of at most 64 KiB.
 fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fill: Option<f64>) -> Result<(Vec<u8>, bool)> {
     let n = shape.iter().try_fold(1u64, |a, &c| a.checked_mul(c)).ok_or_else(|| bad("a chunk too large"))?;
-    let want = usize::try_from(n).ok().and_then(|n| n.checked_mul(dtype.size)).ok_or_else(|| bad("a chunk too large"))?;
+    let count = usize::try_from(n).map_err(|_| bad("a chunk too large"))?;
+    let want = count.checked_mul(dtype.size).ok_or_else(|| bad("a chunk too large"))?;
+    let too_large = || bad("a chunk's encoded stage is too large");
     // In encoding order, the fixed-size prefix gives the first variable codec's output size
-    // when decoded. Each checksum is part of that output until its own decoder removes it.
-    let first_variable = codecs.iter().position(|c| !matches!(c, Codec::Bytes { .. } | Codec::Shuffle(_) | Codec::Crc32c));
-    let known_limit = codecs.iter().take(first_variable.unwrap_or(codecs.len())).try_fold(want, |limit, c| {
-        if matches!(c, Codec::Crc32c) { limit.checked_add(4).ok_or_else(|| bad("a chunk's encoded stage is too large")) } else { Ok(limit) }
-    })?;
+    // when decoded. Each checksum is part of that output until its own decoder removes it, and
+    // a fixed scale and offset stores the same number of values as `astype`.
+    let first_variable = codecs.iter().position(varies);
+    let known_limit = codecs.iter().take(first_variable.unwrap_or(codecs.len())).try_fold(want, fixed_stage_bytes).ok_or_else(too_large)?;
     if known_limit as u64 > MAX_CHUNK_FILE {
-        return Err(bad("a chunk's encoded stage is too large"));
+        return Err(too_large());
     }
     let mut data = bytes.to_vec();
     let mut little = dtype.little;
@@ -372,6 +412,23 @@ fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fil
             Codec::Zstd => unzstd(&data, limit)?,
             Codec::Lz4 => numcodecs_lz4(&data, limit)?,
             Codec::Shuffle(e) => unshuffle(&data, *e),
+            // Each stage's output is in its own `dtype`'s byte order. The first filter's `dtype` is
+            // the array's (`fixed_scale_offset` checks it), so the last stage decoded is in the array's order.
+            Codec::FixedScaleOffset { scale, offset, astype, out } => {
+                // A stage holds whole values; a part of one left over is a corrupt chunk, not
+                // values to drop (checked before whole values past the chunk's count are).
+                if !data.len().is_multiple_of(astype.size) {
+                    return Err(bad("a chunk's decoded stage ends inside a value"));
+                }
+                // The last one decoded (the first written) gives the values, as many as the
+                // chunk holds; one before it gives the next filter's bytes.
+                let (d, max) = if i == 0 {
+                    (data.get(..data.len().min(count.saturating_mul(astype.size))).unwrap_or_default(), want)
+                } else {
+                    (data.as_slice(), MAX_CHUNK_FILE as usize)
+                };
+                unscale(d, max, *scale, *offset, *astype, *out)?
+            }
             Codec::Crc32c => data.get(..data.len().saturating_sub(4)).unwrap_or_default().to_vec(),
             Codec::Bytes { little: l } => {
                 little = *l;
@@ -758,15 +815,24 @@ fn array_v2(path: &str, z: &Value, attrs: Option<&Value>) -> Option<Array> {
     let dtype = DType::parse_v2(z.get("dtype")?.as_str()?);
     let mut codecs = Vec::new();
     for f in z.get("filters").and_then(Value::as_array).into_iter().flatten().take(8) {
-        codecs.push(numcodec(f));
+        // Only the first filter (in encoding order) sees the array's values; a later one sees
+        // the bytes the one before it stored (a shuffle's too).
+        let first = codecs.is_empty();
+        codecs.push(numcodec(path, f, dtype, first));
     }
     if let Some(c) = z.get("compressor").filter(|c| !c.is_null()) {
-        codecs.push(numcodec(c));
+        // With no filters before it, the compressor decodes to the array's values too.
+        let first = codecs.is_empty();
+        codecs.push(numcodec(path, c, dtype, first));
     }
     let dtype = match dtype {
         Some(d) => d,
         None => {
-            codecs.push(Codec::Unsupported(format!("{path}: its data type {} isn't read", z.get("dtype").unwrap_or(&Value::Null))));
+            codecs.push(Codec::Unsupported(format!(
+                "{}its data type {} isn't read",
+                path_said(path),
+                z.get("dtype").unwrap_or(&Value::Null)
+            )));
             DType { kind: Kind::UInt, size: 1, little: true }
         }
     };
@@ -802,15 +868,15 @@ fn codecs_v3(path: &str, list: Option<&Value>, chunks: &[u64], outer: bool) -> V
             "blosc" => Codec::Blosc,
             "crc32c" => Codec::Crc32c,
             "sharding_indexed" if outer => sharding(path, c, chunks),
-            "sharding_indexed" => Codec::Unsupported(format!("{path}: shards inside shards aren't read")),
-            "transpose" => Codec::Unsupported(format!("{path}: transposed chunks aren't read")),
-            other => Codec::Unsupported(format!("{path}: the {other} codec isn't read")),
+            "sharding_indexed" => Codec::Unsupported(format!("{}shards inside shards aren't read", path_said(path))),
+            "transpose" => Codec::Unsupported(format!("{}transposed chunks aren't read", path_said(path))),
+            other => Codec::Unsupported(format!("{}the {other} codec isn't read", path_said(path))),
         });
     }
     // Sharding turns the values into bytes, so only it can come first; anything after it would
     // encode the whole shard, which isn't read.
     if codecs.len() > 1 && codecs.iter().any(|c| matches!(c, Codec::Sharding { .. })) {
-        codecs.push(Codec::Unsupported(format!("{path}: only shards with nothing encoded after them are read")));
+        codecs.push(Codec::Unsupported(format!("{}only shards with nothing encoded after them are read", path_said(path))));
     }
     codecs
 }
@@ -821,20 +887,21 @@ fn sharding(path: &str, c: &Value, shard: &[u64]) -> Codec {
     let inner = u64s(cfg.and_then(|c| c.get("chunk_shape"))).unwrap_or_default();
     // The inner chunks tile the shard exactly.
     if inner.len() != shard.len() || inner.iter().zip(shard).any(|(&i, &s)| i == 0 || !s.is_multiple_of(i)) {
-        return Codec::Unsupported(format!("{path}: its shards' chunks don't tile its shards"));
+        return Codec::Unsupported(format!("{}its shards' chunks don't tile its shards", path_said(path)));
     }
     let codecs = codecs_v3(path, cfg.and_then(|c| c.get("codecs")), &inner, false);
     let index = codecs_v3(path, cfg.and_then(|c| c.get("index_codecs")), &[], false);
     // The index's size is known only when it is stored as it is (with a checksum, or not).
     if !index.iter().all(|c| matches!(c, Codec::Bytes { .. } | Codec::Crc32c)) {
-        return Codec::Unsupported(format!("{path}: its shards' index is encoded in a way that isn't read"));
+        return Codec::Unsupported(format!("{}its shards' index is encoded in a way that isn't read", path_said(path)));
     }
     let index_at_end = cfg.and_then(|c| c.get("index_location")).and_then(Value::as_str) != Some("start");
     Codec::Sharding { inner, codecs, index, index_at_end }
 }
 
-/// A Zarr 2 (numcodecs) codec.
-fn numcodec(c: &Value) -> Codec {
+/// A Zarr 2 (numcodecs) codec of the array at `path`, whose values are `dtype` (when read);
+/// `first` says no filter comes before it.
+fn numcodec(path: &str, c: &Value, dtype: Option<DType>, first: bool) -> Codec {
     match c.get("id").and_then(Value::as_str).unwrap_or("") {
         "blosc" => Codec::Blosc,
         "zlib" => Codec::Zlib,
@@ -844,8 +911,161 @@ fn numcodec(c: &Value) -> Codec {
         "shuffle" => {
             Codec::Shuffle(c.get("elementsize").and_then(Value::as_u64).and_then(|e| usize::try_from(e).ok()).unwrap_or(4).clamp(1, 16))
         }
-        other => Codec::Unsupported(format!("the {other} codec isn't read")),
+        "fixedscaleoffset" => fixed_scale_offset(path, c, dtype, first),
+        other => Codec::Unsupported(format!("{}the {other} codec isn't read", path_said(path))),
     }
+}
+
+/// numcodecs' `FixedScaleOffset(offset, scale, dtype, astype)` filter of the array at `path`,
+/// whose values are `dtype` (when read). The `first` filter (in encoding order) decodes to the
+/// array's values, so its `dtype` must be the array's, byte order included, and defaults to it;
+/// a later one decodes to the bytes the one before it stored, whatever its `dtype` says. `astype`
+/// defaults to `dtype`, as in numcodecs. Booleans aren't scaled.
+fn fixed_scale_offset(path: &str, c: &Value, dtype: Option<DType>, first: bool) -> Codec {
+    let why = |m: String| Codec::Unsupported(format!("{}its fixedscaleoffset filter {m}", path_said(path)));
+    let text = |k: &str| c.get(k).unwrap_or(&Value::Null).to_string();
+    let Some(scale) = c.get("scale").and_then(Value::as_f64).filter(|s| s.is_finite() && *s != 0.0) else {
+        return why(format!("has a scale of {}, not a finite number other than 0", text("scale")));
+    };
+    let Some(offset) = c.get("offset").and_then(Value::as_f64).filter(|o| o.is_finite()) else {
+        return why(format!("has an offset of {}, not a finite number", text("offset")));
+    };
+    let parse = |k: &str| c.get(k).filter(|d| !d.is_null()).map(|d| d.as_str().and_then(DType::parse_v2).filter(|d| d.kind != Kind::Bool));
+    let out = match (parse("dtype"), first) {
+        (Some(Some(d)), _) => d,
+        (Some(None), _) => return why(format!("decodes to the data type {}, which isn't read", text("dtype"))),
+        (None, true) => match dtype {
+            Some(d) if d.kind != Kind::Bool => d,
+            // The array's own type unread is said apart (`array_v2`).
+            Some(_) => return why("decodes to booleans, which aren't read".to_string()),
+            None => return Codec::Unsupported(format!("{}its data type isn't read", path_said(path))),
+        },
+        (None, false) => return why("doesn't say the data type it decodes to".to_string()),
+    };
+    // numcodecs cuts a whole-number output's fraction (`astype`), changing values unannounced.
+    if out.kind != Kind::Float {
+        return why(format!("decodes to whole numbers ({}), whose fractions numcodecs cuts off: only float values are read", v2_name(out)));
+    }
+    if let Some(a) = dtype.filter(|a| first && *a != out) {
+        return why(format!("decodes to the data type {}, not the array's {}", text("dtype"), v2_name(a)));
+    }
+    let astype = match parse("astype") {
+        None => out,
+        Some(Some(d)) => d,
+        Some(None) => return why(format!("stores the data type {}, which isn't read", text("astype"))),
+    };
+    // A float32 or float16 store divides in its own precision (`unscale`), where the scale must
+    // still be a finite number other than 0, and the offset finite.
+    let narrow = |v: f64| match (astype.kind, astype.size) {
+        (Kind::Float, 4) => f64::from(v as f32),
+        (Kind::Float, 2) => f16(to_half(v)),
+        _ => v,
+    };
+    if !narrow(scale).is_finite() || narrow(scale) == 0.0 || !narrow(offset).is_finite() {
+        return why(format!("has a scale of {} and an offset of {} that {} can't hold", text("scale"), text("offset"), v2_name(astype)));
+    }
+    Codec::FixedScaleOffset { scale, offset, astype, out }
+}
+
+/// A data type as Zarr 2 writes it (`<f4`, `|u1`).
+fn v2_name(d: DType) -> String {
+    let kind = match d.kind {
+        Kind::Int => 'i',
+        Kind::UInt => 'u',
+        Kind::Float => 'f',
+        Kind::Bool => 'b',
+    };
+    let order = if d.size == 1 {
+        '|'
+    } else if d.little {
+        '<'
+    } else {
+        '>'
+    };
+    format!("{order}{kind}{}", d.size)
+}
+
+/// Undoes numcodecs' `fixedscaleoffset` on all the `astype` values in `d`: `stored / scale +
+/// offset`, as the float type `out`, at most `max` bytes of them (more is an error). As numpy does
+/// it, a `float32` store's arithmetic is in single precision and a `float16` store's rounds each
+/// step to half precision (the scale and offset too); other stores divide in `f64`. The result is
+/// rounded to the nearest `out` without a notice: that is the precision the array's own float
+/// type states (as numcodecs and zarr-python give it), as for any `float32` or `float16` array.
+/// The array's values are those `out` values, not the `f64` arithmetic before them, so nothing
+/// the store holds is lost here. That differs from a plain `float64` array read into the `f32`
+/// raster, where `assemble` counts what `f32` can't hold of the type the array states; here
+/// that type is `out` (`float64` too, then counted there the same way).
+/// A finite stored value that decodes past `out`'s range, or a nonzero one that becomes 0 in it
+/// (or a nonzero quotient the store's type makes 0 when the offset adds nothing in that type), is
+/// an error, not an infinity or a 0 made up. A stage that isn't whole values is an error too.
+fn unscale(d: &[u8], max: usize, scale: f64, offset: f64, astype: DType, out: DType) -> Result<Vec<u8>> {
+    let values = d.chunks_exact(astype.size);
+    if values.len().checked_mul(out.size).is_none_or(|n| n > max) {
+        return Err(bad("a chunk's decoded stage is too large"));
+    }
+    let half = |v: f64| f16(to_half(v));
+    let (scale_h, offset_h) = (half(scale) as f32, half(offset) as f32);
+    let mut o = Vec::with_capacity(values.len() * out.size);
+    for (i, b) in values.enumerate() {
+        if i % 65_536 == 0 {
+            crate::progress::check()?;
+        }
+        let s = astype.value(b);
+        // The quotient and the sum, in the store's precision.
+        let (q, v) = match (astype.kind, astype.size) {
+            (Kind::Float, 4) => {
+                let q = s as f32 / scale as f32;
+                (f64::from(q), f64::from(q + offset as f32))
+            }
+            (Kind::Float, 2) => {
+                let q = half(f64::from(s as f32 / scale_h));
+                (q, half(f64::from(q as f32 + offset_h)))
+            }
+            _ => (s / scale, s / scale + offset),
+        };
+        // The value written (`out` is a float type: `fixed_scale_offset` refuses others).
+        let (w, le): (f64, [u8; 8]) = match out.size {
+            8 => (v, v.to_le_bytes()),
+            4 => (f64::from(v as f32), u64::from((v as f32).to_bits()).to_le_bytes()),
+            _ => {
+                let h = to_half(v);
+                (f16(h), u64::from(h).to_le_bytes())
+            }
+        };
+        // Past the type's range: a finite value made infinite, a nonzero one made 0 by the type,
+        // or a nonzero quotient made 0 that the offset (in the store's type) adds nothing to (a 0
+        // the sum cancels to from a nonzero quotient is a value).
+        if s.is_finite() && (w.is_infinite() || (w == 0.0 && v != 0.0) || (q == 0.0 && s != 0.0 && v == 0.0)) {
+            return Err(bad(format!("its fixedscaleoffset filter decodes the stored {s} past what {} holds", v2_name(out))));
+        }
+        let b = le.get(..out.size).unwrap_or_default();
+        if out.little { o.extend_from_slice(b) } else { o.extend(b.iter().rev()) }
+    }
+    Ok(o)
+}
+
+/// A half-precision float's bits, rounded to the nearest (ties to even), as numpy rounds.
+fn to_half(v: f64) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 48) & 0x8000) as u16;
+    let exp = ((b >> 52) & 0x7ff) as i64;
+    let man = b & ((1 << 52) - 1);
+    if exp == 0x7ff {
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 1023 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e < -10 {
+        return sign;
+    }
+    // Normal: the top 10 of 52 bits; below, the implicit bit too, shifted further.
+    let (m, shift, base) = if e > 0 { (man, 42, (e as u64) << 10) } else { (man | 1 << 52, (43 - e) as u32, 0) };
+    let (r, rest, mid) = (m >> shift, m & ((1 << shift) - 1), 1u64 << (shift - 1));
+    let up = u64::from(rest > mid || (rest == mid && r & 1 == 1));
+    // A carry out of the mantissa steps up the exponent (up to infinity), as it should.
+    sign | (base + r + up) as u16
 }
 
 fn array_v3(path: &str, z: &Value) -> Option<Array> {
@@ -858,12 +1078,16 @@ fn array_v3(path: &str, z: &Value) -> Option<Array> {
     let dtype = match z.get("data_type").and_then(Value::as_str).and_then(DType::parse_v3) {
         Some(d) => d,
         None => {
-            codecs.push(Codec::Unsupported(format!("{path}: its data type {} isn't read", z.get("data_type").unwrap_or(&Value::Null))));
+            codecs.push(Codec::Unsupported(format!(
+                "{}its data type {} isn't read",
+                path_said(path),
+                z.get("data_type").unwrap_or(&Value::Null)
+            )));
             DType { kind: Kind::UInt, size: 1, little: true }
         }
     };
     if z.pointer("/chunk_grid/name").and_then(Value::as_str) != Some("regular") {
-        codecs.push(Codec::Unsupported(format!("{path}: only regular chunk grids are read")));
+        codecs.push(Codec::Unsupported(format!("{}only regular chunk grids are read", path_said(path))));
     }
     codecs.extend(codecs_v3(path, z.get("codecs"), &chunks, true));
     let encoding = z.pointer("/chunk_key_encoding/name").and_then(Value::as_str).unwrap_or("default");
@@ -1780,16 +2004,17 @@ fn crs_code(v: &Value) -> Option<Crs> {
 }
 
 /// A coordinate system given as text (WKT, a code, PROJ), and what reading its WKT said.
-fn crs_text(t: &str) -> Option<(Crs, Option<String>)> {
+fn crs_text(t: &str) -> Option<(Crs, Vec<crate::loss::Note>)> {
     let t = t.trim();
     if t.contains('[') {
-        super::wkt::read_wkt(t).ok()
+        super::wkt::read_wkt_noted(t).ok()
     } else {
         Crs::parse(t).ok().map(|c| {
-            let note = super::wkt::typed_crs_note(t, c)
-                .or_else(|| super::planetary::note_of(c))
-                .or_else(|| c.lacks_datum_shift().then(|| NO_DATUM_SHIFT.to_string()));
-            (c, note)
+            let note =
+                super::wkt::typed_crs_note(t, c).or_else(|| super::planetary::note_of(c).map(crate::loss::Note::plain)).or_else(|| {
+                    c.lacks_datum_shift().then(|| crate::loss::Note::loss(crate::loss::LossCode::ApproximatedDatum, NO_DATUM_SHIFT))
+                });
+            (c, note.into_iter().collect())
         })
     }
 }
@@ -1805,7 +2030,7 @@ fn unread_proj(a: &Array) -> Option<String> {
         .flat_map(|m| {
             PROJ_KEYS.iter().filter_map(move |k| {
                 let v = m.get(*k)?;
-                let read = if *k == "proj:epsg" { crs_code(v).is_some() } else { v.as_str().is_some_and(|t| Crs::parse(t).is_ok()) };
+                let read = if *k == "proj:epsg" { crs_code(v).is_some() } else { v.as_str().is_some_and(|t| crs_text(t).is_some()) };
                 (!read).then(|| {
                     let text = v.to_string();
                     let n = text.chars().count();
@@ -1822,8 +2047,8 @@ fn unread_proj(a: &Array) -> Option<String> {
 }
 
 /// The coordinate system a variable's attributes (or its grid mapping's, else its groups' `proj:`)
-/// say, and what reading its WKT said, as for a `.prj` ([`super::wkt::read_wkt`]).
-fn crs_of(store: &Store, a: &Array) -> Option<(Crs, Option<String>)> {
+/// say, and what reading its WKT said, as for a `.prj` ([`super::wkt::read_wkt_noted`]).
+fn crs_of(store: &Store, a: &Array) -> Option<(Crs, Vec<crate::loss::Note>)> {
     let (epsg, read) = (crs_code, crs_text);
     // `proj:wkt2`, `proj:code` (`EPSG:4326`) and `proj:epsg` are the zarr-conventions `proj:`
     // ones, which a group may also set for its arrays (`inherit_georeferencing`).
@@ -1833,7 +2058,7 @@ fn crs_of(store: &Store, a: &Array) -> Option<(Crs, Option<String>)> {
                 return Some(read);
             }
         }
-        ["epsg_code", "epsg", "proj:epsg"].iter().find_map(|k| x.get(*k).and_then(epsg)).map(|c| (c, None))
+        ["epsg_code", "epsg", "proj:epsg"].iter().find_map(|k| x.get(*k).and_then(epsg)).map(|c| (c, Vec::new()))
     };
     // A `proj:` value given that isn't read is said, with the system used instead.
     let said = unread_proj(a);
@@ -1846,16 +2071,17 @@ fn crs_of(store: &Store, a: &Array) -> Option<(Crs, Option<String>)> {
         // A store that doesn't name its grid mapping may still hold rioxarray's `spatial_ref` (or a
         // `crs`) array beside its variables.
         .or_else(|| ["spatial_ref", "crs"].iter().filter_map(|n| store.array(n)).find_map(|x| from(&x.attrs)));
-    crs.map(|(c, note)| match (note, said) {
-        (Some(n), Some(s)) => (c, Some(format!("{n}; {s}"))),
-        (n, s) => (c, n.or(s)),
+    crs.map(|(c, mut notes)| {
+        if let Some(said) = said {
+            notes.push(crate::loss::Note::plain(said));
+        }
+        (c, notes)
     })
 }
 
 /// What a coordinate system given as a PROJ definition says when it names an ellipsoid and no shift
 /// to WGS 84 ([`Crs::lacks_datum_shift`]), as a WKT's datum without one does.
-const NO_DATUM_SHIFT: &str =
-    "its datum has no conversion to WGS 84 in the definition, so positions may be off by up to a few hundred metres";
+pub(super) const NO_DATUM_SHIFT: &str = super::crs::NO_DATUM_SHIFT;
 
 /// One axis from its coordinates: the first cell's outer edge and the cell size, if the
 /// coordinates are evenly spaced (to within a fifth of a cell).
@@ -1872,11 +2098,38 @@ fn axis(v: &[f64]) -> Option<(f64, f64)> {
     even.then_some((first - step / 2.0, step))
 }
 
-/// Decodes the chunks a [`plan`] named (missing ones are the fill value) into a raster.
-/// `crs` is used when the store doesn't say its coordinate system. A store whose coordinate
-/// arrays are in degrees is in the geographic system it gives (ED50, another body's), else WGS 84.
-pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, name: &str, crs: Option<Crs>) -> Result<Raster> {
-    let a = store.array(&plan.var).ok_or_else(|| bad("the variable is gone"))?;
+/// `a`'s CF scale and offset: 1 and 0 where it gives none.
+fn scaling(a: &Array) -> (f64, f64) {
+    (attr_f64(a, "scale_factor").unwrap_or(1.0), attr_f64(a, "add_offset").unwrap_or(0.0))
+}
+
+/// How many chunks can be decoded in parallel within the scratch space for extra workers.
+fn chunk_workers(codecs: &[Codec], shape: &[u64], dtype: DType, scratch: usize) -> usize {
+    let first_variable = codecs.iter().position(varies).unwrap_or(codecs.len());
+    let (fixed, variable) = codecs.split_at(first_variable);
+    // A scale-and-offset filter after a compressor works on compressed bytes, whose size
+    // isn't determined by the shape. Keep those chains and nested compressors serial.
+    if variable.iter().any(|codec| matches!(codec, Codec::FixedScaleOffset { .. })) || unsized_stage(codecs) {
+        return 1;
+    }
+    let chunk_bytes = shape.iter().fold(dtype.size as u64, |n, c| n.saturating_mul(*c));
+    let chunk_bytes = usize::try_from(chunk_bytes).unwrap_or(usize::MAX);
+    // Each scale-and-offset filter sees the bytes from the previous step. A later step may
+    // narrow those bytes again, so size for the largest buffer on the way through the chain.
+    let largest = fixed
+        .iter()
+        .try_fold((chunk_bytes, chunk_bytes), |(bytes, largest), codec| {
+            let next = fixed_stage_bytes(bytes, codec)?;
+            Some((next, largest.max(next)))
+        })
+        .map_or(usize::MAX, |(_, largest)| largest);
+    // During a decode step, the input and output buffers can both be live.
+    1 + scratch / largest.saturating_mul(2).max(1)
+}
+
+/// The cells of `plan`'s slice as `a` stores them, row by row, from its `chunks`, and how many `f32`
+/// doesn't hold exactly.
+fn cells_of(a: &Array, plan: &Plan, chunks: &HashMap<String, Vec<u8>>) -> Result<(Vec<f32>, u64)> {
     let win = plan.window;
     let (h, w) = ((win.y1 - win.y0) as usize, (win.x1 - win.x0) as usize);
     let mut grid = super::filled(w, h, f32::NAN)?;
@@ -1888,7 +2141,7 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
     let unit = inner.map_or(&a.chunks, |(i, _, _)| i);
     // A shard's chunks along each dimension, and the shards' indexes as read, by shard key.
     let per: Vec<u64> = inner.map_or_else(Vec::new, |(i, _, _)| a.chunks.iter().zip(i).map(|(s, i)| s / i.max(&1)).collect());
-    let mut indexes: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+    let indexes: std::sync::Mutex<HashMap<String, Arc<Vec<(u64, u64)>>>> = Default::default();
     let (cy, cx) = (unit.get(plan.y).copied().unwrap_or(1).max(1), unit.get(plan.x).copied().unwrap_or(1).max(1));
     let nd = a.shape.len();
     // Values meaning "no data", before any scaling, as xarray reads them: the CF attributes, and a
@@ -1901,16 +2154,32 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
     let v2_fill = if a.zarr_format == 2 { a.fill_exact } else { None };
     let mut missing: Vec<Exact> = [v2_fill, attr_exact(a, "_FillValue"), attr_exact(a, "missing_value")].into_iter().flatten().collect();
     missing.dedup();
-    let scale = attr_f64(a, "scale_factor").unwrap_or(1.0);
-    let offset = attr_f64(a, "add_offset").unwrap_or(0.0);
-    let mut found = 0usize;
-    // Values f32 doesn't hold exactly: stored ones (Int32 or Int64 past 16,777,216, Float64
-    // digits), or scaled ones whose f32 no longer gives back the stored value.
-    let scaled = scale != 1.0 || offset != 0.0;
-    let mut rounded = 0u64;
+    let (scale, offset) = scaling(a);
+    let unpack = cells::Unpack { missing, scale, offset };
+    let table: std::sync::OnceLock<(DType, Option<cells::Table>)> = std::sync::OnceLock::new();
     let size = |d: usize| unit.get(d).copied().unwrap_or(1).max(1);
-    for gy in win.y0 / cy..win.y1.div_ceil(cy) {
+    // The threads: each takes a row of chunks, whose cells are its own rows of the grid, and holds
+    // a chunk of it decoded; those left over share a chunk's rows.
+    let bands = win.y0 / cy..win.y1.div_ceil(cy);
+    let codecs = inner.map_or(&a.codecs, |(_, codecs, _)| codecs);
+    let affordable = chunk_workers(codecs, unit, a.dtype, crate::memory::thread_scratch());
+    let most = super::threads_for(w.saturating_mul(h));
+    let threads = most.min(usize::try_from(bands.end.saturating_sub(bands.start)).unwrap_or(most)).min(affordable).max(1);
+    let within = (most / threads).max(1);
+    // Each row of chunks with its rows of the grid.
+    let mut rest = grid.as_mut_slice();
+    let mut strips: Vec<(u64, &mut [f32])> = Vec::new();
+    for gy in bands {
+        let rows = (gy + 1).saturating_mul(cy).min(win.y1) - (gy * cy).max(win.y0);
+        let (strip, more) =
+            std::mem::take(&mut rest).split_at_mut_checked(rows as usize * w).ok_or_else(|| bad("the window is too large"))?;
+        strips.push((gy, strip));
+        rest = more;
+    }
+    let made = cells::each(strips.into_iter(), threads, |(gy, strip)| {
+        let (mut found, mut rounded) = (0usize, 0u64);
         for gx in win.x0 / cx..win.x1.div_ceil(cx) {
+            crate::progress::check()?;
             let idx: Vec<u64> = (0..nd)
                 .map(|d| match d {
                     d if d == plan.y => gy,
@@ -1939,11 +2208,18 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
                 (None, Some((i, _, index))) => {
                     let Some((key, c)) = &shard else { continue };
                     let Some(raw) = chunks.get(&format!("{key}#index")) else { continue };
-                    if !indexes.contains_key(key) {
-                        let count = per.iter().product::<u64>() as usize;
-                        indexes.insert(key.clone(), shard_index(raw, count, index).map_err(|e| read_error(key, e))?);
-                    }
-                    if indexes.get(key).and_then(|x| x.get(*c)).is_some_and(|&e| e != (u64::MAX, u64::MAX)) {
+                    let mut held = indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let places = match held.get(key) {
+                        Some(places) => places.clone(),
+                        None => {
+                            let count = per.iter().product::<u64>() as usize;
+                            let places = Arc::new(shard_index(raw, count, index).map_err(|e| read_error(key, e))?);
+                            held.insert(key.clone(), places.clone());
+                            places
+                        }
+                    };
+                    drop(held);
+                    if places.get(*c).is_some_and(|&e| e != (u64::MAX, u64::MAX)) {
                         return Err(bad(format!("{}: a chunk of shard {key} wasn't read", a.path)));
                     }
                     let n = i.iter().product::<u64>() as usize;
@@ -1968,61 +2244,60 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
                 s
             };
             let base: u64 = (0..nd).filter(|d| *d != plan.y && *d != plan.x).map(|d| local[d] * strides[d]).sum();
-            for ly in 0..cy {
-                let row = gy * cy + ly;
-                if row < win.y0 {
-                    continue;
-                }
-                if row >= win.y1 {
-                    break;
-                }
-                for lx in 0..cx {
-                    let col = gx * cx + lx;
-                    if col < win.x0 {
-                        continue;
-                    }
-                    if col >= win.x1 {
-                        break;
-                    }
-                    let i = base + ly * strides[plan.y] + lx * strides[plan.x];
-                    let at = usize::try_from(i).ok().and_then(|i| i.checked_mul(dt.size));
-                    let Some(b) = at.and_then(|at| vals.get(at..at + dt.size)) else { continue };
-                    let v = dt.value(b);
-                    // Whole numbers are compared exactly: past 2^53 `v` has already been rounded.
-                    let value = dt.whole(b).map_or(Exact::Float(v), Exact::Whole);
-                    let is_missing = missing.iter().any(|m| m.same(value));
-                    let out = if v.is_nan() || is_missing {
-                        f32::NAN
-                    } else {
-                        let x = v * scale + offset;
-                        let f = x as f32;
-                        // A packed whole number is held when unscaling its f32 gives it back exactly.
-                        // Float32 or narrower storage states no more precision than f32 holds, so
-                        // scaling it is counted only when it leaves f32's range (overflowing to
-                        // infinity, or a nonzero value to 0). A scaled Float64 (or anything scaled
-                        // by 0) is held when f32 holds the scaled value.
-                        let held = match dt.whole(b) {
-                            _ if !scaled => dt.held_as_f32(b),
-                            // A finite stored value scaled past f32's range (or f64's) is counted,
-                            // whatever its type; a stored infinity stays one.
-                            _ if v.is_finite() && f.is_infinite() => false,
-                            Some(i) if scale != 0.0 => ((f64::from(f) - offset) / scale).round() as i128 == i,
-                            None if dt.size <= 4 => !(f == 0.0 && x != 0.0),
-                            _ => f64::from(f) == x,
-                        };
-                        rounded += u64::from(!held);
-                        f
-                    };
-                    if let Some(g) = grid.get_mut((row - win.y0) as usize * w + (col - win.x0) as usize) {
-                        *g = out;
+            let (dt, table) = {
+                let (of, table) = table.get_or_init(|| (dt, unpack.table(dt, w.saturating_mul(h))));
+                (dt, table.as_ref().filter(|_| *of == dt))
+            };
+            // The chunk's columns and rows in the window, and its cells there.
+            let (x0, x1) = ((gx * cx).max(win.x0), (gx + 1).saturating_mul(cx).min(win.x1));
+            let top = (gy * cy).max(win.y0);
+            let (stride_y, stride_x) = (strides[plan.y], strides[plan.x]);
+            let (from, columns) = ((x0 - win.x0) as usize, (x1 - x0) as usize);
+            let fill = |first: usize, rows: &mut [f32]| {
+                let mut n = 0;
+                for (r, row) in rows.chunks_mut(w.max(1)).enumerate() {
+                    let ly = top + (first + r) as u64 - gy * cy;
+                    let at = base + ly * stride_y + (x0 - gx * cx) * stride_x;
+                    let bytes = usize::try_from(at).ok().and_then(|i| i.checked_mul(dt.size)).and_then(|at| vals.get(at..));
+                    if let (Some(bytes), Some(out)) = (bytes, row.get_mut(from..from + columns)) {
+                        n += unpack.row(dt, table, bytes, stride_x as usize, out);
                     }
                 }
+                n
+            };
+            let run = (strip.len() / w.max(1)).div_ceil(within).max(1);
+            if within > 1 && columns.saturating_mul(strip.len() / w.max(1)) >= super::PARALLEL_VALUES {
+                let runs = strip.chunks_mut(run * w).enumerate();
+                for n in cells::each(runs, within, |(k, rows)| Ok(fill(k * run, rows)))? {
+                    rounded += n;
+                }
+            } else {
+                rounded += fill(0, strip);
             }
         }
+        Ok((found, rounded))
+    })?;
+    let mut found = 0usize;
+    let mut rounded = 0u64;
+    for (f, n) in made {
+        found += f;
+        rounded += n;
     }
     if found == 0 {
         return Err(DataError::NoChunks(a.path.clone()));
     }
+    Ok((grid, rounded))
+}
+
+/// Decodes the chunks a [`plan`] named (missing ones are the fill value) into a raster.
+/// `crs` is used when the store doesn't say its coordinate system. A store whose coordinate
+/// arrays are in degrees is in the geographic system it gives (ED50, another body's), else WGS 84.
+pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, name: &str, crs: Option<Crs>) -> Result<Raster> {
+    let a = store.array(&plan.var).ok_or_else(|| bad("the variable is gone"))?;
+    let win = plan.window;
+    let (h, w) = ((win.y1 - win.y0) as usize, (win.x1 - win.x0) as usize);
+    let (scale, offset) = scaling(a);
+    let (mut grid, rounded) = cells_of(a, plan, chunks)?;
     // Georeferencing from the spatial:transform, else from the coordinate arrays.
     let coords = |p: &Option<String>, start: u64, end: u64| -> Result<Option<(Vec<f64>, &Array)>> {
         match p.as_ref().and_then(|p| store.array(p)) {
@@ -2070,14 +2345,18 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
     // Unread proj: values stay visible beside the system used, or in the error below.
     let found = crs_of(store, a);
     let unread = if found.is_none() { unread_proj(a) } else { None };
-    let (crs, crs_notes): (Option<Crs>, Vec<String>) = if lonlat {
+    let mut crs_assumed = false;
+    // Read as WGS 84 against what the store says (or doesn't): an assumption, with its code.
+    let (crs, crs_notes): (Option<Crs>, Vec<crate::loss::Note>) = if lonlat {
         let assumed = lonlat_assumption(found.as_ref().map(|(c, _)| *c), crs);
-        let (actual, note) = found.unwrap_or((Crs::LonLat, None));
-        (Some(if actual.is_geographic() { actual } else { Crs::LonLat }), note.into_iter().chain(assumed).collect())
+        crs_assumed = assumed.is_some();
+        let (actual, notes) = found.unwrap_or((Crs::LonLat, Vec::new()));
+        let assumed = assumed.map(|a| crate::loss::Note::loss(crate::loss::LossCode::AssumedCrs, a));
+        (Some(if actual.is_geographic() { actual } else { Crs::LonLat }), notes.into_iter().chain(assumed).collect())
     } else {
         match found {
-            Some((crs, note)) => (Some(crs), note.into_iter().collect()),
-            None => (crs, crs.and_then(super::planetary::note_of).into_iter().collect()),
+            Some((crs, notes)) => (Some(crs), notes),
+            None => (crs, crs.and_then(super::planetary::note_of).into_iter().map(crate::loss::Note::plain).collect()),
         }
     };
     let Some(crs) = crs else {
@@ -2117,8 +2396,10 @@ pub fn assemble(store: &Store, plan: &Plan, chunks: &HashMap<String, Vec<u8>>, n
     if rounded > 0 {
         r.rounded = vec![rounded];
     }
+    r.crs_assumed = crs_assumed;
     r.lost.extend(crs_notes);
-    r.lost.extend(unread);
+    // The store's `proj:` keys that name no system read: its system's name isn't kept.
+    r.lost.extend(unread.map(|u| crate::loss::Note::loss(crate::loss::LossCode::DroppedCrsName, u)));
     // A transform the coordinates stood in for is said, not dropped without a word.
     if has_transform(a) && spatial_grid(a).is_none() {
         r.lost.push(format!("{}: {TRANSFORM_UNREAD}: its coordinates place it", a.path));
@@ -2153,6 +2434,31 @@ pub fn lonlat_assumption(given: Option<Crs>, typed: Option<Crs>) -> Option<Strin
 /// handing any bytes to a layer, retaining the writer's reason.
 pub fn write_project_slice(raster: &Raster) -> Result<Vec<u8>> {
     super::geotiff::write(raster, 0).map_err(|e| bad(format!("the slice can't be kept in a project as a GeoTIFF: {e}; no layer was added")))
+}
+
+/// What the system typed for a store says of `r`, a slice read back from the GeoTIFF a project keeps
+/// ([`write_project_slice`]), with no store to ask: that it isn't used on longitudes and latitudes
+/// ([`lonlat_assumption`]), else what its definition gives that isn't applied or kept, when `r` is in
+/// what it reads back as from a GeoTIFF (a bound NAD27 UTM zone reads back as its EPSG code).
+pub fn kept_crs_notes(r: &Raster, typed: &str) -> Vec<crate::loss::Note> {
+    use crate::loss::{LossCode, Note};
+    let Ok(crs) = Crs::parse(typed) else { return Vec::new() };
+    if r.crs == Crs::LonLat && crs != Crs::LonLat {
+        return lonlat_assumption(None, Some(crs)).map(|note| Note::loss(LossCode::AssumedCrs, note)).into_iter().collect();
+    }
+    let vertical = super::wkt::vertical_note(typed).map(|note| note.prefixed("crs"));
+    let notes: Vec<Note> = super::wkt::typed_crs_note(typed, crs).into_iter().chain(vertical).collect();
+    if notes.is_empty() || r.crs == crs || read_back(crs, r).is_some_and(|back| back == r.crs) { notes } else { Vec::new() }
+}
+
+/// The system a GeoTIFF written in `crs` is read in, over `r`'s extent: elsewhere the projection may
+/// have no place for it.
+fn read_back(crs: Crs, r: &Raster) -> Option<Crs> {
+    let mut transform = r.transform;
+    transform.pixel_width *= f64::from(r.width) / 2.0;
+    transform.pixel_height *= f64::from(r.height) / 2.0;
+    let tiny = Raster::new("crs", 2, 2, vec![vec![0.0; 4]], transform, crs, None, ColorHint::Gray, "Float32").ok()?;
+    super::geotiff::read(std::io::Cursor::new(write_project_slice(&tiny).ok()?), "crs").ok().map(|r| r.crs)
 }
 
 // --- What a store holds --------------------------------------------------------------------------
@@ -2262,8 +2568,8 @@ fn lonlat_by_coordinates(store: &Store, a: &Array) -> bool {
 }
 
 /// The coordinate system `variable`'s attributes (or its grid mapping's) say, for a projected grid,
-/// with the note [`crs_of`] gives (a shift the WKT gives that isn't applied).
-pub fn grid_crs(store: &Store, variable: &str) -> Option<(Crs, Option<String>)> {
+/// with the notes [`crs_of`] gives (a shift the WKT gives that isn't applied, a vertical system it drops).
+pub fn grid_crs(store: &Store, variable: &str) -> Option<(Crs, Vec<crate::loss::Note>)> {
     store.array(variable).and_then(|a| crs_of(store, a))
 }
 
@@ -2271,7 +2577,7 @@ pub fn grid_crs(store: &Store, variable: &str) -> Option<(Crs, Option<String>)> 
 /// gives that isn't applied, its projection method's formula), when `r`, read from `variable`, is
 /// in it. It is only the fallback: a store that gives its own system ([`grid_crs`]), or a
 /// longitude/latitude grid, doesn't use it, so what it says isn't the raster's (#1678).
-pub fn typed_crs_note(store: &Store, variable: &str, r: &Raster, typed: &str) -> Option<String> {
+pub fn typed_crs_note(store: &Store, variable: &str, r: &Raster, typed: &str) -> Option<crate::loss::Note> {
     if grid_crs(store, variable).is_some() {
         return None;
     }
@@ -2324,7 +2630,8 @@ fn grid_axes(store: &Store, a: &Array, chunks: &HashMap<String, Vec<u8>>) -> Res
 
 /// The chunk keys of `variable`'s map coordinates, for [`window_of`]: each is read whole (its
 /// first [`MAX_CHUNKS`] chunks, as any coordinate), so longer ones than [`MAX_COORDS`] can't place
-/// a box (a window is given in cells instead). None for a grid its `spatial:transform` places.
+/// a box (a window is given in cells instead). Empty for a grid its `spatial:transform` places
+/// (a box is placed by arithmetic).
 pub fn window_keys(store: &Store, variable: &str) -> Result<Vec<String>> {
     let a = store.array(variable).ok_or_else(|| bad(format!("no variable named {variable}")))?;
     // A grid placed by its spatial:transform places a box by arithmetic, however long its axes.
@@ -2879,9 +3186,11 @@ pub fn read_parts(dir: &std::path::Path, parts: &[Part], chunks: &mut HashMap<St
             Ok(f) => f,
             // Never written: only a file that isn't there. Any other failure is said.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(bad(format!("{}: {}: {e}", dir.display(), part.key))),
         };
-        let len = f.metadata()?.len();
+        // A failure names the store and the shard, as the check below does.
+        let failed = |e: std::io::Error| bad(format!("{}: {}: {e}", dir.display(), part.key));
+        let len = f.metadata().map_err(failed)?.len();
         let (first, n) = match part.span {
             Span::Bytes(a, b) => (a, b - a + 1),
             Span::Tail(n) => (len.saturating_sub(n), n.min(len)),
@@ -2890,9 +3199,9 @@ pub fn read_parts(dir: &std::path::Path, parts: &[Part], chunks: &mut HashMap<St
         if first.saturating_add(n) > len || n > MAX_CHUNK_FILE || *total > MAX_READ {
             return Err(bad(format!("{}: {} is cut, or the chunks to read are too large", dir.display(), part.key)));
         }
-        f.seek(SeekFrom::Start(first))?;
+        f.seek(SeekFrom::Start(first)).map_err(failed)?;
         let mut buf = Vec::new();
-        f.take(n).read_to_end(&mut buf)?;
+        f.take(n).read_to_end(&mut buf).map_err(failed)?;
         chunks.insert(part.id.clone(), buf);
     }
     Ok(())
@@ -2904,7 +3213,8 @@ pub fn read_dir(dir: &std::path::Path, selection: &str, crs: Option<&str>) -> Re
     read_dir_in(&read_metadata(dir)?, dir, selection, crs)
 }
 
-/// [`read_dir`] with the store's metadata already read ([`read_metadata`]).
+/// [`read_dir`] with the store's metadata already read ([`read_metadata`]). The raster says what
+/// a typed `crs` it is in says ([`typed_crs_note`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_dir_in(store: &Store, dir: &std::path::Path, selection: &str, crs: Option<&str>) -> Result<Raster> {
     let mut sel = Selection::parse_strict(selection)?;
@@ -2920,6 +3230,7 @@ pub fn read_dir_in(store: &Store, dir: &std::path::Path, selection: &str, crs: O
     let mut chunks = HashMap::new();
     let mut total = 0u64;
     for k in &p.keys {
+        crate::progress::check()?;
         let path = dir.join(k);
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
@@ -2937,9 +3248,14 @@ pub fn read_dir_in(store: &Store, dir: &std::path::Path, selection: &str, crs: O
     read_parts(dir, &p.parts, &mut chunks, &mut total)?;
     let inner = inner_parts(store, &p, &chunks)?;
     read_parts(dir, &inner, &mut chunks, &mut total)?;
-    let crs = crs.map(Crs::parse).transpose().map_err(DataError::Format)?;
+    let typed = crs.map(Crs::parse).transpose().map_err(DataError::Format)?;
     let stem = dir.file_stem().and_then(|s| s.to_str()).unwrap_or("zarr");
-    let mut r = assemble(store, &p, &chunks, &format!("{stem} {}", sel.label()), crs)?;
+    let mut r = assemble(store, &p, &chunks, &format!("{stem} {}", sel.label()), typed)?;
+    if let Some(note) = crs.and_then(|t| typed_crs_note(store, &sel.variable, &r, t))
+        && !r.lost.says(note.as_str())
+    {
+        r.lost.push(note);
+    }
     r.source = Some(dir.display().to_string());
     Ok(r)
 }
@@ -2963,6 +3279,30 @@ mod tests {
             "{e}"
         );
         assert!(write_project_slice(&slice(-1.0)).is_ok());
+    }
+
+    /// A system read back otherwise than typed says its note on a slice far from the coordinates'
+    /// zero, where the projection has no place for it: a false easting of 10,000 km (#5540).
+    #[test]
+    fn a_kept_slice_far_from_zero_says_its_typed_note() {
+        use crate::raster::{ColorHint, GeoTransform};
+        let degree = r#"ANGLEUNIT["degree",0.0174532925199433]"#;
+        let ellipsoid = |name: &str, datum: &str, axes: &str| format!(r#"DATUM["{name}",ELLIPSOID[{datum}]],PRIMEM["Greenwich",0]{axes}"#);
+        let base = ellipsoid("North American Datum 1927", r#""Clarke 1866",6378206.4,294.978698213898"#, "");
+        let axes = format!(r#",CS[ellipsoidal,2],AXIS["latitude",north],AXIS["longitude",east],{degree},ID["EPSG",4326]"#);
+        let wgs84 = ellipsoid("World Geodetic System 1984", r#""WGS 84",6378137,298.257223563"#, &axes);
+        for easting in [500_000.0, 1.0e7] {
+            let typed = format!(
+                r#"BOUNDCRS[SOURCECRS[PROJCRS["x",BASEGEOGCRS["x",{base}],CONVERSION["x",METHOD["Orthographic",ID["EPSG",9840]],PARAMETER["Latitude of natural origin",0,{degree}],PARAMETER["Longitude of natural origin",-81,{degree}],PARAMETER["False easting",{easting},LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["(E)",east],AXIS["(N)",north],LENGTHUNIT["metre",1]]],TARGETCRS[GEOGCRS["WGS 84",{wgs84}]],ABRIDGEDTRANSFORMATION["x",METHOD["NTv2",ID["EPSG",9615]],PARAMETERFILE["Latitude and longitude difference file","conus",ID["EPSG",8656]]]]"#
+            );
+            let gt = GeoTransform { origin_x: easting, origin_y: 100.0, pixel_width: 10.0, pixel_height: -10.0 };
+            let crs = Crs::parse(&typed).unwrap();
+            let slice = Raster::new("s", 3, 3, vec![vec![0.0; 9]], gt, crs, None, ColorHint::Gray, "Float32").unwrap();
+            let kept = crate::raster::geotiff::read(std::io::Cursor::new(write_project_slice(&slice).unwrap()), "s").unwrap();
+            assert_ne!(kept.crs, crs, "{easting}");
+            let notes = kept_crs_notes(&kept, &typed);
+            assert!(notes.len() == 1 && notes[0].as_str().contains("(conus) isn't applied"), "{easting}: {notes:?}");
+        }
     }
 
     /// A CF date's parts, a year before 1 CE included (its sign isn't a separator).
@@ -3153,6 +3493,55 @@ mod tests {
         assemble(&store, &p, &chunks, "v", None).unwrap().rounded
     }
 
+    /// Chunks converted on several threads, one or several chunks high, make what one thread does,
+    /// and each cell is the stored value at its place.
+    #[test]
+    fn several_threads_make_the_cells_one_does() {
+        let (h, w) = (1100u64, 1300u64);
+        for ((cy, cx), order) in [((300u64, 400u64), "C"), ((300, 400), "F"), ((h, w), "C"), ((7, w), "C")] {
+            let axis = |n: u64| serde_json::json!({"shape": [n], "chunks": [n], "dtype": "<f8", "compressor": null, "fill_value": null, "filters": null, "order": "C", "zarr_format": 2});
+            let meta = serde_json::json!({"metadata": {
+                ".zgroup": {"zarr_format": 2},
+                "v/.zarray": {"shape": [h, w], "chunks": [cy, cx], "dtype": ">i2", "compressor": null, "fill_value": -1, "filters": null, "order": order, "zarr_format": 2},
+                "v/.zattrs": {"_ARRAY_DIMENSIONS": ["lat","lon"], "scale_factor": 0.1, "missing_value": 77},
+                "lat/.zarray": axis(h), "lat/.zattrs": {"_ARRAY_DIMENSIONS": ["lat"], "units": "degrees_north"},
+                "lon/.zarray": axis(w), "lon/.zattrs": {"_ARRAY_DIMENSIONS": ["lon"], "units": "degrees_east"},
+            }, "zarr_consolidated_format": 1});
+            let store = parse_store(&[(".zmetadata".into(), meta.to_string().into_bytes())]).unwrap();
+            let stored = |y: u64, x: u64| if y < h && x < w { (y * 31 + x * 7) as i16 } else { 9 };
+            let mut chunks: HashMap<String, Vec<u8>> = HashMap::new();
+            for gy in 0..h.div_ceil(cy) {
+                for gx in 0..w.div_ceil(cx) {
+                    let (outer, inner) = if order == "C" { (cy, cx) } else { (cx, cy) };
+                    let at = |o: u64, i: u64| if order == "C" { (gy * cy + o, gx * cx + i) } else { (gy * cy + i, gx * cx + o) };
+                    let bytes = (0..outer).flat_map(|o| (0..inner).map(move |i| at(o, i))).flat_map(|(y, x)| stored(y, x).to_be_bytes());
+                    // One chunk isn't written.
+                    if (gy, gx) != (1, 1) {
+                        chunks.insert(format!("v/{gy}.{gx}"), bytes.collect());
+                    }
+                }
+            }
+            let f64s = |n: u64, from: f64, by: f64| (0..n).flat_map(|i| (from + i as f64 * by).to_le_bytes()).collect::<Vec<u8>>();
+            chunks.insert("lat/0".into(), f64s(h, 60.0, -0.05));
+            chunks.insert("lon/0".into(), f64s(w, 0.0, 0.05));
+            let p = plan(&store, &Selection { variable: "v".into(), index: vec![], window: None }).unwrap();
+            let one = crate::threads::within_share(1, usize::MAX, || assemble(&store, &p, &chunks, "v", None).unwrap());
+            let many = assemble(&store, &p, &chunks, "v", None).unwrap();
+            let bits = |r: &Raster| r.bands[0].data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert!(bits(&one) == bits(&many) && one.rounded == many.rounded && one.lost == many.lost, "{cy} x {cx} {order}");
+            for (y, x) in [(0, 0), (299, 400), (650, 1299), (1099, 5), (h - 1, w - 1)] {
+                let want = match stored(y, x) {
+                    -1 | 77 => f32::NAN,
+                    v => (f64::from(v) * 0.1) as f32,
+                };
+                assert_eq!(many.bands[0].data[(y * w + x) as usize].to_bits(), want.to_bits(), "{y} {x} of {cy} x {cx} {order}");
+            }
+            if (cy, cx) == (300, 400) {
+                assert!(many.bands[0].data[(400 * w + 500) as usize].is_nan(), "a chunk never written is empty");
+            }
+        }
+    }
+
     #[test]
     fn whole_no_data_values_are_compared_exactly() {
         for (file, samples, _, counted) in crate::raster::NODATA_WHOLE_CASES {
@@ -3248,6 +3637,258 @@ mod tests {
         let info = info(&store, &chunks);
         assert_eq!(info["variables"][0]["dims"][0]["labels"], serde_json::json!(["2000-01-01", "2000-01-02 06:00"]));
         assert_eq!(info["variables"][0]["longName"], "temperature");
+    }
+
+    /// A consolidated Zarr 2 store with `v(lat=2, lon=2)` of type `dtype`, encoded with
+    /// `filters` and blosc (LZ4, byte shuffle of `typesize`-byte elements), on latitude and longitude.
+    fn filtered_store(dtype: &str, filters: Value, typesize: u8, stored: &[u8]) -> (Store, HashMap<String, Vec<u8>>) {
+        let coord = serde_json::json!({"shape": [2], "chunks": [2], "dtype": "<f8", "compressor": null, "fill_value": "NaN", "filters": null, "order": "C", "zarr_format": 2});
+        let meta = serde_json::json!({"metadata": {
+            ".zgroup": {"zarr_format": 2},
+            "v/.zarray": {"shape": [2, 2], "chunks": [2, 2], "dtype": dtype, "fill_value": "NaN", "filters": filters, "order": "C", "zarr_format": 2,
+                "compressor": {"id": "blosc", "cname": "lz4", "clevel": 5, "shuffle": 1, "blocksize": 0}},
+            "v/.zattrs": {"_ARRAY_DIMENSIONS": ["lat", "lon"], "units": "m s-1"},
+            "lat/.zarray": coord.clone(),
+            "lat/.zattrs": {"_ARRAY_DIMENSIONS": ["lat"], "units": "degrees_north"},
+            "lon/.zarray": coord,
+            "lon/.zattrs": {"_ARRAY_DIMENSIONS": ["lon"], "units": "degrees_east"},
+        }, "zarr_consolidated_format": 1});
+        let store = parse_store(&[(".zmetadata".into(), meta.to_string().into_bytes())]).unwrap();
+        let f64s = |v: [f64; 2]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let chunks = HashMap::from([
+            ("v/0.0".to_string(), blosc_frame(stored, typesize)),
+            ("lat/0".into(), f64s([-10.0, 10.0])),
+            ("lon/0".into(), f64s([-50.0, -40.0])),
+        ]);
+        (store, chunks)
+    }
+
+    /// NASA POWER's MERRA-2 stores: `float32` values kept to two decimals by numcodecs'
+    /// `FixedScaleOffset(offset=1000, scale=100, dtype="<f4", astype="<f4")` before blosc.
+    #[test]
+    fn a_fixed_scale_and_offset_is_undone() {
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 100, "offset": 1000, "dtype": "<f4", "astype": "<f4"}]);
+        // As numcodecs encodes them, in float32: round((v - offset) * scale); NaN (the fill) stays NaN.
+        let values = [5.67f32, 0.0, f32::NAN, 12.34];
+        let stored: Vec<f32> = values.iter().map(|v| ((v - 1000.0) * 100.0).round()).collect();
+        assert_eq!(stored[..2], [-99433.0, -100000.0]);
+        let (store, chunks) = filtered_store("<f4", filters, 4, &f32s(&stored));
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.unsupported(), None);
+        assert_eq!(a.codecs[0], Codec::FixedScaleOffset { scale: 100.0, offset: 1000.0, astype: a.dtype, out: a.dtype });
+        // Read back as numpy does, in float32: stored / scale + offset.
+        let want: Vec<f32> = stored.iter().map(|s| s / 100.0 + 1000.0).collect();
+        let got = a.decode(&chunks["v/0.0"]).unwrap();
+        for ((g, w), v) in got.iter().zip(&want).zip(&values) {
+            assert!(g.to_bits() == f64::from(*w).to_bits() || (g.is_nan() && v.is_nan()), "{g} for {w}");
+            assert!(v.is_nan() || (*g as f32 - v).abs() < 1e-3, "{g} for {v}");
+        }
+        // The whole read: north up, the NaN fill no data, nothing rounded.
+        let p = plan(&store, &Selection { variable: "v".into(), index: vec![], window: None }).unwrap();
+        let r = assemble(&store, &p, &chunks, "v", None).unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        assert_eq!(bits(&r.bands[0].data[..2]), bits(&want[2..]));
+        assert_eq!(bits(&r.bands[0].data[2..]), bits(&want[..2]));
+        assert!(r.rounded.is_empty());
+    }
+
+    /// A filter that changes the type: `int16` stored (big-endian too) for a `float64` array, read back in `f64`.
+    #[test]
+    fn a_fixed_scale_and_offset_can_store_another_type() {
+        let values = [20.0f64, 23.4, -1.1, 3296.7];
+        let stored: Vec<i16> = values.iter().map(|v| ((v - 20.0) * 10.0).round() as i16).collect();
+        assert_eq!(stored, [0, 34, -211, 32767]);
+        let want: Vec<f64> = stored.iter().map(|s| f64::from(*s) / 10.0 + 20.0).collect();
+        for (astype, bytes) in [
+            ("<i2", stored.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>()),
+            (">i2", stored.iter().flat_map(|s| s.to_be_bytes()).collect()),
+        ] {
+            let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 10, "offset": 20.0, "dtype": "<f8", "astype": astype}]);
+            let (store, chunks) = filtered_store("<f8", filters, 2, &bytes);
+            let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+            assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), want, "{astype}");
+            for (g, v) in want.iter().zip(values) {
+                assert!((g - v).abs() < 1e-9, "{g} for {v}");
+            }
+        }
+        // Without `astype` (numcodecs' default), the values are stored as the array's type.
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 4, "offset": 0, "dtype": "<f8"}]);
+        let (store, chunks) =
+            filtered_store("<f8", filters, 8, &[2.0f64, 3.0, 4.0, 5.0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), [0.5, 0.75, 1.0, 1.25]);
+    }
+
+    /// A stored value that decodes past the array's float type is an error naming the array,
+    /// not an infinity made up; float16's nearest values are within the precision it states.
+    #[test]
+    fn a_value_decoded_past_its_type_is_an_error() {
+        let read = |scale: f64, stored: &[i16]| {
+            let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": scale, "offset": 0, "dtype": "<f2", "astype": "<i2"}]);
+            let (store, chunks) = filtered_store("<f2", filters, 2, &stored.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>());
+            let p = plan(&store, &Selection { variable: "v".into(), index: vec![], window: None }).unwrap();
+            assemble(&store, &p, &chunks, "v", None).map(|r| r.rounded).map_err(|e| e.to_string())
+        };
+        // 32767 / 0.1 is past float16's 65504.
+        let e = read(0.1, &[32767, 1, 0, 0]).unwrap_err();
+        assert!(e.contains("v: its fixedscaleoffset filter decodes the stored 32767 past what <f2 holds"), "{e}");
+        // 1 / 1e10 is below float16's smallest value, so it would be 0.
+        let e = read(1e10, &[1, 2, 0, 0]).unwrap_err();
+        assert!(e.contains("decodes the stored 1 past what <f2 holds"), "{e}");
+        assert_eq!(read(10.0, &[3, 5, 0, -3]), Ok(Vec::new()));
+        // A float32 sum that cancels to 0 in float32 is a 0, not a value lost.
+        let filters =
+            serde_json::json!([{"id": "fixedscaleoffset", "scale": 10, "offset": -0.10000000149011612, "dtype": "<f4", "astype": "<f4"}]);
+        let (store, chunks) = filtered_store("<f4", filters, 4, &f32s(&[1.0, 2.0, 0.0, 1.0]));
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.decode(&chunks["v/0.0"]).unwrap()[0], 0.0);
+        // A stage that ends inside a value is a corrupt chunk, not values to drop.
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 10, "offset": 0, "dtype": "<f4", "astype": "<f4"}]);
+        let (store, chunks) = filtered_store("<f4", filters, 4, &[0; 15]);
+        let e = store.arrays.iter().find(|a| a.path == "v").unwrap().decode(&chunks["v/0.0"]).unwrap_err().to_string();
+        assert!(e.contains("v: a chunk's decoded stage ends inside a value"), "{e}");
+        // Uncompressed too, where a whole value past the chunk's count would be dropped.
+        let mut plain = store.arrays.iter().find(|a| a.path == "v").unwrap().clone();
+        plain.codecs.retain(|c| *c != Codec::Blosc);
+        let e = plain.decode(&[0; 17]).unwrap_err().to_string();
+        assert!(e.contains("v: a chunk's decoded stage ends inside a value"), "{e}");
+        assert_eq!(plain.decode(&[0; 20]).unwrap(), [0.0; 4]);
+        // A quotient that underflows in the store's type, with an offset that type makes 0
+        // (1e-50 in float32; 1e-10 in float16), is refused.
+        for (astype, stored, scale, offset) in
+            [("<f4", f32s(&[1e-20, 0.0, 0.0, 0.0]), 1e30, 1e-50), ("<f2", vec![1, 0, 0, 0, 0, 0, 0, 0], 60000.0, 1e-10)]
+        {
+            let filters =
+                serde_json::json!([{"id": "fixedscaleoffset", "scale": scale, "offset": offset, "dtype": "<f4", "astype": astype}]);
+            let (store, chunks) = filtered_store("<f4", filters, if astype == "<f4" { 4 } else { 2 }, &stored);
+            let e = store.arrays.iter().find(|a| a.path == "v").unwrap().decode(&chunks["v/0.0"]).unwrap_err().to_string();
+            assert!(e.contains("past what <f4 holds"), "{astype}: {e}");
+        }
+        // A float32 quotient that underflows with no offset is refused.
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 1e30, "offset": 0, "dtype": "<f4", "astype": "<f4"}]);
+        let (store, chunks) = filtered_store("<f4", filters, 4, &f32s(&[1e-20, 0.0, 0.0, 0.0]));
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        let e = a.decode(&chunks["v/0.0"]).unwrap_err().to_string();
+        assert!(e.contains("past what <f4 holds"), "{e}");
+    }
+
+    /// A filter after a shuffle sees the shuffled bytes, so its `dtype` isn't held to the
+    /// array's, and the array's byte order stays the array's (big-endian here).
+    #[test]
+    fn a_filter_after_a_shuffle_keeps_the_arrays_byte_order() {
+        let filters = serde_json::json!([{"id": "shuffle", "elementsize": 1}, {"id": "fixedscaleoffset", "scale": 100, "offset": 1000, "dtype": ">f4", "astype": ">f4"}]);
+        let stored = [-99433.0f32, -100000.0, -98766.0, -99000.0];
+        let (store, chunks) = filtered_store(">f4", filters, 1, &stored.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>());
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.unsupported(), None);
+        let want: Vec<f64> = stored.iter().map(|s| f64::from(s / 100.0 + 1000.0)).collect();
+        assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), want);
+    }
+
+    /// Two filters in a row: the second sees the first's stored bytes as its own `dtype`
+    /// (`float64` bytes as twice as many `float32` values), as numcodecs chains them.
+    #[test]
+    fn fixed_scale_and_offset_filters_chain_by_their_bytes() {
+        let filters = serde_json::json!([
+            {"id": "fixedscaleoffset", "scale": 1, "offset": 0, "dtype": "<f4", "astype": "<f8"},
+            {"id": "fixedscaleoffset", "scale": 64, "offset": 0, "dtype": "<f4", "astype": "<f4"},
+        ]);
+        let values = [0.0f32, 2.0, 32.0, 512.0];
+        let first: Vec<u8> = values.iter().flat_map(|v| f64::from(*v).to_le_bytes()).collect();
+        let second: Vec<f32> = first.as_chunks::<4>().0.iter().map(|b| (f32::from_le_bytes(*b) * 64.0).round()).collect();
+        let (store, chunks) = filtered_store("<f4", filters, 4, &f32s(&second));
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.unsupported(), None);
+        assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), values.map(f64::from));
+    }
+
+    /// numpy's half precision: a `float16` store divides and adds in half precision, and a
+    /// `float16` array's values are rounded to the nearest, not cut.
+    #[test]
+    fn half_precision_scales_round_as_numpy_does() {
+        assert_eq!((to_half(0.1), to_half(0.3), to_half(65520.0), to_half(1e-8), to_half(-2.5)), (0x2e66, 0x34cd, 0x7c00, 0, 0xc100));
+        // The smallest subnormal and a tie between it and zero (to even: zero).
+        assert_eq!((to_half(2f64.powi(-24)), to_half(2f64.powi(-25)), to_half(1.5 * 2f64.powi(-24))), (1, 0, 2));
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 10, "offset": 0, "dtype": "<f4", "astype": "<f2"}]);
+        let stored: Vec<u8> = [0x3c00u16, 0x4500, 0, 0].iter().flat_map(|h| h.to_le_bytes()).collect();
+        let (store, chunks) = filtered_store("<f4", filters, 2, &stored);
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        // np.float16(1) / 10 and np.float16(5) / 10.
+        assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), [0.0999755859375, 0.5, 0.0, 0.0]);
+        let filters = serde_json::json!([{"id": "fixedscaleoffset", "scale": 10, "offset": 0, "dtype": "<f2", "astype": "<i2"}]);
+        let stored: Vec<u8> = [3i16, 5, 0, -3].iter().flat_map(|h| h.to_le_bytes()).collect();
+        let (store, chunks) = filtered_store("<f2", filters, 2, &stored);
+        let a = store.arrays.iter().find(|a| a.path == "v").unwrap();
+        assert_eq!(a.decode(&chunks["v/0.0"]).unwrap(), [f16(0x34cd), 0.5, 0.0, -f16(0x34cd)]);
+    }
+
+    /// A message about the root array, whose path is empty, doesn't begin with an empty name.
+    #[test]
+    fn a_root_arrays_messages_begin_with_no_empty_name() {
+        for (path, said) in [("", "chunk damaged"), ("v", "v: chunk damaged")] {
+            let DataError::Format(e) = read_error(path, DataError::Format("chunk damaged".into())) else { panic!("{path}") };
+            assert_eq!(e, said);
+        }
+    }
+
+    /// A filter that can't be undone, or isn't read, says why and names its array.
+    #[test]
+    fn unread_numcodecs_filters_name_their_array() {
+        let why = |filter: Value| {
+            let (store, _) = filtered_store("<f4", serde_json::json!([filter]), 4, &[0; 16]);
+            store.arrays.iter().find(|a| a.path == "v").unwrap().unsupported().unwrap_or_default()
+        };
+        let fso = |scale: Value, dtype: &str, astype: &str| serde_json::json!({"id": "fixedscaleoffset", "scale": scale, "offset": 1000, "dtype": dtype, "astype": astype});
+        assert_eq!(why(fso(0.into(), "<f4", "<f4")), "v: its fixedscaleoffset filter has a scale of 0, not a finite number other than 0");
+        assert!(why(fso(Value::Null, "<f4", "<f4")).starts_with("v: its fixedscaleoffset filter has a scale of null"));
+        assert_eq!(why(fso(100.into(), "<f4", "|b1")), r#"v: its fixedscaleoffset filter stores the data type "|b1", which isn't read"#);
+        assert_eq!(
+            why(fso(100.into(), "<f8", "<f4")),
+            r#"v: its fixedscaleoffset filter decodes to the data type "<f8", not the array's <f4"#
+        );
+        // The byte order counts too: `>f4` bytes read as the array's `<f4` would be other values.
+        assert_eq!(
+            why(fso(100.into(), ">f4", "<f4")),
+            r#"v: its fixedscaleoffset filter decodes to the data type ">f4", not the array's <f4"#
+        );
+        // A scale or offset the stored float type can't hold (as numpy would divide by it).
+        assert_eq!(
+            why(fso(serde_json::json!(1e-46), "<f4", "<f4")),
+            "v: its fixedscaleoffset filter has a scale of 1e-46 and an offset of 1000 that <f4 can't hold"
+        );
+        assert!(why(fso(100_000.into(), "<f4", "<f2")).contains("that <f2 can't hold"));
+        // numcodecs cuts a whole-number array's fractions (5 / 4 is 1), so those aren't read.
+        let (store, _) = filtered_store("<i4", serde_json::json!([fso(4.into(), "<i4", "<i2")]), 2, &[0; 8]);
+        let b = store.arrays.iter().find(|a| a.path == "v").unwrap().unsupported();
+        assert_eq!(
+            b.as_deref(),
+            Some(
+                "v: its fixedscaleoffset filter decodes to whole numbers (<i4), whose fractions numcodecs cuts off: only float values are read"
+            )
+        );
+        // A fixedscaleoffset compressor with no filters gives the array's values, so it is held
+        // to the array's type as well.
+        let mut z: Value = serde_json::from_str(
+            r#"{"shape":[2,2],"chunks":[2,2],"dtype":"<f4","fill_value":"NaN","filters":null,"order":"C","zarr_format":2}"#,
+        )
+        .unwrap();
+        z["compressor"] = fso(100.into(), ">f4", "<f4");
+        let b = array_v2("v", &z, None).unwrap().unsupported();
+        assert_eq!(b.as_deref(), Some(r#"v: its fixedscaleoffset filter decodes to the data type ">f4", not the array's <f4"#));
+        // A boolean array isn't scaled, whether or not the filter names its type.
+        let (store, _) =
+            filtered_store("|b1", serde_json::json!([{"id": "fixedscaleoffset", "scale": 1, "offset": 1, "astype": "<i2"}]), 2, &[0; 8]);
+        let b = store.arrays.iter().find(|a| a.path == "v").unwrap().unsupported();
+        assert_eq!(b.as_deref(), Some("v: its fixedscaleoffset filter decodes to booleans, which aren't read"));
+        // A later filter must say what it decodes to.
+        let later = serde_json::json!([fso(1.into(), "<f4", "<f4"), {"id": "fixedscaleoffset", "scale": 2, "offset": 0}]);
+        let (store, _) = filtered_store("<f4", later, 4, &[0; 16]);
+        let b = store.arrays.iter().find(|a| a.path == "v").unwrap().unsupported();
+        assert_eq!(b.as_deref(), Some("v: its fixedscaleoffset filter doesn't say the data type it decodes to"));
+        assert_eq!(why(serde_json::json!({"id": "quantize", "digits": 2, "dtype": "<f4"})), "v: the quantize codec isn't read");
+        let (store, _) = filtered_store("<f4", serde_json::json!([{"id": "quantize"}]), 4, &[0; 16]);
+        let e = plan(&store, &Selection { variable: "v".into(), index: vec![], window: None }).unwrap_err().to_string();
+        assert!(e.contains("v: the quantize codec isn't read"), "{e}");
     }
 
     #[test]
@@ -3354,6 +3995,8 @@ mod tests {
     fn a_stores_wkt_says_a_grid_it_doesnt_apply() {
         use crate::raster::wkt::tests::{BOUND_BY_A_GRID, NAD27_UTM17};
         let said = "the file's NTv2 transformation to WGS 84 (conus) isn't applied, so positions may be off by as much as that shift";
+        // Coded, so `--strict`, Python and MCP see it.
+        let said = crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, said);
         // The system alone says its datum has no shift, as from a `.prj`; WGS 84's says nothing.
         let utm17 = crate::raster::wkt::to_wkt(Crs::Epsg(32617)).unwrap();
         let coords = |dim: &str, n: usize| serde_json::json!({"zarr_format": 3, "node_type": "array", "shape": [n], "data_type": "float64", "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [n]}}, "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0, "dimension_names": [dim]});
@@ -3364,8 +4007,8 @@ mod tests {
             ("x/c/0".to_string(), bytes(&[500_000.0, 500_100.0])),
         ]);
         for (attrs, crs, lost) in [
-            (serde_json::json!({"crs_wkt": BOUND_BY_A_GRID}), Crs::parse(NAD27_UTM17).unwrap(), vec![said]),
-            (serde_json::json!({"spatial_ref": BOUND_BY_A_GRID}), Crs::parse(NAD27_UTM17).unwrap(), vec![said]),
+            (serde_json::json!({"crs_wkt": BOUND_BY_A_GRID}), Crs::parse(NAD27_UTM17).unwrap(), vec![said.clone()]),
+            (serde_json::json!({"spatial_ref": BOUND_BY_A_GRID}), Crs::parse(NAD27_UTM17).unwrap(), vec![said.clone()]),
             // NAD 27 alone is transformed as PROJ 9.8.1 transforms it: nothing to say.
             (serde_json::json!({"crs_wkt": NAD27_UTM17}), Crs::parse(NAD27_UTM17).unwrap(), vec![]),
             (serde_json::json!({"crs_wkt": utm17}), Crs::Epsg(32617), vec![]),
@@ -3392,10 +4035,10 @@ mod tests {
             };
             assert!(alike(r.crs), "{attrs}: {:?}", r.crs);
             assert_eq!(r.lost, lost, "{attrs}");
-            // The point series reads the same system, and the same note.
-            let (series, note) = grid_crs(&store, "elev").unwrap();
+            // The point series reads the same system, and the same notes.
+            let (series, notes) = grid_crs(&store, "elev").unwrap();
             assert!(alike(series), "{attrs}: {series:?}");
-            assert_eq!(note, lost.first().map(|n| n.to_string()), "{attrs}");
+            assert_eq!(notes, lost, "{attrs}");
         }
     }
 
@@ -3554,29 +4197,32 @@ mod tests {
         let (want, note) = wkt::read_wkt(ed50).unwrap();
         let r = read(serde_json::json!({"crs_wkt": ed50}), &lons);
         assert!(want != Crs::LonLat && want.is_geographic());
-        assert_eq!((r.crs, r.lost.clone()), (want, note.into_iter().collect::<Vec<_>>()), "{:?}", r.lost);
+        assert_eq!((r.crs, r.lost.iter().cloned().collect::<Vec<_>>()), (want, note.into_iter().collect::<Vec<_>>()), "{:?}", r.lost);
         let moved = r.crs.transformer().unwrap().to_lonlat(rustgis_geom::Coord::new(10.0, 50.0)).unwrap();
         assert!((moved.x - 10.0).abs() > 1e-4 || (moved.y - 50.0).abs() > 1e-4, "{moved:?}");
         let osgb36 = wkt::to_wkt(Crs::Epsg(4277)).unwrap();
         let (want, note) = wkt::read_wkt(&osgb36).unwrap();
         let r = read(serde_json::json!({"crs_wkt": osgb36}), &lons);
         assert!(want != Crs::LonLat && want.is_geographic());
-        assert_eq!((r.crs, r.lost), (want, note.into_iter().collect::<Vec<_>>()));
+        assert_eq!((r.crs, r.lost.iter().cloned().collect::<Vec<_>>()), (want, note.into_iter().collect::<Vec<_>>()));
         let (want, note) = wkt::read_wkt(local).unwrap();
         let r = read(serde_json::json!({"crs_wkt": local}), &lons);
         assert!(want != Crs::LonLat && want.is_geographic());
-        assert!(note.as_deref().is_some_and(|n| n.contains("has no conversion to WGS 84")), "{note:?}");
-        assert_eq!((r.crs, r.lost), (want, note.into_iter().collect::<Vec<_>>()));
+        assert!(note.as_ref().is_some_and(|n| n.contains("has no conversion to WGS 84")), "{note:?}");
+        assert_eq!((r.crs, r.lost.iter().cloned().collect::<Vec<_>>()), (want, note.into_iter().collect::<Vec<_>>()));
         // Another body's: kept, and said once, by its body.
         let (want, note) = wkt::read_wkt(mars).unwrap();
         assert!(want.is_planetary());
         let r = read(serde_json::json!({"crs_wkt": mars}), &lons);
-        assert_eq!((r.crs, r.lost), (want, note.into_iter().collect::<Vec<_>>()));
+        assert_eq!((r.crs, r.lost.iter().cloned().collect::<Vec<_>>()), (want, note.into_iter().collect::<Vec<_>>()));
         let proj = "+proj=longlat +a=3396190 +b=3396190 +no_defs";
         let want = Crs::parse(proj).unwrap();
         assert!(want.is_planetary());
         let r = read(serde_json::json!({"proj4": proj}), &lons);
-        assert_eq!((r.crs, r.lost), (want, planetary::note_of(want).into_iter().collect::<Vec<_>>()));
+        assert_eq!(
+            (r.crs, r.lost.texts().map(String::from).collect::<Vec<_>>()),
+            (want, planetary::note_of(want).into_iter().collect::<Vec<_>>())
+        );
         // A PROJ definition says what its WKT would: no datum shift is said once, a shift or a datum isn't.
         for (def, said) in [
             ("+proj=longlat +ellps=intl +no_defs", true),
@@ -3586,31 +4232,118 @@ mod tests {
             let want = Crs::parse(def).unwrap();
             let r = read(serde_json::json!({"proj4": def}), &lons);
             assert!(r.crs == want && want.is_geographic(), "{def}: {:?}", r.crs);
-            assert_eq!(r.lost, if said { vec![NO_DATUM_SHIFT.to_string()] } else { Vec::new() }, "{def}");
+            assert_eq!(r.lost.texts().collect::<Vec<_>>(), if said { vec![NO_DATUM_SHIFT] } else { Vec::new() }, "{def}");
+            // Coded, so `--strict` and the Assistant see it.
+            assert!(r.lost.iter().all(|n| n.loss == Some(crate::loss::LossCode::ApproximatedDatum)), "{def}: {:?}", r.lost);
         }
         // An EPSG code is the system itself, and says what the same system's WKT says: nothing for
         // WGS 84 or ED50.
         for code in [4326u32, 4230] {
             let want = Crs::from_epsg(code).unwrap();
             let r = read(serde_json::json!({"epsg_code": code}), &lons);
-            assert_eq!((r.crs, r.lost), (want, Vec::new()), "EPSG:{code}");
+            assert_eq!((r.crs, r.lost.texts().map(String::from).collect::<Vec<_>>()), (want, Vec::<String>::new()), "EPSG:{code}");
         }
         let wgs84 = wkt::to_wkt(Crs::LonLat).unwrap();
         for attrs in [serde_json::json!({"crs_wkt": wgs84}), serde_json::json!({"crs_wkt": "EPSG:4326"})] {
             let r = read(attrs.clone(), &lons);
-            assert_eq!((r.crs, r.lost), (Crs::LonLat, Vec::new()), "{attrs}");
+            assert_eq!((r.crs, r.lost.texts().map(String::from).collect::<Vec<_>>()), (Crs::LonLat, Vec::new()), "{attrs}");
         }
         // No system at all, or a projected one on degree axes: the axes win, and the WGS 84 reading is said.
         let said = |why: &str| vec![crate::raster::assumed_wgs84_note(why)];
         let r = read(serde_json::json!({}), &lons);
-        assert_eq!((r.crs, r.lost), (Crs::LonLat, said("the store doesn't say its coordinate system")), "no system");
+        assert_eq!(
+            (r.crs, r.lost.texts().map(String::from).collect::<Vec<_>>()),
+            (Crs::LonLat, said("the store doesn't say its coordinate system")),
+            "no system"
+        );
         let utm17 = wkt::to_wkt(Crs::Epsg(32617)).unwrap();
         let r = read(serde_json::json!({"crs_wkt": utm17}), &lons);
-        assert_eq!((r.crs, r.lost), (Crs::LonLat, said("its coordinate system isn't geographic")));
+        assert_eq!(
+            (r.crs, r.lost.texts().map(String::from).collect::<Vec<_>>()),
+            (Crs::LonLat, said("its coordinate system isn't geographic"))
+        );
         // A geographic system's longitudes of 0–360 are turned to start at -180, as WGS 84's are.
         let r = read(serde_json::json!({"crs_wkt": ed50}), &[190.5, 191.5]);
         assert!(r.crs != Crs::LonLat);
         assert_eq!(r.transform.origin_x, -170.0);
+    }
+
+    /// A WKT attribute with a vertical system after its own (`PROJCS[...],VERTCS[...]`, #4827) or
+    /// wrapped in a compound system (`COMPD_CS[...]` / `COMPOUNDCRS[...]`, #4859) reads the
+    /// horizontal system and says `dropped.vertical-crs` with its own loss code, while the
+    /// horizontal form alone says nothing. Trailing vertical systems after another body's system
+    /// are still refused; compound systems on another body report the dropped vertical system.
+    #[test]
+    fn a_wkt_with_a_vertical_system_after_its_own_says_it_is_not_kept() {
+        let coords = |dim: &str, n: usize| serde_json::json!({"zarr_format": 3, "node_type": "array", "shape": [n], "data_type": "float64", "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [n]}}, "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0, "dimension_names": [dim]});
+        let bytes = |v: &[f64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let chunks = HashMap::from([
+            ("elev/c/0/0".to_string(), [1i16, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect()),
+            ("y/c/0".to_string(), bytes(&[5_000_100.0, 5_000_000.0])),
+            ("x/c/0".to_string(), bytes(&[500_000.0, 500_100.0])),
+        ]);
+        let read = |attrs: Value| {
+            let elev = serde_json::json!({
+                "zarr_format": 3, "node_type": "array", "shape": [2, 2], "data_type": "int16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "fill_value": 0, "dimension_names": ["y", "x"], "attributes": attrs
+            });
+            let root = serde_json::json!({"zarr_format": 3, "node_type": "group", "consolidated_metadata": {"kind": "inline", "metadata": {
+                "elev": elev, "y": coords("y", 2), "x": coords("x", 2),
+            }}});
+            let store = parse_store(&[("zarr.json".into(), root.to_string().into_bytes())]).unwrap();
+            let p = plan(&store, &Selection { variable: "elev".into(), index: vec![], window: None }).unwrap();
+            let r = assemble(&store, &p, &chunks, "elev", None).unwrap();
+            (store, r)
+        };
+        let utm32 = r#"PROJCS["WGS 84 / UTM zone 32N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32632"]]"#;
+        let utm2 = r#"PROJCRS["WGS 84 / UTM zone 32N",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]],CONVERSION["UTM zone 32N",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",9,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["EPSG",32632]]"#;
+        let heights = r#",VERTCS["NAVD_1988",VDATUM["North_American_Vertical_Datum_1988"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]"#;
+        let vert_cs = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1]]"#;
+        let vertcrs = r#"VERTCRS["EGM2008 height",VDATUM["EGM2008 geoid"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]]]"#;
+        let with_heights = format!("{utm32}{heights}");
+        let compd_cs = format!(r#"COMPD_CS["UTM 32N + NAVD88 height",{utm32},{vert_cs}]"#);
+        let compound_crs = format!(r#"COMPOUNDCRS["UTM 32N + EGM2008 height",{utm2},{vertcrs}]"#);
+        for key in ["crs_wkt", "proj:wkt2"] {
+            for (wkt, expected_name) in [
+                (with_heights.as_str(), Some("'NAVD_1988'")),
+                (utm32, None),
+                (compd_cs.as_str(), Some("'NAVD88 height'")),
+                (compound_crs.as_str(), Some("'EGM2008 height'")),
+                (utm2, None),
+            ] {
+                let expected_dropped = usize::from(expected_name.is_some());
+                let (store, r) = read(serde_json::json!({key: wkt}));
+                assert_eq!(r.crs, Crs::Epsg(32632), "{key}");
+                let dropped: Vec<_> = r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+                assert_eq!(dropped.len(), expected_dropped, "{key}: {:?}", r.lost);
+                if let Some(name) = expected_name {
+                    assert!(dropped.iter().all(|n| n.text.contains(name)), "{key}: {dropped:?}");
+                }
+                assert_eq!(r.lost.len(), expected_dropped, "{key}: {:?}", r.lost);
+                let (series, notes) = grid_crs(&store, "elev").unwrap();
+                assert_eq!(series, r.crs, "{key}");
+                assert_eq!(r.lost, notes, "{key}");
+            }
+        }
+        // Beside another loss, each keeps its own loss code.
+        let both_wkt = format!("{}{heights}", crate::raster::wkt::tests::BOUND_BY_A_GRID);
+        let (store, r) = read(serde_json::json!({"crs_wkt": both_wkt}));
+        assert_eq!(r.lost.len(), 2, "{:?}", r.lost);
+        assert!(r.lost.iter().any(|n| n.loss == Some(crate::loss::LossCode::ApproximatedTransformation)), "{:?}", r.lost);
+        assert!(r.lost.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)), "{:?}", r.lost);
+        let (series, notes) = grid_crs(&store, "elev").unwrap();
+        assert_eq!(series, r.crs);
+        assert_eq!(r.lost, notes);
+        // After another body's system, trailing VERTCS is still refused; a compound system reports
+        // its dropped vertical system beside the body's note.
+        let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        assert_eq!(crs_text(&format!("{mars}{heights}")), None);
+        let (crs, notes) = crs_text(&format!(r#"COMPD_CS["m",{mars},{vert_cs}]"#)).unwrap();
+        assert!(crs.is_planetary(), "{crs:?}");
+        assert!(notes.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)), "{notes:?}");
     }
 
     /// 8-byte integers are labelled `Int64` and `UInt64`, as a GeoTIFF's are, not as narrower types;
@@ -3724,6 +4457,37 @@ mod tests {
         assert_eq!(to_f16(1.0), 0x3c00);
         assert_eq!(f16(to_f16(-2.5)), -2.5);
         assert_eq!(DType::parse_v2(">i2").unwrap().encode(-2.0, false), vec![0xff, 0xfe]);
+    }
+
+    /// A chain whose middle stage can be far larger than the chunk is decoded one chunk at a time.
+    #[test]
+    fn only_a_compressor_inside_another_has_an_unsized_stage() {
+        let little = || Codec::Bytes { little: true };
+        assert!(!unsized_stage(&[]) && !unsized_stage(&[little(), Codec::Shuffle(4), Codec::Zstd, Codec::Crc32c]));
+        assert!(unsized_stage(&[little(), Codec::Gzip, Codec::Zlib]) && unsized_stage(&[Codec::Blosc, Codec::Crc32c, Codec::Lz4]));
+        let shard = |codecs: Vec<Codec>| [Codec::Sharding { inner: vec![1], codecs, index: vec![], index_at_end: true }];
+        assert!(!unsized_stage(&shard(vec![little(), Codec::Zstd])) && unsized_stage(&shard(vec![little(), Codec::Gzip, Codec::Zstd])));
+    }
+
+    #[test]
+    fn wider_fixed_scale_storage_reduces_chunk_workers() {
+        let dtype = DType::parse_v2("<f4").unwrap();
+        let scale_filter = |out, stored, first| {
+            let spec = serde_json::json!({"dtype": out, "astype": stored, "scale": 1.0, "offset": 0.0});
+            let codec = fixed_scale_offset("values", &spec, Some(dtype), first);
+            assert!(matches!(codec, Codec::FixedScaleOffset { .. }));
+            codec
+        };
+        let shape = [8, 8];
+        let scratch = 1024;
+        assert_eq!(chunk_workers(&[Codec::Zstd], &shape, dtype, scratch), 3);
+        assert_eq!(chunk_workers(&[scale_filter("<f4", "<f8", true), Codec::Zstd], &shape, dtype, scratch), 2);
+        let chained = [scale_filter("<f4", "<f8", true), scale_filter("<f2", "<f8", false), Codec::Zstd];
+        assert_eq!(chunk_workers(&chained, &shape, dtype, scratch), 1);
+        let narrows_again = [scale_filter("<f4", "<f8", true), scale_filter("<f8", "<f2", false), Codec::Zstd];
+        assert_eq!(chunk_workers(&narrows_again, &shape, dtype, scratch), 2);
+        let after_compression = [Codec::Zstd, scale_filter("<f4", "<f8", false)];
+        assert_eq!(chunk_workers(&after_compression, &shape, dtype, scratch), 1);
     }
 
     /// An intermediate gzip member can be one byte larger than its final chunk. The outer
@@ -4237,11 +5001,11 @@ mod tests {
         let mut long = odd.clone();
         long["consolidated_metadata"]["metadata"]["v"]["attributes"]["proj:code"] = format!("X{}", "y".repeat(10_000)).into();
         let r = assemble(&read(&long), &p, &read_plan(&files, &p), "v", None).unwrap();
-        let note = r.lost.iter().find(|l| l.contains("proj:code")).unwrap();
+        let note = &r.lost.iter().find(|l| l.contains("proj:code")).unwrap().text;
         assert!(note.len() < 300 && note.contains("(10003 characters)"), "{note}");
         // A proj: value that is read says nothing.
         let clean = read(&root);
-        assert_eq!(crs_of(&clean, clean.array("v").unwrap()), Some((Crs::LonLat, None)));
+        assert_eq!(crs_of(&clean, clean.array("v").unwrap()), Some((Crs::LonLat, Vec::new())));
         // A 1-D array isn't placed by a transform, whatever its shape says.
         let line = serde_json::json!({"zarr_format": 3, "node_type": "array", "shape": [4], "data_type": "int8",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}}, "codecs": [{"name": "bytes"}],
@@ -4658,7 +5422,9 @@ mod tests {
         let shard = dir.join("v/c/0/0/0");
         std::fs::remove_file(&shard).unwrap();
         std::fs::create_dir(&shard).unwrap();
-        assert!(read_dir(&dir, &sel(0, w0).label(), None).is_err());
+        let e = read_dir(&dir, &sel(0, w0).label(), None).unwrap_err().to_string();
+        // The message names the store and the shard.
+        assert!(e.contains(&dir.display().to_string()) && e.contains("v/c/0/0/0"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
         // A window over more than MAX_CHUNKS of the shards' chunks reads its shards whole, as a
         // window did before, rather than being refused: 260 × 260 cells of 2 × 2 chunks in shards

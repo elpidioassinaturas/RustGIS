@@ -16,7 +16,7 @@ use serde_json::Value as Json;
 
 use crate::footprint::{Hull, P3, footprint, shows, usable_xy};
 use crate::raster::Crs;
-use crate::{Coord, DataError, Dataset, Field, Geometry, GeometryType, ReadReport, Result, Value};
+use crate::{Coord, DataError, Dataset, Field, Geometry, GeometryType, ReadReport, Result, Shape, Value, Zm};
 
 /// The most layers read: extension types make their number the file's to choose.
 pub(crate) const MAX_LAYERS: usize = 64;
@@ -95,11 +95,13 @@ pub(crate) enum Family {
 pub(crate) struct Row {
     pub(crate) family: Family,
     pub(crate) geometry: Option<Geometry>,
+    line_z: Option<Vec<f64>>,
+    line_references: LineReferences,
     /// Its object, in [`Built`].
     pub(crate) object: usize,
     /// The level of detail its geometry came from.
     pub(crate) lod: Option<String>,
-    /// Its points' heights differ, and only their lowest and highest are kept.
+    /// The shape loses a supplied height.
     pub(crate) z_dropped: bool,
     /// Its geometry couldn't be converted to longitude/latitude: set by [`finish`], never by a reader.
     pub(crate) unconverted: bool,
@@ -111,7 +113,17 @@ impl Row {
     /// The row of an object with no geometry of its own: its attributes stay, and its children, in
     /// their own rows, are where it is drawn.
     pub(crate) fn without_geometry(object: usize) -> Row {
-        Row { family: Family::Polygon, geometry: None, object, lod: None, z_dropped: false, unconverted: false, draws: false }
+        Row {
+            family: Family::Polygon,
+            geometry: None,
+            line_z: None,
+            line_references: LineReferences::default(),
+            object,
+            lod: None,
+            z_dropped: false,
+            unconverted: false,
+            draws: false,
+        }
     }
 }
 
@@ -146,7 +158,14 @@ pub(crate) struct Counts {
     pub(crate) dropped_rings: usize,
     pub(crate) instances: usize,
     pub(crate) tin_reliefs: usize,
+    /// Implicit geometries inside a prototype (CityGML), which place nothing.
+    pub(crate) nested_instances: usize,
+    /// Objects kept as the file holds them with a place that can't be given in longitude/latitude
+    /// from `crs`, which don't draw; `all_unconverted` when no object has one.
     pub(crate) unconverted: usize,
+    pub(crate) all_unconverted: bool,
+    pub(crate) beyond: Option<String>,
+    pub(crate) crs: Option<Crs>,
     pub(crate) bad_heights: usize,
     /// Objects whose lowest and highest Z, or lowest Z and ground, are too far apart for their
     /// difference to be a number.
@@ -394,6 +413,103 @@ const OTHER_VERTICALS: [(u32, &str, bool); 10] = [
     (8053, "US survey feet", true),
 ];
 
+/// The named vertical system or geographic 3D height axis, independent of horizontal axis order.
+pub(crate) fn line_vertical(system: &str) -> Option<crate::crs_block::CrsBlock> {
+    vertical_of_code(line_vertical_code(system)?)
+}
+
+pub(crate) fn line_vertical_code(system: &str) -> Option<u32> {
+    crate::ogc::warp::epsg_of(crate::gml::vertical(system).unwrap_or(system))
+}
+
+pub(crate) fn vertical_of_code(code: u32) -> Option<crate::crs_block::CrsBlock> {
+    let vertical = crate::crs_block::CrsBlock::of_code(code)?;
+    if vertical.is_ellipsoidal() {
+        return Crs::from_epsg(code).and_then(crate::raster::heights::said_by_code);
+    }
+    Some(vertical)
+}
+
+fn same_vertical_code(a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(va), Some(vb)) = (vertical_of_code(a), vertical_of_code(b)) else {
+        return false;
+    };
+    va.same_system(&vb)
+        && (!va.is_ellipsoidal() || Crs::from_epsg(a).and_then(Crs::geographic_code) == Crs::from_epsg(b).and_then(Crs::geographic_code))
+}
+
+enum VerticalDrop {
+    Mixed(usize),
+    WrongDatum(usize),
+}
+
+/// A layer has room for one vertical system. Track both lines that name one and retained
+/// height-bearing lines whose vertical system is unknown, so a mixture resolves to unknown.
+#[derive(Default)]
+struct LineReferences {
+    first: Option<u32>,
+    count: usize,
+    unknown: usize,
+    mixed: bool,
+}
+
+impl LineReferences {
+    fn known(code: u32) -> Self {
+        Self { first: Some(code), count: 1, unknown: 0, mixed: false }
+    }
+
+    fn unknown() -> Self {
+        Self { first: None, count: 0, unknown: 1, mixed: false }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.unknown += other.unknown;
+        if let Some(code) = other.first {
+            let first = *self.first.get_or_insert(code);
+            self.mixed |= other.mixed || (!self.mixed && !same_vertical_code(first, code));
+            self.count += other.count;
+        }
+    }
+
+    fn block(self, crs: Crs) -> (Option<crate::crs_block::CrsBlock>, Option<VerticalDrop>) {
+        use crate::crs_block::CrsBlock;
+        if self.mixed || (self.first.is_some() && self.unknown > 0) {
+            return (Some(CrsBlock::unknown()), Some(VerticalDrop::Mixed(self.count + self.unknown)));
+        }
+        let Some(code) = self.first else { return (None, None) };
+        let Some(vertical) = vertical_of_code(code) else { return (None, None) };
+        if vertical.is_ellipsoidal() && Crs::from_epsg(code).and_then(Crs::geographic_code) != crs.geographic_code() {
+            return (Some(CrsBlock::unknown()), Some(VerticalDrop::WrongDatum(self.count)));
+        }
+        (Some(vertical), None)
+    }
+}
+
+/// A file's ellipsoidal heights belong to the named datum. A horizontal override in another
+/// datum cannot give the same meaning to the unchanged numbers.
+pub(crate) fn line_vertical_in(
+    mut vertical: Option<crate::crs_block::CrsBlock>,
+    named: Option<&str>,
+    crs: Crs,
+    rows: &[Row],
+    notes: &mut crate::loss::Notes,
+) -> Option<crate::crs_block::CrsBlock> {
+    if vertical.as_ref().is_some_and(crate::crs_block::CrsBlock::is_ellipsoidal)
+        && !named.and_then(known_system).and_then(Crs::geographic_code).is_some_and(|datum| Some(datum) == crs.geographic_code())
+    {
+        if rows.iter().any(|row| row.line_z.is_some()) {
+            notes.push(crate::raster::wkt::vertical_dropped(
+                "ellipsoidal heights belong to a different datum than the chosen horizontal system",
+            ));
+        }
+        vertical = Some(crate::crs_block::CrsBlock::unknown());
+    }
+    vertical
+}
+
 /// What a compound system's vertical part (`system`, as a file names it) means for the heights, when
 /// it isn't a height in metres: a unit other than the metre, a depth, or a system RustGIS doesn't
 /// know. Heights are kept as the file has them, and Style › Extrusion reads metres upward.
@@ -457,7 +573,7 @@ pub(crate) fn coordinate_system(
     named: Option<&str>,
     vertical_named: bool,
     reach: &Reach,
-    notes: &mut Vec<String>,
+    notes: &mut crate::loss::Notes,
 ) -> Result<Crs> {
     let crs = match (given, named) {
         (Some(crs), named) => {
@@ -482,12 +598,15 @@ pub(crate) fn coordinate_system(
             DataError::Format(format!("{file_name}: it names a coordinate system RustGIS doesn't know ({system}); give one with the crs parameter of layer.addData (from the command line, Python or the AI Assistant)"))
         })?,
         (None, None) if reach.within(180.0, 90.0) => {
-            notes.push("the file names no coordinate system: its coordinates are read as longitude/latitude".into());
+            notes.push(crate::loss::Note::loss(
+                crate::loss::LossCode::AssumedCrs,
+                "the file names no coordinate system: its coordinates are read as longitude/latitude; for a model in local metres give \"crs\": \"ENGINEERING\" when adding it",
+            ));
             return Ok(Crs::LonLat);
         }
         (None, None) => {
             return Err(DataError::Format(format!(
-                "{file_name}: it names no coordinate system and its coordinates aren't longitude/latitude, so it can't be placed; name one in the file, or give it with the crs parameter of layer.addData (from the command line, Python or the AI Assistant)"
+                "{file_name}: it names no coordinate system and its coordinates aren't longitude/latitude, so it can't be placed; name one in the file, or give it with the crs parameter of layer.addData (an EPSG code, or ENGINEERING for a model in local metres; from the command line, Python or the AI Assistant)"
             )));
         }
     };
@@ -495,7 +614,7 @@ pub(crate) fn coordinate_system(
         return Err(DataError::Format(format!("{file_name}: {} is a geocentric coordinate system, which isn't a map's", crs.label())));
     }
     if crs == Crs::LonLat && !reach.within(180.5, 90.5) {
-        notes.push("coordinates are not longitude/latitude; RustGIS reads them as WGS 84 and they may draw out of place".into());
+        notes.push("coordinates are not longitude/latitude; RustGIS reads them as WGS 84 and they may draw out of place");
     }
     if let Some(unit) = crs.height_unit_not_metre().filter(|_| !vertical_named) {
         notes.push(format!(
@@ -557,24 +676,36 @@ pub(crate) fn finish(
     mut rows: Vec<Row>,
     mut built: Vec<Built>,
     mut counts: Counts,
-    notes: Vec<String>,
+    notes: crate::loss::Notes,
     crs: Crs,
+    vertical: Option<crate::crs_block::CrsBlock>,
 ) -> Result<Vec<(Dataset, ReadReport)>> {
     // Converted once every object is in: a reader that streams its objects knows its system, and
     // whether the coordinates fit it, only then.
     if crs != Crs::LonLat {
         let to_lonlat = crs.transformer().map_err(|e| DataError::Format(format!("{file_name}: {e}")))?;
         let mut objects = HashSet::new();
+        let mut beyond = HashSet::new();
         for row in &mut rows {
-            if let Some(g) = row.geometry.take() {
-                row.geometry = crate::io::geometry_to_lonlat(&g, &to_lonlat);
-                if row.geometry.is_none() {
-                    (row.unconverted, row.draws) = (true, false);
-                    objects.insert(row.object);
+            // Kept as the file holds it, in its system; marked, as it doesn't draw, when it has no
+            // place in longitude/latitude.
+            if let Some(g) = &row.geometry {
+                match crate::io::places_lonlat_extent(g, &to_lonlat) {
+                    Some(e) => {
+                        if e.beyond_lonlat() {
+                            beyond.insert(row.object);
+                        }
+                    }
+                    None => {
+                        (row.unconverted, row.draws) = (true, false);
+                        objects.insert(row.object);
+                    }
                 }
             }
         }
         counts.unconverted += objects.len();
+        // Those that convert, beyond longitude/latitude: they draw out of place, said.
+        counts.beyond = crate::io::beyond_lonlat_note("city objects", beyond.len(), crs);
     }
     counts.parent_rounds = raise_parents(&mut built, MAX_PARENT_VISITS).unwrap_or(0);
     counts.ground_rounds = set_grounds(&mut built, MAX_PARENT_VISITS).unwrap_or(0);
@@ -587,17 +718,15 @@ pub(crate) fn finish(
     let is_3d = |b: &Built| b.solid || b.z.is_some_and(|(lo, hi)| hi > lo);
     counts.footprints = rows
         .iter()
-        .filter(|r| r.family == Family::Polygon && r.geometry.is_some())
+        .filter(|r| r.family == Family::Polygon && r.geometry.is_some() && !r.unconverted)
         .filter(|r| built.get(r.object).is_some_and(is_3d))
         .count();
-    if counts.unconverted > 0 && rows.iter().all(|r| r.geometry.is_none()) {
-        return Err(DataError::Format(format!(
-            "{file_name}: no object could be converted from {} to longitude/latitude: that coordinate system doesn't seem to match the coordinates",
-            crs.label()
-        )));
-    }
+    // None of them has a place there: its system doesn't seem to match the coordinates, said so,
+    // and the objects kept, so Define Projection can set the one that does.
+    counts.all_unconverted = counts.unconverted > 0 && rows.iter().all(|r| r.geometry.is_none() || r.unconverted);
+    counts.crs = Some(crs);
 
-    let mut out = layers(stem, rows, &built, crs, &mut counts);
+    let mut out = layers(stem, rows, &built, crs, vertical, &mut counts)?;
     if out.is_empty() {
         let mut why = String::new();
         if counts.tin_reliefs > 0 {
@@ -679,13 +808,17 @@ impl<T> Highest<T> {
     }
 }
 
-impl Highest<Vec<P3>> {
+impl Highest<(Vec<P3>, Option<u32>)> {
     /// Adds a geometry's lines, which the caller has found aren't empty. They draw when one has two
     /// different points.
     pub(crate) fn add_lines(&mut self, rank: f64, lod: impl FnOnce() -> Option<String>, lines: Vec<Vec<P3>>) {
-        let usable = lines.iter().flatten().all(usable_xy);
+        self.add_named_lines(rank, lod, lines.into_iter().map(|line| (line, None)).collect());
+    }
+
+    pub(crate) fn add_named_lines(&mut self, rank: f64, lod: impl FnOnce() -> Option<String>, lines: Vec<(Vec<P3>, Option<u32>)>) {
+        let usable = lines.iter().flat_map(|(line, _)| line).all(usable_xy);
         // Two points that differ, told apart only by X and Y that are numbers: NaN differs from itself.
-        let drawable = lines.iter().any(|line| {
+        let drawable = lines.iter().any(|(line, _)| {
             let mut points = line.iter().filter(|p| !p[0].is_nan() && !p[1].is_nan());
             points.next().is_some_and(|first| points.any(|p| first[..2] != p[..2]))
         });
@@ -735,12 +868,25 @@ impl Placement {
         self.at
     }
 
+    fn placed(&self, [x, y, z]: P3) -> P3 {
+        let out = self.rows.map(|r| r[0] * x + r[1] * y + r[2] * z + r[3]);
+        [out[0] + self.at[0], out[1] + self.at[1], out[2] + self.at[2]]
+    }
+
     /// A prototype's point where it is placed; None when that isn't a finite number.
     pub(crate) fn place(&self, p: &P3) -> Option<P3> {
-        let [x, y, z] = *p;
-        let out = self.rows.map(|r| r[0] * x + r[1] * y + r[2] * z + r[3]);
-        let placed = [out[0] + self.at[0], out[1] + self.at[1], out[2] + self.at[2]];
+        let placed = self.placed(*p);
         placed.iter().all(|v| v.is_finite()).then_some(placed)
+    }
+
+    /// Places a line's XY even when its Z is absent or unusable, provided the matrix takes no Z
+    /// into X or Y. Keeps an infinite Z until the output layer counts it and leaves its slot empty.
+    pub(crate) fn place_line_vertex(&self, &[x, y, z]: &P3) -> Option<P3> {
+        let [px, py, height] = self.placed([x, y, if z.is_finite() { z } else { 0.0 }]);
+        // Without a finite Z, X and Y are known only where the matrix takes no Z into them.
+        let px = if z.is_finite() || self.rows[0][2] == 0.0 { px } else { f64::NAN };
+        let py = if z.is_finite() || self.rows[1][2] == 0.0 { py } else { f64::NAN };
+        (px.is_finite() && py.is_finite()).then_some([px, py, if z.is_finite() { height } else { z }])
     }
 }
 
@@ -771,7 +917,7 @@ impl Heights {
 #[derive(Default)]
 pub(crate) struct ObjectParts {
     pub(crate) surfaces: Vec<Surface>,
-    pub(crate) lines: Highest<Vec<P3>>,
+    pub(crate) lines: Highest<(Vec<P3>, Option<u32>)>,
     pub(crate) points: Highest<(P3, bool)>,
     pub(crate) heights: Heights,
     pub(crate) solid: bool,
@@ -784,7 +930,7 @@ fn heights_differ<'a>(mut points: impl Iterator<Item = &'a P3>) -> bool {
 }
 
 /// An object's rows, its heights, and whether it has solids, from its parts.
-pub(crate) fn object_rows(parts: ObjectParts, object: usize, counts: &mut Counts, budget: &mut usize) -> ObjectRows {
+pub(crate) fn object_rows(parts: ObjectParts, object: usize, counts: &mut Counts, budget: &mut usize) -> Result<ObjectRows> {
     let ObjectParts { surfaces, lines, points, heights, solid } = parts;
     counts.bad_heights += usize::from(heights.bad);
     let mut rows = Vec::new();
@@ -795,23 +941,56 @@ pub(crate) fn object_rows(parts: ObjectParts, object: usize, counts: &mut Counts
     // One that would have drawn was left out, and what is kept draws nothing: not shapeless, so said
     // apart.
     let mut lost = false;
-    let mut push = |family: Family, lod: Option<String>, geometry: Option<Geometry>, z_dropped: bool, drawable: bool| {
+    let mut push = |family: Family,
+                    lod: Option<String>,
+                    geometry: Option<Geometry>,
+                    line_z: Option<Vec<f64>>,
+                    line_references: LineReferences,
+                    z_dropped: bool,
+                    drawable: bool| {
         shapeless |= geometry.is_none();
         let draws = drawable && geometry.is_some();
-        rows.push(Row { family, geometry, object, lod, z_dropped, unconverted: false, draws });
+        rows.push(Row { family, geometry, line_z, line_references, object, lod, z_dropped, unconverted: false, draws });
     };
     if !surfaces.is_empty() {
         let (geometry, lod, passed_unusable) = object_footprint(surfaces, counts, budget);
         unusable |= passed_unusable;
-        push(Family::Polygon, lod, geometry, false, true);
+        push(Family::Polygon, lod, geometry, None, LineReferences::default(), false, true);
     }
     let coords = |p: &[P3]| p.iter().map(|p| Coord::new(p[0], p[1])).collect::<Vec<_>>();
     let lines_lost = lines.lost_unusable();
     let Highest { lod: line_lod, parts: lines, drawable: lines_draw, usable: lines_usable, .. } = lines;
     if !lines.is_empty() {
-        let geometry = lines_usable.then(|| Geometry::Line(lines.iter().map(|l| coords(l)).collect()));
+        let geometry = lines_usable.then(|| Geometry::Line(lines.iter().map(|(line, _)| coords(line)).collect()));
         lost |= lines_lost && geometry.is_some();
-        push(Family::Line, line_lod, geometry, heights_differ(lines.iter().flatten()), lines_draw);
+        let mut z = None;
+        if lines_usable && lines.iter().flat_map(|(line, _)| line).any(|p| p[2].is_finite()) {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(lines.iter().map(|(line, _)| line.len()).sum())
+                .map_err(|_| DataError::Format("not enough memory for city model line heights".into()))?;
+            for (i, &[_, _, h]) in lines.iter().flat_map(|(line, _)| line).enumerate() {
+                if i.is_multiple_of(4096) {
+                    crate::progress::check()?;
+                }
+                values.push(if h.is_finite() { h } else { f64::NAN });
+            }
+            z = Some(values);
+        }
+        let dropped = lines_usable && lines.iter().flat_map(|(line, _)| line).any(|p| p[2].is_infinite());
+        let mut references = LineReferences::default();
+        if z.is_some() {
+            for (line, code) in &lines {
+                if !line.iter().any(|p| p[2].is_finite()) {
+                    continue;
+                }
+                match code {
+                    Some(code) => references.add(LineReferences::known(*code)),
+                    None => references.add(LineReferences::unknown()),
+                }
+            }
+        }
+        push(Family::Line, line_lod, geometry, z, references, dropped, lines_draw);
     }
     let Highest { lod: point_lod, parts: points, usable: points_usable, .. } = points;
     // Only those drawn: a point row kept without geometry draws no instance.
@@ -824,12 +1003,12 @@ pub(crate) fn object_rows(parts: ObjectParts, object: usize, counts: &mut Counts
             [p] => Geometry::Point(Coord::new(p[0], p[1])),
             many => Geometry::MultiPoint(coords(many)),
         });
-        push(Family::Point, point_lod, geometry, heights_differ(points.iter()), true);
+        push(Family::Point, point_lod, geometry, None, LineReferences::default(), heights_differ(points.iter()), true);
     }
     counts.no_footprint += usize::from(shapeless);
     counts.unusable_passed += usize::from(unusable);
     counts.unusable_lost += usize::from(lost);
-    ObjectRows { rows, z: heights.z, solid }
+    Ok(ObjectRows { rows, z: heights.z, solid })
 }
 
 /// An object's heights take in its children's: a building whose solids are all in its parts stands
@@ -966,12 +1145,19 @@ pub(crate) fn unique_names(names: Vec<String>) -> Vec<String> {
 /// The rows as layers: their fields typed as GeoJSON's are, so a city model's attribute reads like
 /// any. Those that draw something come first: a file named `.json` adds only the first layer, and
 /// the cap leaves out the last.
-fn layers(stem: &str, rows: Vec<Row>, built: &[Built], crs: Crs, counts: &mut Counts) -> Vec<(Dataset, ReadReport)> {
+fn layers(
+    stem: &str,
+    rows: Vec<Row>,
+    built: &[Built],
+    crs: Crs,
+    vertical: Option<crate::crs_block::CrsBlock>,
+    counts: &mut Counts,
+) -> Result<Vec<(Dataset, ReadReport)>> {
     // The objects whose parts stand with polygons of their own: their heights take in the parts'
     // (`raise_parents`), so standing too they would cover the lower parts with the tallest one.
     let carried: HashSet<&str> = rows
         .iter()
-        .filter(|r| r.family == Family::Polygon && r.geometry.is_some())
+        .filter(|r| r.family == Family::Polygon && r.geometry.is_some() && !r.unconverted)
         .filter_map(|r| built.get(r.object))
         .filter(|b| PARTS.contains(&b.ty.as_str()) && rises(b))
         .flat_map(|b| b.parent_ids.iter().map(String::as_str))
@@ -1006,10 +1192,12 @@ fn layers(stem: &str, rows: Vec<Row>, built: &[Built], crs: Crs, counts: &mut Co
             .collect(),
     );
     let mut out = Vec::with_capacity(total.min(MAX_LAYERS));
+    let (mut mixed_lines, mut datum_lines) = (0usize, 0usize);
     for (((ty, family), rows), name) in sorted.into_iter().zip(names) {
         // A layer of volumes stands on its base, when one of them has a height to stand by, unless
         // every one of them stands in its parts.
-        let drawn = || rows.iter().filter(|(r, _)| r.geometry.is_some());
+        // An object kept with no place in longitude/latitude draws nothing, so doesn't count.
+        let drawn = || rows.iter().filter(|(r, _)| r.geometry.is_some() && !r.unconverted);
         let standing = family == Family::Polygon
             && stands(&ty)
             && drawn().any(|(_, b)| rises(b))
@@ -1040,10 +1228,11 @@ fn layers(stem: &str, rows: Vec<Row>, built: &[Built], crs: Crs, counts: &mut Co
             }
         }
         let mut ds = Dataset::new(&name, kind, order.iter().filter_map(|&i| fields.get(i).cloned()).collect());
-        let z_dropped = rows.iter().filter(|(r, _)| r.z_dropped).count();
-        // What couldn't be converted can't come back by defining the projection again.
-        ds.crs_incomplete = rows.iter().any(|(r, _)| r.unconverted);
+        let z_dropped = rows.iter().filter(|(r, _)| r.z_dropped && r.family != Family::Line).count();
+        let infinite_z = rows.iter().filter(|(r, _)| r.z_dropped && r.family == Family::Line).count();
+        let mut references = LineReferences::default();
         for (row, b) in rows {
+            references.add(row.line_references);
             let mut attrs = vec![Value::Null; fields.len()];
             for (k, v) in &properties(b, row.lod.as_deref(), &renames) {
                 let i = schema.index(k);
@@ -1053,22 +1242,57 @@ fn layers(stem: &str, rows: Vec<Row>, built: &[Built], crs: Crs, counts: &mut Co
                     *slot = crate::io::coerce(Value::from_json(v), field.ty);
                 }
             }
-            ds.push_next(row.geometry, attrs);
+            let shape = match (row.geometry, row.line_z) {
+                (Some(g), Some(z)) => {
+                    let zm = Zm::new(Some(z), None).map_err(|e| DataError::Format(e.to_string()))?;
+                    Some(Shape::with_zm(g, zm).map_err(|e| DataError::Format(e.to_string()))?)
+                }
+                (g, None) => g.map(Shape::flat),
+                (None, Some(_)) => return Err(DataError::Format("city model line heights have no geometry".into())),
+            };
+            ds.push_next_shape(shape, attrs);
         }
         let mut report = ReadReport::default();
         if standing {
             report.extrusion = Some(crate::SuggestedExtrusion { height_field: HEIGHT.into(), base_field: BASE_HEIGHT.into() });
         }
         ds.crs = (crs != Crs::LonLat).then_some(crs);
+        ds.held_in = crs;
+        let (line_vertical, drop) = references.block(crs);
+        match drop {
+            Some(VerticalDrop::Mixed(n)) => mixed_lines += n,
+            Some(VerticalDrop::WrongDatum(n)) => datum_lines += n,
+            None => {}
+        }
+        ds.record_vertical(line_vertical.or_else(|| vertical.clone()));
         ds.drop_zm(&mut report, z_dropped);
+        ds.zm_dropped |= infinite_z > 0;
+        report.messages.count_infinite_zm(infinite_z as u64);
         out.push((ds, report));
+    }
+    if let Some((_, report)) = out.first_mut() {
+        let mut parts = Vec::new();
+        if mixed_lines > 0 {
+            parts.push(format!("{mixed_lines} retained lines name different or unrecognised vertical systems"));
+        }
+        if datum_lines > 0 {
+            parts.push(format!(
+                "{datum_lines} retained lines have ellipsoidal heights in a different datum than the chosen horizontal system"
+            ));
+        }
+        if !parts.is_empty() {
+            report.messages.push(crate::raster::wkt::vertical_dropped(&parts.join("; ")));
+        }
     }
     if total > MAX_LAYERS
         && let Some((_, report)) = out.first_mut()
     {
-        report.messages.push(format!("{} of {total} layers are left out: only the first {MAX_LAYERS} are read", total - MAX_LAYERS));
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedOverLimit,
+            format!("{} of {total} layers are left out: only the first {MAX_LAYERS} are read", total - MAX_LAYERS),
+        ));
     }
-    out
+    Ok(out)
 }
 
 /// Some of a set's names, for a notice, and how many more there are.
@@ -1081,24 +1305,35 @@ fn listed(names: &BTreeSet<String>) -> String {
 }
 
 /// One notice per kind, with a count.
-pub(crate) fn messages(c: &Counts) -> Vec<String> {
+pub(crate) fn messages(c: &Counts) -> Vec<crate::loss::Note> {
+    use crate::loss::{LossCode as L, Note};
     let mut out = Vec::new();
-    let mut say = |n: usize, text: String| {
+    // Each a loss with its code, so --strict, Python and MCP see it; `None` for what isn't one.
+    let mut say = |n: usize, code: Option<L>, text: String| {
         if n > 0 {
-            out.push(text);
+            out.push(match code {
+                Some(code) => Note::loss(code, text),
+                None => text.into(),
+            });
         }
     };
-    say(c.skipped, format!("{} city objects couldn't be read and are left out", c.skipped));
+    say(c.skipped, Some(L::DroppedFeature), format!("{} city objects couldn't be read and are left out", c.skipped));
     say(
         c.footprints,
+        Some(L::ApproximatedMultipatch),
         format!(
             "{} 3D city objects are drawn as their footprints, with their lowest and highest Z in z_min and z_max, the difference in height, and in base_height how far their lowest point is above the lowest point of the topmost object they are part of (0 for that object)",
             c.footprints
         ),
     );
-    say(c.wall_hulls, format!("{} city objects with no faces seen from above are drawn as the outline of their points", c.wall_hulls));
+    say(
+        c.wall_hulls,
+        Some(L::ApproximatedMultipatch),
+        format!("{} city objects with no faces seen from above are drawn as the outline of their points", c.wall_hulls),
+    );
     say(
         c.unmerged,
+        Some(L::ApproximatedMultipatch),
         if cfg!(target_arch = "wasm32") {
             format!("{} city objects are drawn as the outline of their points (the desktop app draws their footprints)", c.unmerged)
         } else {
@@ -1107,6 +1342,7 @@ pub(crate) fn messages(c: &Counts) -> Vec<String> {
     );
     say(
         c.capped,
+        Some(L::ApproximatedMultipatch),
         format!(
             "{} city objects have a geometry of more than {MAX_FACES} faces, past which faces aren't merged: they are drawn as the outline of their points",
             c.capped
@@ -1114,6 +1350,7 @@ pub(crate) fn messages(c: &Counts) -> Vec<String> {
     );
     say(
         c.no_footprint,
+        Some(L::DroppedGeometry),
         format!(
             "{} city objects have a shape that can't be drawn (a footprint whose points don't outline an area, fewer than three or all on one line, or points whose X or Y isn't a finite number or is too large): the shape is kept without geometry",
             c.no_footprint
@@ -1121,6 +1358,7 @@ pub(crate) fn messages(c: &Counts) -> Vec<String> {
     );
     say(
         c.unusable_passed,
+        Some(L::DroppedGeometry),
         format!(
             "{} city objects have a geometry whose X or Y can't be drawn (not a finite number, or too large), left out: they are drawn from another of their geometries or levels of detail",
             c.unusable_passed
@@ -1128,37 +1366,50 @@ pub(crate) fn messages(c: &Counts) -> Vec<String> {
     );
     say(
         c.unusable_lost,
+        Some(L::DroppedGeometry),
         format!(
             "{} city objects have a line whose X or Y can't be drawn (not a finite number, or too large), left out: what is kept of their lines draws nothing",
             c.unusable_lost
         ),
     );
-    say(c.no_geometry, format!("{} city objects have no geometry of their own: they are kept without geometry", c.no_geometry));
+    say(c.no_geometry, None, format!("{} city objects have no geometry of their own: they are kept without geometry", c.no_geometry));
     say(
         c.bad_geometries,
+        Some(L::DroppedGeometry),
         format!("{} geometries of city objects have vertex indexes that can't be read and are left out", c.bad_geometries),
     );
-    say(c.bad_attributes, format!("{} city objects have attributes that aren't names and values, which are left out", c.bad_attributes));
-    say(c.addresses, format!("the addresses of {} city objects are left out", c.addresses));
-    say(c.dropped_rings, format!("{} rings with fewer than three different points are left out", c.dropped_rings));
+    say(
+        c.bad_attributes,
+        Some(L::DroppedValue),
+        format!("{} city objects have attributes that aren't names and values, which are left out", c.bad_attributes),
+    );
+    say(c.addresses, Some(L::DroppedValue), format!("the addresses of {} city objects are left out", c.addresses));
+    say(c.dropped_rings, Some(L::DroppedRing), format!("{} rings with fewer than three different points are left out", c.dropped_rings));
     say(
         c.instances,
+        Some(L::ApproximatedMultipatch),
         format!(
-            "{} geometry instances are drawn as a point at their reference point, with no height: their shape isn't placed (it is in another file, it or its matrix can't be read, or placing every instance would cost many times the file)",
+            "{} geometry instances are drawn as a point at their reference point, with no height: their shape isn't placed (its template or prototype is missing, in another file, can't be read or draws nothing; its matrix is missing or can't be read; its placed point isn't a finite number; or placing every instance would cost many times the file)",
             c.instances
         ),
     );
-    say(c.tin_reliefs, format!("{} TINRelief objects aren't drawn and are left out", c.tin_reliefs));
     say(
-        c.unconverted,
-        format!("{} city objects have coordinates outside their coordinate system: they are kept without geometry", c.unconverted),
+        c.nested_instances,
+        Some(L::DroppedGeometry),
+        format!("{} implicit geometries inside a prototype aren't placed", c.nested_instances),
     );
+    say(c.tin_reliefs, Some(L::DroppedFeature), format!("{} TINRelief objects aren't drawn and are left out", c.tin_reliefs));
+    if let Some(note) = c.beyond.clone() {
+        say(1, None, note);
+    }
     say(
         c.bad_heights,
+        Some(L::DroppedValue),
         format!("{} city objects have heights that aren't finite numbers, which z_min, z_max and height leave out", c.bad_heights),
     );
     say(
         c.height_overflows,
+        Some(L::DroppedValue),
         format!(
             "{} city objects have Z values too far apart for their difference to be a number: their height or base_height is left empty",
             c.height_overflows
@@ -1166,6 +1417,7 @@ pub(crate) fn messages(c: &Counts) -> Vec<String> {
     );
     say(
         c.parent_rounds,
+        Some(L::ApproximatedMultipatch),
         format!(
             "parent chains go deeper than {} levels: the heights of some parents don't take in all their descendants'",
             c.parent_rounds
@@ -1173,6 +1425,7 @@ pub(crate) fn messages(c: &Counts) -> Vec<String> {
     );
     say(
         c.ground_rounds,
+        Some(L::ApproximatedMultipatch),
         format!(
             "parent chains go deeper than {} levels: some parts' base_height is measured from a parent, not from the topmost object they are part of",
             c.ground_rounds
@@ -1180,21 +1433,27 @@ pub(crate) fn messages(c: &Counts) -> Vec<String> {
     );
     say(
         c.unknown_parents,
+        Some(L::ApproximatedMultipatch),
         format!(
             "{} city objects name a parent that isn't in the file or couldn't be read: their base_height leaves it out",
             c.unknown_parents
         ),
     );
+    // A loss, as the places are kept but don't draw.
+    out.extend(c.crs.and_then(|crs| crate::io::kept_unplaced_note("city objects", c.unconverted, c.all_unconverted, crs)));
     if !c.unknown.is_empty() {
-        out.push(format!("geometries of unknown types are left out: {}", listed(&c.unknown)));
+        out.push(Note::loss(L::DroppedGeometry, format!("geometries of unknown types are left out: {}", listed(&c.unknown))));
     }
     if !c.renamed.is_empty() {
-        out.push(format!("attributes renamed with a number, as these fields are the reader's own: {}", listed(&c.renamed)));
+        out.push(Note::loss(
+            L::ChangedFieldName,
+            format!("attributes renamed with a number, as these fields are the reader's own: {}", listed(&c.renamed)),
+        ));
     }
     if !c.cased.is_empty() {
-        out.push(format!(
-            "attributes renamed with a number, as another of their layer has the same name in another case: {}",
-            listed(&c.cased)
+        out.push(Note::loss(
+            L::ChangedFieldName,
+            format!("attributes renamed with a number, as another of their layer has the same name in another case: {}", listed(&c.cased)),
         ));
     }
     out

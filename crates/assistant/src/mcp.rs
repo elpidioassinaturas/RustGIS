@@ -12,7 +12,8 @@
 //! network use left is drawing web tile layers that the project the user opened already has.
 
 use rustgis_engine::Session;
-use rustgis_engine::policy::{AgentAccess, Effects, Outcome, Permit, Scope};
+use rustgis_engine::data::cmd_error::CmdError;
+use rustgis_engine::policy::{AgentAccess, AssistantAccess, Effects, Permit, Scope};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -25,29 +26,44 @@ pub const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// The most messages one batch may hold.
 pub const MAX_BATCH: usize = 16;
 
-/// The largest map image `view_map` draws (pixels a side).
-const MAX_VIEW: f64 = 2048.0;
-
 /// The longest a screen snapshot waits for the map to finish drawing (seconds), and the default.
 pub const MAX_SNAPSHOT_WAIT: f64 = 30.0;
 const SNAPSHOT_WAIT: f64 = 5.0;
 
-/// What the model is told about the server when it connects.
+/// What the model is told about the server when it connects, around the namespace index
+/// ([`namespaces`]). With the desktop relay's [`LIVE`] block it stays under 3,500 characters:
+/// some clients cut a server's instructions at 4,096. Say here only what the tool descriptions
+/// don't.
 const INSTRUCTIONS: &str = "RustGIS is a desktop GIS. This server holds one RustGIS project in memory and acts on it.\n\
-- list_layers shows the map. view_map shows it as an image: look after changing it. snapshot adds the view's extent and scale, and can save the image.\n\
-- Every action is a command: search_commands finds one, run_command runs it (navigation, layers, symbology, labels, selection, editing, layouts, export…). run runs several commands at once, as one undo step.\n\
-- Geoprocessing: search_tools, then describe_tool for its parameters, then run_tool; its output is a new layer, or a standalone table.\n\
-- read_features reads attribute rows of a layer or a standalone table, with a where clause.\n\
-- search_docs and read_doc look things up in the RustGIS documentation.\n\
+- list_layers shows the project. view_map shows the map as an image: look after changing it.\n\
+- Every action is a command: run_command runs one by id, run runs several as one undo step. Run a command you know; search_commands finds others by words, with their keys. An unknown id is refused with the closest ids, and a key the command doesn't read is refused with the keys it reads, so a wrong guess changes nothing.\n\
+- Commands by namespace: ";
+const INSTRUCTIONS_END: &str = "\n\
+- Geoprocessing: search_tools, then run_tool; the output is a new layer or a standalone table.\n\
+- Read every result's notices and losses. A notice that something was ignored means the call ran without it: apply only what remains. For an assumed.* loss code, ask the user rather than guess. After a failed call, check the project state before retrying a change.\n\
+- File paths: a command's path may start with ~ (the home folder) or be relative to the saved project's folder; with the project not saved yet, in other file parameters and in plugin commands, give a full path.\n\
+- Reproducible work: gp.historyScript gives the geoprocessing run so far as a Python script (path writes it to a file); project.sessionScript gives every change the session made as a script.\n\
+- Skills are step-by-step guides for kinds of task. search_docs finds them with the documentation; read_doc reads one as page skills/<name> (also MCP resources rustgis://skills/<name> and prompts).\n\
 Open data with the layer.addData command ({\"path\": …}) and save with project.saveAs ({\"path\": \"*.rgis\"}); \
-file and network access works only when the server was started with --yes.";
+the server checks access before running operations.";
+
+/// The commands' namespaces with how many commands each has (`edit.* 52, layer.* 91, …`), from
+/// the registry, leaving out what command search leaves out.
+fn namespaces(s: &Session) -> String {
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for c in s.registry.commands.iter().filter(|c| tools::searchable(s, c)) {
+        let ns = c.id.split_once('.').map_or(c.id, |(ns, _)| ns);
+        *counts.entry(ns).or_default() += 1;
+    }
+    counts.into_iter().map(|(ns, n)| format!("{ns}.* {n}")).collect::<Vec<_>>().join(", ")
+}
 
 /// Added to [`INSTRUCTIONS`] on the desktop app's relay, where the session is the user's own.
 const LIVE: &str = "\nThis is the project the user has open in RustGIS, and they watch the map change as you work.\n\
 - Call list_layers before acting on a project you haven't seen; name layers in your commands rather than relying on the one the user has selected.\n\
 - Call view_map after any visual change and check it before you say it worked.\n\
 - Each command is a step in the user's own undo history; don't undo what you didn't do.\n\
-- Replacing the project (project.new, project.open…) is the user's to do.\n\
+- The desktop app sets what can run without asking. When a call waits for approval, let the user answer in RustGIS.\n\
 - A long geoprocessing run keeps the app busy: say what you are about to run first.";
 
 /// The server: the session's access policy. The session itself is the caller's.
@@ -64,6 +80,8 @@ pub struct Server {
     /// user's own automation (scripts, tasks, models, plugin commands and management) included,
     /// as from a scripting console.
     pub full_access: bool,
+    /// Explicit access level for a standalone stdio server. Approvals require the desktop app.
+    pub access_level: Option<AssistantAccess>,
 }
 
 impl Default for Server {
@@ -81,6 +99,19 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 /// MCP's code for a resource that doesn't exist.
 const RESOURCE_NOT_FOUND: i64 = -32002;
+
+/// What a program sets to true in a `tools/call`'s `_meta` to have a command's result whole
+/// ([`tools::Reply::Whole`]), and the experimental capability that says the server reads it.
+/// Only `run_command` and `run_tool` do, and `view_map`, which gives what drawing it said apart. It
+/// changes the reply's form, nothing the call may do. No tool's description or instructions name it,
+/// so a model isn't told of it; a client that sends it asks for up to [`tools::MAX_WHOLE`] itself.
+pub(crate) const PROGRAM: &str = "rustgis/program";
+
+/// How a `tools/call` with `params` is replied to.
+fn reply_form(params: &Value) -> tools::Reply {
+    let whole = params.get("_meta").and_then(|m| m.get(PROGRAM)) == Some(&Value::Bool(true));
+    if whole { tools::Reply::Whole } else { tools::Reply::Budget(tools::DEFAULT_OUTPUT_TOKENS) }
+}
 
 /// Binds an ingress request to its complete-message position, independently of wire ids.
 /// Count batch entries before filtering; an unbatched message always uses position zero.
@@ -100,7 +131,7 @@ pub(crate) struct ArchiveBatch {
     position: usize,
     batch: bool,
     replies: Vec<Value>,
-    pending: Option<(Value, tools::CommandCompletion)>,
+    pending: Option<(Value, tools::CommandCompletion, tools::Reply)>,
     ahead: Option<rustgis_engine::cmd::reads::ReadAhead>,
     /// Successful explicit selections in the current uninterrupted execution segment.
     picked: bool,
@@ -120,9 +151,9 @@ impl ArchiveBatch {
     }
     /// The command's reply reports changes made from the moment it actually runs, not from its
     /// admission: the queue may run user work or other reads first.
-    pub(crate) fn begin_landing(&mut self, s: &Session) {
-        if let Some((_, completion)) = &mut self.pending {
-            *completion = tools::CommandCompletion::capture(s);
+    pub(crate) fn begin_landing(&mut self, s: &mut Session) {
+        if let Some((_, completion, _)) = &mut self.pending {
+            completion.resume(s);
         }
     }
     pub(crate) fn finish(mut self, s: &mut Session, result: Result<Value, String>) -> ArchiveStep {
@@ -147,8 +178,8 @@ impl ArchiveBatch {
     }
     fn finish_pending(&mut self, s: &mut Session, result: Result<Value, String>) {
         self.picked = false;
-        if let Some((id, completion)) = self.pending.take() {
-            self.replies.push(archive_reply(id, completion.finish(s, result)));
+        if let Some((id, completion, form)) = self.pending.take() {
+            self.replies.push(archive_reply(id, completion.finish(s, result, form)));
         }
     }
     fn advance(mut self, s: &mut Session) -> ArchiveStep {
@@ -161,29 +192,30 @@ impl ArchiveBatch {
                     return None;
                 }
                 let (name, args) = tool_request(msg.get("params")?).ok()?;
-                if name != "run_command"
-                    || !matches!(
-                        args.get("command").and_then(Value::as_str).map(str::trim),
-                        Some("map.reloadTiles" | "map.repairTiles" | "table.statistics" | "edit.previewShapeConversion" | "layer.sizeBy")
-                    )
-                {
+                if name != "run_command" {
                     return None;
                 }
-                Some((id.clone(), ToolCall { id: request.clone(), name: name.into(), args }))
+                let command = args.get("command").and_then(Value::as_str)?.trim();
+                let params = args.get("params").unwrap_or(&Value::Null);
+                if !s.starts_in_background(command, params, rustgis_engine::BackgroundCaller::Mcp) {
+                    return None;
+                }
+                Some((id.clone(), ToolCall { id: request.clone(), name: name.into(), args }, reply_form(msg.get("params")?)))
             })();
-            if let Some((id, call)) = archive {
+            if let Some((id, call, form)) = archive {
                 let permit = self.permits.iter().position(|(key, _)| key == &request).map(|i| self.permits.remove(i).1);
-                let completion = tools::CommandCompletion::capture(s);
+                let mut completion = tools::CommandCompletion::capture(s);
                 let admitted = tools::policy_call(&call)
                     .and_then(|call| call.ok_or_else(|| "missing archive adapter".to_string()))
                     .and_then(|call| s.start_scoped_archive_read(self.scope.clone(), &call, permit));
                 match admitted {
                     Ok(ahead) => {
-                        self.pending = Some((id, completion));
+                        completion.prepared(s);
+                        self.pending = Some((id, completion, form));
                         self.ahead = Some(ahead);
                         return ArchiveStep::Read(Box::new(self));
                     }
-                    Err(error) => self.replies.push(archive_reply(id, completion.finish(s, Err(error)))),
+                    Err(error) => self.replies.push(archive_reply(id, completion.finish(s, Err(error), form))),
                 }
             } else if let Some(reply) = self.server.handle_value(s, &msg, &self.scope, &mut self.permits, &request) {
                 if reply.get("error").is_none() && reply.pointer("/result/isError") == Some(&Value::Bool(false)) {
@@ -210,18 +242,31 @@ impl ArchiveBatch {
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn archive_reply(id: Value, result: Result<String, String>) -> Value {
-    let (text, failed) = match result {
-        Ok(text) => (text, false),
-        Err(error) => (error, true),
+    let result = match result {
+        Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
+        Err(error) => failed(&error.into(), false),
     };
-    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":failed}})
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+/// A failed call's result: the error as text, and its parts for a program. A script's error is JSON
+/// already: they go beside what it holds.
+pub(crate) fn failed(error: &CmdError, script_answer: bool) -> Value {
+    let parts = match serde_json::from_str(error) {
+        Ok(Value::Object(mut answer)) if script_answer => {
+            answer.extend(error.details());
+            answer.into()
+        }
+        _ => error.to_json(),
+    };
+    json!({"content": [{"type": "text", "text": error.message()}], "isError": true, "structuredContent": parts})
 }
 
 impl Server {
     /// A server with the built-in skills. `rustgis-cli mcp` and the desktop's relay replace them
     /// with the skills switched on (`skills::installed`): the user's, the plugins' and shared ones.
     pub fn new(allow_access: bool) -> Self {
-        Self { allow_access, skills: crate::skills::built_in(), users_project: false, full_access: false }
+        Self { allow_access, skills: crate::skills::built_in(), users_project: false, full_access: false, access_level: None }
     }
 
     /// Handles one message (a line of JSON): the reply to send, or `None` for a notification or
@@ -328,21 +373,25 @@ impl Server {
         request: &str,
     ) -> Result<Value, RpcError> {
         match method {
-            "initialize" => Ok(initialize(params, &self.instructions())),
+            "initialize" => Ok(initialize(params, &self.instructions(s))),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": tool_list()})),
             "tools/call" => {
                 let (name, args) = tool_request(params)?;
                 let permit = permits.iter().position(|(id, _)| id == request).map(|i| permits.remove(i).1);
-                Ok(self.call_tool(s, name, args, scope.clone(), permit, request))
+                Ok(self.call_tool(s, name, args, scope.clone(), permit, request, reply_form(params)))
             }
-            "resources/list" => Ok(json!({"resources": resource_list()})),
+            "resources/list" => Ok(json!({"resources": self.resource_list()})),
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).ok_or((INVALID_PARAMS, "uri is required".to_string()))?;
-                let page =
-                    uri.strip_prefix("rustgis://docs/").and_then(docs::page).ok_or((RESOURCE_NOT_FOUND, format!("no resource '{uri}'")))?;
-                Ok(json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": page.text}]}))
+                // A skill's body, or a documentation page.
+                let text = match uri.strip_prefix("rustgis://skills/") {
+                    Some(name) => self.skills.iter().find(|s| s.name == name).map(|s| s.body.clone()),
+                    None => uri.strip_prefix("rustgis://docs/").and_then(docs::page).map(|p| p.text.to_string()),
+                }
+                .ok_or((RESOURCE_NOT_FOUND, format!("no resource '{uri}'")))?;
+                Ok(json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}))
             }
             // Skills, as prompts: a client offers them to its user, or reads them for its model.
             "prompts/list" => Ok(
@@ -360,17 +409,37 @@ impl Server {
     }
 
     /// Runs a tool; failures are results the model reads (`isError`), not protocol errors.
-    fn call_tool(&self, s: &mut Session, name: &str, args: Value, scope: Scope, permit: Option<Permit>, request: &str) -> Value {
-        let text = |t: String, is_error: bool| json!({"content": [{"type": "text", "text": t}], "isError": is_error});
+    fn call_tool(
+        &self,
+        s: &mut Session,
+        name: &str,
+        args: Value,
+        scope: Scope,
+        permit: Option<Permit>,
+        request: &str,
+        form: tools::Reply,
+    ) -> Value {
         let call = ToolCall { id: request.into(), name: name.into(), args: args.clone() };
         let result = match name {
             "view_map" => {
-                let result = (|| {
-                    let engine = tools::policy_call(&call)?.ok_or("missing view adapter")?;
-                    let owned = s.defer(scope, &engine, permit)?;
-                    s.finish_deferred(owned, |s| view_map(s, &args))?
-                })();
-                return result.unwrap_or_else(|e| text(e, true));
+                let (drawn, notices, losses) = tools::saying(s, |s| tools::view_map(s, &call, scope, permit));
+                return match drawn {
+                    Ok((caption, image)) => {
+                        let mut reply = json!({
+                            "content": [
+                                {"type": "image", "data": image.base64(), "mimeType": "image/png"},
+                                {"type": "text", "text": caption},
+                            ],
+                            "isError": false,
+                        });
+                        // A program has what drawing it said apart, with the losses' codes.
+                        if form == tools::Reply::Whole {
+                            reply["structuredContent"] = json!({"notices": notices, "losses": losses});
+                        }
+                        reply
+                    }
+                    Err(e) => failed(&e.into(), false),
+                };
             }
             "snapshot" => {
                 let admitted = (|| {
@@ -378,13 +447,15 @@ impl Server {
                     let owned = s.defer(scope.clone(), &engine, permit)?;
                     s.finish_deferred(owned, |s| self.snapshot(s, &args, &scope))?
                 })();
-                return admitted.unwrap_or_else(|e| text(e, true));
+                return admitted.unwrap_or_else(|e: String| failed(&e.into(), false));
             }
+            "search_docs" | "read_doc" if permit.is_none() => tools::run_docs(s, &call, scope, &self.skills),
+            "run_command" | "run_tool" if form == tools::Reply::Whole => tools::run_whole(s, &call, scope, permit),
             _ => tools::run(s, &call, scope, permit),
         };
         match result {
-            Ok(t) => text(t, false),
-            Err(e) => text(e, true),
+            Ok(t) => json!({"content": [{"type": "text", "text": t}], "isError": false}),
+            Err(e) => failed(&e, name == "run"),
         }
     }
 
@@ -405,35 +476,64 @@ impl Server {
     }
 
     /// What the model is told about the server when it connects.
-    pub fn instructions(&self) -> String {
-        if self.users_project { format!("{INSTRUCTIONS}{LIVE}") } else { INSTRUCTIONS.to_string() }
-    }
-
-    /// Why this server won't run a call, if it won't. With [`Server::full_access`] there is no
-    /// refusal at all, by design: the user opted in to agents doing anything they could, project
-    /// commands, files and the network included. A refusal added below is lifted by it too, so a
-    /// rule that must hold even then belongs before this check.
-    pub fn refusal(&self, s: &Session, call: &ToolCall) -> Option<String> {
-        match tools::policy_call(call) {
-            Err(e) => Some(e),
-            Ok(None) => None,
-            Ok(Some(call)) => match s.review(&self.scope(s), &call) {
-                Outcome::Allowed => None,
-                Outcome::NeedsApproval(p) => Some(p.review().why.clone()),
-                Outcome::Refused(e) => Some(e),
-            },
+    pub fn instructions(&self, s: &Session) -> String {
+        let base = format!("{INSTRUCTIONS}{}{INSTRUCTIONS_END}", namespaces(s));
+        if self.users_project {
+            format!("{base}{LIVE}")
+        } else if let Some(level) = self.access_level {
+            let mut text = format!(
+                "{base}\nThis server uses the access level selected at startup. It refuses operations that need interactive approval."
+            );
+            // Project folder access needs full paths to name files in its folder.
+            if level == AssistantAccess::ProjectFolder
+                && let Ok(folder) = s.assistant_project_folder()
+            {
+                text.push_str(&format!(
+                    " Adding data from files in {} and exporting to new files there run; give full paths. Overwriting, hidden files and files elsewhere are refused.",
+                    json!(folder.to_string_lossy())
+                ));
+            }
+            text
+        } else {
+            base
         }
     }
+
     /// Captures this server's named ingress; nested work inherits it through Session::run.
     fn scope(&self, s: &Session) -> Scope {
-        let access = if self.full_access {
+        let access = if let Some(level) = self.access_level {
+            AgentAccess::Level(level)
+        } else if self.full_access {
             AgentAccess::Full
         } else if self.allow_access {
-            AgentAccess::Allow
+            if self.users_project { AgentAccess::Allow } else { AgentAccess::CliYes }
         } else {
             AgentAccess::Refuse
         };
         Scope::agent(access, self.users_project, "stdio", s.actor.clone(), Arc::new(FixedLive))
+    }
+
+    /// The documentation pages and the skills, as resources a client can read for its model.
+    fn resource_list(&self) -> Vec<Value> {
+        let docs = docs::PAGES.iter().map(|p| {
+            json!({
+                "uri": format!("rustgis://docs/{}", p.path),
+                "name": p.path,
+                "title": p.title(),
+                "description": format!("RustGIS documentation: {} ({})", p.title(), p.url()),
+                "mimeType": "text/markdown",
+            })
+        });
+        let skills = self.skills.iter().map(|s| {
+            json!({
+                "uri": format!("rustgis://skills/{}", s.name),
+                "name": format!("skills/{}", s.name),
+                "title": s.name,
+                "description": format!("RustGIS skill: {}", s.description),
+                "mimeType": "text/markdown",
+            })
+        });
+        docs.chain(skills).collect()
     }
 }
 
@@ -457,48 +557,51 @@ fn initialize(params: &Value, instructions: &str) -> Value {
     let version = VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(VERSIONS[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}, "prompts": {"listChanged": false}},
+        "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}, "prompts": {"listChanged": false},
+            "experimental": {PROGRAM: {}}},
         "serverInfo": {"name": "rustgis", "title": "RustGIS", "version": env!("CARGO_PKG_VERSION")},
         "instructions": instructions,
     })
 }
 
-/// The tools this server adds to the assistant's.
-const TOOL_NAMES: &[&str] = &["view_map", "run", "snapshot"];
+/// The tool this server adds to the assistant's.
+const TOOL_NAMES: &[&str] = &["snapshot"];
+
+/// The tools a client that loads tool definitions only when needed (Claude Code) should load at
+/// the start, through `_meta`: without them an agent spends calls loading RustGIS's own tools.
+/// Other clients ignore `_meta`.
+const ALWAYS_LOAD: &[&str] = &["run_command", "run", "search_commands", "list_layers", "view_map"];
 
 /// Tools that only look: list, search, read, view. A snapshot can be saved over a file.
 fn read_only(name: &str) -> bool {
     !matches!(name, "run_command" | "run_tool" | "run" | "snapshot")
 }
 
+/// The tools `tools/list` offers: the assistant's, with MCP's own wording where the server's
+/// rules differ, and MCP's own tool (`snapshot`).
 fn tool_list() -> Vec<Value> {
     let mut out: Vec<Value> = tools::defs()
         .into_iter()
         .map(|d| {
             let description = match d.name {
-                "run_command" => "Run a RustGIS command by id with JSON parameters (see search_commands for ids and parameters). Each run is one undo step (edit.undo undoes it). Commands that read or write files or use the network run only when the server was started with --yes.".to_string(),
+                "run_command" => "Run a RustGIS command by id with JSON parameters, e.g. {\"command\": \"layer.zoomTo\", \"params\": {\"layer\": \"Cities\"}} (search_commands finds ids and their keys). Each run that changes the project is one undo step (edit.undo undoes it). Use project.needsAttention to find what needs attention in the project (missing or unreadable layer sources, and layers whose features Check Geometry flagged as invalid this session, one row per layer with a count), with what to do and the actions that fix it; attention.features lists a row's flagged features a page at a time, each with actions that take that one feature by its row, id and fingerprint; attention.exclude says features (by fingerprint) or a whole layer need no attention, with a required reason the user gave, saved with the project and undoable; attention.include takes that back and attention.exclusions lists them. File and network commands follow the desktop access level and approval prompts, or the standalone server's --access level (or legacy --yes grant). A notice that reports lost data with a loss code is also in the result's losses, as {code, kind, text, action}; for an assumed.* code, ask the user rather than guess. A call with a key the command doesn't read is refused and changes nothing; its error names the key and lists the command's parameters.".to_string(),
                 "read_doc" => {
                     let pages: Vec<&str> = docs::PAGES.iter().map(|p| p.path).collect();
-                    format!("Read a RustGIS documentation page or section as Markdown. Use next_offset to continue budgeted results. Pages: {}.", pages.join(", "))
+                    format!("Read a RustGIS documentation page or section as Markdown, or a skill (a step-by-step guide) as page skills/<name>. Use next_offset to continue budgeted results. Pages: {}.", pages.join(", "))
                 }
+                "search_docs" => "Search the RustGIS documentation (user guide, command line, plugins, installation…) and the skills (step-by-step guides, pages skills/<name>) by words. Returns the best matching sections: page, section, address and a snippet; read_doc reads one.".to_string(),
                 _ => d.description.to_string(),
             };
-            json!({"name": d.name, "description": description, "inputSchema": d.schema, "annotations": annotations(d.name)})
+            let mut tool = json!({"name": d.name, "description": description, "inputSchema": d.schema, "annotations": annotations(d.name)});
+            if ALWAYS_LOAD.contains(&d.name) {
+                tool["_meta"] = json!({"anthropic/alwaysLoad": true});
+            }
+            tool
         })
         .collect();
     out.push(json!({
-        "name": "run",
-        "description": "Run several RustGIS commands in one call, as one undo step: a script with one `command-id {json}` per line (# starts a comment), e.g. `map.basemap {\"name\": \"ocean\"}`. A failing line stops the script, nothing it did to the project is kept (a file an earlier line wrote stays written), and the error names the line. Returns {success, result (the last command's), lines, layersAdded, notices, error, duration_s}. Each line follows the same rules as run_command.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"script": {"type": "string", "description": "One command per line: id {json}"}},
-            "required": ["script"]
-        },
-        "annotations": annotations("run"),
-    }));
-    out.push(json!({
         "name": "snapshot",
-        "description": "The map as a PNG image with JSON metadata (mode, size, lon/lat extent, centre, scale, projection, render_settled). mode \"screen\" is exactly what the user sees in the RustGIS window, after waiting up to wait_s for drawing and tiles to finish (desktop app relay only); \"render\" draws the same layers, view and styling offscreen at max_width, which works while the window is hidden; \"auto\" (default) captures the screen when the map is on it. save_path also writes the PNG to a file (needs --yes).",
+        "description": "The map as a PNG image with JSON metadata (mode, size, lon/lat extent, centre, scale, projection, render_settled, and, when an offscreen render says what it drew otherwise, notices and losses). mode \"screen\" is exactly what the user sees in the RustGIS window, after waiting up to wait_s for drawing and tiles to finish (desktop app relay only); \"render\" draws the same layers, view and styling offscreen at max_width, which works while the window is hidden; \"auto\" (default) captures the screen when the map is on it. save_path writes the PNG to a file and follows the desktop access level and approval prompts, or the standalone server's --access level (or legacy --yes grant).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -511,18 +614,6 @@ fn tool_list() -> Vec<Value> {
         },
         "annotations": annotations("snapshot"),
     }));
-    out.push(json!({
-        "name": "view_map",
-        "description": "The map as it looks now, as a PNG image: look after changing it. The current view, at a size of your choosing (default 1024 x 640).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "width": {"type": "integer", "description": "Pixels (64 to 2048)"},
-                "height": {"type": "integer", "description": "Pixels (64 to 2048)"}
-            }
-        },
-        "annotations": annotations("view_map"),
-    }));
     out
 }
 
@@ -530,50 +621,6 @@ fn annotations(name: &str) -> Value {
     let ro = read_only(name);
     // Commands can delete features, overwrite files and replace the project.
     json!({"readOnlyHint": ro, "destructiveHint": !ro, "idempotentHint": ro, "openWorldHint": !ro})
-}
-
-fn resource_list() -> Vec<Value> {
-    docs::PAGES
-        .iter()
-        .map(|p| {
-            json!({
-                "uri": format!("rustgis://docs/{}", p.path),
-                "name": p.path,
-                "title": p.title(),
-                "description": format!("RustGIS documentation: {} ({})", p.title(), p.url()),
-                "mimeType": "text/markdown",
-            })
-        })
-        .collect()
-}
-
-fn view_map(s: &mut Session, a: &Value) -> Result<Value, String> {
-    use base64::Engine;
-    let size = |k: &str, default: f64| a.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(default).clamp(64.0, MAX_VIEW);
-    let (w, h) = (size("width", 1024.0), size("height", 640.0));
-    let png = rustgis_engine::cmd::share::map_png(s, Some(w), Some(h), None)?;
-    let m = s.map();
-    let c = m.center_lonlat();
-    let caption = format!(
-        "Map \"{}\", {} layers, centre {:.4}, {:.4} (lon, lat), scale 1:{:.0}, {w:.0} x {h:.0} px.",
-        m.name,
-        m.layers.len(),
-        c.x,
-        c.y,
-        m.scale()
-    );
-    Ok(json!({
-        "content": [
-            {"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(png), "mimeType": "image/png"},
-            {"type": "text", "text": caption},
-        ],
-        "isError": false,
-    }))
-}
-
-/// Where a snapshot is to be saved, if anywhere.
-fn save_path(a: &Value) -> Option<&str> {
-    a.get("save_path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty())
 }
 
 /// How long a screen snapshot may wait for drawing to finish (`wait_s`, clamped).
@@ -584,22 +631,24 @@ pub fn snapshot_wait(a: &Value) -> f64 {
 /// A `snapshot` drawn offscreen at `max_width` in the view's shape, with `note` saying why when it
 /// was asked of the screen.
 pub(crate) fn render_snapshot_checked(s: &mut Session, a: &Value, note: Option<&str>, scope: &Scope) -> Result<Value, String> {
-    let asked = a.get("max_width").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(1024.0).clamp(64.0, MAX_VIEW);
+    let asked = a.get("max_width").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(1024.0).clamp(64.0, tools::MAX_VIEW);
     // The view's shape, so the image shows what the window does: a very tall view is narrowed
     // to fit rather than squashed.
     let (vw, vh) = s.view_size;
     let shape = if vw >= 1.0 && vh >= 1.0 { vh / vw } else { 0.625 };
-    let width = asked.min(MAX_VIEW / shape.max(f64::MIN_POSITIVE)).max(64.0);
-    let height = (width * shape).clamp(64.0, MAX_VIEW);
-    let png = rustgis_engine::cmd::share::map_png(s, Some(width), Some(height), None)?;
+    let width = asked.min(tools::MAX_VIEW / shape.max(f64::MIN_POSITIVE)).max(64.0);
+    let height = (width * shape).clamp(64.0, tools::MAX_VIEW);
+    let (png, notices, losses) = tools::saying(s, |s| rustgis_engine::cmd::share::map_png(s, Some(width), Some(height), None));
+    let png = png?;
     // Tiles still on their way are missing from it.
     let settled = rustgis_engine::render::rustgis_tiles::cache::in_flight() == 0;
-    snapshot_result_checked(s, &png, "render", settled, a, note, scope)
+    snapshot_result_checked(s, &png, "render", settled, a, note, (notices, losses), scope)
 }
 
 /// A `snapshot` result, formatted inside its already resumed initiating scope: the image, and the
 /// view it shows as JSON. `mode` is how it was made (`screen` or `render`) and `settled` whether
-/// drawing had finished. Saves the PNG to `save_path` when the arguments name one, checking the
+/// drawing had finished. `said` is what the render said, its notices and losses ([`tools::saying`]):
+/// what the picture was drawn without, or otherwise than its layers ask. Saves the PNG to `save_path` when the arguments name one, checking the
 /// scope still allows writing files at that moment.
 pub(crate) fn snapshot_result_checked(
     s: &mut Session,
@@ -608,14 +657,17 @@ pub(crate) fn snapshot_result_checked(
     settled: bool,
     a: &Value,
     note: Option<&str>,
+    (notices, losses): (Vec<String>, Vec<Value>),
     scope: &Scope,
 ) -> Result<Value, String> {
     use base64::Engine;
     scope.check_live(Effects::NONE)?;
-    let saved = match save_path(a) {
+    let saved = match rustgis_engine::policy::snapshot_save_path(a) {
         Some(path) => {
             scope.check_live(Effects::NONE.with(rustgis_engine::policy::Effect::Files))?;
-            std::fs::write(path, png).map_err(|e| format!("could not save the snapshot to '{path}': {e}"))?;
+            // Checked again as it is written, under its admission's guard (#4005).
+            rustgis_engine::data::io::write_atomic(std::path::Path::new(path), png)
+                .map_err(|e| format!("could not save the snapshot to '{path}': {e}"))?;
             Some(path)
         }
         None => None,
@@ -623,7 +675,7 @@ pub(crate) fn snapshot_result_checked(
     // The PNG's own size, from its header.
     let dim = |at: usize| png.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes);
     let info = s.run("info.project", &json!({"includeFields":false}))?;
-    let meta = json!({
+    let mut meta = json!({
         "mode": mode,
         "width": dim(16),
         "height": dim(20),
@@ -635,6 +687,10 @@ pub(crate) fn snapshot_result_checked(
         "saved": saved,
         "note": note,
     });
+    if !notices.is_empty() || !losses.is_empty() {
+        meta["notices"] = json!(notices);
+        meta["losses"] = json!(losses);
+    }
     Ok(json!({
         "content": [
             {"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(png), "mimeType": "image/png"},
@@ -697,5 +753,222 @@ struct FixedLive;
 impl rustgis_engine::policy::Revocation for FixedLive {
     fn allows(&self, _: Effects) -> bool {
         true
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod identify_tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mcp_spectral_points_and_zones_wait_for_source_values() {
+        for zone in [false, true] {
+            use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, cogwrite};
+            let full = Raster::new(
+                "scene",
+                1,
+                1,
+                vec![vec![19.25], vec![42.5], vec![91.75]],
+                GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+                Crs::LonLat,
+                None,
+                ColorHint::Rgb { alpha: false },
+                "Float32",
+            )
+            .unwrap();
+            let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+            std::fs::write(file.path(), cogwrite::write(&full, 0).unwrap()).unwrap();
+            let mut held = full.clone();
+            held.set_embedded_source_revision(rustgis_engine::data::raster::FileRevision::of(file.path()).unwrap());
+            for band in &mut held.bands {
+                band.data.fill(7.);
+            }
+            let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(held, file.path().display().to_string());
+            layer.in_place = true;
+            let mut s = Session::new(rustgis_engine::Project::default());
+            s.map_mut().add_raster("scene", layer);
+            let mut polygon = rustgis_engine::data::Dataset::new("zone", rustgis_engine::data::GeometryType::Polygon, vec![]);
+            let ring = [(10., 45.), (11., 45.), (11., 46.), (10., 46.), (10., 45.)]
+                .into_iter()
+                .map(|(x, y)| rustgis_engine::geom::Coord::new(x, y))
+                .collect();
+            polygon.push(Some(rustgis_engine::data::Geometry::Polygon(vec![vec![ring]])), vec![]);
+            s.map_mut().add_dataset(polygon);
+            let params = if zone { json!({"layer":"scene","zone":"zone"}) } else { json!({"layer":"scene","points":[[10.5,45.5]]}) };
+            let mut server = Server::new(true);
+            server.full_access = true;
+            let scope = server.scope(&s);
+            let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"run_command","arguments":{"command":"raster.spectral","params":params}
+            }})
+            .to_string();
+            let ArchiveStep::Read(mut batch) = server.start_archive_batch(&mut s, &message, scope, vec![], "spectral") else {
+                panic!("spectral source read must wait")
+            };
+            let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
+            batch.begin_landing(&mut s);
+            let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
+            let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing spectral reply") };
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("19.25") && text.contains("42.5") && text.contains("91.75"), "{text}");
+            assert!(!text.contains("pending"));
+        }
+    }
+
+    /// `raster.scaled` reads the whole raster again (#3954): an MCP call waits for that read, made
+    /// off the window's thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mcp_switching_raster_units_waits_for_its_read() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aeti.tif");
+        let gt = GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. };
+        let raster = Raster::new("aeti", 1, 1, vec![vec![28.]], gt, Crs::LonLat, None, ColorHint::Gray, "Int16").unwrap();
+        std::fs::write(&path, geotiff::write(&raster, 0).unwrap()).unwrap();
+        let sidecar = r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.1</Scale></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(dir.path().join("aeti.tif.aux.xml"), sidecar).unwrap();
+        let mut s = Session::new(rustgis_engine::Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        let shown = |s: &Session| s.map().layers[0].raster.as_ref().unwrap().preview_ok("test fixture").unwrap().in_physical_units;
+        let mut server = Server::new(true);
+        server.full_access = true;
+        let scope = server.scope(&s);
+        let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"run_command","arguments":{"command":"raster.scaled","params":{"layer":"aeti"}}
+        }})
+        .to_string();
+        let ArchiveStep::Read(mut batch) = server.start_archive_batch(&mut s, &message, scope, vec![], "units") else {
+            panic!("the raster read must wait")
+        };
+        assert!(shown(&s));
+        let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
+        batch.begin_landing(&mut s);
+        let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
+        let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing reply") };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert!(!shown(&s));
+    }
+
+    /// A `raster.scaled` refused before it reads is answered at once, saying of the failure what
+    /// one run as it is called says (#3954).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mcp_a_raster_switch_refused_before_it_reads_keeps_its_structured_failure() {
+        let server = {
+            let mut server = Server::new(true);
+            server.full_access = true;
+            server
+        };
+        for params in [json!({"layer": "nowhere"}), json!({"layer": "Cities"}), json!({"layer": "Cities", "scaled": "maybe"})] {
+            let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"run_command","arguments":{"command":"raster.scaled","params":params}
+            }})
+            .to_string();
+            let answered = |background: bool| {
+                let mut s = Session::new(rustgis_engine::Project::default());
+                s.run("project.sample", &json!({})).unwrap();
+                let reply = if background {
+                    let scope = server.scope(&s);
+                    let ArchiveStep::Done(reply, _) = server.clone().start_archive_batch(&mut s, &message, scope, vec![], "units") else {
+                        panic!("there is nothing to wait for")
+                    };
+                    reply
+                } else {
+                    server.handle(&mut s, &message)
+                };
+                let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+                assert_eq!(reply["result"]["isError"], true, "{reply}");
+                reply["result"]["structuredContent"].clone()
+            };
+            let called = answered(false);
+            assert!(called["outcome"].is_string(), "{called}");
+            assert_eq!(answered(true), called, "{params}");
+        }
+    }
+
+    /// A table edit is not read as a surface read, whether its parameters come as an object or as
+    /// JSON text, nor a surface command whose id has spaces around it.
+    #[test]
+    fn mcp_table_edits_do_not_start_a_surface_read() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let raster = Raster::new(
+            "pixel",
+            1,
+            1,
+            vec![vec![7.]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        for (command, encoded) in [("edit.addFeature", false), ("edit.addFeature", true), (" edit.addFeature ", true)] {
+            let mut s = Session::new(rustgis_engine::Project::default());
+            let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster.clone(), "/nonexistent-rustgis-point/pixel.tif");
+            layer.in_place = true;
+            s.map_mut().add_raster("pixel", layer);
+            s.project.add_table(rustgis_engine::data::Dataset::new("T", rustgis_engine::data::GeometryType::None, Vec::new()));
+            s.run("edit.elevation", &json!({"mode":"surface","surface":"pixel"})).unwrap();
+            let params = json!({"table":"T"});
+            let params = if encoded { Value::String(params.to_string()) } else { params };
+            let mut server = Server::new(true);
+            server.full_access = true;
+            let scope = server.scope(&s);
+            let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"run_command","arguments":{"command":command,"params":params}
+            }})
+            .to_string();
+            let step = server.start_archive_batch(&mut s, &message, scope, vec![], "table");
+            assert!(matches!(step, ArchiveStep::Done(..)), "{command:?} encoded={encoded} was classified as a surface read");
+        }
+    }
+
+    #[test]
+    fn mcp_identify_preserves_preparation_notices_and_excludes_wait_notices() {
+        let mut s = Session::new(rustgis_engine::Project::default());
+        let mut wms = rustgis_engine::map::tiles::TileLayer::new(
+            "refused WMS",
+            rustgis_engine::map::tiles::TileKind::Raster,
+            "https://point-reader.example/wms",
+        );
+        wms.feature_info = Some(rustgis_engine::data::ogc::FeatureInfo {
+            url: "http://127.0.0.1:9/wms".into(),
+            layer: "refused".into(),
+            formats: vec!["application/json".into()].into(),
+            ..Default::default()
+        });
+        wms.feature_info_public = true;
+        s.map_mut().tiles.push(wms);
+        let mut server = Server::new(true);
+        server.full_access = true;
+        let scope = server.scope(&s);
+        let mark = s.notice_mark();
+        let message = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"run_command","arguments":{"command":"identify","params":{"lon":10.5,"lat":45.5,"mode":"visible"}}
+        }})
+        .to_string();
+        let ArchiveStep::Read(mut batch) = server.start_archive_batch(&mut s, &message, scope, vec![], "test") else {
+            panic!("Identify must pause for its admitted read");
+        };
+        let notices = s.notices_since(mark);
+        assert_eq!(notices.len(), 1, "one WMS reach refusal");
+        let refusal = notices[0].text.clone();
+        assert!(refusal.contains("refused WMS"), "{refusal}");
+        s.notify("unrelated while reading", false);
+        let read = batch.take_read().unwrap().run(&rustgis_engine::analysis::control::Control::new()).unwrap();
+        batch.begin_landing(&mut s);
+        let result = rustgis_engine::cmd::reads::read_land(&mut s, read);
+        let ArchiveStep::Done(Some(reply), _) = batch.finish(&mut s, result) else { panic!("missing reply") };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&refusal), "{text}");
+        assert!(!text.contains("unrelated while reading"), "{text}");
+        assert_eq!(text.matches(&refusal).count(), 1);
     }
 }

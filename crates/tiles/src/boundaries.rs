@@ -35,7 +35,49 @@ pub fn meta_url(country: &str, level: &str) -> String {
 
 /// The address of every country's ADM0 entry (a list of countries).
 pub fn countries_url() -> String {
-    format!("{API}/ALL/ADM0/")
+    catalogue_url("ADM0")
+}
+
+/// The address of all countries available at a validated administrative level.
+pub fn level_url(level: &str) -> Result<String, String> {
+    Ok(catalogue_url(&self::level(level)?))
+}
+
+/// The shared address shape; callers supply a validated level or the fixed country level.
+fn catalogue_url(level: &str) -> String {
+    format!("{API}/ALL/{level}/")
+}
+
+/// Available countries at one level, with a unit count when the service supplies one, and how
+/// many counts given couldn't be read.
+/// Reject the entire catalogue on any malformed country entry: skipping it would incorrectly
+/// mark that country's level unavailable. The caller offers unknown levels and explains why.
+/// A count that isn't a non-negative whole number (as a number, `26.0` included, or as text) is
+/// treated as absent: the level is still offered, without a count, and the count is in the
+/// number returned for the caller to say. A missing or null count is none to read.
+pub fn parse_availability(bytes: &[u8]) -> Result<(std::collections::BTreeMap<String, Option<u64>>, usize), String> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| "the geoBoundaries list isn't JSON".to_string())?;
+    let mut unreadable = 0usize;
+    let available = v
+        .as_array()
+        .ok_or_else(|| "the geoBoundaries list isn't a list".to_string())?
+        .iter()
+        .map(|entry| {
+            let iso = country(entry.get("boundaryISO").and_then(Value::as_str).ok_or("missing country code")?)
+                .map_err(|_| "the geoBoundaries list has an invalid country code")?;
+            let given = entry.get("admUnitCount").filter(|n| !n.is_null());
+            let count = given.and_then(|n| {
+                n.as_u64()
+                    .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && (0.0..u64::MAX as f64).contains(f)).map(|f| f as u64))
+                    .or_else(|| n.as_str()?.trim().parse().ok())
+            });
+            if given.is_some() && count.is_none() {
+                unreadable += 1;
+            }
+            Ok((iso, count))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok((available, unreadable))
 }
 
 /// A country's level, as the API describes it.
@@ -100,6 +142,32 @@ fn direct(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn availability_keeps_counts_and_rejects_unreadable_catalogues() {
+        let list = br#"[{"boundaryISO":"PER","admUnitCount":"196"},{"boundaryISO":"CHE","admUnitCount":26},{"boundaryISO":"KEN"}]"#;
+        let (parsed, unreadable) = parse_availability(list).unwrap();
+        assert_eq!(unreadable, 0, "every count given is read");
+        assert_eq!(parsed.get("PER"), Some(&Some(196)));
+        assert_eq!(parsed.get("CHE"), Some(&Some(26)));
+        assert_eq!(parsed.get("KEN"), Some(&None));
+        assert!(!parsed.contains_key("NZL"));
+        // A whole number written as a float is a count; a negative or unreadable one is none,
+        // and the country is still listed.
+        let odd = br#"[{"boundaryISO":"CHE","admUnitCount":26.0},{"boundaryISO":"PER","admUnitCount":-3},{"boundaryISO":"KEN","admUnitCount":"x"},{"boundaryISO":"NZL","admUnitCount":2.5},{"boundaryISO":"FJI","admUnitCount":18446744073709551616.0}]"#;
+        let (parsed, unreadable) = parse_availability(odd).unwrap();
+        assert_eq!(unreadable, 4, "-3, x, 2.5 and 2^64 are counted as unreadable");
+        assert_eq!(parsed.get("CHE"), Some(&Some(26)));
+        assert_eq!(parsed.get("PER"), Some(&None));
+        assert_eq!(parsed.get("KEN"), Some(&None));
+        assert_eq!(parsed.get("NZL"), Some(&None));
+        assert_eq!(parsed.get("FJI"), Some(&None), "2^64 is past u64");
+        assert!(parse_availability(b"{}").is_err());
+        assert!(parse_availability(br#"[{"boundaryName":"Peru"}]"#).is_err());
+        assert!(parse_availability(br#"[{"boundaryISO":"?"}]"#).is_err());
+        assert_eq!(level_url("3").unwrap(), format!("{API}/ALL/ADM3/"));
+        assert!(level_url("ADM6").is_err());
+    }
 
     #[test]
     fn requests_and_answers() {

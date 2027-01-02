@@ -90,6 +90,9 @@ pub(crate) fn export_work(s: &Session, p: &Value, i: usize) -> Result<Work, Stri
     if p.get("band").is_some_and(|b| !b.is_null()) {
         return Err(format!("{}: a tile layer is written in colour; band is for a raster layer", t.name));
     }
+    if p.get("dataType").is_some_and(|v| !v.is_null()) || p.get("noData").is_some_and(|v| !v.is_null()) {
+        return Err(format!("{}: a tile layer is written as 8-bit RGBA; dataType and noData are for a raster layer", t.name));
+    }
     let cog = match p.get("cog") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or("cog must be true or false")?,
@@ -126,7 +129,13 @@ pub(crate) fn export_work(s: &Session, p: &Value, i: usize) -> Result<Work, Stri
     if zoom.is_none() && shown.is_none() {
         return Err("the map's centre is no place on Earth: give a zoom".into());
     }
-    Ok(Box::new(move || write(&t, &path, area, zoom, shown, cog)))
+    // Its tiles read under the open guard the layer kept, as when it is drawn; the file written
+    // under the export's own (#4005).
+    let guard = t.open_guard.clone();
+    Ok(Box::new(move || {
+        let export = rustgis_data::open_guard::current();
+        guard.with(|| write(&t, &path, area, zoom, shown, cog, export))
+    }))
 }
 
 /// A `bbox` of `[west, south, east, north]` in degrees.
@@ -149,6 +158,7 @@ struct Grid {
     tile_size: u32,
     min_zoom: u8,
     max_zoom: u8,
+    source_change: Option<String>,
     tiles: Vec<String>,
 }
 
@@ -171,15 +181,20 @@ fn grid_of(name: &str, r: &source::Resolved) -> Result<Grid, String> {
             ids.len()
         ));
     }
-    ids.first()
-        .and_then(|id| r.style.sources.iter().find(|(s, _)| s == *id))
-        .and_then(|(_, s)| match s {
-            style::Source::Raster { tiles, tile_size, min_zoom, max_zoom, .. } => {
-                Some(Grid { tile_size: (*tile_size).max(1), min_zoom: *min_zoom, max_zoom: *max_zoom, tiles: tiles.clone() })
-            }
-            _ => None,
-        })
-        .ok_or_else(|| format!("{name} has no raster tiles to export"))
+    let Some(src @ style::Source::Raster { tiles, tile_size, min_zoom, max_zoom, .. }) = ids.first().and_then(|id| r.style.source(id))
+    else {
+        return Err(format!("{name} has no raster tiles to export"));
+    };
+    if let Some(error) = src.zoom_error() {
+        return Err(format!("{name}: {error}"));
+    }
+    Ok(Grid {
+        tile_size: (*tile_size).max(1),
+        min_zoom: *min_zoom,
+        max_zoom: *max_zoom,
+        source_change: src.source_change(),
+        tiles: tiles.clone(),
+    })
 }
 
 /// The box to write: `area` (degrees) on the pixel grid of `zoom`'s tiles, whole pixels out to
@@ -287,7 +302,7 @@ fn block(spec: &rustgis_tiles::Spec, frame: &Frame, w: u32, h: u32) -> Result<(t
     loop {
         let since = cache::generation();
         pm.fill(tiny_skia::Color::TRANSPARENT);
-        let d = rustgis_tiles::draw(&mut pm, spec, 1.0, frame, false);
+        let d = rustgis_tiles::draw_without_status(&mut pm, spec, 1.0, frame, false);
         let left = WAIT.saturating_sub(start.elapsed());
         // Waits that bring nothing new end it: a tile that failed is tried again later, not now.
         if !d.pending || left.is_zero() || idle >= IDLE_PASSES || cancelled() {
@@ -310,7 +325,15 @@ fn block(spec: &rustgis_tiles::Spec, frame: &Frame, w: u32, h: u32) -> Result<(t
 /// Fetches tile layer `t`'s tiles over `area` (degrees) at `zoom` (else the zoom of its tiles
 /// the view shows, at `shown` metres a pixel), and writes them to `path` as an RGBA GeoTIFF in
 /// Web Mercator (a cloud-optimised one with `cog`).
-fn write(t: &TileLayer, path: &str, area: Extent, zoom: Option<u8>, shown: Option<f64>, cog: bool) -> Result<Wrote, String> {
+fn write(
+    t: &TileLayer,
+    path: &str,
+    area: Extent,
+    zoom: Option<u8>,
+    shown: Option<f64>,
+    cog: bool,
+    export: Option<rustgis_data::open_guard::Guard>,
+) -> Result<Wrote, String> {
     let name = t.name.as_str();
     let spec = rustgis_render::tile_spec(t);
     let r = resolved(&spec, name)?;
@@ -409,13 +432,17 @@ fn write(t: &TileLayer, path: &str, area: Extent, zoom: Option<u8>, shown: Optio
     let mut raster =
         Raster::new(name, w, h, bands, transform, Crs::WebMercator, None, color, "UInt8").map_err(|e| format!("{name}: {e}"))?;
     raster.copyright = (!credits.is_empty()).then(|| credits.join(" | "));
-    let mut wrote = super::raster::write_geotiff(&raster, 0, cog, path)?;
+    // Written under the open guard of the export, not the one the layer kept for its tiles.
+    let mut wrote = rustgis_data::open_guard::with_guard(export, || super::raster::write_geotiff(&raster, 0, cog, path))?;
     // What it holds, after what Export Raster says of every raster.
     let mut said = format!("{path}: {name} at zoom {z}, {w} × {h} pixels in Web Mercator (EPSG:3857), from {n} tile(s)");
     if z > g.max_zoom {
         said.push_str(&format!("; the service has tiles to zoom {} only, so they are enlarged", g.max_zoom));
     }
     wrote.notes.insert(0, said);
+    if let Some(change) = &g.source_change {
+        wrote.notes.insert(1, rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedRepaired, format!("{name}: {change}")));
+    }
     if let Some(o) = wrote.answer.as_object_mut() {
         o.insert("width".into(), json!(w));
         o.insert("height".into(), json!(h));
@@ -491,7 +518,7 @@ mod tests {
     /// 512-pixel zoom against it); 512-pixel ones from their first.
     #[test]
     fn the_first_zoom_is_the_first_drawn() {
-        let g = |tile_size, min_zoom| Grid { tile_size, min_zoom, max_zoom: 18, tiles: Vec::new() };
+        let g = |tile_size, min_zoom| Grid { tile_size, min_zoom, max_zoom: 18, source_change: None, tiles: Vec::new() };
         assert_eq!(first_zoom(&g(256, 10)), 11);
         assert_eq!(first_zoom(&g(512, 10)), 10);
         assert_eq!(first_zoom(&g(256, 0)), 0);

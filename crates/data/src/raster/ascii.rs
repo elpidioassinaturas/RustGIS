@@ -3,6 +3,61 @@
 use super::{ColorHint, Crs, Exact, GeoTransform, Raster, Uncounted, max_samples};
 use crate::{DataError, Result};
 
+/// Recognises the required header in a bounded content-sniff prefix, without decoding pixels.
+pub(crate) fn looks_like(text: &str) -> bool {
+    let mut words = text.split_ascii_whitespace();
+    let mut fields = 0u8;
+    for _ in 0..16 {
+        let Some(key) = words.next() else { return false };
+        let Some(value) = words.next().and_then(|v| v.parse::<f64>().ok()) else { return false };
+        let size = value >= 1.0 && value <= u32::MAX as f64 && value.fract() == 0.0;
+        let positive = value.is_finite() && value > 0.0;
+        fields |= match key.to_ascii_lowercase().as_str() {
+            "ncols" if size => 1,
+            "nrows" if size => 2,
+            "xllcorner" | "xleftcorner" | "xllcenter" if value.is_finite() => 4,
+            "yllcorner" | "yllcenter" if value.is_finite() => 8,
+            "cellsize" if positive => 16 | 32,
+            "dx" if positive => 16,
+            "dy" if positive => 32,
+            // Other keys are passed over, as the reader passes them over; the six above must still appear.
+            _ => 0,
+        };
+        if fields == 63 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Uncompressed pixel bytes of an ASCII grid (`ncols × nrows × 4`, since RustGIS holds each cell
+/// as `f32`), read from the header alone without decoding pixels; `None` when the header can't be
+/// read or doesn't name valid positive dimensions. Reads at most 4 KiB.
+pub fn decoded_bytes<R: std::io::Read>(input: R) -> Option<u64> {
+    use std::io::Read as _;
+    let mut prefix = Vec::new();
+    input.take(4096).read_to_end(&mut prefix).ok()?;
+    let text = String::from_utf8_lossy(&prefix);
+    let mut tokens = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']).split_ascii_whitespace().peekable();
+    let (mut ncols, mut nrows) = (None, None);
+    for _ in 0..16 {
+        let Some(key) = tokens.peek().map(|k| k.to_ascii_lowercase()) else { break };
+        if key.parse::<f64>().is_ok() {
+            break;
+        }
+        tokens.next();
+        let value: f64 = tokens.next()?.parse().ok()?;
+        let dim = (value >= 1.0 && value <= u32::MAX as f64 && value.fract() == 0.0).then_some(value as u32);
+        match key.as_str() {
+            "ncols" => ncols = dim,
+            "nrows" => nrows = dim,
+            _ => {}
+        }
+    }
+    let (w, h) = (ncols?, nrows?);
+    Some(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(std::mem::size_of::<f32>() as u64))
+}
+
 /// Reads an ASCII grid. Without a known coordinate system, coordinates that fit in degrees are
 /// taken as WGS 84 longitude/latitude, and the raster says so (`Raster::lost`).
 pub fn read(text: &str, name: &str, crs: Option<Crs>) -> Result<Raster> {
@@ -20,7 +75,7 @@ pub(super) fn read_with_nodata(
     crs_issue: Option<&str>,
 ) -> Result<Raster> {
     let bad = |m: &str| DataError::Format(format!("ASCII grid: {m}"));
-    let mut tokens = text.split_ascii_whitespace().peekable();
+    let mut tokens = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']).split_ascii_whitespace().peekable();
     let (mut ncols, mut nrows, mut x, mut y, mut cell, mut dx, mut dy, mut nodata) = (None, None, None, None, None, None, None, None);
     let (mut centre_x, mut centre_y) = (false, false);
     let mut entries = 0;
@@ -41,7 +96,8 @@ pub(super) fn read_with_nodata(
         match key.as_str() {
             "ncols" => ncols = Some(value),
             "nrows" => nrows = Some(value),
-            "xllcorner" => x = Some(value),
+            // `xleftcorner`: another name for the lower left corner's x some writers use.
+            "xllcorner" | "xleftcorner" => x = Some(value),
             "yllcorner" => y = Some(value),
             "xllcenter" => {
                 x = Some(value);
@@ -80,16 +136,32 @@ pub(super) fn read_with_nodata(
     }
     // Each value takes at least two characters, so the text bounds what to reserve.
     let mut data = super::room(n.min(text.len() / 2 + 1), w as usize, h as usize)?;
+    crate::progress::begin(n);
+    crate::progress::check()?;
     let mut rounded = 0u64;
     let uncounted = Uncounted::new(nodata_exact, sidecar_nodata);
-    for (i, t) in tokens.take(n).enumerate() {
+    for (i, t) in tokens.by_ref().take(n).enumerate() {
         let v =
             t.parse::<f32>().map_err(|_| bad(&format!("value {} ('{}') isn't a number", i + 1, t.chars().take(20).collect::<String>())))?;
         rounded += u64::from(!held(t, v, uncounted));
         data.push(v);
+        if data.len().is_multiple_of(1024) {
+            crate::progress::step(1024)?;
+        }
     }
+    crate::progress::step(data.len() % 1024)?;
     if data.len() != n {
         return Err(bad("fewer values than ncols × nrows"));
+    }
+    // Values past the grid the header describes are left out: with too small an `ncols` the rows after
+    // the first are shifted, with too small an `nrows` the grid is cut short. Only numbers count, as a
+    // DOS end-of-file byte or a remark after the grid is no value.
+    let mut extra = 0u64;
+    for (i, t) in tokens.enumerate() {
+        if i.is_multiple_of(1024) {
+            crate::progress::check()?;
+        }
+        extra += u64::from(t.parse::<f32>().is_ok());
     }
     let top = y + dy * h as f64;
     let mut assumed = false;
@@ -101,8 +173,8 @@ pub(super) fn read_with_nodata(
         }
         None => {
             return Err(bad(&crs_issue.map_or_else(
-                || "unknown coordinate system: put a .prj file next to it".to_string(),
-                |why| format!("{why}; unknown coordinate system: give a readable .prj file"),
+                || "unknown coordinate system: supply the grid's CRS or put a .prj file next to it".to_string(),
+                |why| format!("{why}; unknown coordinate system: supply the grid's CRS or give a readable .prj file"),
             )));
         }
     };
@@ -110,8 +182,17 @@ pub(super) fn read_with_nodata(
     let mut r = Raster::new(name, w, h, vec![data], gt, crs, nodata, ColorHint::Gray, "Float32")?;
     r.lost.extend(super::planetary::note_of(crs));
     if assumed {
-        r.lost.push(super::assumed_wgs84_note(
-            crs_issue.unwrap_or("it doesn't say its coordinate system (a .prj file next to an ASCII grid does)"),
+        r.crs_assumed = true;
+        r.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::AssumedCrs,
+            super::assumed_wgs84_note(crs_issue.unwrap_or("it doesn't say its coordinate system (a .prj file next to an ASCII grid does)")),
+        ));
+    }
+    if extra > 0 {
+        let what = if extra == 1 { "1 value past them was".to_string() } else { format!("{extra} values past them were") };
+        r.lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedCells,
+            format!("the header gives {w} × {h} cells and {what} left out: if ncols is wrong, the rows after the first are shifted; if nrows is, the grid is cut short"),
         ));
     }
     if rounded > 0 {
@@ -194,6 +275,56 @@ fn held(text: &str, v: f32, nodata: Uncounted) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_grid_read_observes_cancel_between_value_chunks() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        struct Stop(AtomicU64);
+        impl crate::progress::Probe for Stop {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed) >= 1024
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, n: u64) {
+                self.0.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        let stop = Arc::new(Stop(AtomicU64::new(0)));
+        let _installed = crate::progress::install(Some(stop.clone()));
+        let text = format!("ncols 4096\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 0.001\n{}", "1 ".repeat(4096));
+        assert!(matches!(read(&text, "grid", Some(Crs::LonLat)), Err(DataError::Cancelled)));
+        assert_eq!(stop.0.load(Ordering::Relaxed), 1024);
+    }
+
+    /// Values past `ncols` × `nrows` are left out with a notice: a header that says too few columns
+    /// otherwise gives a grid of the wrong shape in silence.
+    #[test]
+    fn values_past_the_grid_are_said() {
+        let read = |values: &str| {
+            let text = format!("ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n{values}");
+            read(&text, "grid", Some(Crs::LonLat)).unwrap()
+        };
+        for (values, said) in [("1 2 3\n4 5 6\n", "2 values past them were left out"), ("1 2\n3 4\n5", "1 value past them was left out")] {
+            let r = read(values);
+            assert_eq!(r.value(0, 1, 1), Some(4.0));
+            assert_eq!(r.lost.len(), 1, "{:?}", r.lost);
+            assert!(r.lost[0].contains("2 × 2 cells") && r.lost[0].contains(said), "{:?}", r.lost);
+            assert_eq!(r.lost[0].loss, Some(crate::loss::LossCode::DroppedCells));
+        }
+        // blank lines, a DOS end-of-file byte and a remark are no values
+        for clean in ["1 2\n3 4\n\n", "1 2\n3 4\n\u{1a}", "1 2\n3 4\nend of grid\n"] {
+            assert!(read(clean).lost.is_empty(), "{clean:?}");
+        }
+    }
+
+    #[test]
+    fn ascii_grid_utf8_bom_is_not_a_header_key() {
+        let r = read("\u{feff}ncols 1\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n7\n", "grid", Some(Crs::LonLat)).unwrap();
+        assert_eq!(r.value(0, 0, 0), Some(7.0));
+    }
 
     #[test]
     fn reads_rectangular_pixels_and_rejects_incomplete_sizes() {
@@ -316,5 +447,15 @@ mod tests {
         let max =
             read("ncols 1\nnrows 1\nxllcorner 10\nyllcorner 40\ncellsize 1\n170141183460469231731687303715884105727", "c", None).unwrap();
         assert_eq!(max.rounded, vec![1]);
+    }
+
+    #[test]
+    fn decoded_bytes_reads_header_without_decoding() {
+        let grid = b"\xef\xbb\xbfxllcorner 0\nyllcorner 0\ncellsize 1\nNCOLS 64\nNROWS 32\n0 1 2 3\n";
+        assert_eq!(decoded_bytes(&grid[..]), Some(64 * 32 * 4));
+        assert_eq!(decoded_bytes(&b"ncols 0\nnrows 10\n"[..]), None);
+        assert_eq!(decoded_bytes(&b"ncols 1.5\nnrows 10\n"[..]), None);
+        assert_eq!(decoded_bytes(&b"ncols 10\n"[..]), None);
+        assert_eq!(decoded_bytes(&b"1 2 3 4\n"[..]), None);
     }
 }

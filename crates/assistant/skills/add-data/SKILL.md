@@ -1,6 +1,6 @@
 ---
 name: add-data
-description: Add data to the map — files (GeoJSON, CSV with coordinates, Shapefile, GeoPackage, GeoParquet, FlatGeobuf, KML, GPX, GeoTIFF, LiDAR), web addresses, DuckDB SQL queries, STAC catalogs and Overture Maps — with the right coordinate system. Use for "open", "load", "add", "import", "show this file/URL".
+description: Add data to the map with the right coordinate system: files (vector, raster, GRIB, LiDAR), web addresses, DuckDB SQL queries, databases, STAC catalogs and Overture Maps. Use for "open", "load", "add", "import", "show this file/URL".
 ---
 
 # Adding data
@@ -14,8 +14,17 @@ and its limits are listed in `user-guide/data-formats.md`.
   coordinates aren't longitude/latitude, give their `"crs"` (`"EPSG:2271"`). Without it, projected
   coordinates land in the wrong place. Use `"delimiter"` when it isn't a comma.
 - **A web address:** `layer.addUrl` `{"url": U}` for GeoJSON, CSV, GeoParquet, FlatGeobuf,
-  GeoPackage, zipped Shapefiles, KML/KMZ, GPX, GeoTIFF or a PMTiles archive. This uses the
-  network, so the user is asked first.
+  GeoPackage, zipped Shapefiles, KML/KMZ, GPX, GeoTIFF, GRIB or a PMTiles archive. This uses the
+  network, so the user is asked first. For a FlatGeobuf or GeoParquet, use
+  `"bbox": [minX, minY, maxX, maxY]` in the file's coordinate system to read only that area into an
+  ordinary vector layer: by range when the file has a spatial index or bbox covering, otherwise
+  after a capped whole download. Add `"where"` to apply a definition query before the feature
+  limit. A GeoParquet's list, map and struct columns aren't fields: `"columns": ["names.primary",
+  "address_levels"]` reads them (a struct's field by its dotted path, a whole list or struct as
+  JSON text), with `layer.addData` too.
+  One record of a large GRIB file, or a box of it: `"bytes": [first, last]`, the octets its `.inv`
+  inventory gives (the record's offset to the next one's, less one, so `last` is its final octet), and
+  `"bbox"`, in the GRIB row of `user-guide/data-formats.md`.
 - **SQL:** `layer.addSql` `{"sql": "SELECT … FROM read_parquet('…')"}` runs one DuckDB query
   (DuckDB Spatial's `ST_` functions; PostgreSQL through `"database"`). It needs DuckDB installed on
   the desktop.
@@ -23,6 +32,8 @@ and its limits are listed in `user-guide/data-formats.md`.
   geometry of a PostgreSQL/PostGIS connection (`postgres:host=… dbname=…`), a MySQL or MariaDB
   address (`mysql://user@host:3306/database`) or a `.duckdb` file; `info.databaseTables` lists
   them first. Desktop only.
+  A SQL Server enterprise geodatabase (a `.sde` file, read with `connection.readSde`) is read-only, with its
+  own rules for naming a feature class: `read_doc` `{"page": "user-guide/data.md", "section": "Enterprise geodatabases (SDE)"}`.
 - **Catalogs:** STAC, Overture Maps, Source Cooperative, OpenStreetMap and open-data portals are
   described in `user-guide/data.md`; find their commands with `search_commands` ("stac", "overture",
   "openstreetmap").

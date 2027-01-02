@@ -1,12 +1,14 @@
 //! Exports into an existing GeoPackage: one table added, or one of its feature or attribute
 //! tables replaced, in a single transaction that leaves the file's other tables as they were.
 
-use super::{FEATURE_METADATA, GpkgWritten, Redo, WGS84_WKT, create_table, err, fill, plan, quote, register};
-use crate::raster::Crs;
+use super::{FEATURE_METADATA, GpkgWritten, MAX_KEY_FIELDS, Redo, WGS84_WKT, create_table, err, fill, key_fields, plan, quote, register};
+use crate::file_crs::FileCrs;
+use crate::io::GpkgDropped;
 use crate::{DataError, Field, GeometryType, Result};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,13 +21,16 @@ pub(super) fn write_features(
     name: &str,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: &FileCrs,
     replace: bool,
     pinned: Option<i64>,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[crate::Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<GpkgWritten> {
     let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    // Never made here: the file must exist, as checked before.
+    // Never made here: the file must exist, as checked before. It and the files SQLite keeps beside
+    // it are checked again under the run's guard as they are opened (#4005).
+    crate::open_guard::check_sqlite(path)?;
+    super::refuse_super_journal(path)?;
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(err)?;
     // The file may be hostile: what it defines (triggers, views) may not call functions, nor write
     // to SQLite's own records.
@@ -39,18 +44,19 @@ pub(super) fn write_features(
     conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(err)?;
     conn.busy_timeout(Duration::from_secs(5)).map_err(err)?;
     let (mut multi_points, mut mixed, mut keep_ids) = (None, false, true);
+    let mut keys = key_fields(geometry_type, fields);
     // Each choice changes at most once; an export starting again rolls back what it wrote.
-    for _ in 0..4 {
+    for _ in 0..4 + MAX_KEY_FIELDS {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
         check_geopackage(&tx, &file)?;
         // An attribute table has no spatial reference system.
         let srs_id = if geometry_type == GeometryType::None { 0 } else { srs_id(&tx, crs)? };
-        // The views and triggers naming a replaced table, when one is.
+        // The dependent objects and declarations of a replaced table, when one is.
         let replaced = Cell::new(None);
         // The replaced table's `last_change`, which the new one's moves past.
         let replaced_stamp = Cell::new(None);
-        let mut make = |multi, mixed| {
-            let layout = plan(name, geometry_type, fields, multi, mixed, srs_id);
+        let mut make = |multi, mixed, _: &[crate::Feature]| {
+            let layout = plan(name, geometry_type, fields, keys.first().copied(), multi, mixed, srs_id);
             if let Some(t) = stamp(&tx, &layout.table)? {
                 replaced_stamp.set(Some(t));
             }
@@ -72,14 +78,21 @@ pub(super) fn write_features(
             Err(Redo::MultiPoints) => multi_points = Some(true),
             Err(Redo::Mixed) => mixed = true,
             Err(Redo::Renumber) => keep_ids = false,
-            Ok((layout, extent)) => {
-                register(&tx, &layout, extent, pinned, replaced_stamp.take().as_deref())?;
+            Err(Redo::OwnKey) => drop(keys.drain(..1)),
+            Ok((layout, held)) => {
+                register(&tx, &layout, &held, pinned, replaced_stamp.take().as_deref())?;
+                let previous = replaced.take();
+                let declaration_changes = previous.as_ref().map_or_else(Default::default, |previous| match &previous.declarations {
+                    Some(before) => changed_declarations(&tx, &layout.table, before),
+                    None => crate::io::DeclarationChanges::Unavailable,
+                });
                 // A cancel that came while it was written rolls it all back; the last look, as
                 // committing writes the table, and a Cancel after it finds it written.
                 crate::progress::check()?;
                 tx.commit().map_err(err)?;
-                let dependents = replaced.take();
-                return Ok(GpkgWritten { table: layout.table, replaced: dependents.is_some(), dependents: dependents.unwrap_or_default() });
+                let replace = previous.is_some();
+                let (dependents, dropped) = previous.map(|p| (p.dependents, p.dropped)).unwrap_or_default();
+                return Ok(GpkgWritten { table: layout.table, replaced: replace, dependents, declaration_changes, dropped });
             }
         }
     }
@@ -118,10 +131,16 @@ fn object(conn: &Connection, name: &str) -> Result<Option<String>> {
 
 /// The GeoPackage's id for `crs`: an entry it has for the EPSG code, or with the same definition
 /// for a system without one; else one added, numbered by its EPSG code where that is free and
-/// otherwise from 100000 up, as a new file's custom system is.
-fn srs_id(conn: &Connection, crs: Crs) -> Result<i32> {
+/// otherwise from 100000 up, as a new file's custom system is. An entry that gives a definition as
+/// WKT2 too isn't taken for a system without a code: the two may differ, and readers go by that one.
+fn srs_id(conn: &Connection, crs: &FileCrs) -> Result<i32> {
     let epsg = crs.epsg();
-    let wkt = if epsg == 4326 { Some(WGS84_WKT.to_string()) } else { crate::raster::wkt::to_wkt(crs) };
+    let wkt = if epsg == 4326 { Some(WGS84_WKT.to_string()) } else { crs.wkt() };
+    // The `gpkg_crs_wkt` extension's column, which readers go by, and which a file may want filled.
+    // Looked up by the pragma, which a table named `pragma_table_info` can't stand in for.
+    let mut st = conn.prepare("PRAGMA main.table_info(gpkg_spatial_ref_sys)").map_err(err)?;
+    let named = |r: &rusqlite::Row<'_>| Ok(r.get_ref(1)?.as_bytes().is_ok_and(|name| name.eq_ignore_ascii_case(b"definition_12_063")));
+    let wkt2 = st.query_map([], named).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?.contains(&true);
     let found: Option<i64> = if epsg > 0 {
         conn.query_row(
             "SELECT srs_id FROM gpkg_spatial_ref_sys WHERE upper(organization) = 'EPSG' AND organization_coordsys_id = ?1 ORDER BY srs_id LIMIT 1",
@@ -139,7 +158,8 @@ fn srs_id(conn: &Connection, crs: Crs) -> Result<i32> {
                 crs.label(),
             ),
         };
-        conn.query_row(sql, [key], |r| r.get(0)).optional().map_err(err)?
+        let alone = if wkt2 { "coalesce(definition_12_063, '') IN ('', 'undefined') AND " } else { "" };
+        conn.query_row(&sql.replacen("WHERE ", &format!("WHERE {alone}"), 1), [key], |r| r.get(0)).optional().map_err(err)?
     };
     let id = match found {
         Some(id) => id,
@@ -154,9 +174,12 @@ fn srs_id(conn: &Connection, crs: Crs) -> Result<i32> {
                 preferred
             };
             let (org, code) = if epsg > 0 { ("EPSG", i64::from(epsg)) } else { ("NONE", id) };
+            let (column, undefined) = if wkt2 { (", definition_12_063", ", 'undefined'") } else { ("", "") };
             conn.execute(
-                "INSERT INTO gpkg_spatial_ref_sys (srs_name, srs_id, organization, organization_coordsys_id, definition, description)
-                    VALUES (?1, ?2, ?3, ?4, ?5, '')",
+                &format!(
+                    "INSERT INTO gpkg_spatial_ref_sys (srs_name, srs_id, organization, organization_coordsys_id, definition, description{column})
+                    VALUES (?1, ?2, ?3, ?4, ?5, ''{undefined})"
+                ),
                 rusqlite::params![crs.label(), id, org, code, wkt.as_deref().unwrap_or("undefined")],
             )
             .map_err(err)?;
@@ -166,12 +189,23 @@ fn srs_id(conn: &Connection, crs: Crs) -> Result<i32> {
     i32::try_from(id).map_err(|_| DataError::Format(format!("GeoPackage: spatial reference system id {id} is out of range")))
 }
 
+#[derive(Default)]
+struct Declarations {
+    columns: Vec<(String, String)>,
+    unresolved: usize,
+}
+
+struct ReplacedTable {
+    dependents: Vec<String>,
+    declarations: Option<Declarations>,
+    dropped: GpkgDropped,
+}
+
 /// Clears the way for table `table`: nothing of that name, or (with `replace`, which needs one) a
 /// feature or attribute table of it, dropped with its spatial index and its GeoPackage records.
-/// For a table replaced, returns the views and other tables' triggers whose SQL names it (they
-/// read the new table, and break if a column they use is gone); anything else of the name is
-/// refused.
-fn make_room(conn: &Connection, file: &str, table: &str, replace: bool) -> Result<Option<Vec<String>>> {
+/// Returns the declarations and dependent views and triggers of a replaced table, and what went
+/// with it. Anything else of the name is refused.
+fn make_room(conn: &Connection, file: &str, table: &str, replace: bool) -> Result<Option<ReplacedTable>> {
     let registered: Option<(String, String)> = conn
         .query_row("SELECT table_name, data_type FROM gpkg_contents WHERE lower(table_name) = lower(?1)", [table], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -207,8 +241,9 @@ fn make_room(conn: &Connection, file: &str, table: &str, replace: bool) -> Resul
                 )));
             }
             let dependents = dependents(conn, &old)?;
-            drop_table(conn, &old)?;
-            Ok(Some(dependents))
+            let old_declarations = declarations(conn, &old);
+            let dropped = drop_table(conn, &old)?;
+            Ok(Some(ReplacedTable { dependents, declarations: old_declarations, dropped }))
         }
         (_, Some((old, data_type))) => Err(DataError::Format(format!(
             "{file}: {old} is a {data_type} table, which an export doesn't replace; choose another table name"
@@ -218,6 +253,38 @@ fn make_room(conn: &Connection, file: &str, table: &str, replace: bool) -> Resul
             with_article(kind)
         ))),
     }
+}
+
+/// Reads declarations, including sizes such as `TEXT(10)`, independently of one another.
+fn declarations(conn: &Connection, table: &str) -> Option<Declarations> {
+    use rusqlite::types::ValueRef;
+    let mut st = conn.prepare(&format!("PRAGMA main.table_xinfo({})", quote(table))).ok()?;
+    let mut rows = st.query([]).ok()?;
+    let mut out = Declarations::default();
+    while let Some(row) = rows.next().ok()? {
+        match (row.get_ref(1).ok()?, row.get_ref(2).ok()?) {
+            (ValueRef::Text(name), ValueRef::Text(ty)) => match (std::str::from_utf8(name), std::str::from_utf8(ty)) {
+                (Ok(name), Ok(ty)) => out.columns.push((name.to_owned(), ty.to_owned())),
+                _ => out.unresolved += 1,
+            },
+            _ => out.unresolved += 1,
+        }
+    }
+    Some(out)
+}
+
+/// Compares same-named columns in the replacement, ignoring case as SQLite does.
+fn changed_declarations(conn: &Connection, table: &str, before: &Declarations) -> crate::io::DeclarationChanges {
+    use crate::io::DeclarationChanges;
+    let Some(after) = declarations(conn, table) else { return DeclarationChanges::Unavailable };
+    let by_name: HashMap<_, _> = before.columns.iter().map(|(name, ty)| (name.to_ascii_lowercase(), ty)).collect();
+    let changed = after
+        .columns
+        .into_iter()
+        .filter(|(name, ty)| by_name.get(&name.to_ascii_lowercase()).is_some_and(|old| !old.eq_ignore_ascii_case(ty)))
+        .map(|(name, _)| name)
+        .collect();
+    DeclarationChanges::compared(changed, before.unresolved + after.unresolved)
 }
 
 /// The other tables with a foreign key to `table`. Dropping it would delete or empty their rows
@@ -272,8 +339,62 @@ fn with_article(kind: &str) -> String {
 
 /// Drops feature or attribute table `table`, its spatial indexes, and its rows in the GeoPackage
 /// tables that describe it (the optional ones where the file has them). A table named as its
-/// spatial index that isn't an R-tree is left, and the new table's index then refused.
-fn drop_table(conn: &Connection, table: &str) -> Result<()> {
+/// spatial index that isn't an R-tree is left, and the new table's index then refused. Returns
+/// what the new table is made without.
+fn drop_table(conn: &Connection, table: &str) -> Result<GpkgDropped> {
+    let count = |sql: &str| conn.query_row(sql, [table], |r| r.get::<_, i64>(0)).map(|n| usize::try_from(n).unwrap_or(0)).map_err(err);
+    // A file whose records lack a column has none of what it holds. Direct PRAGMA avoids
+    // shadowing by a sibling table named `pragma_table_info`.
+    let count_in = |records: &str, column: &str, sql: &str| {
+        let mut st = conn.prepare(&format!("PRAGMA main.table_info({})", quote(records))).map_err(err)?;
+        let mut rows = st.query([]).map_err(err)?;
+        let mut there = false;
+        while let Some(row) = rows.next().map_err(err)? {
+            if matches!(
+                row.get_ref(1).map_err(err)?,
+                rusqlite::types::ValueRef::Text(name) if name.eq_ignore_ascii_case(column.as_bytes())
+            ) {
+                there = true;
+                break;
+            }
+        }
+        drop(rows);
+        drop(st);
+        if there { count(sql) } else { Ok(0) }
+    };
+    let described = count_in(
+        "gpkg_contents",
+        "description",
+        "SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND description != ''",
+    )?;
+    // A title that is the table's name, or its numbered form (`<table>_2`, ...), is what `register` gives it.
+    let titled = count_in(
+        "gpkg_contents",
+        "identifier",
+        "SELECT count(*) FROM gpkg_contents WHERE lower(table_name) = lower(?1) AND identifier != ''
+            AND lower(identifier) != lower(table_name)
+            AND NOT (lower(substr(identifier, 1, length(table_name) + 1)) = lower(table_name) || '_'
+                AND substr(identifier, length(table_name) + 2) GLOB '[1-9]*'
+                AND substr(identifier, length(table_name) + 2) NOT GLOB '*[^0-9]*'
+                AND substr(identifier, length(table_name) + 2) != '1')",
+    )?;
+    let mut dropped = GpkgDropped {
+        indexes: count("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND lower(tbl_name) = lower(?1)")?,
+        // Not those that keep GDAL's feature count; the spatial index's are taken off below.
+        triggers: count(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = lower(?1)
+                AND lower(name) NOT IN ('trigger_insert_feature_count_' || lower(tbl_name), 'trigger_delete_feature_count_' || lower(tbl_name))",
+        )?,
+        descriptions: described + titled,
+        ..GpkgDropped::default()
+    };
+    // The spatial index is made again, and a geometry type's record describes the old rows.
+    let remade_extensions = count_in(
+        "gpkg_extensions",
+        "extension_name",
+        "SELECT count(*) FROM gpkg_extensions WHERE lower(table_name) = lower(?1)
+            AND (lower(extension_name) = 'gpkg_rtree_index' OR substr(lower(extension_name), 1, 10) = 'gpkg_geom_')",
+    )?;
     let has = |t: &str| object(conn, t).map(|k| k.as_deref() == Some("table"));
     let mut sql = String::new();
     if has("gpkg_geometry_columns")? {
@@ -281,6 +402,19 @@ fn drop_table(conn: &Connection, table: &str) -> Result<()> {
         let columns = st.query_map([table], |r| r.get::<_, String>(0)).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?;
         for c in columns {
             let index = format!("rtree_{table}_{c}");
+            // The triggers GeoPackage 1.0 to 1.4 keep it with, not another of a like name.
+            let kept_by: usize = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = lower(?1)
+                        AND lower(substr(name, 1, length(?2) + 1)) = lower(?2) || '_'
+                        AND lower(substr(name, length(?2) + 2)) IN
+                            ('insert', 'delete', 'update1', 'update2', 'update3', 'update4', 'update5', 'update6', 'update7')",
+                    [table, &index],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| usize::try_from(n).unwrap_or(0))
+                .map_err(err)?;
+            dropped.triggers = dropped.triggers.saturating_sub(kept_by);
             let rtree: bool = conn
                 .query_row(
                     // Its declaration without spaces, line breaks and quotes of any kind, so `USING "rtree" (`
@@ -304,8 +438,14 @@ fn drop_table(conn: &Connection, table: &str) -> Result<()> {
         ["gpkg_geometry_columns", "gpkg_extensions", "gpkg_data_columns", "gpkg_metadata_reference", "gpkg_ogr_contents", "gpkg_contents"]
     {
         if has(records)? {
-            conn.execute(&format!("DELETE FROM {records} WHERE lower(table_name) = lower(?1)"), [table]).map_err(err)?;
+            let n = conn.execute(&format!("DELETE FROM {records} WHERE lower(table_name) = lower(?1)"), [table]).map_err(err)?;
+            match records {
+                "gpkg_data_columns" => dropped.descriptions += n,
+                "gpkg_metadata_reference" => dropped.metadata_links = n,
+                "gpkg_extensions" => dropped.extensions = n.saturating_sub(remade_extensions),
+                _ => {}
+            }
         }
     }
-    Ok(())
+    Ok(dropped)
 }

@@ -45,9 +45,13 @@ pub enum Filter {
     Warnings,
     Info,
     Network,
+    /// Messages that report lost data, with a loss code.
+    Losses,
 }
 
 impl Filter {
+    /// Whether the pane's filter shows `record`: by severity, as a network failure, or as a message
+    /// that reports lost data (one with a loss code).
     pub fn matches(self, record: &Record) -> bool {
         match self {
             Self::All => true,
@@ -56,6 +60,7 @@ impl Filter {
             Self::Info => record.severity == Severity::Info,
             // The note that further servers' absences go unlisted belongs with the absences.
             Self::Network => record.network.is_some() || record.source == "Network",
+            Self::Losses => record.loss.is_some(),
         }
     }
 }
@@ -98,6 +103,34 @@ pub struct Record {
     pub message: String,
     pub details: String,
     pub network: Option<Network>,
+    /// The loss the message reports, if any: the pane explains it and links to its entry in the guide.
+    pub loss: Option<crate::loss::LossCode>,
+    /// The command run that said it, when a command did.
+    pub run: Option<Run>,
+    /// What is known of the failed command it says, when it is that command's own error.
+    pub failed: Option<crate::cmd_error::Failed>,
+}
+
+/// One run of a command, as the messages it said remember it: the pane groups them by it and can
+/// take the project back to before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// Counts the session's runs, so the messages of one run are told from the next one's.
+    pub id: u64,
+    /// The top-level command that started the run: a message a nested step said is still the run's.
+    pub command: String,
+    /// The project's state before the run (`Session::state` in the engine).
+    pub before: u64,
+    /// The state the run left the project in, once it has finished: another than `before` when it
+    /// changed the project. A change makes a state no other change has, so the history finds the
+    /// run's own step by it, even after an Undo and another edit from the same state before.
+    pub after: Option<u64>,
+    /// What the run worked on, as its parameters name it (a layer, a table, an input or a map;
+    /// never a file path), redacted as a message is.
+    pub target: Option<String>,
+    /// The tool it ran, by its English name, when the command runs one (`gp.run`) or lands one
+    /// run on another thread (`gp.finish`): the pane heads the run with it.
+    pub tool: Option<String>,
 }
 
 #[derive(Default)]
@@ -122,6 +155,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Installs the application's portable UTC clock (the engine uses `web_time` on every target).
 pub fn set_clock(clock: fn() -> u64) {
     *lock(&CLOCK) = Some(clock);
+}
+
+/// Milliseconds since 1970 by the application's clock ([`set_clock`]).
+pub(crate) fn now_ms() -> u64 {
+    timestamp_ms()
 }
 
 fn timestamp_ms() -> u64 {
@@ -204,13 +242,23 @@ impl History {
             message: bounded(message, MAX_MESSAGE_BYTES),
             details: bounded(details, MAX_DETAILS_BYTES),
             network: None,
+            loss: None,
+            run: None,
+            failed: None,
         });
     }
 
     /// [`History::push`] for a message already through [`redact`] (a notice the session redacted
     /// for its status bar): it is only bounded, so a notice isn't redacted again for each copy.
     /// Only a [`Redacted`], which `redact` alone makes, gets this path.
-    pub fn push_redacted(&self, severity: Severity, source: &str, message: &Redacted) {
+    pub fn push_redacted(
+        &self,
+        severity: Severity,
+        source: &str,
+        message: &Redacted,
+        loss: Option<crate::loss::LossCode>,
+        run: Option<Run>,
+    ) -> u64 {
         self.retain(Record {
             id: 0,
             timestamp_ms: timestamp_ms(),
@@ -219,11 +267,60 @@ impl History {
             message: truncated(message.as_str(), MAX_MESSAGE_BYTES),
             details: String::new(),
             network: None,
-        });
+            loss,
+            run,
+            failed: None,
+        })
     }
 
-    fn retain(&self, record: Record) {
-        store(&mut lock(&self.0), record);
+    /// Keeps `record`, and gives the id it was kept under.
+    fn retain(&self, record: Record) -> u64 {
+        store(&mut lock(&self.0), record)
+    }
+
+    /// Records the state the run `id` left the project in ([`Run::after`]) on the messages it said,
+    /// which are the newest ones with a run.
+    pub fn finish_run(&self, id: u64, after: u64) {
+        let mut state = lock(&self.0);
+        // A changed record: a snapshot taken before it shows the run as unfinished.
+        state.generation = state.generation.wrapping_add(1);
+        for record in state.records.iter_mut().rev() {
+            match &mut record.run {
+                Some(run) if run.id == id => run.after = Some(after),
+                Some(_) => break,
+                None => {}
+            }
+        }
+    }
+
+    /// Adds `details` (redacted and bounded) to the record kept as `id`, if it still is: what a
+    /// bug's failure keeps for a report ([`crate::incident::Incident::details`]). By id, so a record
+    /// another thread keeps meanwhile isn't given them.
+    pub fn detail(&self, id: u64, details: &str) {
+        let mut state = lock(&self.0);
+        if let Some(record) = state.records.iter_mut().rev().find(|r| r.id == id) {
+            record.details = bounded(&redact(details), MAX_DETAILS_BYTES);
+        }
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    /// Keeps with the record `id`, if it still is kept, what is known of the failed command it says.
+    pub fn failed(&self, id: u64, failed: crate::cmd_error::Failed) {
+        let mut state = lock(&self.0);
+        if let Some(record) = state.records.iter_mut().rev().find(|r| r.id == id) {
+            record.failed = Some(failed);
+            state.generation = state.generation.wrapping_add(1);
+        }
+    }
+
+    /// Replaces the message of the record kept as `id`, if it still is: used when an entry's
+    /// single omission notice updates its running total as later inputs land.
+    pub fn update_message(&self, id: u64, message: &Redacted) {
+        let mut state = lock(&self.0);
+        if let Some(record) = state.records.iter_mut().rev().find(|r| r.id == id) {
+            record.message = truncated(message.as_str(), MAX_MESSAGE_BYTES);
+            state.generation = state.generation.wrapping_add(1);
+        }
     }
 
     /// Oldest first; both the count and every string in this independent snapshot are bounded.
@@ -261,6 +358,9 @@ impl History {
                 record.source,
                 record.message
             );
+            if let Some(code) = record.loss {
+                let _ = writeln!(report, "Loss: {} ({})", code.spec().id, code.doc_url());
+            }
             if !record.details.is_empty() {
                 let _ = writeln!(report, "{}", record.details);
             }
@@ -318,6 +418,9 @@ impl Capture {
                     message,
                     details: String::new(),
                     network: None,
+                    loss: None,
+                    run: None,
+                    failed: None,
                 },
             );
             guard.absences_overflow_said = Some(id);
@@ -335,6 +438,9 @@ impl Capture {
             ),
             details: String::new(),
             network: Some(Network { url, method: known_method(method), status: Some(status), duration_ms: None, kind: NetworkKind::Http }),
+            loss: None,
+            run: None,
+            failed: None,
         };
         let id = store(&mut guard, record);
         guard.absences_said.push((server, id));
@@ -374,6 +480,9 @@ impl Capture {
             message: bounded(message, MAX_MESSAGE_BYTES),
             details: bounded(details, MAX_DETAILS_BYTES),
             network: Some(network),
+            loss: None,
+            run: None,
+            failed: None,
         };
         let mut state = lock(&state);
         if once
@@ -426,7 +535,7 @@ fn store(state: &mut State, mut record: Record) -> u64 {
 /// An address (without its query) with the value of each `name=value` in its path that names a
 /// secret replaced (`/files;token=abc/x.png`, `/token=abc/x.png`): the path is kept, as context,
 /// so a credential carried in it must not be.
-fn path_secrets_redacted(address: &str) -> String {
+pub(crate) fn path_secrets_redacted(address: &str) -> String {
     let mut out = String::with_capacity(address.len());
     for (s, segment) in address.split('/').enumerate() {
         if s > 0 {
@@ -448,6 +557,26 @@ fn path_secrets_redacted(address: &str) -> String {
         }
     }
     out
+}
+
+/// Whether a schemeless value given as a file's path holds a credential, as a connection string or
+/// in a folder's name. Asked before its last part is taken as a file name: that drops the name that
+/// marks the credential, and [`redact`] could no longer tell it.
+///
+/// A single ASCII letter followed by `:/` or `:\` is treated as a Windows drive prefix rather than
+/// a login so paths such as `C:\data\roads@2x.geojson` keep their file name; a schemeless login
+/// with a one-letter username and a leading `/` or `\` in its password shares that shape.
+pub fn path_holds_secret(path: &str) -> bool {
+    let trimmed = path.trim();
+    // A drive's colon isn't a login's (`C:\data\roads@2x.geojson`).
+    let without_drive = match trimmed.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => trimmed.get(2..).unwrap_or(trimmed),
+        _ => trimmed,
+    };
+    redact_parameter(without_drive) != without_drive
+        || without_drive
+            .rsplit_once(['/', '\\'])
+            .is_some_and(|(parent, _)| parent.split(['/', '\\']).any(|segment| path_secrets_redacted(segment) != segment))
 }
 
 /// Text that has been through [`redact`]. Only [`Redacted::new`] makes one, so a path that takes
@@ -529,7 +658,7 @@ fn secret_name(key: &str) -> bool {
 /// Whether the name is an HTTP credential header: its value is always a scheme and a credential
 /// (or, for cookies, a list of them), however many words it holds.
 fn credential_header(key: &str) -> bool {
-    ["authorization", "proxyauthorization", "wwwauthenticate", "proxyauthenticate", "cookie", "setcookie"]
+    ["authorization", "proxyauthorization", "wwwauthenticate", "proxyauthenticate", "cookie", "setcookie", "xapikey"]
         .iter()
         .any(|name| key_is(key, name))
 }
@@ -591,7 +720,7 @@ fn base64_shaped(word: &str) -> bool {
 /// A slash (or a backslash, which URL parsers read as one) before `@` can disguise userinfo as
 /// an authority and path; a `?` or `#` before an `@` in the authority disguises it as a query
 /// or fragment. Takes the whole address, query included.
-fn ambiguous_userinfo(address: &str) -> bool {
+pub(crate) fn ambiguous_userinfo(address: &str) -> bool {
     let Some((_, rest)) = address.split_once("://") else { return false };
     // `u:123?w@host`: the password ends at the `@`, not at the `?` a parser stops at.
     let raw_authority = rest.split(['/', '\\']).next().unwrap_or("");
@@ -722,6 +851,19 @@ pub fn address_in_message(address: &str) -> String {
         shown.push_str(if cut.starts_with('#') { "[fragment omitted]" } else { "[query omitted]" });
     }
     shown
+}
+
+/// Fixed fetch failure text that paging notices may retain from an address-bearing error.
+pub mod fetch_reason {
+    pub const BROWSER_UNREACHABLE: &str = "the browser couldn't reach it";
+    pub const STALLED: &str = "nothing came in";
+    pub const LARGER_THAN: &str = "larger than";
+    pub const PAGES_TIMED_OUT: &str = "the pages timed out";
+    pub const ADDRESS_HAS_SPACES: &str = "the address has spaces in it";
+    pub const HTTP_ONLY: &str = "only http:// and https:// addresses are fetched";
+    pub const DOWNGRADE_REDIRECT: &str = "a redirect from https to http";
+    pub const FORBIDDEN_ADDRESS: &str = "that address is never fetched";
+    pub const PUBLIC_TO_LOCAL: &str = "a document on the web can't point into the local network";
 }
 
 /// Composes a known address and its failure reason without exposing credentials or swallowing
@@ -1082,6 +1224,7 @@ fn redact_scan(text: &str, diagnostic: bool) -> String {
     out
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,6 +1330,16 @@ mod tests {
         assert_eq!(redact("https://host/data?sig=abc: HTTP 503"), "https://host/data[query and the rest omitted]");
         let connection = redact("Server=localhost;User ID=alice;Password='hidden;more'");
         assert!(!connection.contains("alice") && !connection.contains("hidden"), "{connection}");
+    }
+
+    #[test]
+    fn a_key_header_in_a_sentence_loses_its_whole_value() {
+        for input in ["The server said X-Api-Key: hidden and more hidden", "refused, x-api-key : hidden (try again)"] {
+            let shown = redact(input);
+            assert!(!shown.contains("hidden") && shown.contains(REDACTED), "{shown}");
+        }
+        let help = "Send the key in the X-Api-Key header, then try again";
+        assert_eq!(redact(help), help);
     }
 
     /// `<Null>` is a tag to the redactor wherever it is, quoted or in a notice's words, so what
@@ -1817,13 +1970,27 @@ mod tests {
     fn text_already_redacted_is_only_bounded() {
         let history = History::default();
         let long = "word ".repeat(1000);
-        history.push_redacted(Severity::Info, "Application", &Redacted::new(&long));
+        history.push_redacted(Severity::Info, "Application", &Redacted::new(&long), None, None);
         history.push(Severity::Info, "Application", &long, "");
         let records = history.records();
         assert_eq!(records[0].message, records[1].message);
         assert!(records[0].message.len() <= MAX_MESSAGE_BYTES && records[0].message.ends_with('…'));
         // What the type holds has been through `redact`, whatever went in.
         assert_eq!(Redacted::new("Authorization: Bearer hidden").as_str(), "[REDACTED]");
+    }
+
+    #[test]
+    fn a_loss_keeps_its_code_and_the_report_gives_its_guide_entry() {
+        let history = History::default();
+        let code = crate::loss::LossCode::DroppedRing;
+        history.push_redacted(Severity::Warning, "layer.addData", &Redacted::new("1 ring left out"), Some(code), None);
+        history.push_redacted(Severity::Info, "layer.addData", &Redacted::new("added"), None, None);
+        let records = history.records();
+        assert_eq!(records.iter().map(|r| r.loss).collect::<Vec<_>>(), [Some(code), None]);
+        let report = history.report(Filter::All);
+        assert!(report.contains("Loss: dropped.ring (https://rustgis.app/user-guide/loss-codes/#dropped.ring)"), "{report}");
+        assert_eq!(report.matches("Loss: ").count(), 1, "{report}");
+        assert_eq!(records.iter().filter(|r| Filter::Losses.matches(r)).count(), 1);
     }
 
     #[test]

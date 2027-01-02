@@ -32,6 +32,71 @@ fn ogc_dataset_supplied_listing_reads_off_frame_with_its_login() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ogc_dataset_url_only_add_prepares_discovery_on_the_worker() {
+    use crate::analysis::control::Control;
+    use crate::cmd::reads::{read_ahead, read_land};
+    let landing = json!({"links":[{"rel":"tilesets-map","href":"/tiles?f=json"}]});
+    let metadata = json!({"tileMatrixSetId":"WebMercatorQuad","links":[
+        {"rel":"item","type":"image/png","href":"/map/{tileMatrix}/{tileRow}/{tileCol}.png"}]});
+    let server = Server::new(vec![Route::new("/dataset", &landing.to_string()), Route::new("/tiles", &metadata.to_string())]);
+    let mut session = Session::new(Project::default());
+    let read =
+        read_ahead(&mut session, "service.add", &json!({"url":format!("{}/dataset", server.base),"type":"ogcapi","layer":"map"})).unwrap();
+    assert!(read.reads(), "a URL-only add must prepare its discovery for a worker");
+    assert!(server.requests().is_empty(), "preparing the read cannot fetch on the frame");
+    let done = read.run(&Control::new()).unwrap();
+    assert_eq!(server.requests().len(), 2);
+    assert!(session.map().tiles.is_empty());
+    read_land(&mut session, done).unwrap();
+    assert_eq!(session.map().tiles.len(), 1);
+    assert_eq!(server.requests().len(), 2, "landing consumes the prepared discovery without fetching it again");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ogc_dataset_url_only_add_without_a_layer_is_refused_before_any_fetch() {
+    use crate::cmd::reads::read_ahead;
+    let server = Server::new(vec![Route::new("/dataset", &json!({"links":[]}).to_string())]);
+    let mut session = Session::new(Project::default());
+    for layer in [None, Some("  ")] {
+        let mut params = json!({"url":format!("{}/dataset", server.base),"type":"ogcapi"});
+        if let Some(layer) = layer {
+            params["layer"] = json!(layer);
+        }
+        let error = read_ahead(&mut session, "service.add", &params).err().unwrap();
+        assert_eq!(error, "layer is required");
+    }
+    let error = read_ahead(&mut session, "service.add", &json!({"url":"ftp://maps.example.org/dataset","layer":"map"})).err().unwrap();
+    assert!(error.contains("http:// or https://"), "{error}");
+    assert!(server.requests().is_empty(), "a refused call cannot fetch");
+}
+
+#[test]
+fn ogc_dataset_stopped_discovery_counts_a_pending_tilejson_source_once() {
+    let root = json!({"links":[{"rel":"tilesets-vector","href":"/tiles?f=json"},{"rel":"styles","href":"/styles?f=json"}]});
+    let tiles = json!({"tilesets":[{"dataType":"vector","tileMatrixSetId":"WebMercatorQuad","links":[
+        {"rel":"item","type":"application/vnd.mapbox-vector-tile","href":"/vector/{tileMatrix}/{tileRow}/{tileCol}.pbf"}]}]});
+    let styles = json!({"styles":[{"id":"roads","links":[
+        {"rel":"stylesheet","type":"application/vnd.mapbox.style+json","href":"/style?f=mapbox"}]}]});
+    let style = json!({"version":8,"sources":{"tiles":{"type":"vector","url":"/source?f=json"}},
+        "layers":[{"id":"roads","type":"line","source":"tiles","source-layer":"roads"}]});
+    let params = json!({"url":"https://maps.example.org/dataset","type":"ogcapi","layer":"roads","text":root.to_string(),
+    "documents":[
+        {"url":"https://maps.example.org/tiles?f=json","text":tiles.to_string()},
+        {"url":"https://maps.example.org/styles?f=json","text":styles.to_string()},
+        {"url":"https://maps.example.org/style?f=mapbox","text":style.to_string()},
+        {"url":"https://maps.example.org/source?f=json","text":" ".repeat(crate::cmd::service::MAX_DATASET_BYTES)}
+    ]});
+    let mut session = Session::new(Project::default());
+    for command in ["service.layers", "service.add"] {
+        let error = session.run(command, &params).unwrap_err();
+        assert!(error.contains("metadata budget"), "{error}");
+        assert!(error.contains("1 TileJSON source check was left out: dataset discovery stopped"), "{error}");
+    }
+}
+
 #[test]
 fn ogc_dataset_rejected_landing_links_never_guess_a_template() {
     let mut session = Session::new(Project::default());
@@ -57,10 +122,10 @@ fn ogc_dataset_rejected_landing_links_never_guess_a_template() {
                 .unwrap()
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|n| n.contains("tileset documents were left out"))
+                .filter(|n| n.contains("tileset document"))
                 .collect::<Vec<_>>();
             assert_eq!(omitted.len(), 1, "{listing}");
-            assert!(omitted[0].starts_with("1 tileset documents were left out"));
+            assert!(omitted[0].starts_with("1 tileset document was left out"));
             assert!(omitted[0].contains(reason), "{listing}");
         }
     }
@@ -126,6 +191,43 @@ fn ogc_dataset_shared_tilesets_do_not_use_an_item_typed_for_the_other_kind() {
     }
 }
 
+/// A tile layer keeps 64 source layer names: `service.add` says which of a service's it leaves
+/// out, and adds the rest.
+#[test]
+fn ogc_dataset_add_says_the_source_layer_names_a_tile_layer_cannot_keep() {
+    // The one a layer can't keep goes first, so that it takes no place among the 64.
+    for (count, odd, left) in [(70, None, 6), (64, Some("é".repeat(101)), 1), (64, None, 0)] {
+        let landing = json!({"links":[{"rel":"tilesets-vector","href":"/tiles"}]});
+        let mut layers: Vec<Value> = (0..count).map(|i| json!({"id":format!("layer{i:02}")})).collect();
+        if let Some(id) = odd {
+            layers.insert(0, json!({"id":id}));
+        }
+        let total = layers.len();
+        let item = json!({"rel":"item","type":"application/vnd.mapbox-vector-tile","href":"/tile/{tileMatrix}/{tileRow}/{tileCol}"});
+        let list = json!({"tilesets":[{"tileMatrixSetId":"WebMercatorQuad","vector_layers":layers,"links":[item]}]});
+        let mut session = Session::new(Project::default());
+        session
+            .run(
+                "service.add",
+                &json!({
+                    "url":"https://maps.example.org/dataset","type":"ogcapi","layer":"vector","text":landing.to_string(),
+                    "documents":[{"url":"https://maps.example.org/tiles?f=json","text":list.to_string()}]
+                }),
+            )
+            .unwrap();
+        let kept: Vec<String> = (0..total - left).map(|i| format!("layer{i:02}")).collect();
+        assert_eq!(session.map().tiles[0].layers, kept);
+        let said: Vec<_> = session
+            .diagnostics
+            .records()
+            .into_iter()
+            .filter(|r| r.loss == Some(rustgis_data::loss::LossCode::DroppedTileSourceLayers))
+            .collect();
+        assert_eq!(said.len(), usize::from(left > 0), "{count}");
+        assert!(said.iter().all(|r| r.message.starts_with(&format!("{left} source layer names"))), "{}", said[0].message);
+    }
+}
+
 #[test]
 fn ogc_dataset_mixed_landings_report_catalogues_left_out_of_collections_discovery() {
     for dataset in [false, true] {
@@ -187,7 +289,7 @@ fn ogc_dataset_unusable_style_catalogues_are_counted() {
         assert!(listing["next"].is_null(), "{listing}");
         let notes = listing["notes"].as_array().unwrap();
         if styles.is_some() {
-            assert_eq!(notes, &[json!("1 style catalogues were left out: no usable JSON link")], "{listing}");
+            assert_eq!(notes, &[json!("1 style catalogue was left out: no usable JSON link")], "{listing}");
         } else {
             assert!(notes.is_empty(), "{listing}");
         }
@@ -266,7 +368,7 @@ fn ogc_dataset_styles_use_advertised_projection_and_native_web_parity() {
     assert_eq!(native["count"], 1, "{native}");
     assert_eq!(native["layers"][0]["name"], "rd-name");
     assert_eq!(native["layers"][0]["offer"]["type"], "style");
-    assert!(native["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().starts_with("1 styles were left out")));
+    assert!(native["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().starts_with("1 style was left out")));
     let requests = server.requests().len();
     assert_eq!(requests, docs.len());
     #[cfg(not(target_arch = "wasm32"))]
@@ -318,8 +420,11 @@ fn ogc_dataset_styles_use_advertised_projection_and_native_web_parity() {
 
 #[test]
 fn ogc_dataset_styles_require_templates_allowed_from_the_tileset_document() {
+    // The first read from the internet (the app's record of its root), on its own name as the
+    // record is process-wide; the last on the local network.
+    crate::render::rustgis_tiles::cache::restrict_to_public("https://maps-web-templates.example.org/dataset");
     for (origin, template, allowed) in [
-        ("https://maps.example.org", "http://127.0.0.1/{z}/{y}/{x}.pbf", false),
+        ("https://maps-web-templates.example.org", "http://127.0.0.1/{z}/{y}/{x}.pbf", false),
         ("https://maps.example.org", "https://tiles.example.org/{z}/{y}/{x}.pbf", true),
         ("http://127.0.0.1", "http://127.0.0.1/{z}/{y}/{x}.pbf", true),
     ] {
@@ -344,7 +449,7 @@ fn ogc_dataset_styles_require_templates_allowed_from_the_tileset_document() {
             assert!(notes.is_empty(), "{listing}");
         } else {
             assert!(
-                notes.iter().any(|n| n.as_str().unwrap().starts_with("1 tilesets were left out: disallowed template addresses")),
+                notes.iter().any(|n| n.as_str().unwrap().starts_with("1 tileset was left out: disallowed template addresses")),
                 "{listing}"
             );
             params["layer"] = json!("roads");
@@ -435,7 +540,7 @@ fn ogc_dataset_shared_documents_keep_independent_offers() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|n| n.as_str().unwrap().starts_with("1 dataset documents were left out: repeated addresses")),
+                .any(|n| n.as_str().unwrap().starts_with("1 dataset document was left out: repeated addresses")),
             "{native}"
         );
         let requests = server.requests();
@@ -580,14 +685,17 @@ fn ogc_dataset_style_discovery_is_bounded_and_checks_source_addresses() {
     assert_eq!(listing["count"], 16, "{listing}");
     assert!(listing["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("16-style discovery limit")));
     assert_eq!(server.requests().len(), 19);
-    let root = "https://maps.example.org/dataset";
+    // The root read from the internet (the app's record of it), on its own name as the record is
+    // process-wide.
+    let root = "https://maps-web-styles.example.org/dataset";
+    crate::render::rustgis_tiles::cache::restrict_to_public(root);
     let mut docs = documents();
     docs[2].1["styles"].as_array_mut().unwrap().truncate(1);
     docs[3].1["sources"]["basemap"] = json!({"type":"vector","url":"http://127.0.0.1/private"});
     let params = json!({"url":root,"type":"ogcapi","text":docs[0].1.to_string(),"documents":[
-        {"url":"https://maps.example.org/tiles?f=json","text":docs[1].1.to_string()},
-        {"url":"https://maps.example.org/styles?f=json","text":docs[2].1.to_string()},
-        {"url":"https://maps.example.org/good?f=mapbox","text":docs[3].1.to_string()}
+        {"url":"https://maps-web-styles.example.org/tiles?f=json","text":docs[1].1.to_string()},
+        {"url":"https://maps-web-styles.example.org/styles?f=json","text":docs[2].1.to_string()},
+        {"url":"https://maps-web-styles.example.org/good?f=mapbox","text":docs[3].1.to_string()}
     ]});
     let mut params = params;
     params["documents"][1]["text"] = json!(
@@ -597,7 +705,7 @@ fn ogc_dataset_style_discovery_is_bounded_and_checks_source_addresses() {
         ]})
         .to_string()
     );
-    params["documents"].as_array_mut().unwrap().push(json!({"url":"https://maps.example.org/public","text":good.to_string()}));
+    params["documents"].as_array_mut().unwrap().push(json!({"url":"https://maps-web-styles.example.org/public","text":good.to_string()}));
     let listing = session.run("service.layers", &params).unwrap();
     assert_eq!(listing["count"], 1, "{listing}");
     assert_eq!(listing["layers"][0]["name"], "public");
@@ -686,7 +794,7 @@ fn ogc_dataset_linked_scheme_declarations_are_checked() {
         } else {
             assert_eq!(notes.len(), 1, "{listing}");
             assert!(
-                notes[0].as_str().unwrap().starts_with("1 tilesets were left out: unsupported or undeclared tile matrix set"),
+                notes[0].as_str().unwrap().starts_with("1 tileset was left out: unsupported or undeclared tile matrix set"),
                 "{listing}"
             );
         }
@@ -804,7 +912,7 @@ fn ogc_dataset_failed_discovery_keeps_prior_omission_counts() {
             sets.insert(0, json!({"tileMatrixSetId":"Unsupported"}));
         }
         let params = json!({"url":"https://maps.example.org/dataset","type":"ogcapi","layer":"map",
-        "text":json!({"links":[{"rel":"tilesets-map","href":"/tiles?f=json"}]}).to_string(),
+        "text":json!({"links":[{"rel":"tilesets-map","href":"/tiles?f=json"},{"rel":"styles","href":"/styles"}]}).to_string(),
         "documents":[
             {"url":"https://maps.example.org/tiles?f=json","text":json!({"tilesets":sets}).to_string()},
             {"url":"https://maps.example.org/metadata?f=json","text":" ".repeat(crate::cmd::service::MAX_DATASET_BYTES)}
@@ -813,7 +921,9 @@ fn ogc_dataset_failed_discovery_keeps_prior_omission_counts() {
         for command in ["service.layers", "service.add"] {
             let error = session.run(command, &params).unwrap_err();
             assert!(error.contains("metadata budget"), "{error}");
-            assert_eq!(error.contains("1 tilesets were left out"), omitted, "{error}");
+            assert!(error.contains("1 tileset document was left out: dataset discovery stopped"), "{error}");
+            assert!(error.contains("1 style catalogue was left out: dataset discovery stopped"), "{error}");
+            assert_eq!(error.contains("1 tileset was left out"), omitted, "{error}");
             #[cfg(not(target_arch = "wasm32"))]
             {
                 use crate::cmd::reads::{read_ahead, read_land};
@@ -860,7 +970,7 @@ fn ogc_dataset_map_tiles_reject_declared_coverage_and_unknown_types() {
                 assert!(notes.is_empty(), "{listing}");
             } else {
                 assert_eq!(notes.len(), 1, "{listing}");
-                assert!(notes[0].as_str().unwrap().starts_with("1 tilesets were left out"), "{listing}");
+                assert!(notes[0].as_str().unwrap().starts_with("1 tileset was left out"), "{listing}");
             }
         }
     }

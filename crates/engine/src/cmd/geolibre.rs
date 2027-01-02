@@ -1,5 +1,6 @@
 //! Opens a GeoLibre project as a new map, resolving sources through existing commands.
 use super::ps;
+use crate::render::rustgis_tiles::address::Reach;
 use crate::{CmdResult, CommandSpec as C, Session};
 use rustgis_map::geolibre::{self, Report, array, boolean, number, string};
 use serde_json::{Value, json};
@@ -11,9 +12,14 @@ pub fn commands() -> Vec<C> {
     )]
 }
 
-/// Reads at most 64 MiB, before decoding or parsing hostile project data.
-fn project_text(p: &Value) -> Result<String, String> {
+/// Reads at most 64 MiB, before decoding or parsing hostile project data. Returns the text and,
+/// for one downloaded from `url`, the reach it was read at.
+fn project_text(p: &Value) -> Result<(String, Option<Reach>), String> {
     use std::io::Read;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut read_at = None;
+    #[cfg(target_arch = "wasm32")]
+    let read_at = None;
     let bytes = if let Some(data) = ps(p, "data") {
         if data.len() > geolibre::MAX_TEXT / 3 * 4 + 4 {
             return Err("GeoLibre data exceeds 64 MiB".into());
@@ -24,14 +30,25 @@ fn project_text(p: &Value) -> Result<String, String> {
         if text.len() > geolibre::MAX_TEXT {
             return Err("GeoLibre text exceeds 64 MiB".into());
         }
-        return Ok(text.into());
+        return Ok((text.into(), None));
     } else if let Some(url) = ps(p, "url") {
         if !rustgis_map::tiles::is_web(url) {
             return Err("url must be http:// or https://".into());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            crate::render::rustgis_tiles::cache::download_blocking_limited(&geolibre::download_url(url), geolibre::MAX_TEXT)?
+            use crate::render::rustgis_tiles::cache;
+            let url = geolibre::download_url(url);
+            let fetched = cache::download_blocking_with_origin_within(
+                &url,
+                geolibre::MAX_TEXT,
+                cache::BLOCKING_TIMEOUT,
+                &[],
+                cache::ceiling_for(&url),
+            )
+            .map_err(cache::large_file_hint)?;
+            read_at = Some(fetched.origin.reach());
+            fetched.bytes
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -51,7 +68,8 @@ fn project_text(p: &Value) -> Result<String, String> {
     if bytes.len() > geolibre::MAX_TEXT {
         return Err("GeoLibre project exceeds 64 MiB".into());
     }
-    String::from_utf8(bytes).map_err(|_| "GeoLibre project must be UTF-8 JSON".into())
+    let text = String::from_utf8(bytes).map_err(|_| "GeoLibre project must be UTF-8 JSON".to_string())?;
+    Ok((text, read_at))
 }
 
 /// Parses before mutating the session; an unreadable layer is noted and the others continue.
@@ -68,9 +86,15 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
         }
         return s.request_import_url(&q);
     }
-    let text = project_text(p)?;
+    let (text, read_at) = project_text(p)?;
     let mut report = Report::default();
     let project = geolibre::read_project(&text, &mut report)?;
+    // What it names reaches no wider than where it came from ([`Session::file_reach`]): held
+    // before any of it is read.
+    let reach = read_at.map_or_else(|| s.file_reach(p), |read| s.file_reach(p).narrow(read));
+    let held = reach != Reach::Local;
+    let addresses = std::iter::once(project.basemap.as_str()).chain(project.layers.iter().map(source_address));
+    let named = crate::received::hold(addresses, reach);
     if cfg!(target_arch = "wasm32") || s.leave_downloads {
         ensure_download_capacity(s, &project.layers, cfg!(target_arch = "wasm32"))?;
     }
@@ -112,7 +136,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
         let requests = s.url_requests.len();
         let folder = group_look(&group_index, string(record, "groupId"));
         let mut layer_report = Report::default();
-        let completed = match add_layer(s, record, dir.as_deref(), &mut layer_report, folder) {
+        let completed = match add_layer(s, record, dir.as_deref(), &mut layer_report, folder, held) {
             Ok(Added::Feature(id)) => {
                 added.push(name.to_string());
                 order.push(id);
@@ -162,13 +186,16 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     }
     // Its GeoTIFFs read in place, read together rather than one after another.
     crate::project::read_in_place(s.map_mut());
-    s.wait_in_place_reads();
+    s.wait_in_place_reads()?;
     order.reverse();
     s.map_mut().layers.sort_by_key(|l| order.iter().position(|id| *id == l.id).unwrap_or(usize::MAX));
+    // Its own direct `request_import_url` calls (a remote layer left for the app) set the flag, but
+    // this import edited the project: it keeps its undo step.
     s.request_only = false;
     s.map_mut().camera = project.camera;
     s.map_mut().bookmarks = project.bookmarks;
     let skipped = project.layers.len().saturating_sub(added.len());
+    named.say(s, &format!("the GeoLibre project '{}'", project.name));
     s.notify(
         format!(
             "Imported {} of {} GeoLibre layers; {} drawn differently, {skipped} left out (see the import's notes)",
@@ -237,8 +264,11 @@ fn ensure_download_capacity(s: &Session, layers: &[Value], browser: bool) -> Res
     let count = layers.iter().filter(|r| needs_deferred_download(r, browser)).count();
     // Once the UI drains url_requests, each Zarr reader (including a queued reader)
     // owns a session download id. Count all stages so a second import sees those slots.
-    let occupied =
-        s.queued_url_count().saturating_add(s.downloading.len()).saturating_add(s.downloaded.len()).saturating_add(s.landed_reads.len());
+    let occupied = s
+        .queued_url_count()
+        .saturating_add(s.work.downloading.len())
+        .saturating_add(s.work.downloaded.len())
+        .saturating_add(s.work.landed_reads.len());
     let available = crate::MAX_URL_REQUESTS.saturating_sub(occupied);
     if count > available {
         return Err(format!(
@@ -257,7 +287,10 @@ enum Added {
 
 /// Adds data or tiles, retaining the original layer's presentation. Tile layers have their own
 /// order in RustGIS, so mixing them with features is explicitly reported.
-fn add_layer(s: &mut Session, r: &Value, dir: Option<&str>, report: &mut Report, folder: (bool, f64)) -> Result<Added, String> {
+/// `held`: what the project names reaches only the internet, as a document read from there
+/// ([`crate::received::hold`] recorded its addresses so), and a URL layer is added as one such a
+/// document names.
+fn add_layer(s: &mut Session, r: &Value, dir: Option<&str>, report: &mut Report, folder: (bool, f64), held: bool) -> Result<Added, String> {
     #[cfg(not(target_arch = "wasm32"))]
     let _ = folder;
     let name = string(r, "name");
@@ -307,7 +340,11 @@ fn add_layer(s: &mut Session, r: &Value, dir: Option<&str>, report: &mut Report,
                 let mut saved = r.clone();
                 saved["visible"] = json!(boolean(r, "visible", true) && folder.0);
                 saved["opacity"] = json!(number(r, "opacity", 1.0).clamp(0.0, 1.0) * folder.1);
-                s.request_import_url(&json!({"url":address,"whole":true,"name":name,"geolibreLayer":{"token":token,"record":saved}}))?;
+                let mut q = json!({"url":address,"whole":true,"name":name,"geolibreLayer":{"token":token,"record":saved}});
+                if held {
+                    q["fromDocument"] = json!(true);
+                }
+                s.request_import_url(&q)?;
                 report.approximated(name, "MBTiles archive is downloading; wait before saving");
             }
             report.approximated(name, "tile overlays draw above feature layers; tile vector styling uses RustGIS defaults");
@@ -342,6 +379,9 @@ fn add_layer(s: &mut Session, r: &Value, dir: Option<&str>, report: &mut Report,
                 out.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or("source added no tile layer")?;
             if let Some(t) = s.map_mut().tiles.get_mut(index) {
                 t.visible = boolean(r, "visible", true);
+                if t.tms && matches!(tk, "raster" | "vector") && !super::tiles::takes_zoom_range(t) {
+                    report.approximated(name, "GeoLibre's TMS scheme was not applied. A TileJSON without a scheme defaults to XYZ.");
+                }
             }
             report.approximated(name, "tile overlays draw above feature layers; feature/tile interleaving is not retained");
             if matches!(kind, "vector-tiles" | "pmtiles" | "mbtiles") {
@@ -379,6 +419,11 @@ fn add_layer(s: &mut Session, r: &Value, dir: Option<&str>, report: &mut Report,
                 }
             }
             q["geolibreLayer"] = json!({"token":token,"record":r});
+            // Added, when it lands, as an address a document read from the internet named: never
+            // taken as the user's own, which would lift the hold.
+            if held {
+                q["fromDocument"] = json!(true);
+            }
             s.request_import_url(&q)?;
             report.approximated(name, "URL data is downloading; its saved style is applied when the download completes");
             return Ok(Added::Feature(id));
@@ -394,10 +439,21 @@ fn add_layer(s: &mut Session, r: &Value, dir: Option<&str>, report: &mut Report,
             }
             s.run_part("layer.addZarr", &q)?
         } else {
+            // Added as an address a document read from the internet named: never taken as the
+            // user's own, which would lift the hold.
+            if remote && held {
+                q["fromDocument"] = json!(true);
+            }
+            // The project's own style is applied to a file, not a QGIS style beside it.
+            if !remote {
+                q["qgisStyle"] = json!(false);
+            }
             s.run_part(if remote { "layer.addUrl" } else { "layer.addData" }, &q)?
         }
     };
-    if result.get("pending").and_then(Value::as_bool) == Some(true) {
+    // Remote `layer.addUrl` returns `"pending": true` without a layer until its download finishes;
+    // desktop local GeoTIFF previews return `"pending": true` with the added `"layer"` id.
+    if result.get("pending").and_then(Value::as_bool) == Some(true) && result.get("layer").is_none() {
         return Err("source is pending and has not been imported".into());
     }
     if let Some(index) = result.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()) {
@@ -537,6 +593,8 @@ fn finish_archive(s: &mut Session, p: &Value, bytes: Vec<u8>) -> CmdResult {
             loaded.visible = t.visible;
             loaded.opacity = t.opacity;
             loaded.blend = t.blend;
+            loaded.tone.clone_from(&t.tone);
+            loaded.resampling = t.resampling;
             loaded.name = t.name.clone();
             *t = loaded;
         }
@@ -612,6 +670,32 @@ mod admission_tests {
         assert!(ensure_download_capacity(&s, &layers, false).is_err());
         drop(abandoned);
         assert!(ensure_download_capacity(&s, &layers, false).is_ok(), "a dropped opaque handle must release its slot");
+    }
+
+    /// One layer of an import failing to download isn't said as the whole import failing: the
+    /// import already created its map and may have added other layers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_imported_layers_download_names_no_command_for_its_failure() {
+        let mut s = Session::new(crate::project::Project::default());
+        let layer = |id: &str| json!({"id":id,"name":id,"type":"geojson","source":{"url":format!("https://import.invalid/{id}.geojson")}});
+        let text = json!({"version":"0.2.0","name":"Two","mapView":{},"basemapStyleUrl":"","layers":[layer("a"), layer("b")]}).to_string();
+        s.run_leaving_downloads("project.importGeolibre", &json!({"text":text})).unwrap();
+        let requests = s.take_url_requests();
+        assert_eq!(requests.len(), 2);
+        let claim = s.download_started_for(&requests[0]).unwrap();
+        assert_eq!(s.download_asked(claim).map(|(command, _)| command), Some(None));
+    }
+
+    /// Fetching a GeoLibre project JSON by URL (`geolibreProject`, as in the browser) has not
+    /// mutated the project yet, so its download failure keeps `project.importGeolibre`.
+    #[test]
+    fn a_geolibre_project_url_download_keeps_its_command_for_failure() {
+        let mut s = Session::new(crate::project::Project::default());
+        s.request_import_url(&json!({"url":"https://import.invalid/project.geolibre.json","geolibreProject":true})).unwrap();
+        let request = s.take_url_requests().pop().unwrap();
+        let claim = s.download_started_for(&request).unwrap();
+        assert_eq!(s.download_asked(claim).map(|(command, _)| command), Some(Some("project.importGeolibre")));
     }
 
     /// A generic raster TIFF deferred by the native loader keeps its import reservation and style.
@@ -706,5 +790,39 @@ mod admission_tests {
         assert!(ensure_download_capacity(&s, &layers[..6], true).is_ok());
         assert_eq!(s.project.maps.len(), before);
         assert!(s.url_requests.is_empty());
+    }
+
+    /// On the desktop (`in_place_wait` false), a large local tiled GeoTIFF returns `"pending": true`
+    /// with the added `"layer"` id while its overview reads; GeoLibre import must keep that layer
+    /// instead of refusing it as an unimported remote download.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn geolibre_import_accepts_a_desktop_preview_geotiff() {
+        let dir = std::env::temp_dir().join(format!("rustgis-geolibre-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.tif");
+        std::fs::write(&path, rustgis_data::raster::cog::example(32, 16)).unwrap();
+        let mut s = Session::new(crate::project::Project::default());
+        s.in_place_wait = false;
+        let record = json!({"id":"r","name":"Scene","type":"cog","sourcePath":"scene.tif"});
+        let text = json!({"version":"0.2.0","name":"Preview","mapView":{},"basemapStyleUrl":"","layers":[record]}).to_string();
+        let out = crate::cmd::raster::HELD_WHOLE.with(|limit| {
+            let before = limit.replace(Some(1));
+            let res = s.run("project.importGeolibre", &json!({"text": text, "dir": dir.display().to_string()}));
+            limit.set(before);
+            res
+        });
+        let out = out.unwrap();
+        assert_eq!(out["layers"], json!(["Scene"]));
+        let id = s.map().layer_by_name("Scene").unwrap().id;
+        let layer = s.map_mut().layer_mut(id).unwrap();
+        let rl = layer.raster.as_mut().unwrap();
+        assert!(rl.tiled && rl.drawing_grid().is_some());
+        let pixels = rl.wait_for_overview().unwrap();
+        let held = pixels.preview_ok("checking the loaded overview");
+        assert_eq!((held.width, held.height), (32, 32));
+        crate::render::rustgis_tiles::cog::forget_local_file(&path.display().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

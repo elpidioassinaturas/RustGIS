@@ -117,12 +117,12 @@ _GeoLibre: docs/features.md › Layers, styling, and labels; docs/user-guide/sty
   which QGIS's rule-based renderers import, scale ranges as `@map_scale`; display filters are
   per-scale clauses; a rule renderer edited as rules is missing
   (_Roadmap: style and map_).
-- [ ] **Heatmap and point-clustering renderers**. Partial: hexagon/square aggregation; kernel density
-  is implemented as an analysis tool, while dynamic heatmap and point-clustering renderers remain outstanding
-  (_Roadmap: style and map_).
+- [x] **Heatmap and point-clustering renderers**: hexagon/square aggregation, heat maps, clusters
+  and point displacement (Style › Aggregation › Heat Map, Clusters and Displacement, worked out for
+  every view); kernel density is also an analysis tool (_Roadmap: style and map_).
 - [x] **More classification methods**: standard deviation, geometric interval, manual breaks.
 - [ ] **Symbol library**: a marker library, custom SVG/PNG markers, fill patterns, pie/donut/bar
-  diagrams, arrow lines, inverted-polygon masks, geometry generators. Partial: 5 marker shapes,
+  diagrams, inverted-polygon masks, geometry generators. Partial: 5 marker shapes, arrow lines,
   pie/bar diagrams on features from several fields (`layer.diagram`), each slice or bar labelled
   with its value, percent or both, and the categories listed in layout legends (_Roadmap:
   style and map_ for markers, patterns and a library).
@@ -169,7 +169,7 @@ _GeoLibre: docs/features.md › Attribute data and expressions; docs/arcgis-edit
   (_Roadmap: style and map_).
 - [x] **Selection gestures**: polygon, freehand, radius.
 - [ ] **Charts panel and dashboards**: histogram, scatter, bar, line, box and pie charts,
-  indicators, cross-filtering. Partial: Exploratory Analysis, Infographics, layout/report charts
+  indicators, cross-filtering. Partial: Exploratory Analysis, Infographics (grouped bars and scatter plots), layout/report charts
   (_Roadmap: analyse_ for charts linked to the selection).
 
 ## Analysis
@@ -181,21 +181,22 @@ model-builder.md, segmentation.md, obia.md_
   and near are built in.
 - [ ] **More built-in vector tools**: attribute join, extract vertices, points along lines,
   fix/check geometry, random extract, buffer options. Partial: Join Field, Merge, Feature
-  Vertices To Points, Points Along Lines, and Check and Repair Geometry are built in.
+  Vertices To Points, Points Along Lines, and Check and Repair Geometry (with Compare Repairs) are built in.
 - [ ] **Routing services**: isochrones, service areas, OD matrix, multi-stop routing,
   turn-by-turn (Valhalla/OSRM). Partial: shortest path over a line layer, and online Directions
   (_Roadmap: analyse_).
 - [ ] **Geocoding**: forward, batch and reverse, with multiple providers and a place search box.
   Partial: place search and address tables (Nominatim, Photon, PDOK's Locatieserver or your own server), a local locator,
-  a search box. Missing: reverse geocoding (_Roadmap: analyse_).
+  a search box, and the address at a point. Missing:
+  reverse geocoding of a layer's points (_Roadmap: analyse_).
 - [ ] **Spatial statistics**: Emerging Hot Spot (Getis-Ord Gi\*), composite score builder.
   Partial: Suitability Modeler (_Roadmap: analyse_ for hot spots).
-- [ ] **H3 and DGGS grids**: H3, A5, DGGRID, DGGAL. Partial: A5 grids (_Roadmap: analyse_ for H3).
+- [ ] **H3 and DGGS grids**: H3, A5, DGGRID, DGGAL. Partial: H3, S2, A5 and anchored hexagon grids (Generate Tessellation, Aggregate Points to Grid; [#2726](https://github.com/opengeos/RustGIS/issues/2726)); DGGRID and DGGAL _Roadmap: analyse_.
 - [ ] ~~AI segmentation and detection~~ (SAM/SamGeo, ONNX/YOLO detection, OBIA with eCognition
   import): left to GeoLibre, which has SAM and ONNX models built in and an OBIA workbench with
   eCognition import. RustGIS has pixel classification.
 - [ ] **Visual Model Builder canvas**: a node graph with validation and export to code. Partial:
-  ModelBuilder with a node canvas and models from history.
+  Model Designer with a node canvas and models from history.
 - [x] **Re-run or copy history as code; batch runs over a folder**: history copied as code, batch
   runs over layers and folders (`gp.batch`).
 - [ ] **Viewshed from public terrain tiles (no DEM needed)**. Partial: needs a loaded elevation
@@ -233,8 +234,9 @@ storymaps.md_
 - [ ] **Embed API**: a `postMessage` protocol, an npm client, viewer-only and map-only modes, deep
   links. Partial: the web app embeddable with `?embed`, exchanging the project through
   `postMessage` (`apps/rustgis-web/src/embed.rs`); no npm client.
-- [ ] **Import QGIS (`.qgs/.qgz`) and ArcGIS Pro (`.aprx/.mapx`) projects**. Partial: supported
-  QGIS projects open as maps (`project.importQgis`). Missing: ArcGIS Pro (_Exploratory_).
+- [ ] **Import QGIS and ArcGIS Pro projects**. Supported QGIS projects open as maps
+  (`project.importQgis`). `project.importArcgisPro` opens feature layers and groups in
+  `.lyrx` and `.mapx` files. ArcGIS Pro project files (`.aprx`) remain exploratory.
 - [ ] **Autosave, project history, crash recovery, snapshot compare**. Partial: undo, per-layer
   archive restore, and autosave with crash recovery in the desktop app
   ([#873](https://github.com/opengeos/RustGIS/issues/873)); the browser has neither yet.
@@ -300,7 +302,8 @@ _GeoLibre: docs/user-guide/ai-assistant.md, docs/features.md › AI, Python, and
 
 - [ ] **Voice commands and spoken answers**. Missing.
 - [ ] **Provider profiles and per-feature providers; AWS Bedrock, Vercel AI Gateway**. Partial:
-  one provider and model at a time.
+  [Amazon Bedrock Runtime and Mantle](user-guide/assistant.md#amazon-bedrock) are available
+  on native clients. One provider and model at a time. Vercel AI Gateway has no preset.
 - [ ] **AI-authored processing models**. Missing.
 
 ## Other

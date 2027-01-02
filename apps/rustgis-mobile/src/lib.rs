@@ -3,10 +3,8 @@
 //! The desktop front end (`rustgis-ui-egui`) with the touch interface, in a `NativeActivity` on
 //! Android and a UIKit window on iOS, with the phone (a `rustgis_engine::platform::Platform`)
 //! standing where the browser stands for the web app: the system's file picker, the device's
-//! position, the camera. `shell` is what both share. See `README.md` for how to build and install
-//! them.
-//!
-//! Not here yet: preferences and the keychain; autosave.
+//! position, the camera, and on Android a secret store. `shell` is what both share. See
+//! `README.md` for how to build and install them.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -17,32 +15,38 @@ mod shell;
 mod android;
 #[cfg(target_os = "android")]
 mod phone;
+#[cfg(target_os = "android")]
+mod secrets;
+#[cfg(any(target_os = "android", test))]
+mod vaultanswer;
 
 #[cfg(target_os = "ios")]
 mod ios;
+#[cfg(any(target_os = "ios", test))]
+mod typed;
 #[cfg(target_os = "ios")]
 pub use ios::main as ios_main;
 
 /// The files of `picked` to open, each by its path: all but the parts another of them reads from
-/// beside it (a Shapefile's `.dbf`, `.shx`, `.prj` and `.cpg`, a MapInfo file's `.mid`), matched
-/// by name whatever the case. A part picked without its main file stays, and is refused by name.
-#[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), expect(dead_code, reason = "only a phone picks files"))]
+/// beside it (a Shapefile's `.dbf`, `.shx`, `.prj`, `.cpg` and unused `.cst`, a DBF's unused
+/// `.cst`, a MapInfo file's `.mid`), matched by name whatever the case. A part picked without
+/// its main file stays, and is refused by name.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 fn without_sidecars(picked: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    use rustgis_engine::data::formats::FORMATS;
+
     let lower = |part: Option<&std::ffi::OsStr>| part.map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let named: Vec<(String, String)> = picked.iter().map(|p| (lower(p.file_stem()), lower(p.extension()))).collect();
-    let has = |stem: &str, extension: &str| named.iter().any(|(s, e)| s == stem && e == extension);
-    let mut kept = Vec::new();
-    for (path, (stem, extension)) in picked.iter().zip(&named) {
-        let read_by = match extension.as_str() {
-            "dbf" | "shx" | "prj" | "cpg" => "shp",
-            "mid" => "mif",
-            _ => "",
-        };
-        if read_by.is_empty() || !has(stem, read_by) {
-            kept.push(path.clone());
-        }
-    }
-    kept
+    let named: Vec<_> = picked.iter().map(|p| (lower(p.file_stem()), lower(p.extension()))).collect();
+    picked
+        .into_iter()
+        .zip(&named)
+        .filter_map(|(path, (stem, extension))| {
+            let companion = FORMATS.iter().filter(|format| format.companions.contains(&extension.as_str())).any(|format| {
+                named.iter().any(|(other_stem, other_ext)| other_stem == stem && format.extensions.contains(&other_ext.as_str()))
+            });
+            (!companion).then_some(path)
+        })
+        .collect()
 }
 
 /// What starts the name of a file from the picker for `purpose` in the inbox, as the browser's
@@ -53,11 +57,18 @@ fn mark(purpose: &str) -> String {
     if let Some(id) = purpose.strip_prefix("dxf:") {
         return format!("{}{id}:", rustgis_ui_egui::DXF_PICK);
     }
+    if let Some(id) = purpose.strip_prefix("marker:") {
+        return format!("{}{id}:", rustgis_ui_egui::MARKER_PICK);
+    }
+    if let Some(id) = purpose.strip_prefix("georefPoints:") {
+        return format!("{}{id}:", rustgis_ui_egui::GCP_PICK);
+    }
     match purpose {
         "shortcuts" => rustgis_ui_egui::SHORTCUT_PICK,
         "script" => rustgis_ui_egui::SCRIPT_PICK,
         "text" => rustgis_ui_egui::DELIMITED_PICK,
         "shapefile" => rustgis_ui_egui::SHAPEFILE_PICK,
+        "assistantPicture" => rustgis_ui_egui::ASSISTANT_PICK,
         p if p.starts_with(rustgis_ui_egui::TOOL_FILE_PURPOSE) => rustgis_ui_egui::TOOL_FILE_PICK,
         _ => "",
     }
@@ -233,8 +244,10 @@ mod tests {
 
     #[test]
     fn parts_picked_with_their_file_are_left_to_it() {
-        assert_eq!(kept(&["roads.shp", "roads.dbf", "roads.shx", "roads.prj", "roads.cpg"]), ["roads.shp"]);
-        assert_eq!(kept(&["ROADS.SHP", "Roads.DBF", "parcels.mif", "parcels.MID"]), ["ROADS.SHP", "parcels.mif"]);
+        assert_eq!(kept(&["roads.shp", "roads.dbf", "roads.shx", "roads.prj", "roads.cpg", "roads.cst"]), ["roads.shp"]);
+        assert_eq!(kept(&["ROADS.SHP", "Roads.DBF", "roads.CsT", "parcels.mif", "parcels.MID"]), ["ROADS.SHP", "parcels.mif"]);
+        assert_eq!(kept(&["table.DBF", "table.CST", "notes.cst"]), ["table.DBF", "notes.cst"]);
+        assert_eq!(kept(&["roads.cst"]), ["roads.cst"]);
     }
 
     #[test]
@@ -242,13 +255,16 @@ mod tests {
         assert_eq!(super::mark("dxf:7"), format!("{}7:", rustgis_ui_egui::DXF_PICK));
         assert_eq!(super::mark("shapefile"), rustgis_ui_egui::SHAPEFILE_PICK);
         assert_eq!(super::mark("script"), rustgis_ui_egui::SCRIPT_PICK);
+        assert_eq!(super::mark("georefPoints:7"), format!("{}7:", rustgis_ui_egui::GCP_PICK));
+        assert_eq!(super::mark("marker:4"), format!("{}4:", rustgis_ui_egui::MARKER_PICK));
+        assert_eq!(super::mark("assistantPicture"), rustgis_ui_egui::ASSISTANT_PICK);
         assert_eq!(super::mark("data"), "");
     }
 
     #[test]
     fn the_oldest_positions_go_past_the_limit_and_are_counted() {
         use rustgis_engine::platform::{Event, Fix};
-        let at = |lon: f64| Event::Position(Fix { lon, lat: 0.0, accuracy: None, time: None });
+        let at = |lon: f64| Event::Position(Fix { lon, lat: 0.0, accuracy: None, time: None, elapsed_realtime_nanos: None });
         let mut queue = super::Queue::new(2);
         queue.add(Event::Cancelled);
         for lon in [1.0, 2.0, 3.0] {

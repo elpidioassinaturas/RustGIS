@@ -47,17 +47,6 @@ fn redirect() -> Result<String, String> {
     Ok(format!("{origin}{dir}/{}", arcgis_auth::WEB_CALLBACK))
 }
 
-/// Waits `ms`; an error when no timer can be set (the caller gives up rather than spin).
-pub(crate) async fn sleep(ms: i32) -> Result<(), String> {
-    let window = web_sys::window().ok_or("no window")?;
-    let mut timed = Ok(());
-    let promise = js_sys::Promise::new(&mut |resolve, _| {
-        timed = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms).map(drop);
-    });
-    timed.map_err(|_| "the browser has no timer for the sign-in".to_string())?;
-    wasm_bindgen_futures::JsFuture::from(promise).await.map(drop).map_err(err)
-}
-
 /// A request to the portal: a form POSTed, or a GET. Never redirected, never with the page's
 /// cookies.
 async fn request(url: &str, form: Option<&str>) -> Result<Vec<u8>, String> {
@@ -138,7 +127,7 @@ pub fn sign_in(portal: String, client_id: String, slot: Slot<Result<String, Stri
         ctx.request_repaint();
     };
     if SIGNING_IN.get() {
-        return put(Err("a sign-in is already open: finish it in its window, or close that window".into()));
+        return put(Err(crate::signin_text::already_open()));
     }
     let started = (|| {
         let flow = arcgis_auth::web_sign_in(&portal, &client_id, &redirect()?, &random()?, &random()?)?;
@@ -146,7 +135,7 @@ pub fn sign_in(portal: String, client_id: String, slot: Slot<Result<String, Stri
         let popup = window
             .open_with_url_and_target_and_features(&flow.url, "rustgis-arcgis", "popup,width=520,height=720")
             .map_err(err)?
-            .ok_or("the browser blocked the sign-in window: allow pop-ups for this site, then Sign in again")?;
+            .ok_or_else(crate::signin_text::blocked)?;
         Ok::<_, String>((flow, popup))
     })();
     let (flow, popup) = match started {
@@ -165,12 +154,12 @@ pub fn sign_in(portal: String, client_id: String, slot: Slot<Result<String, Stri
 async fn finish(flow: &arcgis_auth::WebSignIn, popup: &web_sys::Window) -> Result<String, String> {
     let deadline = js_sys::Date::now() + SIGN_IN_MS;
     let (endpoint, body) = loop {
-        sleep(300).await?;
+        crate::web::delay(300).await?;
         if popup.closed().unwrap_or(true) {
-            return Err("the sign-in window was closed".into());
+            return Err(crate::signin_text::closed());
         }
         if js_sys::Date::now() > deadline {
-            return Err("the sign-in timed out: finish it within five minutes".into());
+            return Err(crate::signin_text::timed_out());
         }
         // The portal's pages are another origin, so their address can't be read: only the
         // callback page's, once the portal sends the window back.
@@ -189,8 +178,8 @@ async fn finish(flow: &arcgis_auth::WebSignIn, popup: &web_sys::Window) -> Resul
     let scopes = arcgis_auth::discovered_scopes(&flow.portal, discovered.as_deref());
     let username = grant.username.clone();
     arcgis_auth::sign_in(&flow.portal, &flow.client_id, grant, scopes);
-    // Tiles and documents refused before the sign-in are asked for again.
-    cache::clear();
+    // Another account's reads go, late answers included, and what was refused before is asked for again.
+    cache::sign_out();
     Ok(username)
 }
 
@@ -301,7 +290,7 @@ async fn token_request(endpoint: &str, body: &Secret, still: &cache::Still) -> R
                 }
                 let value = js_sys::Uint8Array::new(&js_sys::Reflect::get(&chunk, &"value".into()).map_err(failed)?);
                 if bytes.len() + value.length() as usize > arcgis_token::MAX_ANSWER {
-                    let _ = reader.cancel();
+                    crate::body::cancel(reader.cancel());
                     return Err(arcgis_token::TOO_LARGE.to_string());
                 }
                 let at = bytes.len();

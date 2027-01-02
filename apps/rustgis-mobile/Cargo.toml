@@ -30,7 +30,11 @@ too_many_arguments = "allow"
 type_complexity = "allow"
 
 [dev-dependencies]
+# A layer's rows as a slice, for tests written before they became columns (#2431).
+rustgis-data = { workspace = true, features = ["row-slice"] }
 rustgis-ui-touch = { workspace = true }
+# A test plugin package, to see one installed in an earlier run load at start.
+rustgis-plugins = { workspace = true, features = ["testing"] }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "x11", "wayland"] }
 serde_json = { workspace = true }
 log = { workspace = true }
@@ -83,3 +87,5 @@ objc2-core-location = "0.3"
 objc2-uniform-type-identifiers = "0.3"
 # The file coordinator's reader (`NSFileCoordinator`): the version objc2-foundation uses.
 block2 = "0.6"
+# A project document's bookmark, kept as text for Save to write it back (`src/ios.rs`).
+base64 = { workspace = true }

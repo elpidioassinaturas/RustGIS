@@ -15,21 +15,23 @@ pub(super) fn run(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let row = index(p, "row", None)?;
     let vertex = VertexId::new(index(p, "part", Some(0))?, index(p, "ring", Some(0))?, index(p, "index", None)?);
-    let lon = super::f(p, "lon").ok_or("lon is required")?;
-    let lat = super::f(p, "lat").ok_or("lat is required")?;
-    if !(lon.is_finite() && lat.is_finite()) || lon.abs() > 360.0 || lat.abs() > 90.0 {
-        return Err("lon and lat are degrees".into());
-    }
+    let own = super::own_place(p)?;
     let layer = s.map().layer(id).ok_or("no such layer")?;
-    // The place in the layer's own coordinates, where its vertices are matched exactly: a stored
-    // place it was snapped to, as stored.
-    let place = Geometry::Point(Coord::new(lon, lat));
-    let held = super::held_places(s, id, &[], &[&place]);
-    let Geometry::Point(at) = layer.dataset.edit_from_lonlat(place, &held)? else {
-        return Err("the place can't be given in the layer's coordinates".into());
+    // The place in the layer's own coordinates, where its vertices are matched exactly: as given
+    // there (`x`, `y`), or from longitude/latitude, a stored place it was snapped to as stored.
+    let at = match own {
+        Some(at) => at,
+        None => {
+            let place = Geometry::Point(super::lonlat_place(p)?);
+            let held = super::held_places(s, id, &[], &[&place]);
+            let Geometry::Point(at) = layer.dataset.edit_from_lonlat(place, &held)? else {
+                return Err("the place can't be given in the layer's coordinates".into());
+            };
+            at
+        }
     };
-    let source = layer.dataset.features.get(row).ok_or("no such row")?.geometry.as_ref().ok_or("the feature has no shape")?;
-    if !matches!(source, Geometry::Polygon(_)) {
+    let source = layer.dataset.features.row(row).ok_or("no such row")?.geometry().ok_or("the feature has no shape")?;
+    if !matches!(&*source, Geometry::Polygon(_)) {
         return Err("shared vertices can only be moved in polygons".into());
     }
     let original = source.vertex(vertex).ok_or("no such vertex")?;
@@ -37,24 +39,34 @@ pub(super) fn run(s: &mut Session, p: &Value) -> CmdResult {
     // full table, which the undo snapshot also shares; keep these rows for post-rule counts.
     let before = layer.dataset.features.clone();
     let mut replacements = Vec::new();
-    for (row, feature) in before.iter().enumerate() {
-        let Some(geometry) = &feature.geometry else { continue };
-        let Some(moved) = move_matching(geometry, original, at) else { continue };
+    for (row, feature) in before.rows().enumerate() {
+        let Some(geometry) = feature.geometry() else { continue };
+        let Some(moved) = move_matching(&geometry, original, at) else { continue };
         super::super::edit::validate(&moved)?;
         replacements.push((row, moved));
     }
     let layer = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let mut changes = Vec::new();
+    let mut drops = rustgis_data::ZmDrops::default();
     for (row, geometry) in replacements {
-        let feature = layer.dataset.features.get_mut(row).ok_or("no such row")?;
-        changes.push(Change { before: Some(feature.clone()), row: Some(row) });
-        feature.geometry = Some(geometry);
+        let feature = layer.dataset.features.row(row).ok_or("no such row")?;
+        changes.push(Change { before: Some(feature.to_feature()), row: Some(row) });
+        // Its own vertices, one moved: each keeps its height and measure.
+        layer.dataset.features.move_geometry(row, geometry, &mut drops);
     }
     layer.touch_geometry();
     let rows: Vec<usize> = changes.iter().filter_map(|c| c.row).collect();
+    super::super::edit::say_zm_drops(s, &drops, "Move Shared Vertex");
     apply(s, id, changes)?;
     let layer = s.map().layer(id).ok_or("no such layer")?;
-    let modified = rows.iter().filter(|&&row| before.get(row) != layer.dataset.features.get(row)).count();
+    let modified = rows
+        .iter()
+        .filter(|&&row| match (before.row(row), layer.dataset.features.row(row)) {
+            (Some(a), Some(b)) => a.id() != b.id() || a.geometry() != b.geometry() || a.values().ne(b.values()),
+            (None, None) => false,
+            _ => true,
+        })
+        .count();
     Ok(json!({"part": vertex.part, "ring": vertex.ring, "index": vertex.index, "modified": modified}))
 }
 

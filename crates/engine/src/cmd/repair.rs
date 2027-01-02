@@ -5,15 +5,43 @@ use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 
+#[cfg(target_arch = "wasm32")]
+use super::reads::{no_read as prepare_reload, no_read as prepare_repair, no_read as prepare_archive};
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_reload(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    Ok(reload_ahead(s, p).into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_repair(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    Ok(repair_ahead(s, p).into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_archive(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    Ok(Some(archive_ahead(s, ctx.command, p)).into())
+}
+
 pub fn commands() -> Vec<C> {
     vec![
-        C::new("layer.repairSource", "Repair Data Source", "Data › Data Source", repair_source).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("layer.repairSource", "Repair Data Source", "Data › Data Source", repair_source).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .read_ahead("Repair Data Source", false, prepare_repair)
+            .params(
             r#"{"layer"?: name|id (default: the active layer), "path": "the file or folder (a Zarr store, a File Geodatabase) the layer's data moved to", "table"?: "the dataset in a GeoPackage, GDAL or DuckDB file, or a raster's subdataset (default: the one the layer reads now)"}"#),
-        C::new("layer.reloadData", "Reload Data", "Data › Data Source", reload_data).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("layer.reloadData", "Reload Data", "Data › Data Source", reload_data).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .read_ahead("Reload Data", false, prepare_reload)
+            .params(
             r#"{"layer"?: "name|id (default: the active layer). Manually rereads linked local data, retaining presentation. Folder sources are not monitored; snapshots must be added again.", "discardEdits"?: "bool (default: false): explicitly discard pending GeoPackage edits. Undo restores in-memory edits and configuration, not overwritten files or historical streamed contents."}"#),
-        C::new("map.repairTiles", "Repair Tile Archive", "Layers", repair_tiles).inputs(archive_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("map.repairTiles", "Repair Tile Archive", "Layers", repair_tiles).inputs(archive_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .scoped_read(crate::ScopedRead::Native)
+            .read_ahead("Repair Data Source", true, prepare_archive)
+            .params(
             r#"{"name"?: text | "index"?: number (0 = top) | "id"?: catalog id, "path": "the .pmtiles or .mbtiles file the archive moved to"}"#),
-        C::new("map.reloadTiles", "Reload Tile Archive", "Layers", reload_tiles).inputs(archive_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
+        C::new("map.reloadTiles", "Reload Tile Archive", "Layers", reload_tiles).inputs(archive_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .scoped_read(crate::ScopedRead::Native)
+            .read_ahead("Reload Data", true, prepare_archive)
+            .params(
             r#"{"name": text | "index": number (0 = top) | "id": catalog id} (give one selector) — rereads a local PMTiles or MBTiles archive at its linked path, keeping its presentation; undo cannot restore overwritten file contents"#),
     ]
 }
@@ -85,7 +113,7 @@ fn reload_data(s: &mut Session, p: &Value) -> CmdResult {
         let result = if prepared.input.id != id || prepared.input.discard != (super::b(p, "discardEdits") == Some(true)) {
             Err("the reload target or discard confirmation changed while reading; retry Reload Data".into())
         } else {
-            install(s, prepared)
+            install(s, prepared, true)
         };
         result.map_err(|why: String| {
             let layer = s.map().layer(id);
@@ -120,7 +148,10 @@ struct Input {
 
 #[cfg(not(target_arch = "wasm32"))]
 enum Snapshot {
-    Vector(Box<rustgis_map::source::SourceLayer>),
+    Vector {
+        source: Box<rustgis_map::source::SourceLayer>,
+        fields: Vec<rustgis_data::Field>,
+    },
     Raster(Box<rustgis_map::RasterLayer>),
     Editable {
         name: String,
@@ -154,7 +185,7 @@ fn reload_input(s: &Session, p: &Value) -> Result<Input, String> {
         .to_string();
     let discard = super::b(p, "discardEdits") == Some(true);
     if let Some(edit) = &l.gpkg {
-        let changes = edit.versions.changes(&l.dataset.features);
+        let changes = edit.versions.changes(l.dataset.features.rows());
         if !changes.is_empty() && !discard {
             return Err(format!(
                 "{}: {} has {} inserts, {} updates and {} deletes pending; nothing was reloaded or saved. Confirm Discard Edits and Reload, or pass discardEdits:true",
@@ -170,7 +201,7 @@ fn reload_input(s: &Session, p: &Value) -> Result<Input, String> {
     capture(s, id, path, table, discard)
 }
 
-/// Capture only what reading and stale validation consume, never vector presentation.
+/// Capture the source and schema needed to prepare and validate a replacement.
 #[cfg(not(target_arch = "wasm32"))]
 fn capture(s: &Session, id: u32, path: String, table: Option<String>, discard: bool) -> Result<Input, String> {
     let l = s.map().layer(id).ok_or("the layer no longer exists")?;
@@ -185,7 +216,10 @@ fn capture(s: &Session, id: u32, path: String, table: Option<String>, discard: b
     } else if let Some(raster) = &l.raster {
         Snapshot::Raster(Box::new(raster.clone()))
     } else {
-        Snapshot::Vector(Box::new(l.source.as_ref().ok_or("the layer has no linked source")?.clone()))
+        Snapshot::Vector {
+            source: Box::new(l.source.as_ref().ok_or("the layer has no linked source")?.clone()),
+            fields: l.dataset.fields.clone(),
+        }
     };
     Ok(Input {
         id,
@@ -242,7 +276,9 @@ fn prepare(input: Input) -> Result<Prepared, String> {
             };
             Candidate::Raster(Box::new(new))
         }
-        Snapshot::Vector(source) => Candidate::Vector(Box::new(source.relinked(&input.path, input.table.as_deref())?)),
+        Snapshot::Vector { source, fields } => {
+            Candidate::Vector(Box::new(source.relinked_for_fields(&input.path, input.table.as_deref(), fields)?))
+        }
     };
     Ok(Prepared { input, candidate })
 }
@@ -269,16 +305,32 @@ fn replace_linked(
         && let Some(origin) = &new.duckdb
         && let Some(info) = new.info()
         && info.count == Some(0)
-        && let Some(note) =
-            info.notes.iter().find(|note| note.starts_with("DuckDB: ") && note.ends_with(" rows of another geometry type were left out"))
+        && let Some(note) = other_family_only(&info.notes)
     {
-        return Err(format!("{path}: the replacement table contains no {}; {note}. The layer was not changed", origin.family.label()));
+        return Err(format!(
+            "{path}: the replacement table contains no {}; {}. The layer was not changed",
+            origin.family.label(),
+            note.text
+        ));
     }
-    install(s, prepared)
+    install(s, prepared, false)
+}
+
+/// The note saying DuckDB left out rows of another geometry type, found by what it counts, not
+/// its words: for a replacement that holds none of the layer's own, it is why Repair refuses.
+#[cfg(not(target_arch = "wasm32"))]
+fn other_family_only(notes: &rustgis_data::loss::Notes) -> Option<&rustgis_data::loss::Note> {
+    use rustgis_data::loss::{Counted, Finder};
+    notes.iter().find(|note| {
+        // A definite count: one that is unknown says only that rows may have been left out.
+        note.tally
+            .as_ref()
+            .is_some_and(|t| t.by == Finder::Duckdb && t.counted == Counted::OtherGeometryType && t.count.is_some_and(|n| n > 0))
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
+fn install(s: &mut Session, prepared: Prepared, reloading: bool) -> Result<(), String> {
     let Prepared { input, candidate } = prepared;
     let id = input.id;
     let l = s.map().layer(id).ok_or("the layer no longer exists")?;
@@ -294,17 +346,19 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
         Candidate::Raster(mut new) => {
             let current = l.raster.as_ref().ok_or_else(stale)?;
             let Snapshot::Raster(prior) = &input.source else { return Err(stale()) };
-            let same_pixels = match (&current.data, &prior.data) {
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
+            let same_pixels =
+                match (current.preview_ok("tracking the reloaded allocation"), prior.preview_ok("tracking the reloaded allocation")) {
+                    (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
             if current.path != prior.path
                 || current.in_place != prior.in_place
                 || !current.same_opening(prior)
                 || current.subdataset != prior.subdataset
                 || current.crs != prior.crs
                 || current.placement != prior.placement
+                || current.georef != prior.georef
                 || current.style != prior.style
                 || current.embedded != prior.embedded
                 || current.file_name != prior.file_name
@@ -315,23 +369,35 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
                 return Err(stale());
             }
             let name = l.name.clone();
-            super::raster::read_notices(s, &name, &mut new);
+            // A file read again as the other kind than its map's (#1971) is refused, the layer left
+            // as it was.
+            let drawing = s.map().projection == rustgis_map::Projection::Engineering;
+            if let Some(why) = super::navigate::raster_kind_refused(drawing, &input.path, &new) {
+                return Err(why);
+            }
+            super::raster::read_notices(s, &name, &mut new, None);
             // A reloaded Zarr store: reads begun before it are not joined by its new requests.
             if let Some(zt) = &new.time_zarr {
                 s.zarr_reads.forget_shared(Some(&zt.store));
             }
             let l = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?;
-            l.raster = Some(*new);
+            let old = l.raster.replace(*new);
             l.selection.clear();
             l.touch_geometry();
+            if let Some(old) = old {
+                s.settle_replaced_raster(old, "reloaded before it landed");
+            }
         }
         Candidate::Vector(new) => {
-            let (Some(current), Snapshot::Vector(prior)) = (&l.source, &input.source) else { return Err(stale()) };
+            let (Some(current), Snapshot::Vector { source: prior, fields }) = (&l.source, &input.source) else { return Err(stale()) };
             if l.gpkg.is_some()
                 || !current.same_opening(prior)
                 || current.path != prior.path
                 || current.table != prior.table
                 || current.shapefile_crs != prior.shapefile_crs
+                || current.lidar_crs != prior.lidar_crs
+                || current.parquet_crs != prior.parquet_crs
+                || current.dbf_encoding != prior.dbf_encoding
                 || current.embedded != prior.embedded
                 || current.file_name != prior.file_name
                 || current.gdal != prior.gdal
@@ -343,16 +409,26 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
                 return Err(stale());
             }
             let info = new.info().ok_or_else(|| format!("{}: the source did not open", input.path))?;
+            if info.format == "GeoJSON" && l.dataset.fields != *fields {
+                return Err(stale());
+            }
             compatible(l, info.geometry_type, &info.fields, &input.path)?;
-            let notes = info.notes.clone();
+            let mut notes = info.notes.clone();
+            notes.extend(l.removed_source_fields_note(&info.fields).map(rustgis_data::loss::Note::plain));
+            let (before, when) = match prior.info().and_then(|i| i.count).filter(|_| !prior.is_schema_refused()) {
+                Some(count) => (Some(count), if reloading { "before reloading" } else { "before" }),
+                None => (prior.saved_count, "when the project was saved"),
+            };
+            notes.extend(rustgis_map::source::fewer_features_note(info.count, before, when));
             let moved = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?.replace_source(*new);
             reset_labels(s, id, moved);
+            let name = s.map().layer(id).map_or_else(|| "Layer".to_string(), |l| l.name.clone());
             for note in notes {
-                s.notify(format!("{}: {note}", s.map().layer(id).map_or("Layer", |l| l.name.as_str())), false);
+                s.say(note.prefixed(&name));
             }
         }
         Candidate::Editable(new) => {
-            let super::gpkg::Candidate { mut dataset, edit, notes, .. } = *new;
+            let super::gpkg::Candidate { mut dataset, edit, mut notes, .. } = *new;
             let (Some(current), Snapshot::Editable { edit: prior, features, fields, geometry, .. }) = (&l.gpkg, &input.source) else {
                 return Err(stale());
             };
@@ -364,8 +440,15 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
             {
                 return Err(stale());
             }
-            compatible(l, dataset.geometry_type, &dataset.fields, &input.path)?;
+            compatible_editable(s.map(), l, &dataset, &input.path)?;
+            super::gpkg::kind_kept(&l.name, &l.dataset, &dataset)?;
             let l = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?;
+            notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
+            let before = u64::try_from(prior.versions.len()).ok();
+            let now = u64::try_from(dataset.features.len()).ok();
+            let when = if reloading { "before reloading" } else { "before" };
+            notes.extend(rustgis_map::source::fewer_features_note(now, before, when));
+            l.keep_field_settings(&mut dataset.fields);
             let moved = l.labels.in_order().map(|class| class.moved.len()).sum();
             l.labels.default.moved.clear();
             l.labels.classes.iter_mut().for_each(|class| class.moved.clear());
@@ -377,16 +460,21 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
                 l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(dataset.geometry_type, seed));
             }
             dataset.name.clone_from(&l.dataset.name);
+            dataset.crs_block = rustgis_data::crs_block::CrsBlock::read_again(l.dataset.crs_block.as_ref(), dataset.crs_block.take());
             l.dataset = dataset;
             l.touch_replacement();
             l.gpkg = Some(edit);
             l.selection.clear();
             l.touch_geometry();
             reset_labels(s, id, moved);
+            let name = s.map().layer(id).map_or_else(|| "Layer".to_string(), |l| l.name.clone());
             for note in notes {
-                s.notify(format!("{}: {note}", s.map().layer(id).map_or("Layer", |l| l.name.as_str())), false);
+                s.say(note.prefixed(&name));
             }
         }
+    }
+    if let Some(name) = s.map().layer(id).map(|l| l.name.clone()) {
+        s.database_saves.push(name);
     }
     Ok(())
 }
@@ -412,6 +500,48 @@ fn reset_labels(s: &mut Session, id: u32, moved: usize) {
     }
 }
 
+/// What reading `name` as a field comes to when `after` replaces `before`: `None` when it reads the
+/// same field (the one of that name, or the only one of that name ignoring case in both), else the
+/// field it read and the field it would read, such as `keep` for `KEEP` once `KEEP` is gone.
+/// A field `after` lacks is not said here: the callers report it.
+#[cfg(not(target_arch = "wasm32"))]
+fn moved_to(before: &rustgis_data::Dataset, after: &rustgis_data::Dataset, name: &str) -> Option<String> {
+    let was = before.fields.get(before.field_index(name)?)?;
+    let now = after.fields.get(after.field_index(&was.name)?)?;
+    let alike = |d: &rustgis_data::Dataset| d.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(&was.name)).count();
+    (now.name != was.name && (alike(before) > 1 || alike(after) > 1)).then(|| format!("`{}` becomes `{}`", was.name, now.name))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compatible_editable(map: &rustgis_map::Map, l: &rustgis_map::Layer, dataset: &rustgis_data::Dataset, path: &str) -> Result<(), String> {
+    compatible(l, dataset.geometry_type, &dataset.fields, path)?;
+    // Guides use resident lines only. Match the renderer's first layer of this
+    // name and check the live classes, even if labels are temporarily hidden.
+    if map.layer_by_name(&l.name).is_none_or(|first| first.id != l.id) {
+        return Ok(());
+    }
+    for labelled in &map.layers {
+        for guide in labelled.labels.in_order().filter_map(|class| class.guide.as_ref()) {
+            let Some(key) = guide.field.as_deref() else { continue };
+            if !guide.layer.eq_ignore_ascii_case(&l.name) || l.dataset.field_index(key).is_none() {
+                continue;
+            }
+            let reason = if dataset.field_index(key).is_none() {
+                format!("no field `{key}`")
+            } else if let Some(change) = moved_to(&l.dataset, dataset, key) {
+                change
+            } else {
+                continue;
+            };
+            return Err(format!(
+                "{path}: {reason}. Labels on {} use `{key}` to match lines on {}. Choose a file that keeps that field.",
+                labelled.name, l.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Check configured fields and expressions against declarations, not rows: valid empty data works.
 #[cfg(not(target_arch = "wasm32"))]
 fn compatible(
@@ -430,20 +560,25 @@ fn compatible(
             l.dataset.geometry_type.label()
         ));
     }
-    let mut required: Vec<&str> = l.renderer.field().into_iter().collect();
-    required.extend(l.marker_rotation.as_ref().map(|m| m.field.as_str()));
-    required.extend(l.size_by.as_ref().map(|s| s.field.as_str()));
-    required.extend(l.extrusion.as_ref().and_then(|e| e.field.as_deref()));
-    required.extend(l.extrusion.as_ref().and_then(|e| e.base_field.as_deref()));
-    if let Some(d) = &l.diagram {
-        required.extend(d.categories.iter().map(|c| c.field.as_str()));
+    // Check even hidden classes: turning labels back on must still work.
+    use rustgis_map::FieldRead;
+    let mut required = Vec::new();
+    let mut numeric = Vec::new();
+    for field in l.named_fields().chain(l.labels.in_order().flat_map(|class| class.named_fields())) {
+        match field {
+            FieldRead::Fallback(_) => continue,
+            FieldRead::Number(name) => numeric.push(name),
+            FieldRead::Value(_) => {}
+        }
+        required.push(field.name());
     }
-    required.extend(l.labels.in_order().filter(|c| c.by.text.is_none()).map(|c| c.field.as_str()));
-    required.extend(l.time.as_ref().map(|t| t.field.as_str()));
-    required.retain(|f| l.dataset.fields.iter().any(|old| old.name.eq_ignore_ascii_case(f)));
+    let candidate = Dataset::new("", geometry, fields.to_vec());
+    // A name reads the first field it matches ignoring case, as the engine reads it everywhere.
+    let read_before = |name: &str| l.dataset.field_index(name).and_then(|i| l.dataset.fields.get(i));
+    required.retain(|f| read_before(f).is_some());
     required.sort_unstable();
     required.dedup();
-    let missing: Vec<_> = required.into_iter().filter(|f| !fields.iter().any(|new| new.name.eq_ignore_ascii_case(f))).collect();
+    let missing: Vec<_> = required.iter().copied().filter(|f| candidate.field_index(f).is_none()).collect();
     if !missing.is_empty() {
         return Err(format!(
             "{path} has no field {}, which {}'s symbology, labels or time slider use: choose a file that has them",
@@ -451,66 +586,120 @@ fn compatible(
             l.name
         ));
     }
-    let mut numeric: Vec<&str> = Vec::new();
-    if matches!(l.renderer, rustgis_map::symbology::Renderer::Graduated { .. } | rustgis_map::symbology::Renderer::Proportional { .. }) {
-        numeric.extend(l.renderer.field());
+    let moved: Vec<String> = required.iter().filter_map(|f| moved_to(&l.dataset, &candidate, f)).collect();
+    if !moved.is_empty() {
+        return Err(format!(
+            "{path}: {}'s symbology, labels or time slider would read another field than they do now ({}): choose a file that keeps those fields",
+            l.name,
+            moved.join(", ")
+        ));
     }
-    numeric.extend(l.marker_rotation.as_ref().map(|m| m.field.as_str()));
-    numeric.extend(l.size_by.as_ref().map(|s| s.field.as_str()));
-    numeric.extend(l.extrusion.as_ref().and_then(|e| e.field.as_deref()));
-    numeric.extend(l.extrusion.as_ref().and_then(|e| e.base_field.as_deref()));
-    if let Some(d) = &l.diagram {
-        numeric.extend(d.categories.iter().map(|c| c.field.as_str()));
-    }
-    numeric.retain(|name| l.dataset.fields.iter().any(|f| f.name.eq_ignore_ascii_case(name) && f.ty.is_numeric()));
+    // And what a priority reads (#4826), which would rank none by text such as "1,200".
+    let ranks: Vec<_> = l.labels.in_order().filter_map(|c| query::parse_fields(c.priority.as_deref()?, &l.dataset).ok()).collect();
+    let ranking = |i: usize| ranks.iter().any(|e| query::reads_field(e, i));
+    numeric.extend(l.dataset.fields.iter().enumerate().filter(|(i, _)| ranking(*i)).map(|(_, f)| f.name.as_str()));
+    numeric.retain(|name| read_before(name).is_some_and(|f| f.ty.is_numeric()));
     numeric.sort_unstable();
     numeric.dedup();
-    let changed: Vec<_> =
-        numeric.into_iter().filter(|name| fields.iter().any(|f| f.name.eq_ignore_ascii_case(name) && !f.ty.is_numeric())).collect();
+    let changed: Vec<_> = numeric
+        .into_iter()
+        .filter(|name| candidate.field_index(name).and_then(|i| candidate.fields.get(i)).is_some_and(|f| !f.ty.is_numeric()))
+        .collect();
     if !changed.is_empty() {
         return Err(format!(
-            "{path}: field {} must remain numeric for {}'s symbology, rotation, extrusion or diagrams; choose a source with numeric declarations",
+            "{path}: field {} must remain numeric for {}'s symbology, rotation, extrusion, diagrams, callout lines or label priorities; choose a source with numeric declarations",
             changed.join(", "),
             l.name
         ));
     }
-    let candidate = Dataset::new("", geometry, fields.to_vec());
+    // Nor can a priority rank by text that is dates now, as Convert Field to Dates refuses.
+    let now_dates = |i: usize| {
+        let Some(was) = l.dataset.fields.get(i) else { return false };
+        !was.ty.is_temporal() && candidate.field_index(&was.name).and_then(|j| candidate.fields.get(j)).is_some_and(|f| f.ty.is_temporal())
+    };
+    if let Some(f) = ranks.iter().find_map(|e| query::given_field(e, &now_dates)).and_then(|i| l.dataset.fields.get(i)) {
+        return Err(format!(
+            "{path}: field {} holds dates, which {}'s label priorities can't rank by; choose a file that keeps its type",
+            f.name, l.name
+        ));
+    }
     let check = |expression: &str| -> Result<(), String> {
         // Existing broken expressions are not newly invalidated by replacing the source.
-        if query::parse_fields(expression, &l.dataset).is_ok()
-            && let Err(why) = query::parse_fields(expression, &candidate)
-        {
-            return Err(format!(
-                "{path} doesn't fit {}'s configured expression `{expression}` ({why}): choose a file that has its fields",
-                l.name
-            ));
+        if let Ok(before) = query::parse_fields(expression, &l.dataset) {
+            match query::parse_fields(expression, &candidate) {
+                Err(why) => {
+                    return Err(format!(
+                        "{path} doesn't fit {}'s configured expression `{expression}` ({why}): choose a file that has its fields",
+                        l.name
+                    ));
+                }
+                Ok(_) => {
+                    let names: Vec<&str> = (l.dataset.fields.iter().enumerate())
+                        .filter(|(i, _)| query::reads_field(&before, *i))
+                        .map(|(_, f)| f.name.as_str())
+                        .collect();
+                    // (A field named like a literal, `null`, would otherwise read as the literal.)
+                    let gone: Vec<&str> = names.iter().copied().filter(|n| candidate.field_index(n).is_none()).collect();
+                    if !gone.is_empty() {
+                        return Err(format!(
+                            "{path} has no field {}, which {}'s configured expression `{expression}` reads: choose a file that has its fields",
+                            gone.join(", "),
+                            l.name
+                        ));
+                    }
+                    let moved: Vec<String> = names.into_iter().filter_map(|n| moved_to(&l.dataset, &candidate, n)).collect();
+                    if !moved.is_empty() {
+                        return Err(format!(
+                            "{path}: {}'s configured expression `{expression}` would read another field than it does now ({}): choose a file that keeps those fields",
+                            l.name,
+                            moved.join(", ")
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     };
-    let by = &l.symbol_by;
-    for e in [
-        l.renderer.expression(),
-        l.definition_query.as_deref(),
-        by.size.as_deref(),
-        by.fill.as_deref(),
-        by.stroke.as_deref(),
-        by.stroke_width.as_deref(),
-        by.angle.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
+    // A heat map's weight (a field or an expression) must still read; a numeric field it reads
+    // must stay numeric (#882 piece 8b).
+    let weight = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref());
+    if let Some(w) = weight
+        && let Ok(e) = query::parse_fields(w, &l.dataset)
     {
+        // Every field it reads stays (a field named like a literal, `null`, would otherwise read
+        // as the literal), and one that holds numbers keeps holding them.
+        let reads: Vec<&rustgis_data::Field> =
+            l.dataset.fields.iter().enumerate().filter(|(i, _)| query::reads_field(&e, *i)).map(|(_, f)| f).collect();
+        let now = |name: &str| candidate.field_index(name).and_then(|j| candidate.fields.get(j));
+        let gone: Vec<&str> = reads.iter().filter(|f| now(&f.name).is_none()).map(|f| f.name.as_str()).collect();
+        if !gone.is_empty() {
+            return Err(format!(
+                "{path} has no field {}, which {}'s heat map weight reads: choose a file that has them",
+                gone.join(", "),
+                l.name
+            ));
+        }
+        let text: Vec<&str> = reads
+            .iter()
+            .filter(|f| f.ty.is_numeric() && now(&f.name).is_some_and(|g| !g.ty.is_numeric()))
+            .map(|f| f.name.as_str())
+            .collect();
+        if !text.is_empty() {
+            return Err(format!(
+                "{path}: field {} must remain numeric for {}'s heat map weight; choose a source with numeric declarations",
+                text.join(", "),
+                l.name
+            ));
+        }
+    }
+    for e in [weight, l.renderer.expression(), l.definition_query.as_deref()].into_iter().flatten().chain(l.symbol_by.texts()) {
         check(e)?;
     }
     for filter in &l.display_filters {
         check(&filter.where_)?;
     }
     for class in l.labels.in_order() {
-        let by = &class.by;
-        for e in [class.where_.as_deref(), by.text.as_deref(), by.size.as_deref(), by.color.as_deref(), by.angle.as_deref()]
-            .into_iter()
-            .flatten()
-        {
+        for e in class.expressions() {
             check(e)?;
         }
     }
@@ -545,6 +734,8 @@ fn repair_tiles(s: &mut Session, p: &Value) -> CmdResult {
         }
         let slot = s.map_mut().tiles.get_mut(i).ok_or("the tile layer no longer exists")?;
         *slot = new;
+        let tile_name = slot.name.clone();
+        s.database_saves.push(tile_name);
         Ok(json!({"index": i, "path": full}))
     }
 }
@@ -555,6 +746,12 @@ fn repair_tiles(s: &mut Session, p: &Value) -> CmdResult {
 fn archive_candidate(t: &rustgis_map::TileLayer, path: &str) -> Result<rustgis_map::TileLayer, String> {
     use rustgis_render::rustgis_tiles::{mbtiles, pmtiles};
     let mut new = t.clone();
+    // Another file than its own keeps the open guard of the run that names it, as a raster
+    // relinked to another file does. Its own file, read again, keeps the guard it had; unlike a
+    // raster's, it is checked under the run's guard as it is read again here (#4005).
+    if t.archive_file() != Some(path) {
+        new.open_guard = rustgis_data::open_guard::Kept::now();
+    }
     new.url = path.to_string();
     new.error = None;
     new.repair()?;
@@ -669,11 +866,154 @@ fn reload_tiles(s: &mut Session, p: &Value) -> CmdResult {
         rustgis_render::rustgis_tiles::cache::reload_archive(&path);
         let slot = s.map_mut().tiles.get_mut(i).ok_or("the tile layer no longer exists")?;
         *slot = new;
-        let message = format!("Reloaded {} from {path}; undo cannot restore overwritten file contents", slot.name);
+        let tile_name = slot.name.clone();
+        let message = format!("Reloaded {tile_name} from {path}; undo cannot restore overwritten file contents");
+        s.database_saves.push(tile_name);
         if cancel_view {
             s.style_view = None;
         }
         s.notify(message, false);
         Ok(json!({"index": i, "path": path}))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use rustgis_data::loss::{Counted, Finder, Note, Notes, Tally};
+
+    #[test]
+    fn a_replacement_must_keep_the_key_on_the_guide_lines() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+
+        let mut map = rustgis_map::Map::new("Routes");
+        let key = |name| Field::new(name, FieldType::Text);
+        let lines = |fields| Dataset::new("Lines", GeometryType::Polyline, fields);
+        let id = map.add_dataset(lines(vec![key("KEEP"), key("keep")]));
+        map.layer_mut(id).unwrap().labels.default.field.clear();
+        let stops = map.add_dataset(Dataset::new("Stops", GeometryType::Point, vec![key("KEEP")]));
+        map.layer_mut(stops).unwrap().labels.default.guide =
+            Some(rustgis_map::LabelGuide { layer: "lines".into(), field: Some("KEEP".into()) });
+        let check = |map: &rustgis_map::Map, fields| super::compatible_editable(map, map.layer(id).unwrap(), &lines(fields), "new.gpkg");
+        assert!(check(&map, vec![key("KEEP")]).is_ok());
+        let missing = check(&map, vec![]).unwrap_err();
+        assert!(missing.contains("KEEP") && missing.contains("Stops"), "{missing}");
+        let moved = check(&map, vec![key("keep")]).unwrap_err();
+        assert!(moved.contains("`KEEP` becomes `keep`"), "{moved}");
+        map.layer_mut(stops).unwrap().labels.default.guide.as_mut().unwrap().field = None;
+        assert!(check(&map, vec![]).is_ok());
+    }
+
+    #[test]
+    fn a_replacement_must_keep_the_label_guide_key() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+        use rustgis_map::symbology::LabelGuide;
+
+        let name = Field::new("name", FieldType::Text);
+        let key = Field::new("route", FieldType::Text);
+        let ds = Dataset::new("stops", GeometryType::Point, vec![name.clone(), key.clone()]);
+        let mut layer = rustgis_map::Layer::new(1, ds);
+        layer.labels.default.field = "name".into();
+        layer.labels.default.guide = Some(LabelGuide { layer: "lines".into(), field: Some("route".into()) });
+        let check = |layer: &rustgis_map::Layer, fields: &[Field]| super::compatible(layer, GeometryType::Point, fields, "stops.fgb");
+        assert!(check(&layer, &[name.clone(), key]).is_ok());
+        let missing = check(&layer, std::slice::from_ref(&name)).unwrap_err();
+        assert!(missing.contains("route"), "{missing}");
+        layer.labels.default.guide = Some(LabelGuide { layer: "lines".into(), field: None });
+        assert!(check(&layer, &[name]).is_ok());
+    }
+
+    #[test]
+    fn a_replacement_without_the_callout_line_fields_is_refused() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+        let fields = |names: &[&str]| names.iter().map(|n| Field::new(*n, FieldType::Double)).collect::<Vec<_>>();
+        let mut ds = Dataset::new("lines", GeometryType::Point, fields(&["name", "FROM_X", "FROM_Y"]));
+        ds.fields[0] = Field::new("name", FieldType::Text);
+        let mut layer = rustgis_map::Layer::new(1, ds);
+        layer.labels.default.field = "name".into();
+        layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+        layer.labels.default.callout = Some(60.0);
+        let with = fields(&["name", "FROM_X", "FROM_Y"]);
+        assert!(super::compatible(&layer, GeometryType::Point, &with, "kept.fgb").is_ok());
+        let without = fields(&["name"]);
+        let refused = super::compatible(&layer, GeometryType::Point, &without, "lost.fgb").unwrap_err();
+        assert!(refused.contains("FROM_X") && refused.contains("FROM_Y"), "{refused}");
+    }
+
+    #[test]
+    fn a_replacement_without_the_line_fields_is_accepted_when_callouts_are_off() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+        let mut ds = Dataset::new(
+            "lines",
+            GeometryType::Point,
+            vec![Field::new("name", FieldType::Text), Field::new("FROM_X", FieldType::Double), Field::new("FROM_Y", FieldType::Double)],
+        );
+        ds.fields[0] = Field::new("name", FieldType::Text);
+        let mut layer = rustgis_map::Layer::new(1, ds);
+        layer.labels.default.field = "name".into();
+        layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+        let without = vec![Field::new("name", FieldType::Text)];
+        layer.labels.default.callout = None;
+        assert!(super::compatible(&layer, GeometryType::Point, &without, "off.fgb").is_ok(), "no line is drawn, so no fields are needed");
+        layer.labels.default.callout = Some(60.0);
+        assert!(super::compatible(&layer, GeometryType::Point, &without, "on.fgb").is_err());
+    }
+
+    #[test]
+    fn a_replacement_that_makes_a_callout_line_field_text_is_refused() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+        let mut fields =
+            vec![Field::new("name", FieldType::Text), Field::new("FROM_X", FieldType::Double), Field::new("FROM_Y", FieldType::Double)];
+        let mut layer = rustgis_map::Layer::new(1, Dataset::new("lines", GeometryType::Point, fields.clone()));
+        layer.labels.default.field = "name".into();
+        layer.labels.default.callout_from = Some(["FROM_X".into(), "FROM_Y".into()]);
+        layer.labels.default.callout = Some(60.0);
+        fields[1] = Field::new("FROM_X", FieldType::Text);
+        let refused = super::compatible(&layer, GeometryType::Point, &fields, "text.fgb").unwrap_err();
+        assert!(refused.contains("FROM_X") && refused.contains("callout lines"), "{refused}");
+    }
+
+    /// A label priority (#4826) keeps its source to files with its field, still numeric.
+    #[test]
+    fn a_replacement_that_a_label_priority_cannot_rank_by_is_refused() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+        let mut fields = vec![Field::new("name", FieldType::Text), Field::new("people", FieldType::Integer)];
+        let mut layer = rustgis_map::Layer::new(1, Dataset::new("towns", GeometryType::Point, fields.clone()));
+        layer.labels.default.field = "name".into();
+        layer.labels.default.priority = Some("\"people\"".into());
+        assert!(super::compatible(&layer, GeometryType::Point, &fields, "kept.fgb").is_ok());
+        assert!(super::compatible(&layer, GeometryType::Point, &fields[..1], "lost.fgb").unwrap_err().contains("people"));
+        fields[1] = Field::new("people", FieldType::Text);
+        let refused = super::compatible(&layer, GeometryType::Point, &fields, "text.fgb").unwrap_err();
+        assert!(refused.contains("field people must remain numeric") && refused.contains("label priorities"), "{refused}");
+        // Text that reads as a number ("20240101") ranks, and dates don't; a number worked out from
+        // the field still does.
+        let code = |ty| [Field::new("name", FieldType::Text), Field::new("code", ty)];
+        layer.dataset = Dataset::new("towns", GeometryType::Point, code(FieldType::Text).to_vec());
+        for (by, kept) in [("code", false), ("coalesce(code, 0)", false), ("length(code)", true)] {
+            layer.labels.default.priority = Some(by.into());
+            assert!(super::compatible(&layer, GeometryType::Point, &code(FieldType::Text), "text.fgb").is_ok(), "{by}");
+            let dates = super::compatible(&layer, GeometryType::Point, &code(FieldType::Date), "dates.fgb");
+            assert_eq!(dates.is_ok(), kept, "{by}: {dates:?}");
+        }
+        // A field named as a literal, in any class: without it the expression would read the literal.
+        let fields = [Field::new("name", FieldType::Text), Field::new("null", FieldType::Integer)];
+        layer.dataset = Dataset::new("towns", GeometryType::Point, fields.to_vec());
+        layer.labels.default.priority = None;
+        let by = Some("case when null > 1 then 100 else 0 end".into());
+        layer.labels.classes = vec![rustgis_map::LabelClass { name: "Big".into(), priority: by, ..layer.labels.default.clone() }];
+        assert!(super::compatible(&layer, GeometryType::Point, &fields, "kept.fgb").is_ok());
+        let refused = super::compatible(&layer, GeometryType::Point, &fields[..1], "lost.fgb").unwrap_err();
+        assert!(refused.contains("has no field null"), "{refused}");
+    }
+
+    #[test]
+    fn a_replacement_of_another_geometry_type_is_found_by_its_tally_not_its_words() {
+        let left_out = |n| Note::tallied(None, Tally::new(Finder::Duckdb, Counted::OtherGeometryType, Some(n)));
+        let notes: Notes = [Note::plain("a plain note"), left_out(2).map_text(|_| "reworded".into())].into_iter().collect();
+        assert_eq!(super::other_family_only(&notes).map(|n| n.text.as_str()), Some("reworded"));
+        let words_only: Notes = ["DuckDB: 2 rows of another geometry type were left out"].into_iter().collect();
+        assert!(super::other_family_only(&words_only).is_none(), "the words alone decide nothing");
+        let gdal: Notes = [Note::tallied(None, Tally::new(Finder::Gdal, Counted::OtherGeometryType, Some(2)))].into_iter().collect();
+        assert!(super::other_family_only(&gdal).is_none());
     }
 }

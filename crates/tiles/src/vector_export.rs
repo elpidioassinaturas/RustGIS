@@ -15,8 +15,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 
-use geo::{BooleanOps, Coord as GC, LineString, Polygon, Rect, Validation};
-use rustgis_data::{Coord, Dataset, FieldType, Geometry, Value};
+use geo::{Coord as GC, LineString, Polygon, Rect, Validation};
+use rustgis_data::capped::Limit;
+use rustgis_data::overlay::Overlay as _;
+use rustgis_data::{Coord, Dataset, FieldType, Geometry, ValueRef};
 
 use crate::{mvt, pmtiles};
 
@@ -57,6 +59,19 @@ struct Notices {
 /// Geometry must already be normalized to WGS 84 degrees, as required by [`Dataset`].
 /// Its `crs` is source provenance and must not be used to transform those degrees again.
 pub fn export(dataset: &Dataset, rows: &[usize], min_zoom: u8, max_zoom: u8, source_layer: &str) -> Result<Export, String> {
+    export_within(dataset, rows, min_zoom, max_zoom, source_layer, &Limit::none())
+}
+
+/// [`export`] with the archive held to `limit`: no tile is encoded after the one that passes it
+/// ([`Limit::passed`] then says so).
+pub fn export_within(
+    dataset: &Dataset,
+    rows: &[usize],
+    min_zoom: u8,
+    max_zoom: u8,
+    source_layer: &str,
+    limit: &Limit,
+) -> Result<Export, String> {
     if min_zoom > max_zoom || max_zoom > 16 {
         return Err("zoom range must satisfy 0 <= minZoom <= maxZoom <= 16".into());
     }
@@ -82,26 +97,27 @@ pub fn export(dataset: &Dataset, rows: &[usize], min_zoom: u8, max_zoom: u8, sou
     let count = if rows.is_empty() { dataset.features.len() } else { rows.len() };
     // Keep row selection borrowed: do not copy all features or synthesize an index vector.
     for at in 0..count {
+        cancelled()?;
         let row = if rows.is_empty() { at } else { *rows.get(at).ok_or_else(|| format!("selected row index {at} is out of range"))? };
-        let feature = dataset.features.get(row).ok_or_else(|| format!("feature row {row} is out of range"))?;
-        let Some(geometry) = &feature.geometry else {
+        let feature = dataset.features.row(row).ok_or_else(|| format!("feature row {row} is out of range"))?;
+        let Some(geometry) = feature.geometry() else {
             notices.missing += 1;
             continue;
         };
-        let prop_size = dataset.fields.iter().zip(&feature.attrs).try_fold(0usize, |n, (field, value)| {
-            let text = if let Value::Text(s) = value { s.len() } else { 16 };
+        let prop_size = dataset.fields.iter().zip(feature.values()).try_fold(0usize, |n, (field, value)| {
+            let text = if let ValueRef::Text(s) = value { s.len() } else { 16 };
             n.checked_add(field.name.len()).and_then(|n| n.checked_add(text)).and_then(|n| n.checked_add(128)).ok_or(MEMORY_ERROR)
         })?;
         let property_reserve = product(prop_size, 8)?;
         budget.add(property_reserve)?;
-        let props = properties(dataset, &feature.attrs)?;
+        let props = properties(dataset, feature.values())?;
         let mut local: BTreeMap<TileKey, Parts> = BTreeMap::new();
-        let kind = match geometry {
+        let kind = match &*geometry {
             Geometry::Point(_) | Geometry::MultiPoint(_) => mvt::GeomKind::Point,
             Geometry::Line(_) => mvt::GeomKind::LineString,
             Geometry::Polygon(_) => mvt::GeomKind::Polygon,
         };
-        match geometry {
+        match &*geometry {
             Geometry::Point(c) => {
                 let p = project(*c, &mut notices, &mut bounds)?;
                 emit(&[vec![p]], kind, min_zoom, max_zoom, &mut local, &mut budget, &mut notices)?;
@@ -131,7 +147,7 @@ pub fn export(dataset: &Dataset, rows: &[usize], min_zoom: u8, max_zoom: u8, sou
                         rings.push(project_path(hole, anchor, &mut notices, &mut bounds)?);
                     }
                     emit(&rings, kind, min_zoom, max_zoom, &mut local, &mut budget, &mut notices)
-                        .map_err(|error| format!("feature {}: {error}", feature.id))?;
+                        .map_err(|error| format!("feature {}: {error}", feature.id()))?;
                 }
             }
         }
@@ -141,7 +157,7 @@ pub fn export(dataset: &Dataset, rows: &[usize], min_zoom: u8, max_zoom: u8, sou
             }
             // Include Vec capacity growth, property cloning, and tree/feature bookkeeping.
             budget.add(product(prop_size.checked_add(256).ok_or(MEMORY_ERROR)?, 2)?)?;
-            tiles.entry(key).or_default().push(mvt::Feature { id: Some(feature.id), kind, geometry, props: props.clone() });
+            tiles.entry(key).or_default().push(mvt::Feature { id: Some(feature.id()), kind, geometry, props: props.clone() });
         }
         // Local geometry has moved into tiles; release only the now-dead property scratch.
         drop(props);
@@ -183,25 +199,39 @@ pub fn export(dataset: &Dataset, rows: &[usize], min_zoom: u8, max_zoom: u8, sou
         "bounds": bounds,
         "vector_layers": [{"id": source_layer, "fields": fields, "minzoom": min_zoom, "maxzoom": max_zoom}]
     });
-    let mut encoded = Vec::with_capacity(tiles.len());
-    let mut encoded_size = 0usize;
-    for ((z, x, y), features) in tiles {
+    // Encoded in the order the archive holds them, so each goes straight into it and none is
+    // held beside it.
+    let mut order: Vec<(u64, TileKey)> = tiles.keys().map(|&(z, x, y)| (pmtiles::tile_id(z, x, y), (z, x, y))).collect();
+    order.sort_unstable();
+    let mut archive = pmtiles::Builder::new(limit);
+    let mut sizes = Vec::with_capacity(order.len());
+    let (mut encoded_size, mut reserved) = (0usize, 0usize);
+    for (_, key @ (z, x, y)) in order {
+        cancelled()?;
+        let Some(features) = tiles.remove(&key) else { continue };
         let tile = mvt::Tile { layers: vec![mvt::Layer { name: source_layer.into(), extent: EXTENT, features }] };
         let estimate = tile_size(&tile)?;
         // mvt::encode holds feature messages, values, dedup keys, layer and final bytes.
         budget.ensure(product(estimate, 16)?)?;
         let bytes = mvt::encode(&tile);
+        // What the archive's end asks for, of the tiles so far: more with each tile, so a job it
+        // would refuse is refused as it gets there, before the rest is built.
         encoded_size = encoded_size.checked_add(bytes.len()).ok_or(MEMORY_ERROR)?;
-        budget.add(product(bytes.len().checked_add(128).ok_or(MEMORY_ERROR)?, 2)?)?;
-        encoded.push((z, x, y, bytes));
+        reserved = reserved.checked_add(tile_memory(bytes.len())?).ok_or(MEMORY_ERROR)?;
+        budget.ensure(reserved.checked_add(archive_memory(encoded_size, sizes.len() + 1)?).ok_or(MEMORY_ERROR)?)?;
+        sizes.push((key, estimate, bytes.len()));
+        archive.push(z, x, y, &bytes)?;
     }
-    // pmtiles::write retains input payloads while building deduplicated data and output.
-    // Eight payload lengths cover growth and final copies; directories/hash/sort overhead
-    // is reserved separately (far above the writer's per-entry representation).
-    budget.ensure(product(encoded_size, 8)?.checked_add(product(encoded.len(), 2048)?).ok_or(MEMORY_ERROR)?)?;
-    let tile_count = encoded.len();
-    let bytes =
-        pmtiles::write(encoded, &pmtiles::NewArchive { tile_type: pmtiles::TileType::Mvt, gzipped_tiles: false, bounds, metadata })?;
+    // Which jobs the budget refuses doesn't hang on the order the tiles were encoded in: each is
+    // counted in the order of zoom, column and row, with those before it.
+    sizes.sort_unstable_by_key(|tile| tile.0);
+    for &(_, estimate, length) in &sizes {
+        budget.ensure(product(estimate, 16)?)?;
+        budget.add(tile_memory(length)?)?;
+    }
+    budget.ensure(archive_memory(encoded_size, sizes.len())?)?;
+    let tile_count = sizes.len();
+    let bytes = archive.finish(&pmtiles::NewArchive { tile_type: pmtiles::TileType::Mvt, gzipped_tiles: false, bounds, metadata })?;
     let mut messages = vec![format!("Exported {tile_count} tiles at zooms {min_zoom}–{max_zoom}; clipping buffer is 8/4096 tile units.")];
     if notices.poles > 0 {
         messages.push(format!("Clamped {} coordinates to Web Mercator's ±{MAX_LAT}° latitude limit.", notices.poles));
@@ -251,6 +281,15 @@ impl Budget {
 fn product(a: usize, b: usize) -> Result<usize, String> {
     a.checked_mul(b).ok_or_else(|| MEMORY_ERROR.into())
 }
+/// What a tile of `length` bytes is counted as once it is encoded.
+fn tile_memory(length: usize) -> Result<usize, String> {
+    product(length.checked_add(128).ok_or(MEMORY_ERROR)?, 2)
+}
+/// What the archive of `tiles` tiles, `bytes` in all, is counted as: its data, directories and
+/// hashes, and their growth.
+fn archive_memory(bytes: usize, tiles: usize) -> Result<usize, String> {
+    product(bytes, 8)?.checked_add(product(tiles, 2048)?).ok_or_else(|| MEMORY_ERROR.into())
+}
 fn geometry_memory(vertices: usize, rings: usize, polygon: bool) -> Result<usize, String> {
     let slots = vertices.checked_add(rings).and_then(|n| n.checked_add(8)).ok_or(MEMORY_ERROR)?;
     // Per vertex/ring, 256 bytes cover projected f64 coordinates, up to two clipped
@@ -267,59 +306,30 @@ fn input_size(ds: &Dataset) -> Result<usize, String> {
     let mut b = Budget { used: size_of::<Dataset>(), work: 0 };
     b.add(ds.name.capacity())?;
     b.add(ds.source.as_ref().map_or(0, String::capacity))?;
-    b.add(product(ds.features.capacity(), size_of::<rustgis_data::Feature>())?)?;
+    b.add(ds.features.held_bytes())?;
     b.add(product(ds.fields.capacity(), size_of::<rustgis_data::Field>())?)?;
     for field in &ds.fields {
         b.add(field.name.capacity())?;
         b.add(field.alias.as_ref().map_or(0, String::capacity))?;
     }
-    for f in &ds.features {
-        b.add(product(f.attrs.capacity(), size_of::<Value>())?)?;
-        for v in &f.attrs {
-            if let Value::Text(s) = v {
-                b.add(s.capacity())?;
-            }
-        }
-        let Some(g) = &f.geometry else { continue };
-        let path = |p: &Vec<Coord>| product(p.capacity(), size_of::<Coord>());
-        match g {
-            Geometry::Point(_) => {}
-            Geometry::MultiPoint(p) => b.add(path(p)?)?,
-            Geometry::Line(parts) => {
-                b.add(product(parts.capacity(), size_of::<Vec<Coord>>())?)?;
-                for p in parts {
-                    b.add(path(p)?)?;
-                }
-            }
-            Geometry::Polygon(polys) => {
-                b.add(product(polys.capacity(), size_of::<Vec<Vec<Coord>>>())?)?;
-                for rings in polys {
-                    b.add(product(rings.capacity(), size_of::<Vec<Coord>>())?)?;
-                    for p in rings {
-                        b.add(path(p)?)?;
-                    }
-                }
-            }
-        }
-    }
     // Allocator bookkeeping, Arc storage and capacity slack must count too, not just payload.
     product(b.used, 2)
 }
 
-fn properties(ds: &Dataset, attrs: &[Value]) -> Result<Vec<(String, mvt::Value)>, String> {
+fn properties<'a>(ds: &Dataset, attrs: impl Iterator<Item = ValueRef<'a>>) -> Result<Vec<(String, mvt::Value)>, String> {
     let mut out = Vec::new();
     for (field, value) in ds.fields.iter().zip(attrs) {
         let value = match value {
-            Value::Null => continue,
-            Value::Int(i) if i.unsigned_abs() > (1u64 << 53) => {
+            ValueRef::Null => continue,
+            ValueRef::Int(i) if i.unsigned_abs() > (1u64 << 53) => {
                 return Err(format!("field '{}' contains an integer outside the exact ±2^53 range", field.name));
             }
-            Value::Int(i) => mvt::Value::Number(*i as f64),
-            Value::Float(f) if !f.is_finite() => return Err(format!("field '{}' contains a non-finite number", field.name)),
-            Value::Float(f) => mvt::Value::Number(*f),
-            Value::Text(s) => mvt::Value::String(s.clone()),
-            Value::Bool(b) => mvt::Value::Bool(*b),
-            Value::Date(_) | Value::DateTime(_) => mvt::Value::String(value.to_string()),
+            ValueRef::Int(i) => mvt::Value::Number(i as f64),
+            ValueRef::Float(f) if !f.is_finite() => return Err(format!("field '{}' contains a non-finite number", field.name)),
+            ValueRef::Float(f) => mvt::Value::Number(f),
+            ValueRef::Text(s) => mvt::Value::String(s.to_owned()),
+            ValueRef::Bool(b) => mvt::Value::Bool(b),
+            ValueRef::Date(_) | ValueRef::DateTime(_) => mvt::Value::String(value.to_string()),
         };
         out.push((field.name.clone(), value));
     }
@@ -394,6 +404,11 @@ fn path_centre(path: &[GC<f64>]) -> Option<f64> {
     Some((lo + hi) * 0.5)
 }
 
+/// Stops the export once its run was asked to.
+fn cancelled() -> Result<(), String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())
+}
+
 fn emit(
     rings: &[Vec<GC<f64>>],
     kind: mvt::GeomKind,
@@ -448,6 +463,7 @@ fn emit(
         let n = 1i64 << z;
         let scale = n as f64;
         for x in x0..=x1 {
+            cancelled()?;
             for y in y0..=y1 {
                 let rect = [
                     (x as f64 - BUFFER) / scale,
@@ -647,11 +663,11 @@ fn clip_segment(a: GC<f64>, b: GC<f64>, r: [f64; 4]) -> Option<(GC<f64>, GC<f64>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustgis_data::{Feature, Field, GeometryType};
+    use rustgis_data::{Feature, Field, GeometryType, Value};
 
     fn dataset(geometry: Geometry) -> Dataset {
         let mut ds = Dataset::new("Deterministic export", geometry.kind(), vec![]);
-        ds.features.push(Feature { id: u64::MAX, geometry: Some(geometry), attrs: vec![] });
+        ds.features.push_row(Feature::new(u64::MAX, Some(geometry), vec![]));
         ds
     }
     fn coords(points: &[(f64, f64)]) -> Vec<Coord> {
@@ -700,6 +716,22 @@ mod tests {
         Ok((tiles, notices))
     }
 
+    /// A job past the memory budget is refused as its archive passes it, not once the whole
+    /// archive has been built: here after a few of its 48 MiB, well before the limit.
+    #[test]
+    fn a_job_past_the_memory_budget_is_refused_before_its_archive_is_built() {
+        let mut ds = Dataset::new("Notes", rustgis_data::GeometryType::Point, vec![rustgis_data::Field::new("note", FieldType::Text)]);
+        for i in 0..48u8 {
+            let at = Coord::new(-170.0 + f64::from(i % 30) * 11.25, if i < 30 { 20.0 } else { 50.0 });
+            ds.push(Some(Geometry::Point(at)), vec![Value::Text(char::from(b'A' + i).to_string().repeat(1 << 20))]);
+        }
+        let rows: Vec<usize> = (0..48).collect();
+        let limit = Limit::new(40 << 20);
+        let refused = export_within(&ds, &rows, 5, 5, "notes", &limit).map(|e| e.bytes.len());
+        assert_eq!(refused, Err(MEMORY_ERROR.to_string()));
+        assert!(!limit.passed());
+    }
+
     #[test]
     fn archive_preserves_ids_types_nulls_and_metadata() -> Result<(), String> {
         let mut ds = dataset(Geometry::Point(Coord::new(20.0, 30.0)));
@@ -710,12 +742,14 @@ mod tests {
             Field::new("active", FieldType::Boolean),
             Field::new("empty", FieldType::Text),
         ];
-        ds.features[0].attrs = vec![Value::Text("a\"b".into()), Value::Int(1i64 << 53), Value::Float(1.25), Value::Bool(true), Value::Null];
+        ds.features.edit_rows(|rows| {
+            rows[0].attrs = vec![Value::Text("a\"b".into()), Value::Int(1i64 << 53), Value::Float(1.25), Value::Bool(true), Value::Null];
+        });
         let a = export(&ds, &[], 0, 0, "source_id")?;
         let b = export(&ds, &[], 0, 0, "source_id")?;
         assert_eq!(a.bytes, b.bytes);
         assert_eq!(&a.bytes[..8], b"PMTiles\x03");
-        assert_eq!(&a.bytes[97..102], &[1, 1, 1, 0, 0]);
+        assert_eq!(&a.bytes[97..102], &[2, 1, 1, 0, 0]);
         let tile = only_tile(&a.bytes)?;
         let layer = &tile.layers[0];
         assert_eq!(layer.name, "source_id");
@@ -727,7 +761,7 @@ mod tests {
         assert_eq!(f.prop("ratio"), Some(&mvt::Value::Number(1.25)));
         assert_eq!(f.prop("active"), Some(&mvt::Value::Bool(true)));
         assert_eq!(f.prop("empty"), None);
-        let meta: serde_json::Value = serde_json::from_slice(section(&a.bytes, 24)?).map_err(|e| e.to_string())?;
+        let meta: serde_json::Value = serde_json::from_slice(&mvt::inflate(section(&a.bytes, 24)?)?).map_err(|e| e.to_string())?;
         assert_eq!(meta["vector_layers"][0]["id"], "source_id");
         assert_eq!(meta["vector_layers"][0]["fields"]["active"], "Boolean");
         assert_eq!(meta["bounds"], serde_json::json!([20.0, 30.0, 20.0, 30.0]));
@@ -739,10 +773,8 @@ mod tests {
         let mut ds = Dataset::new("Attributed points", GeometryType::Point, vec![]);
         ds.fields = (0..10).map(|i| Field::new(format!("f{i}"), FieldType::Text)).collect();
         ds.features = (0..8_000)
-            .map(|id| Feature {
-                id,
-                geometry: Some(Geometry::Point(Coord::new(20.0, 30.0))),
-                attrs: (0..10).map(|i| Value::Text(format!("v{i}"))).collect(),
+            .map(|id| {
+                Feature::new(id, Some(Geometry::Point(Coord::new(20.0, 30.0))), (0..10).map(|i| Value::Text(format!("v{i}"))).collect())
             })
             .collect();
         // Retained properties and encoder scratch fit, but retaining every feature's
@@ -772,15 +804,15 @@ mod tests {
     fn invalid_polygon_reports_feature_id_without_returning_a_partial_archive() -> Result<(), String> {
         let mut ds =
             dataset(Geometry::Polygon(vec![vec![coords(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0), (10.0, 10.0)])]]));
-        ds.features[0].id = 7;
+        ds.features.set_id(0, 7);
         let valid = export(&ds, &[], 0, 0, "polygons")?;
         assert_eq!(only_tile(&valid.bytes)?.layers[0].features[0].id, Some(7));
         let invalid_id = 98_765_432;
-        ds.features.push(Feature {
-            id: invalid_id,
-            geometry: Some(Geometry::Polygon(vec![vec![coords(&[(30.0, 10.0), (40.0, 20.0), (30.0, 20.0), (40.0, 10.0), (30.0, 10.0)])]])),
-            attrs: vec![],
-        });
+        ds.features.push_row(Feature::new(
+            invalid_id,
+            Some(Geometry::Polygon(vec![vec![coords(&[(30.0, 10.0), (40.0, 20.0), (30.0, 20.0), (40.0, 10.0), (30.0, 10.0)])]])),
+            vec![],
+        ));
         let error = match export(&ds, &[], 0, 0, "polygons") {
             Ok(_) => return Err("invalid polygon returned an archive instead of rejecting the whole export".into()),
             Err(error) => error,
@@ -797,7 +829,9 @@ mod tests {
         let mut ds = dataset(Geometry::Point(Coord::new(0.0, 0.0)));
         ds.fields.push(Field::new("n", FieldType::Integer));
         for value in [Value::Int((1i64 << 53) + 1), Value::Int(-((1i64 << 53) + 1)), Value::Int(i64::MIN), Value::Float(f64::NAN)] {
-            ds.features[0].attrs = vec![value];
+            ds.features.edit_rows(|rows| {
+                rows[0].attrs = vec![value];
+            });
             assert!(export(&ds, &[], 0, 0, "test").is_err());
         }
     }
@@ -1028,7 +1062,7 @@ mod tests {
     #[test]
     fn selected_rows_multipart_and_invalid_coordinates() -> Result<(), String> {
         let mut ds = dataset(Geometry::MultiPoint(coords(&[(1.0, 2.0), (3.0, 4.0)])));
-        ds.features.push(Feature { id: 42, geometry: Some(Geometry::Point(Coord::new(10.0, 20.0))), attrs: vec![] });
+        ds.features.push_row(Feature::new(42, Some(Geometry::Point(Coord::new(10.0, 20.0))), vec![]));
         let selected = export(&ds, &[1], 0, 0, "test")?;
         assert_eq!(only_tile(&selected.bytes)?.layers[0].features[0].id, Some(42));
         assert!(export(&ds, &[2], 0, 0, "test").is_err());

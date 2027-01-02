@@ -8,9 +8,10 @@
 #
 # Unlike the web app's image, this is native code, so it is built on the platform the image is
 # for. .github/workflows/docker.yml builds each platform on a runner of its own.
-# Dependabot keeps the base images current.
+# Dependabot keeps the base images current. The io.modelcontextprotocol.server.name label proves to
+# the MCP Registry that this image is the server that server.json lists (.github/workflows/mcp-registry.yml).
 
-FROM rust:1.99.1-slim@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS build
+FROM rust:1.101.0-slim@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS build
 
 # crates/render/build.rs uses curl to fetch the Natural Earth sample data it embeds.
 RUN apt-get update \
@@ -29,7 +30,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # The Debian release the rust image is built on, so the binary finds the C library it was linked
 # against.
-FROM debian:13.7-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+FROM debian:13.8-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # ca-certificates for HTTPS (web tiles, remote data, the AI Assistant's providers).
 RUN apt-get update \
@@ -42,7 +43,8 @@ LABEL org.opencontainers.image.title="RustGIS command line" \
       org.opencontainers.image.description="The RustGIS command line: run commands and geoprocessing, render maps, inspect data" \
       org.opencontainers.image.url="https://rustgis.app" \
       org.opencontainers.image.source="https://github.com/opengeos/RustGIS" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.modelcontextprotocol.server.name="io.github.opengeos/rustgis"
 
 COPY --from=build /usr/local/bin/rustgis-cli /usr/local/bin/rustgis-cli
 # The licence and the notices of the dependencies compiled into it, where the .deb puts them.

@@ -5,12 +5,18 @@
 //! or a forbidden address (see `rustgis_tiles::address`), and no redirect may lead there. It is
 //! read anonymously, with no credential at any hop: never signed with an S3 connection's
 //! credentials, and without a login or a sign-in's token (Earthdata, Copernicus Data Space,
-//! ArcGIS; [`s3::Prepared::anonymous`]). At most [`MAX_BYTES`], and it must be UTF-8. Answers
-//! are kept for a while ([`TTL`]) in a small cache, so a plugin walking the same chain of
-//! documents again doesn't fetch them again.
+//! ArcGIS; [`s3::Prepared::anonymous`]). At most [`MAX_BYTES`] unless the call asks for more
+//! (`maxBytes`, up to [`MAX_ASKED`]), and UTF-8 text unless it asks for base64. A call may ask for
+//! one byte range of the file (`range` or `tail`, #3885), or send a request body (`method: "POST"`).
+//! Answers are kept for a while ([`TTL`]) in a small cache, so a plugin walking the same chain of
+//! documents again doesn't fetch them again; a POST's never is, beyond the run waiting for it.
 //!
 //! Natively the request waits for the answer, at most [`TIMEOUT`] each and [`CALL_BUDGET`] for
-//! all of one plugin call's fetches. In the browser nothing may wait: the fetch starts, the
+//! all of one plugin call's fetches, except in a command the desktop app runs ([`Calls::leaves`]),
+//! where a fetch goes as in the browser: one over [`MAX_BYTES`] always, and one within it that asks
+//! not to wait (`"wait": false`, #4605) while the call's pending answers fit what the cache keeps
+//! for its next run ([`Calls::small_fits`]).
+//! In the browser nothing may wait: the fetch starts, the
 //! request answers `{"pending": true, "url"}`, and once every pending answer has landed the
 //! plugin command runs again from the start ([`Session::poll_plugin_retries`]), when the cache
 //! answers at once.
@@ -22,7 +28,9 @@
 //!
 //! A plugin command's `service.add` on the desktop waits the same way (#1319): the documents it
 //! reads are fetched off the frame ([`Session::left_document`]), and its features or coverage are
-//! left to the app as `layer.addUrl`'s download is.
+//! left to the app as `layer.addUrl`'s download is. So does its `cube.reduce` or `cube.trend` on a
+//! STAC collection (#3183): the slices are read on a thread of the session's (see
+//! [`super::summary`]).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -30,11 +38,20 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use web_time::{Duration, Instant};
 
+use crate::render::rustgis_tiles::cache as transport;
 use crate::render::rustgis_tiles::{address, s3};
 use crate::{CmdResult, Session};
 
-/// The most bytes a fetched document may have.
+/// The most bytes a POST's body may have (#3885).
+pub const MAX_BODY: usize = 1 << 20;
+/// The most bytes a fetched document may have, unless the call asks for more (`maxBytes`).
 pub const MAX_BYTES: usize = 2 << 20;
+/// The most bytes one fetch may ask for with `maxBytes` (#3885): the size of the whole cache.
+pub const MAX_ASKED: usize = CACHE_BYTES;
+/// The most bytes all the fetches of one plugin call asking for more than [`MAX_BYTES`] may ask
+/// for together, so the answers one call waits for in the browser fit [`LARGE_BYTES`] together
+/// (several commands waiting at once share it: one pushed out is fetched again by its next run).
+pub const CALL_ASKED: usize = 16 << 20;
 /// How long one fetch may take (natively).
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 /// How long all the fetches of one plugin call may take together (natively): the app waits.
@@ -43,19 +60,33 @@ pub const CALL_BUDGET: Duration = Duration::from_secs(60);
 pub const MAX_PER_CALL: usize = 64;
 /// How long a fetched answer is kept.
 pub const TTL: Duration = Duration::from_secs(10 * 60);
-/// How long a failed fetch's error is kept: long enough for every command waiting for it to
-/// see it (the browser), short enough that a later try fetches again.
+/// How long a failed GET's error is kept: long enough for every command waiting for it to
+/// see it (the browser), short enough that a later try fetches again. (A POST's, kept for its
+/// command's next runs, lasts [`TTL`]: [`Cache::keep_post`].)
 pub const ERROR_TTL: Duration = Duration::from_secs(30);
 /// The most answers kept, and their bytes.
 const CACHE_ENTRIES: usize = 256;
 const CACHE_BYTES: usize = 16 << 20;
-/// The browser: the most fetches one call may leave pending, and how many times a command is
-/// run again for its fetches (a chain of documents, one a run) before it is given up.
+/// The bytes of the answers fetched with a limit above [`MAX_BYTES`], kept apart from the rest so
+/// one large answer doesn't push every small one out: kept only where the command's next run reads
+/// them (the browser, and the desktop app: [`Calls::leaves`]), and without their parsed `json` (made again for each call that wants it),
+/// so they hold at most what [`Cache::keep`] counts. One call's such answers (at most 7: each asks
+/// for over [`MAX_BYTES`]) fit, with their keys and addresses.
+const LARGE_BYTES: usize = 2 * CALL_ASKED + MAX_PENDING * 2 * MAX_URL;
+/// The browser (and the desktop app's fetches it leaves off the frame): the most fetches one call
+/// may leave pending, and how many times a command is run again for its fetches (a chain of documents, one
+/// a run) before it is given up.
 pub const MAX_PENDING: usize = 8;
 pub const MAX_RETRIES: u32 = 64;
-/// The browser: how long a fetch is waited for before it is taken as lost (a request that
-/// never answers), so the commands waiting for it run again and it can be fetched again.
+/// The browser (and the desktop app's fetches it leaves off the frame): how long a fetch is waited
+/// for before it is
+/// taken as lost (a request that never answers), so the commands waiting for it run again and it
+/// can be fetched again.
 const IN_FLIGHT_FOR: Duration = Duration::from_secs(2 * 60);
+/// The most POSTs a command may run again for that are remembered ([`Cache::posted`]): 2 MiB of
+/// digests. They aren't forgotten with time (a command waits for its answers however long frames
+/// are held up, as in a tab in the background), only once this many newer ones are remembered.
+const MAX_POSTED: usize = 1 << 16;
 /// Plugin commands waiting for their fetches.
 const MAX_WAITING: usize = 8;
 /// The longest address accepted.
@@ -65,6 +96,11 @@ struct Entry {
     url: String,
     at: Instant,
     size: usize,
+    /// Fetched with a limit above [`MAX_BYTES`]: counted against [`LARGE_BYTES`].
+    large: bool,
+    /// A POST's, kept for its command's next runs: an error as long as an answer, so a run that
+    /// tried it again after the error reads both, as its first run did.
+    post: bool,
     answer: Result<Value, String>,
 }
 
@@ -73,13 +109,17 @@ struct Cache {
     entries: VecDeque<Entry>,
     /// Addresses being fetched off the frame (the browser), and since when.
     in_flight: Vec<(String, Instant)>,
+    /// The POSTs sent by commands that may run again, by the SHA-256 of their key: one is never
+    /// sent twice, even when its answer is gone (it never came, or was dropped) by the time its
+    /// command runs again.
+    posted: VecDeque<[u8; 32]>,
 }
 
 impl Cache {
-    /// The kept answer for `url`. A failed fetch's error is kept for [`ERROR_TTL`], so every
-    /// command waiting for it sees it, and fetched again after that.
+    /// The kept answer for `url`. A failed GET's error is kept for [`ERROR_TTL`], so every
+    /// command waiting for it sees it, and fetched again after that; a POST's lasts [`TTL`].
     fn get(&mut self, url: &str) -> Option<Result<Value, String>> {
-        self.entries.retain(|e| e.at.elapsed() < if e.answer.is_ok() { TTL } else { ERROR_TTL });
+        self.entries.retain(|e| e.at.elapsed() < if e.answer.is_ok() || e.post { TTL } else { ERROR_TTL });
         let i = self.entries.iter().position(|e| e.url == url)?;
         let e = self.entries.remove(i)?;
         let answer = e.answer.clone();
@@ -88,17 +128,49 @@ impl Cache {
         Some(answer)
     }
 
-    fn keep(&mut self, url: &str, answer: Result<Value, String>) {
-        // About the bytes kept: an answer holds its text twice, as `text` and parsed as `json`.
-        let size = url.len() + answer.as_ref().map_or_else(String::len, |v| v.get("text").and_then(Value::as_str).map_or(0, str::len) * 2);
+    /// Keeps `url`'s answer, `large` when it was fetched with a limit above [`MAX_BYTES`]: those
+    /// have a budget of their own ([`LARGE_BYTES`]), the rest share [`CACHE_BYTES`].
+    fn keep(&mut self, url: &str, answer: Result<Value, String>, large: bool) {
+        // About the bytes kept: an answer holds its text twice, as `text` and parsed as `json` (a
+        // large one is kept without `json`, so it holds less), and a binary one its base64 once.
+        let len = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map_or(0, str::len);
+        let size = url.len() + answer.as_ref().map_or_else(String::len, |v| len(v, "text") * 2 + len(v, "bytes"));
         self.in_flight.retain(|(u, _)| u != url);
         self.entries.retain(|e| e.url != url);
-        self.entries.push_back(Entry { url: url.to_string(), at: Instant::now(), size, answer });
-        let mut bytes: usize = self.entries.iter().map(|e| e.size).sum();
-        while self.entries.len() > CACHE_ENTRIES || bytes > CACHE_BYTES {
-            let Some(e) = self.entries.pop_front() else { break };
-            bytes = bytes.saturating_sub(e.size);
+        self.entries.push_back(Entry { url: url.to_string(), at: Instant::now(), size, large, post: false, answer });
+        for (class, budget) in [(false, CACHE_BYTES), (true, LARGE_BYTES)] {
+            let (mut count, mut bytes) =
+                self.entries.iter().filter(|e| e.large == class).fold((0usize, 0usize), |(n, b), e| (n + 1, b.saturating_add(e.size)));
+            // The oldest of the class go first; the newest always fits its budget.
+            while count > CACHE_ENTRIES || bytes > budget {
+                let Some(e) = self.entries.iter().position(|e| e.large == class).and_then(|i| self.entries.remove(i)) else { break };
+                (count, bytes) = (count - 1, bytes.saturating_sub(e.size));
+            }
         }
+    }
+
+    /// Keeps a POST's answer or error for its command's next runs, as [`Cache::keep`] does.
+    fn keep_post(&mut self, key: &str, answer: Result<Value, String>, large: bool) {
+        self.keep(key, answer, large);
+        // The newest entry always fits its budget: it is this one.
+        if let Some(e) = self.entries.back_mut().filter(|e| e.url == key) {
+            e.post = true;
+        }
+    }
+
+    /// Whether the POST under `key` was already sent ([`Cache::posted`]); if not, it is
+    /// remembered as sent now.
+    fn posted(&mut self, key: &str) -> bool {
+        use sha2::Digest as _;
+        let digest: [u8; 32] = sha2::Sha256::digest(key.as_bytes()).into();
+        if self.posted.contains(&digest) {
+            return true;
+        }
+        if self.posted.len() >= MAX_POSTED {
+            self.posted.pop_front();
+        }
+        self.posted.push_back(digest);
+        false
     }
 
     /// Whether `url` is no longer being fetched, so a command waiting for it can run again. Its
@@ -111,24 +183,33 @@ impl Cache {
 }
 
 fn cache() -> std::sync::MutexGuard<'static, Cache> {
-    static CACHE: Mutex<Cache> = Mutex::new(Cache { entries: VecDeque::new(), in_flight: Vec::new() });
+    static CACHE: Mutex<Cache> = Mutex::new(Cache { entries: VecDeque::new(), in_flight: Vec::new(), posted: VecDeque::new() });
     // A poisoned lock still holds a usable cache: at worst an entry is missing.
     CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "testing", debug_assertions)))]
 thread_local! {
     /// Tests: let the plugin fetch from this computer (a test server) and, when `wait` is off,
     /// fetch as the browser does (pending, then run again).
     pub(crate) static TEST: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, true)) };
 }
 
+/// Tests in other crates: lets the plugins this thread runs reach this computer (their test
+/// server), with `host.fetch` and the addresses they give commands, as the engine's own tests do.
+/// Only in a test build: the `testing` feature with debug assertions, never a release build.
+#[cfg(all(feature = "testing", debug_assertions))]
+#[doc(hidden)]
+pub fn plugins_reach_this_computer() {
+    TEST.with(|t| t.set((true, t.get().1)));
+}
+
 fn allow_local() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "testing", debug_assertions)))]
     {
         TEST.with(|t| t.get().0)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, all(feature = "testing", debug_assertions))))]
     {
         false
     }
@@ -163,25 +244,371 @@ pub fn checked(url: &str) -> Result<String, String> {
     let url = url.split('#').next().unwrap_or(url);
     address::check(url, None)?;
     if address::reach(url) != address::Reach::Public && !allow_local() {
-        return Err(crate::sources::message_with_address(
-            url,
-            "plugins fetch only from the internet, not this computer or the local network",
-        ));
+        return Err(crate::sources::message_with_address(url, INTERNET_ONLY));
     }
     Ok(url.to_string())
 }
 
-/// The answer for a fetched document: `{url, text}`, and `json` when the text is a JSON object
-/// or array.
-pub fn answer(url: &str, bytes: &[u8]) -> Result<Value, String> {
-    if bytes.len() > MAX_BYTES {
-        return Err(crate::sources::message_with_address(url, &format!("larger than {MAX_BYTES} bytes")));
+/// Why a POST a command's earlier run sent doesn't answer it.
+pub const NOT_SENT_TWICE: &str = "this POST was sent for an earlier run of the command, and its answer didn't come in 2 minutes or was dropped since; a POST isn't sent twice";
+
+/// Why a plugin can't reach an address: plugins reach only the internet.
+const INTERNET_ONLY: &str = "plugins fetch only from the internet, not this computer or the local network";
+
+impl Session {
+    /// How far discovery may reach from a service or catalogue the caller names (`url`, the
+    /// address discovery starts from). A plugin reaches only the internet, as its own `host.fetch`
+    /// does: under its authority an address on this computer or the local network is refused,
+    /// and one on the internet starts discovery within the internet, so the documents read from
+    /// it, the text the plugin supplies for it and everything they name are held there too. Any
+    /// other caller's address is its own choice, held only by what the app recorded of it.
+    pub(crate) fn named_reach(&self, url: &str) -> Result<address::Reach, String> {
+        if !self.policy_plugin() {
+            return Ok(crate::render::rustgis_tiles::cache::ceiling_for(url));
+        }
+        match address::check_reach(url, address::Reach::Public) {
+            Ok(()) => Ok(address::Reach::Public),
+            Err(e) if address::is_refusal(&e) => Err(crate::sources::message_with_address(url, INTERNET_ONLY)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether what runs now is held to the internet: a plugin's authority is in the scope (as
+    /// for [`Self::named_reach`]), unless a test lets it reach its server on this computer.
+    pub(crate) fn plugin_held(&self) -> bool {
+        self.policy_plugin() && !allow_local()
+    }
+
+    /// Holds the web addresses a plugin gives a command that connects as [`Self::named_reach`]
+    /// holds the service it names, with its wording: each one among the command's parameters
+    /// (not inside the contents of a file it gives, `data` or `text`) on this computer or the local
+    /// network is refused, naming it, before anything is read. The rest are recorded as reaching
+    /// only the internet ([`cache::restrict_to_public`]), wherever their names resolve, so the
+    /// reads made of them later or elsewhere (a download left to the app, a tile layer drawn)
+    /// are held there too; while the command runs, all its requests are
+    /// ([`cache::held_to_public`]). Any other caller's addresses are its own choice, as before.
+    ///
+    /// [`cache::restrict_to_public`]: crate::render::rustgis_tiles::cache::restrict_to_public
+    /// [`cache::held_to_public`]: crate::render::rustgis_tiles::cache::held_to_public
+    pub(crate) fn hold_plugin_addresses(&self, params: &Value) -> Result<(), String> {
+        if !self.plugin_held() {
+            return Ok(());
+        }
+        let named = web_addresses(params)?;
+        for url in &named {
+            // An address wrong some other way (spaces in it) is the command's to judge; it is
+            // held to the internet below all the same.
+            if let Err(e) = address::check_reach(url, address::Reach::Public)
+                && address::is_refusal(&e)
+            {
+                return Err(crate::sources::message_with_address(url, INTERNET_ONLY));
+            }
+        }
+        for url in named {
+            crate::render::rustgis_tiles::cache::restrict_to_public(url);
+        }
+        Ok(())
+    }
+}
+
+/// The most web address strings accepted in one plugin command's parameters.
+const MAX_ADDRESS_SCAN_ADDRESSES: usize = 4096;
+
+/// The most total JSON values scanned across nested arrays and objects when searching a plugin
+/// command's parameters for web addresses so hostile gigantic payloads still fail closed.
+const MAX_ADDRESS_SCAN_ELEMENTS: usize = 1_000_000;
+
+/// The web addresses among a command's own parameters, not inside the contents of a file it
+/// gives (its top-level `data` and `text` keys; nested keys of those names are scanned). Walks
+/// nested arrays and objects iteratively, bounding total scanned JSON values at
+/// [`MAX_ADDRESS_SCAN_ELEMENTS`] (1,000,000) and discovered web address strings at
+/// [`MAX_ADDRESS_SCAN_ADDRESSES`] (4,096). Inputs under those limits (inline geometries, feature
+/// collections, ID lists) pass with every string inside them inspected; past either limit they
+/// are refused, never skipped.
+fn web_addresses(params: &Value) -> Result<Vec<&str>, String> {
+    web_addresses_within(params, MAX_ADDRESS_SCAN_ELEMENTS, MAX_ADDRESS_SCAN_ADDRESSES)
+}
+
+fn web_addresses_within(params: &Value, max_elements: usize, max_addresses: usize) -> Result<Vec<&str>, String> {
+    let Some(o) = params.as_object() else { return Ok(Vec::new()) };
+    let is_primitive = |v: &Value| matches!(v, Value::Number(_) | Value::Bool(_) | Value::Null);
+    let mut stack: Vec<&Value> = Vec::new();
+    let mut elements = 0usize;
+    for (key, v) in o {
+        if matches!(key.as_str(), "data" | "text") {
+            continue;
+        }
+        elements = elements.saturating_add(1);
+        if elements > max_elements {
+            return Err(format!("command parameters are too complex for a plugin network check (over {max_elements} values)"));
+        }
+        if !is_primitive(v) {
+            stack.push(v);
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) => {
+                let s = s.trim();
+                if is_web_address(s) {
+                    if out.len() >= max_addresses {
+                        return Err(format!(
+                            "command parameters are too complex for a plugin network check (over {max_addresses} web addresses)"
+                        ));
+                    }
+                    out.push(s);
+                }
+            }
+            Value::Array(a) => {
+                elements = elements.saturating_add(a.len());
+                if elements > max_elements {
+                    return Err(format!("command parameters are too complex for a plugin network check (over {max_elements} values)"));
+                }
+                stack.extend(a.iter().filter(|x| !is_primitive(x)));
+            }
+            Value::Object(m) => {
+                elements = elements.saturating_add(m.len());
+                if elements > max_elements {
+                    return Err(format!("command parameters are too complex for a plugin network check (over {max_elements} values)"));
+                }
+                stack.extend(m.values().filter(|x| !is_primitive(x)));
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `v` is a web address the app fetches (`http://`, `https://` or `s3://`), as given or
+/// marked with a saved login, an S3 connection or an anonymous read.
+fn is_web_address(v: &str) -> bool {
+    let plain = crate::render::rustgis_tiles::s3::split_anonymous(v).0;
+    let plain = rustgis_data::login_address::inner(rustgis_data::s3_address::inner(plain)).to_ascii_lowercase();
+    ["http://", "https://", "s3://"].iter().any(|scheme| plain.starts_with(scheme))
+}
+
+/// The part of a file one fetch asks for (#3885).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// Octets `first..=last` (`Range: bytes=first-last`).
+    Range(u64, u64),
+    /// The last `n` octets (`Range: bytes=-n`).
+    Tail(u64),
+}
+
+/// What a POST sends (#3885): its body, as one of [`transport::POST_TYPES`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Sent {
+    body: String,
+    content_type: &'static str,
+}
+
+/// How one `host.fetch` reads its address: its byte limit, the part of the file it asks for,
+/// whether the answer is base64 rather than text, and what a POST sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Asked {
+    max: usize,
+    part: Option<Part>,
+    base64: bool,
+    post: Option<Sent>,
+}
+
+impl Asked {
+    /// Reads `maxBytes`, `range`, `tail`, `encoding`, `method`, `body` and `contentType`, refusing
+    /// a value out of bounds or of the wrong type (never clamped).
+    fn read(p: &Value) -> Result<Asked, String> {
+        let max = match p.get("maxBytes") {
+            None => MAX_BYTES,
+            Some(v) => match v.as_u64() {
+                Some(n @ 1..) if n <= MAX_ASKED as u64 => n as usize,
+                _ => return Err(format!("maxBytes must be a whole number of bytes from 1 to {MAX_ASKED}")),
+            },
+        };
+        let range = match p.get("range") {
+            None => None,
+            Some(v) => {
+                let pair = v.as_array().filter(|a| a.len() == 2).and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)));
+                let Some((first, last)) = pair else {
+                    return Err("range must be [first, last]: two whole numbers of bytes, counted from 0".into());
+                };
+                if last < first {
+                    return Err(format!("range [{first}, {last}] ends before it starts"));
+                }
+                let len = (last - first).saturating_add(1);
+                if len > max as u64 {
+                    return Err(format!("range [{first}, {last}] is {len} bytes, more than this fetch's {max}: {}", limit_hint(max)));
+                }
+                Some(Part::Range(first, last))
+            }
+        };
+        let tail = match p.get("tail") {
+            None => None,
+            Some(v) => match v.as_u64() {
+                Some(n @ 1..) if n <= max as u64 => Some(Part::Tail(n)),
+                _ => return Err(format!("tail must be a whole number of bytes from 1 to this fetch's {max}: {}", limit_hint(max))),
+            },
+        };
+        if range.is_some() && tail.is_some() {
+            return Err("give range or tail, not both".into());
+        }
+        let base64 = match p.get("encoding") {
+            None => false,
+            Some(v) => match v.as_str() {
+                Some("text") => false,
+                Some("base64") => true,
+                _ => return Err("encoding must be \"text\" or \"base64\"".into()),
+            },
+        };
+        if base64 && p.get("json").is_some() {
+            return Err("json is for text answers: a base64 answer has none".into());
+        }
+        let part = range.or(tail);
+        let post = match p.get("method") {
+            None => false,
+            Some(v) => match v.as_str() {
+                Some("GET") => false,
+                Some("POST") => true,
+                _ => return Err("method must be \"GET\" or \"POST\"".into()),
+            },
+        };
+        let (body, content_type) = (p.get("body"), p.get("contentType"));
+        if !post {
+            if body.is_some() || content_type.is_some() {
+                return Err("body and contentType are for a POST: give them with method \"POST\"".into());
+            }
+            return Ok(Asked { max, part, base64, post: None });
+        }
+        if part.is_some() {
+            return Err("range and tail are for a GET: a POST's answer is read whole".into());
+        }
+        // A POST sends what it was given or nothing: a misspelt key (`content_type`) or one it
+        // can't send (`headers`) isn't left out quietly.
+        const KEYS: [&str; 8] = ["url", "json", "maxBytes", "encoding", "method", "body", "contentType", "wait"];
+        if let Some(k) = p.as_object().and_then(|o| o.keys().find(|k| !KEYS.contains(&k.as_str()))) {
+            return Err(format!("a POST takes {}; not {k}", KEYS.join(", ")));
+        }
+        let Some(body) = body.and_then(Value::as_str) else {
+            return Err("a POST needs body: the request it sends, as a string".into());
+        };
+        if body.len() > MAX_BODY {
+            return Err(format!("body is {} bytes, more than a POST's {MAX_BODY}", body.len()));
+        }
+        let content_type = match content_type {
+            None => transport::POST_TYPES[0],
+            Some(v) => match v.as_str().and_then(|t| transport::POST_TYPES.into_iter().find(|k| *k == t)) {
+                Some(t) => t,
+                None => return Err(format!("contentType must be one of {}", transport::POST_TYPES.join(", "))),
+            },
+        };
+        Ok(Asked { max, part, base64, post: Some(Sent { body: body.to_string(), content_type }) })
+    }
+
+    /// What a POST sends, read within this fetch's limit.
+    fn sent(&self) -> Option<transport::Post> {
+        self.post.as_ref().map(|s| transport::Post { body: s.body.clone(), content_type: s.content_type, max: self.max })
+    }
+
+    /// Fetched with a limit above [`MAX_BYTES`]: counted against [`CALL_ASKED`] and kept apart.
+    fn large(&self) -> bool {
+        self.max > MAX_BYTES
+    }
+
+    /// `url` as fetched: read anonymously, its part marked for the fetcher, which sends it as a
+    /// `Range` header (`cache::RANGE`, `cache::TAIL`).
+    fn fetched(&self, url: &str) -> String {
+        use crate::render::rustgis_tiles::cache::{RANGE, TAIL};
+        s3::anonymous(&match self.part {
+            None => url.to_string(),
+            Some(Part::Range(first, last)) => format!("{url}{RANGE}{first}-{last}"),
+            Some(Part::Tail(n)) => format!("{url}{TAIL}{n}"),
+        })
+    }
+
+    /// The cache's key for `plugin`'s fetch of `url` (see [`key`]): a fetch asking for anything
+    /// but the defaults has its own, after a `#` ([`checked`] addresses have none), so a range,
+    /// a limit or base64 never answers from another's. A POST's names its body and the command
+    /// `run` it was sent for: it answers only that run's next runs, which send it again (the
+    /// browser's), never another POST.
+    fn key(&self, plugin: &str, url: &str, run: u64) -> String {
+        let key = key(plugin, url);
+        if *self == Asked::default() {
+            return key;
+        }
+        let part = match self.part {
+            None => String::new(),
+            Some(Part::Range(first, last)) => format!("{first}-{last}"),
+            Some(Part::Tail(n)) => format!("-{n}"),
+        };
+        let key = format!("{key}#{}:{part}:{}", self.max, if self.base64 { "base64" } else { "text" });
+        match &self.post {
+            None => key,
+            Some(s) => {
+                use sha2::Digest as _;
+                let digest: String = sha2::Sha256::digest(s.body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+                format!("{key}:POST {} {digest} {run}", s.content_type)
+            }
+        }
+    }
+}
+
+impl Default for Asked {
+    fn default() -> Self {
+        Asked { max: MAX_BYTES, part: None, base64: false, post: None }
+    }
+}
+
+/// What a plugin can do about an answer larger than its fetch's limit `max`.
+fn limit_hint(max: usize) -> String {
+    if max < MAX_ASKED {
+        format!("maxBytes raises it, up to {MAX_ASKED}")
+    } else {
+        format!("{MAX_ASKED} bytes is the most a plugin's fetch may read")
+    }
+}
+
+/// A fetcher's error, with [`limit_hint`] when it refused an answer larger than `max`: the
+/// desktop's and the command line's "larger than `max` bytes", and the browser's "`n` bytes is too
+/// large" (from the answer's length), which gets the limit too.
+fn with_limit_hint(e: String, max: usize) -> String {
+    if e == format!("larger than {max} bytes") {
+        format!("{e}: {}", limit_hint(max))
+    } else if e.strip_suffix(" bytes is too large").is_some_and(|n| n.parse::<u64>().is_ok()) {
+        format!("{e}, more than this fetch's {max}: {}", limit_hint(max))
+    } else {
+        e
+    }
+}
+
+/// A fetcher's error for `url`, read within `max` bytes, naming the address once, as the plugin
+/// gave it: a fetcher naming the address as fetched (a refused range does) names it wrapped in
+/// [`s3::ANONYMOUS`], with its query left out.
+fn fetch_error(url: &str, e: String, max: usize) -> String {
+    let named = format!("{}: ", rustgis_data::diagnostics::address_in_message(&s3::anonymous(url)));
+    let e = e.strip_prefix(&named).map_or_else(|| e.replace(s3::ANONYMOUS, ""), str::to_string);
+    crate::sources::message_with_address(url, &with_limit_hint(e, max))
+}
+
+/// `text` parsed, when it is a JSON object or array.
+fn parsed(text: &str) -> Option<Value> {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') { serde_json::from_str::<Value>(text).ok() } else { None }
+}
+
+/// The answer for a fetched document read within `max` bytes: `{url, bytes}` with the octets in
+/// standard padded base64 when `base64`, else `{url, text}`, and, when `parse`, `json` when the
+/// text is a JSON object or array.
+pub fn answer(url: &str, bytes: &[u8], max: usize, base64: bool, parse: bool) -> Result<Value, String> {
+    if bytes.len() > max {
+        return Err(crate::sources::message_with_address(url, &with_limit_hint(format!("larger than {max} bytes"), max)));
+    }
+    if base64 {
+        use base64::Engine as _;
+        return Ok(json!({"url": url, "bytes": base64::engine::general_purpose::STANDARD.encode(bytes)}));
     }
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).map_err(|_| crate::sources::message_with_address(url, "the answer isn't UTF-8 text"))?;
-    let trimmed = text.trim_start();
-    let parsed = if trimmed.starts_with('{') || trimmed.starts_with('[') { serde_json::from_str::<Value>(text).ok() } else { None };
-    Ok(match parsed {
+    Ok(match parse.then(|| parsed(text)).flatten() {
         Some(v) => json!({"url": url, "text": text, "json": v}),
         None => json!({"url": url, "text": text}),
     })
@@ -193,8 +620,8 @@ fn key(plugin: &str, url: &str) -> String {
     format!("{plugin} {url}")
 }
 
-/// Starts fetching `url` off the frame under `key`, unless it is already under way.
-fn start(key: &str, url: &str) {
+/// Starts fetching `url` as `asked` off the frame under `key`, unless it is already under way.
+fn start(key: &str, url: &str, asked: &Asked) {
     {
         let mut c = cache();
         if !c.landed(key) {
@@ -204,15 +631,30 @@ fn start(key: &str, url: &str) {
         c.in_flight.retain(|(u, _)| u != key);
         c.in_flight.push((key.to_string(), Instant::now()));
     }
+    let fetched = asked.fetched(url);
     let (key, url) = (key.to_string(), url.to_string());
-    crate::render::rustgis_tiles::cache::download_limited(
-        &s3::anonymous(&url),
-        MAX_BYTES,
-        Box::new(move |r| {
-            let answer = r.map_err(|e| crate::sources::message_with_address(&url, &e)).and_then(|bytes| answer(&url, &bytes));
-            cache().keep(&key, answer);
-        }),
-    );
+    let (max, base64, large, post) = (asked.max, asked.base64, asked.large(), asked.post.is_some());
+    let done: transport::FetchedDone = Box::new(move |r| {
+        let answer = r
+            .map(|fetched| fetched.bytes)
+            .map_err(|e| fetch_error(&url, e, max))
+            .and_then(|bytes| answer(&url, &bytes, max, base64, !large));
+        // A POST's is kept under its command run's key ([`Asked::key`]): only that run's next
+        // runs read it.
+        if post { cache().keep_post(&key, answer, large) } else { cache().keep(&key, answer, large) }
+    });
+    // Held to the internet. A GET is given up after [`TIMEOUT`] natively, as a fetch waited for
+    // is (a large one in the desktop app), and a POST after the transport's minute: both well
+    // before they would be taken as lost ([`IN_FLIGHT_FOR`]). The browser's POST has no timeout of
+    // its own: taken as lost, it is an error, never sent again ([`Cache::posted`]). Neither
+    // follows a redirect to an address it may not reach; a POST follows none.
+    match asked.sent() {
+        Some(post) => transport::post_with_origin(&fetched, post, !allow_local(), done),
+        None => {
+            let reach = if allow_local() { address::Reach::Local } else { address::Reach::Public };
+            transport::download_limited_reaching_with_origin(&fetched, max, Some(TIMEOUT), reach, done);
+        }
+    }
 }
 
 /// What one plugin call has fetched.
@@ -221,6 +663,21 @@ pub(super) struct Calls {
     /// The plugin fetching: the cache keeps each plugin's answers apart.
     plugin: String,
     count: usize,
+    /// The bytes this call's fetches over [`MAX_BYTES`] asked for, in all ([`CALL_ASKED`]).
+    asked: usize,
+    /// The desktop app: the command runs again for what it leaves to the app
+    /// (`Session::run_leaving_downloads`), so a fetch is made off the frame, as in the browser,
+    /// instead of holding the window: one over [`MAX_BYTES`] always, one within it that asks not to
+    /// wait while it fits ([`Calls::small_fits`], #4605).
+    leaves: bool,
+    /// The bytes this call's fetches within [`MAX_BYTES`] left off the frame on the desktop asked
+    /// for, in all ([`Calls::small_fits`]).
+    small_pending: usize,
+    /// The command run these calls are part of ([`Calls::in_run`]): its POSTs' answers are its own.
+    run: u64,
+    /// The keys of this call's POSTs: a POST's key counts the same ones before it (but those
+    /// refused, [`Calls::give_back`]), so two alike are two POSTs.
+    posts: Vec<String>,
     started: Option<Instant>,
     /// Cache keys of the answers pending (the browser).
     pub(super) pending: Vec<String>,
@@ -231,9 +688,40 @@ impl Calls {
         Calls { plugin: plugin.to_string(), ..Calls::default() }
     }
 
-    /// Runs `host.fetch {url, json?}` for a plugin that may. `json: false` leaves `json` out of
-    /// the answer (a plugin that only passes `text` on doesn't parse it in its fuel); the cache
-    /// keeps the whole answer, so a later call without it still gets `json`.
+    /// On the desktop, whether a fetch within [`MAX_BYTES`] that asks not to wait may be left off
+    /// the frame (#4605):
+    /// while this call leaves fewer than [`MAX_PENDING`] and its small answers, counted twice
+    /// (a JSON answer is kept as text and parsed), fit the cache, so its next run still finds them
+    /// all. One that doesn't waits for its answer, as before.
+    fn small_fits(&self, asked: &Asked) -> bool {
+        self.pending.len() < MAX_PENDING && self.small_pending.saturating_add(asked.max).saturating_mul(2) <= CACHE_BYTES
+    }
+
+    /// These calls, made off the frame if `leaves` ([`Calls::leaves`]).
+    pub(super) fn leaving(self, leaves: bool) -> Calls {
+        Calls { leaves, ..self }
+    }
+
+    /// These calls, in the command run `run` ([`Session::retry_run`]), or a new one when 0.
+    pub(super) fn in_run(self, run: u64) -> Calls {
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let run = if run == 0 { RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { run };
+        Calls { run, ..self }
+    }
+
+    /// The command run these calls are part of.
+    pub(super) fn run(&self) -> u64 {
+        self.run
+    }
+
+    /// Runs `host.fetch {url, json?, maxBytes?, range?, tail?, encoding?, method?, body?,
+    /// contentType?}` for a plugin that may.
+    /// `json: false` leaves `json` out of the answer (a plugin that only passes `text` on doesn't
+    /// parse it in its fuel); the cache keeps the whole answer, so a later call without it still
+    /// gets `json`. `maxBytes` sets this fetch's limit (default [`MAX_BYTES`]), `range` or `tail`
+    /// asks for one byte range of the file, and `encoding: "base64"` answers its octets as `bytes`.
+    /// `method: "POST"` sends `body` as `contentType` ([`Asked::read`]), never answered from the
+    /// cache but within its command run ([`Asked::key`]).
     pub(super) fn fetch(&mut self, p: &Value) -> CmdResult {
         let url = checked(p.get("url").and_then(Value::as_str).ok_or("url is required")?)?;
         let with_json = match p.get("json") {
@@ -241,36 +729,90 @@ impl Calls {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("json must be true or false".into()),
         };
+        // `"wait": false`: on the desktop, a fetch within the default limit answers pending, as in
+        // the web app, instead of holding the window (#4605). A plugin that doesn't ask waits, as
+        // before; one over the limit and every fetch in the web app answer pending anyway.
+        let wait = match p.get("wait") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("wait must be true or false".into()),
+        };
+        let asked = Asked::read(p)?;
         if self.count >= MAX_PER_CALL {
             return Err(format!("a plugin call may fetch at most {MAX_PER_CALL} documents"));
         }
+        if asked.large() {
+            let total = self.asked.saturating_add(asked.max);
+            if total > CALL_ASKED {
+                return Err(format!(
+                    "a plugin call's fetches may ask for at most {CALL_ASKED} bytes with maxBytes above {MAX_BYTES} in all; this one asks for {} more than that",
+                    total - CALL_ASKED
+                ));
+            }
+            self.asked = total;
+        }
         self.count += 1;
-        let key = key(&self.plugin, &url);
+        let mut key = asked.key(&self.plugin, &url, self.run);
+        if asked.post.is_some() {
+            let nth = self.posts.iter().filter(|k| **k == key).count();
+            self.posts.push(key.clone());
+            key = format!("{key} {nth}");
+        }
         let kept = cache().get(&key);
         let answer = if let Some(answer) = kept {
             answer
-        } else if !waits() {
+        } else if !waits() || (self.leaves && (asked.large() || (!wait && (self.pending.contains(&key) || self.small_fits(&asked))))) {
             if !self.pending.contains(&key) {
                 if self.pending.len() >= MAX_PENDING {
+                    self.give_back(&asked);
                     return Err(format!("a plugin call may wait for at most {MAX_PENDING} documents at once"));
                 }
+                if asked.post.is_some() && cache().posted(&key) {
+                    // Sent for an earlier run of this command, its answer isn't here: a POST may
+                    // change something on the server, so it isn't sent again.
+                    self.give_back(&asked);
+                    return Err(crate::sources::message_with_address(&url, NOT_SENT_TWICE));
+                }
+                if waits() && !asked.large() {
+                    self.small_pending = self.small_pending.saturating_add(asked.max);
+                }
                 self.pending.push(key.clone());
-                start(&key, &url);
+                start(&key, &url, &asked);
             }
             return Ok(json!({"pending": true, "url": url}));
         } else {
-            self.blocking(&key, &url)
+            self.blocking(&key, &url, &asked)
         };
         answer.map(|mut a| {
-            if !with_json && let Some(o) = a.as_object_mut() {
-                o.remove("json");
+            if let Some(o) = a.as_object_mut() {
+                if !with_json {
+                    o.remove("json");
+                } else if asked.large()
+                    && let Some(v) = o.get("text").and_then(Value::as_str).and_then(parsed)
+                {
+                    // A large answer is kept without its parsed copy, whose size isn't known
+                    // beforehand: parsed for the call that wants it.
+                    o.insert("json".into(), v);
+                }
             }
             a
         })
     }
 
+    /// Nothing fetched for `asked`: what [`Calls::fetch`] counted for it is given back, so the same
+    /// fetch asked for again in this call has the same key (and is refused the same way).
+    fn give_back(&mut self, asked: &Asked) {
+        self.count -= 1;
+        if asked.large() {
+            self.asked -= asked.max;
+        }
+        if asked.post.is_some() {
+            self.posts.pop();
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    fn blocking(&mut self, key: &str, url: &str) -> CmdResult {
+    fn blocking(&mut self, key: &str, url: &str, asked: &Asked) -> CmdResult {
         let started = *self.started.get_or_insert_with(Instant::now);
         let left = CALL_BUDGET.saturating_sub(started.elapsed());
         if left.is_zero() {
@@ -279,23 +821,39 @@ impl Calls {
                 &format!("this plugin call's fetches took longer than {} s in all", CALL_BUDGET.as_secs()),
             ));
         }
+        // A command the desktop app runs may run again (for what it left to the app): a POST's
+        // answer is kept under its run's key for those runs ([`Asked::key`]), and one already sent
+        // isn't sent again.
+        let keeps_post = asked.post.is_some() && self.leaves;
+        if keeps_post && cache().posted(key) {
+            self.give_back(asked);
+            return Err(crate::sources::message_with_address(url, NOT_SENT_TWICE));
+        }
         // Names are checked again where they resolve: a public-looking name for a local address
         // (or a redirect to one) is refused there. Tests fetch from a server on this computer.
-        let (fetched, within) = (&s3::anonymous(url), TIMEOUT.min(left));
-        let bytes = if allow_local() {
-            crate::render::rustgis_tiles::cache::download_blocking_within(fetched, MAX_BYTES, within)
-        } else {
-            crate::render::rustgis_tiles::cache::download_public_within(fetched, MAX_BYTES, within)
+        let (fetched, within) = (&asked.fetched(url), TIMEOUT.min(left));
+        let bytes = match asked.sent() {
+            Some(post) => transport::post_blocking_within(fetched, &post, within, !allow_local()),
+            None if allow_local() => transport::download_blocking_within(fetched, asked.max, within),
+            None => transport::download_public_within(fetched, asked.max, within),
         };
-        // Errors are kept too (for `ERROR_TTL`), so a plugin run again and again on an address
-        // that doesn't answer doesn't wait for it each time.
-        let answer = bytes.map_err(|e| crate::sources::message_with_address(url, &e)).and_then(|bytes| answer(url, &bytes));
-        cache().keep(key, answer.clone());
+        // A GET's errors are kept too (for `ERROR_TTL`), so a plugin run again and again on an address
+        // that doesn't answer doesn't wait for it each time. A large answer isn't: here (the command
+        // line, the Assistant, a script) no run waits for it, and it would only hold memory (#3885).
+        // Nor is a POST's, answer or error, but for its own command's next runs (for `TTL`).
+        let answer = bytes
+            .map_err(|e| fetch_error(url, e, asked.max))
+            .and_then(|bytes| answer(url, &bytes, asked.max, asked.base64, !asked.large()));
+        if keeps_post {
+            cache().keep_post(key, answer.clone(), asked.large());
+        } else if asked.post.is_none() && !(asked.large() && answer.is_ok()) {
+            cache().keep(key, answer.clone(), false);
+        }
         answer
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn blocking(&mut self, _key: &str, url: &str) -> CmdResult {
+    fn blocking(&mut self, _key: &str, url: &str, _asked: &Asked) -> CmdResult {
         let _ = self.started;
         Err(crate::sources::message_with_address(url, "the web app can't wait for a fetch"))
     }
@@ -334,6 +892,8 @@ pub(crate) struct Retry {
     /// the same again, and doesn't repeat them.
     said: Vec<String>,
     tries: u32,
+    /// The command run its runs are ([`Calls::in_run`]): a POST it sent answers them all.
+    run: u64,
 }
 
 /// The key a window of the view is told apart by when a command run again is answered
@@ -351,7 +911,7 @@ pub(crate) struct UrlWaits {
     pub(crate) views: std::collections::BTreeMap<u64, [f64; 4]>,
     owners: std::collections::BTreeMap<u64, crate::policy::Continuation>,
     in_flight: Vec<(u64, Value, Instant)>,
-    landed: Vec<(u64, Value, CmdResult, Added)>,
+    pub(super) landed: Vec<(u64, Value, CmdResult, Added)>,
     /// Requests given up (past [`REQUEST_WAIT`], or their command replaced or dropped), with their
     /// addresses (about [`MAX_EXPIRED`] at most, see `remember_given_up`): one that lands after is
     /// refused, not added with no command left to go on with it.
@@ -362,6 +922,28 @@ pub(crate) struct UrlWaits {
     added: VecDeque<(u64, Value)>,
     /// A service's documents being read off the frame, by request number.
     reading: Vec<(u64, String, Arc<Mutex<Option<Result<Vec<u8>, String>>>>)>,
+    /// Data cubes' summaries being read off the frame ([`super::summary`]).
+    pub(super) summaries: Vec<super::summary::Reading>,
+    /// GeoLibre runs plugin commands left to the app in the web app, not yet taken by it
+    /// ([`super::geolibre_runs`]).
+    pub(crate) runs: Vec<super::geolibre_runs::LeftRun>,
+    /// Summaries run with callbacks no command waits for any more, whose read under way hasn't
+    /// answered yet: they keep their turn until it does, and land nothing.
+    pub(super) draining: Vec<super::summary::Reading>,
+    /// The bytes the summaries' layers made hold, wherever they are kept (landed, or answering a
+    /// command waiting to run again): each counted once, while it is held ([`super::summary`]).
+    pub(crate) summary_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// What building the summaries' cubes said, put here as each cube is built, said by the
+    /// session once each whatever becomes of the summary ([`super::summary`], #4465).
+    pub(crate) build_said: super::super::cube::Said,
+    /// Summaries asked for directly in the web app (#3883), not by a plugin command: their numbers,
+    /// parameters and the authority of the call that asked (none outside a command). No command
+    /// waits for them; the app adds each once it lands, while that authority lasts
+    /// ([`Session::cube_summaries_landed`]).
+    pub(super) direct: Vec<(u64, Value, super::summary::DirectOwner)>,
+    /// Those of [`UrlWaits::direct`] that have landed, for the app to add: their numbers, commands,
+    /// parameters, callers' authority and what they made.
+    pub(super) direct_landed: Vec<super::summary::DirectLanded>,
 }
 
 /// What adding a landed download added, to tell when its command runs again whether it is still
@@ -379,6 +961,8 @@ pub(crate) struct Added {
     pub(crate) map: u64,
     /// A service's document read off the frame ([`Session::left_document`]), which adds nothing.
     pub(crate) document: Option<Arc<[u8]>>,
+    /// A data cube's summary read off the frame ([`super::summary`]), which its command adds.
+    pub(crate) summary: Option<super::summary::Summary>,
 }
 
 impl Added {
@@ -398,7 +982,12 @@ impl Added {
             (None, Some(i)) => usize::try_from(i).ok().and_then(|i| map.tiles.get(i)).cloned().into_iter().collect(),
             _ => Vec::new(),
         };
-        Added { layers, tiles, map: at, document: None }
+        Added { layers, tiles, map: at, document: None, summary: None }
+    }
+
+    /// What a data cube's summary read off the frame made: no layer yet, its command adds them.
+    pub(super) fn of_summary(summary: super::summary::Summary) -> Added {
+        Added { summary: Some(summary), ..Added::default() }
     }
 
     /// `answer` as it stands in `map` now: a tile layer's place in the list, which moves as others
@@ -463,9 +1052,19 @@ const MAX_EXPIRED: usize = 1024;
 /// asked for: the same address (spaces around it set aside), and every other key it gave that
 /// the front end passes on, with the same value. What the front end leaves out or sets itself,
 /// and what the app adds of its own (`id`), don't count. Another import of the same address
-/// (other columns, another name) isn't it.
+/// (other columns, another name) isn't it. A byte range of a GRIB file (`"bytes"`) comes back as
+/// the address the front end downloads, with the range marked in it
+/// ([`crate::cmd::layer::ranged_address`]), and its rows of a box (`"bbox"`) with the box too.
 fn asked_by(asked: &Value, params: &Value) -> bool {
+    // A summary read off the frame, or a GeoLibre run, has no address: no front end's download is it.
+    if super::summary::is_summary(asked) || super::geolibre_runs::is_run(asked) {
+        return false;
+    }
     let Some(o) = asked.as_object() else { return false };
+    let range = match asked.get("bytes").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([a, b]) => a.as_u64().zip(b.as_u64()),
+        _ => None,
+    };
     // What the front end passes on to a download's own `layer.addUrl` (the desktop app's
     // `ui.addUrl`): only these come back, and must come back the same. Any other key (`whole`,
     // `cog`, `dates`, a `name` that isn't text…) it leaves out. `zoom` it passes on, but may change
@@ -475,15 +1074,37 @@ fn asked_by(asked: &Value, params: &Value) -> bool {
         "x" | "y" | "wkt" | "delimiter" | "paperSpace" | "blocks" | "stream" | "as" => !v.is_null(),
         "service" | "coverage" | "anonymous" => v == &json!(true),
         "bounds" => v.is_array(),
+        "where" => v.is_string(),
         _ => false,
     };
     let given = o.iter().all(|(k, v)| match k.as_str() {
-        "url" => v.as_str().map(str::trim) == params["url"].as_str().map(str::trim),
+        "url" => {
+            let (u, given) = (v.as_str(), params["url"].as_str().map(str::trim));
+            // The desktop app marks a range on the address as asked, spaces and all; it may come
+            // marked on it trimmed too.
+            u.map(str::trim) == given
+                || u.zip(range)
+                    .is_some_and(|(u, r)| [u, u.trim()].iter().any(|u| given == Some(crate::cmd::layer::ranged_address(u, r).trim())))
+        }
         _ if passed_on(k, v) => params.get(k) == Some(v),
         _ => true,
     });
+    // The rows of a box of a range (`"bbox"` with `"bytes"`, #3055) come back with their box marked
+    // (`"window"`, as the app reads them off the frame), or as asked: the range with another box,
+    // or with none (the whole record), isn't it, nor is a box for a range asked without one.
+    // A vector area comes back with its original box on the download parameters.
+    let boxed = |q: &Value| {
+        q.get("window")
+            .and_then(|w| w.get("bbox"))
+            .or_else(|| q.get("bbox"))
+            .filter(|b| !b.is_null() && b.as_bool() != Some(false))
+            .cloned()
+    };
+    let vector =
+        asked.get("url").and_then(Value::as_str).is_some_and(rustgis_data::source::is_remote_name) && super::b(asked, "cog") != Some(true);
+    let boxes = (range.is_none() && !vector) || boxed(asked) == boxed(params);
     // ... and nothing it passes on that wasn't asked for (another import of the address).
-    given && params.as_object().is_none_or(|p| p.iter().all(|(k, v)| k == "url" || !passed_on(k, v) || o.get(k) == Some(v)))
+    given && boxes && params.as_object().is_none_or(|p| p.iter().all(|(k, v)| k == "url" || !passed_on(k, v) || o.get(k) == Some(v)))
 }
 
 impl UrlWaits {
@@ -525,8 +1146,8 @@ impl UrlWaits {
     pub(crate) fn land(&mut self, n: u64, answer: CmdResult, added: Added) {
         if let Some(i) = self.in_flight.iter().position(|(m, ..)| *m == n) {
             let (_, asked, _) = self.in_flight.remove(i);
-            // (A document adds nothing, and no front end lands it again by its number.)
-            if answer.is_ok() && added.document.is_none() {
+            // (A document or a summary adds nothing, and no front end lands it again by its number.)
+            if answer.is_ok() && added.document.is_none() && added.summary.is_none() {
                 if self.added.len() >= MAX_EXPIRED {
                     self.added.pop_front();
                 }
@@ -541,8 +1162,13 @@ impl UrlWaits {
         self.added.iter().any(|(m, q)| *m == n && asked_by(q, params))
     }
 
+    /// Whether request `n` is being made: waited for, and not landed.
+    pub(super) fn waits_for(&self, n: u64) -> bool {
+        self.in_flight.iter().any(|(m, ..)| *m == n)
+    }
+
     /// Waits for request `n`, which asked for `asked`.
-    fn wait(&mut self, n: u64, asked: Value) {
+    pub(super) fn wait(&mut self, n: u64, asked: Value) {
         if !self.has(n) {
             self.in_flight.push((n, asked, Instant::now()));
         }
@@ -555,7 +1181,10 @@ impl UrlWaits {
         let late: Vec<(u64, Value)> = self
             .in_flight
             .iter()
-            .filter(|(.., at)| now.saturating_duration_since(*at) >= REQUEST_WAIT)
+            // A summary still being read, or a GeoLibre run, has its own end, and its Cancel.
+            .filter(|(n, q, at)| {
+                now.saturating_duration_since(*at) >= REQUEST_WAIT && !self.summarising(*n) && !super::geolibre_runs::is_run(q)
+            })
             .map(|(n, q, _)| (*n, q.clone()))
             .collect();
         let mut addresses = Vec::new();
@@ -570,7 +1199,10 @@ impl UrlWaits {
     /// Request `n`, no command waiting for it any more, is given up: forgotten, and remembered
     /// so a late landing is refused.
     /// `taken`: whether the front end took it (it may still land); one it didn't is just forgotten.
-    fn give_up(&mut self, n: u64, taken: bool) {
+    pub(super) fn give_up(&mut self, n: u64, taken: bool) {
+        // A summary being read is stopped, and never lands: there is nothing to refuse later.
+        let taken = taken && !self.summarising(n);
+        self.stop_summaries(|m| m != n);
         if let Some(i) = self.in_flight.iter().position(|(m, ..)| *m == n) {
             let (_, asked, _) = self.in_flight.remove(i);
             if taken {
@@ -595,11 +1227,12 @@ impl UrlWaits {
         let slot: Arc<Mutex<Option<Result<Vec<u8>, String>>>> = Arc::default();
         let land = slot.clone();
         let url = asked["url"].as_str().unwrap_or("").to_string();
-        crate::render::rustgis_tiles::cache::download_within(
+        let read = url.clone();
+        crate::render::rustgis_tiles::cache::download_within_with_origin(
             &url,
             MAX_DOCUMENT,
             DOCUMENT_TIMEOUT,
-            Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r)),
+            Box::new(move |r| *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(document_read(&read, r))),
         );
         self.reading.push((n, url, slot));
     }
@@ -651,6 +1284,7 @@ impl UrlWaits {
         self.in_flight.retain(|(n, ..)| wanted(n));
         self.landed.retain(|(n, ..)| wanted(n));
         self.views.retain(|n, _| wanted(n));
+        self.stop_summaries(|n| wanted(&n));
         let retained: Vec<u64> = self
             .in_flight
             .iter()
@@ -660,6 +1294,21 @@ impl UrlWaits {
             .collect();
         self.owners.retain(|n, _| retained.contains(n));
     }
+}
+
+/// The bytes of a service's document read off the frame from `url`. One that came from the
+/// internet, wherever its name pointed, is recorded so ([`cache::restrict_to_public`]): the
+/// command, run again, reads the documents it links to and adds the layers it lists only from
+/// there, as it does for a document it fetches itself.
+///
+/// [`cache::restrict_to_public`]: crate::render::rustgis_tiles::cache::restrict_to_public
+pub(crate) fn document_read(url: &str, read: Result<crate::render::rustgis_tiles::cache::Fetched, String>) -> Result<Vec<u8>, String> {
+    read.map(|fetched| {
+        if fetched.origin.reach() == address::Reach::Public {
+            crate::render::rustgis_tiles::cache::restrict_to_public(url);
+        }
+        fetched.bytes
+    })
 }
 
 /// A download request without its number: what a command asked for.
@@ -701,6 +1350,12 @@ impl Session {
             // Only the session tells windows of the view apart ([`Session::with_view`]): a caller's
             // own `viewAsked` is left out.
             o.remove(VIEW_ASKED);
+            // Kept as the booleans the app reads them as, so completing the download matches.
+            for key in crate::cmd::READ_FLAGS {
+                if let Some(read) = o.get(key).and_then(crate::cmd::bool_value) {
+                    o.insert(key.into(), json!(read));
+                }
+            }
             if self.web_logins.is_anonymous() {
                 o.insert("anonymous".into(), json!(true));
             }
@@ -787,7 +1442,7 @@ impl Session {
     /// Keeps plugin command `id` to run again once `urls` (cache keys) have landed, and the
     /// downloads it left to the app (`requests`: their numbers and what was asked) have been
     /// added: its answer, which says so.
-    pub(super) fn retry_plugin(&mut self, id: &str, params: &Value, urls: Vec<String>, requests: Vec<(u64, Value)>) -> CmdResult {
+    pub(super) fn retry_plugin(&mut self, id: &str, params: &Value, run: u64, urls: Vec<String>, requests: Vec<(u64, Value)>) -> CmdResult {
         let tries = self.retry_tries;
         if tries >= MAX_RETRIES {
             // This call's downloads went with its undo, and aren't queued again; one another run
@@ -841,13 +1496,33 @@ impl Session {
         }
         // `urls` are cache keys (`<plugin> <url>`; plugin ids have no spaces): the answer names
         // the addresses, without their keys: the assistant and MCP get it as it is.
-        let fetching: Vec<String> = urls.iter().map(|k| crate::sources::redact(k.split_once(' ').map_or(k.as_str(), |(_, u)| u))).collect();
+        // A key's `#…` names what the fetch asked for ([`Asked::key`]), not the address.
+        let address = |k: &str| {
+            let u = k.split_once(' ').map_or(k, |(_, u)| u);
+            u.split_once('#').map_or(u, |(u, _)| u).to_string()
+        };
+        let mut fetching: Vec<String> = urls.iter().map(|k| crate::sources::redact(&address(k))).collect();
+        // Two ranges of one file are one address.
+        let mut seen = std::collections::HashSet::new();
+        fetching.retain(|u| seen.insert(u.clone()));
         let mut answer = json!({"pending": true});
         if !fetching.is_empty() {
             answer["fetching"] = json!(fetching);
         }
-        if !requests.is_empty() {
-            answer["downloading"] = json!(requests.iter().map(|(_, q)| q["url"].as_str().map(crate::sources::redact)).collect::<Vec<_>>());
+        let (runs, requested): (Vec<&(u64, Value)>, Vec<&(u64, Value)>) =
+            requests.iter().partition(|(_, q)| super::geolibre_runs::is_run(q));
+        let (summaries, downloads): (Vec<&(u64, Value)>, Vec<&(u64, Value)>) =
+            requested.into_iter().partition(|(_, q)| super::summary::is_summary(q));
+        if !downloads.is_empty() {
+            answer["downloading"] = json!(downloads.iter().map(|(_, q)| q["url"].as_str().map(crate::sources::redact)).collect::<Vec<_>>());
+        }
+        // A summary read off the frame, by its command's name.
+        if !summaries.is_empty() {
+            answer["reading"] = json!(summaries.iter().map(|(_, q)| q["summary"].clone()).collect::<Vec<_>>());
+        }
+        // A GeoLibre run left to the app, by its tool's id.
+        if !runs.is_empty() {
+            answer["running"] = json!(runs.iter().map(|(_, q)| super::geolibre_runs::tool_of(q)).collect::<Vec<_>>());
         }
         let numbers = requests.iter().map(|(n, _)| *n).collect();
         for (n, asked) in requests {
@@ -869,8 +1544,24 @@ impl Session {
             answered,
             said,
             tries: tries + 1,
+            run,
         });
         Ok(answer)
+    }
+
+    /// Whether request `n` is still kept by `keeps`, a rerun, or one of `retries`.
+    fn request_is_kept<'a>(&self, n: u64, keeps: &[u64], mut retries: impl Iterator<Item = &'a Retry>) -> bool {
+        keeps.contains(&n) || self.rerun_requests.contains(&n) || retries.any(|r| r.requests.contains(&n))
+    }
+
+    /// Whether replacing `command`'s waiting run would give up request `n`: that run waits for it,
+    /// whichever command asked first, and neither the new call nor another waiting run keeps it.
+    #[cfg(feature = "geolibre")]
+    pub(crate) fn replacement_gives_up_request(&self, command: &str, continuation: &crate::policy::Continuation, n: u64) -> bool {
+        let keeps: Vec<u64> = self.call_requests.as_deref().unwrap_or_default().iter().map(|(kept, _)| *kept).collect();
+        let own = |r: &&Retry| r.id == command && self.same_url_caller(&r.continuation, continuation);
+        self.plugin_retries.iter().any(|r| own(&r) && r.requests.contains(&n))
+            && !self.request_is_kept(n, &keeps, self.plugin_retries.iter().filter(|r| !own(r)))
     }
 
     /// Gives up the downloads `gone` waited for that neither `keeps` (the run replacing it) nor
@@ -879,7 +1570,7 @@ impl Session {
     fn give_up_requests(&mut self, gone: &Retry, keeps: &[u64]) -> Vec<String> {
         let mut cancelled = Vec::new();
         for n in &gone.requests {
-            if !keeps.contains(n) && !self.rerun_requests.contains(n) && !self.plugin_retries.iter().any(|r| r.requests.contains(n)) {
+            if !self.request_is_kept(*n, keeps, self.plugin_retries.iter()) {
                 // Not yet taken by the front end: not downloaded at all, so nothing will land it.
                 let queued: Vec<String> = self
                     .url_requests
@@ -887,7 +1578,9 @@ impl Session {
                     .filter(|q| q.params()["request"].as_u64() == Some(*n))
                     .filter_map(|q| q.params()["url"].as_str().map(String::from))
                     .collect();
-                self.url_waits.give_up(*n, queued.is_empty());
+                // A GeoLibre run the app hasn't taken isn't run.
+                let run_queued = self.drop_queued_geolibre_run(*n);
+                self.url_waits.give_up(*n, queued.is_empty() && !run_queued);
                 self.url_requests.retain(|q| q.params()["request"].as_u64() != Some(*n));
                 self.retire_abandoned_requests();
                 cancelled.extend(queued);
@@ -929,6 +1622,7 @@ impl Session {
     /// by then are given up (a test passes a later time instead of backdating the waits).
     fn poll_plugin_retries_at(&mut self, now: Instant) -> Vec<(String, CmdResult)> {
         self.url_waits.documents_in();
+        self.summaries_said();
         if self.plugin_retries.is_empty() {
             self.url_waits.prune_views();
             return Vec::new();
@@ -968,6 +1662,7 @@ impl Session {
                 self.rerun_landed = r.answered.iter().cloned().chain(mine).collect();
                 self.rerun_said = r.said;
                 self.retry_tries = r.tries;
+                self.retry_run = r.run;
                 // It sees the view it first ran with, whichever map is shown now, so it asks for the
                 // same area; one it doesn't move itself goes back to what the user has moved to since.
                 let (held, size) = r.view;
@@ -982,6 +1677,7 @@ impl Session {
                     m.camera = shown;
                 }
                 self.retry_tries = 0;
+                self.retry_run = 0;
                 self.rerun_landed.clear();
                 self.rerun_told.clear();
                 self.rerun_said.clear();
@@ -1231,6 +1927,53 @@ mod tests {
         assert!(!asked_by(&json!({"url": u}), &json!({"url": u, "connection": "c1"})));
     }
 
+    /// A byte range of a GRIB file lands under the address the front end downloads, the range
+    /// marked in it: that is what was asked, and another range of the same file isn't (#2428).
+    #[test]
+    fn a_byte_range_lands_under_its_marked_address() {
+        let u = "https://x.org/model.grb";
+        let asked = json!({"url": u, "bytes": [100, 199], "format": "grib", "name": "rain", "anonymous": true});
+        let ranged = crate::cmd::layer::ranged_address(u, (100, 199));
+        assert!(asked_by(&asked, &json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3})));
+        let other = crate::cmd::layer::ranged_address(u, (200, 299));
+        assert!(!asked_by(&asked, &json!({"url": other, "name": "rain", "anonymous": true, "id": 3})));
+        // An address asked with spaces around it: the app marks the range on it as given.
+        let spaced = json!({"url": format!("{u} "), "bytes": [100, 199], "name": "rain", "anonymous": true});
+        let marked = crate::cmd::layer::ranged_address(&format!("{u} "), (100, 199));
+        assert!(asked_by(&spaced, &json!({"url": marked, "name": "rain", "anonymous": true, "id": 3})));
+        assert!(asked_by(&spaced, &json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3})));
+        // Without a range asked, the marked address is another download.
+        assert!(!asked_by(
+            &json!({"url": u, "name": "rain", "anonymous": true}),
+            &json!({"url": ranged, "name": "rain", "anonymous": true})
+        ));
+    }
+
+    /// The rows of a box of a range (#3055) land with their box marked (`"window"`, as the app
+    /// reads them off the frame), or as asked: the range with another box, or with none, isn't
+    /// what was asked, nor are the rows of a box what a range asked without one is.
+    #[test]
+    fn the_rows_of_a_box_land_only_with_their_box() {
+        let u = "https://x.org/model.grb";
+        let bbox = json!([-51.45, -23.32, -39.46, -13.83]);
+        let asked = json!({"url": u, "bytes": [100, 199], "bbox": bbox, "name": "rain", "anonymous": true});
+        let ranged = crate::cmd::layer::ranged_address(u, (100, 199));
+        let landed = |window: Value| json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3, "window": window});
+        assert!(asked_by(&asked, &landed(json!({"bbox": bbox}))));
+        assert!(!asked_by(&asked, &landed(json!({"bbox": [-50, -23, -40, -14]}))));
+        assert!(!asked_by(&asked, &json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3})), "the whole record");
+        // A failure the app says with the parameters asked.
+        assert!(asked_by(&asked, &asked));
+        // "view" stays "view": the box it was is the request's own.
+        let view = json!({"url": u, "bytes": [100, 199], "bbox": "view", "anonymous": true});
+        assert!(asked_by(&view, &json!({"url": ranged, "anonymous": true, "window": {"bbox": "view"}})));
+        // A range asked without a box: its whole record lands it, the rows of a box don't.
+        let whole = json!({"url": u, "bytes": [100, 199], "name": "rain", "anonymous": true});
+        assert!(asked_by(&whole, &json!({"url": ranged, "name": "rain", "anonymous": true, "id": 3})));
+        assert!(!asked_by(&whole, &landed(json!({"bbox": bbox}))));
+        assert!(asked_by(&json!({"url": u, "bytes": [100, 199], "bbox": false}), &json!({"url": ranged})), "a false box is none");
+    }
+
     fn load_test_plugin(id: &str) -> String {
         let package = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package(id, &["edit", "network"])).unwrap();
         rustgis_plugins::load(package, "test").unwrap();
@@ -1264,7 +2007,7 @@ mod tests {
         let mut p = taken[0].params().clone();
         p["id"] = json!(id);
         assert!(s.complete_download(id, &p).unwrap_err().contains("stopped waiting"));
-        assert!(s.downloaded.is_empty() && s.map().layers.is_empty());
+        assert!(s.work.downloaded.is_empty() && s.map().layers.is_empty());
         ask(&mut s, &first, json!({"url":"https://x.org/a.csv?token=hunter2"})).unwrap();
         ask(&mut s, &other, json!({"url":"https://x.org/b.csv"})).unwrap();
         let _taken = s.take_url_requests();
@@ -1365,7 +2108,7 @@ mod tests {
         assert_eq!(s.undo_depth(), before + 1, "a pre-guard completion refusal must consume its merge key");
         s.run("edit.undo", &Value::Null).unwrap();
         assert_eq!(s.map().name, "Before late completion");
-        assert!(s.map().layers.is_empty() && s.downloaded.is_empty());
+        assert!(s.map().layers.is_empty() && s.work.downloaded.is_empty());
         rustgis_plugins::unload("eng-refuse-real");
     }
 
@@ -1571,22 +2314,271 @@ mod tests {
 
     #[test]
     fn answers_text_and_json() {
-        let a = answer("https://x.org/t", br#"{"select": [49059], "valid": true}"#).unwrap();
+        let a = answer("https://x.org/t", br#"{"select": [49059], "valid": true}"#, MAX_BYTES, false, true).unwrap();
         assert_eq!(a["json"]["select"][0], 49059);
         assert_eq!(a["url"], "https://x.org/t");
-        let a = answer("https://x.org/t", b"\xEF\xBB\xBFplain").unwrap();
+        let a = answer("https://x.org/t", b"\xEF\xBB\xBFplain", MAX_BYTES, false, true).unwrap();
         assert_eq!(a["text"], "plain");
         assert!(a.get("json").is_none());
-        assert!(answer("https://x.org/t", b"{broken").unwrap().get("json").is_none());
-        assert!(answer("https://x.org/t", b"\xff\xfe").unwrap_err().contains("UTF-8"));
-        assert!(answer("https://x.org/t", &vec![b' '; MAX_BYTES + 1]).unwrap_err().contains("larger"));
+        assert!(answer("https://x.org/t", b"{broken", MAX_BYTES, false, true).unwrap().get("json").is_none());
+        // Not parsed when not asked to be (a large answer): `text` only.
+        let a = answer("https://x.org/t", br#"{"a": 1}"#, MAX_BYTES, false, false).unwrap();
+        assert_eq!(a, json!({"url": "https://x.org/t", "text": r#"{"a": 1}"#}));
+        assert!(answer("https://x.org/t", b"\xff\xfe", MAX_BYTES, false, true).unwrap_err().contains("UTF-8"));
+        assert!(answer("https://x.org/t", &vec![b' '; MAX_BYTES + 1], MAX_BYTES, false, true).unwrap_err().contains("larger"));
+    }
+
+    #[test]
+    fn a_refusal_for_size_says_the_limit_and_what_raises_it() {
+        let hint = format!("maxBytes raises it, up to {MAX_ASKED}");
+        assert_eq!(with_limit_hint("larger than 10 bytes".into(), 10), format!("larger than 10 bytes: {hint}"));
+        assert_eq!(
+            with_limit_hint("5000 bytes is too large".into(), 10),
+            format!("5000 bytes is too large, more than this fetch's 10: {hint}")
+        );
+        let most = format!("{MAX_ASKED} bytes is the most a plugin's fetch may read");
+        assert_eq!(with_limit_hint(format!("larger than {MAX_ASKED} bytes"), MAX_ASKED), format!("larger than {MAX_ASKED} bytes: {most}"));
+        // Anything else is left as it is: another limit's refusal, a server's answer.
+        for other in ["larger than 11 bytes", "http status: 413: bytes is too large", "many bytes is too large"] {
+            assert_eq!(with_limit_hint(other.into(), 10), other);
+        }
+        // An address named as fetched is said once, as the plugin gave it, its query left out.
+        let url = "https://h.example.org/api?year=2024";
+        let e = format!(
+            "{}: the server doesn't answer byte-range requests",
+            rustgis_data::diagnostics::address_in_message(&s3::anonymous(url))
+        );
+        let said = fetch_error(url, e, 10);
+        assert!(!said.contains("rustgis-") && said.matches("h.example.org/api").count() == 1 && !said.contains("2024"), "{said}");
+    }
+
+    /// Answers fetched with a larger limit have their own budget: they never push the small ones
+    /// out, and the newest always stays.
+    #[test]
+    fn large_answers_are_kept_apart() {
+        let mut c = Cache::default();
+        for i in 0..10 {
+            c.keep(&format!("https://cache.test/small{i}"), Ok(json!({"text": "x"})), false);
+        }
+        let big = "x".repeat(CALL_ASKED / 2);
+        for i in 0..3 {
+            c.keep(&format!("https://cache.test/large{i}"), Ok(json!({"text": big})), true);
+        }
+        assert!((0..10).all(|i| c.get(&format!("https://cache.test/small{i}")).is_some()), "small answers stay");
+        // Each counts twice its text: two fit the budget, the oldest went.
+        assert!(c.get("https://cache.test/large0").is_none());
+        assert!(c.get("https://cache.test/large1").is_some() && c.get("https://cache.test/large2").is_some());
+        let large: usize = c.entries.iter().filter(|e| e.large).map(|e| e.size).sum();
+        assert!(large <= LARGE_BYTES, "{large}");
+    }
+
+    /// One call's fetches above the default limit add up to at most `CALL_ASKED`, counted before
+    /// anything is fetched; fetches within the default aren't counted.
+    #[test]
+    fn a_call_asks_for_a_bounded_total() {
+        let url = "https://budget.example.org/a";
+        let ceiling = Asked { max: MAX_ASKED, ..Asked::default() };
+        cache().keep(&ceiling.key("eng-budget", url, 0), Ok(json!({"url": url, "text": "x"})), true);
+        cache().keep(&key("eng-budget", url), Ok(json!({"url": url, "text": "y"})), false);
+        let mut calls = Calls::for_plugin("eng-budget");
+        assert_eq!(calls.fetch(&json!({"url": url, "maxBytes": MAX_ASKED})).unwrap()["text"], "x");
+        assert_eq!(calls.fetch(&json!({"url": url})).unwrap()["text"], "y", "the default isn't counted");
+        let e = calls.fetch(&json!({"url": url, "maxBytes": MAX_BYTES + 1})).unwrap_err();
+        assert!(
+            e.contains(&format!(
+                "at most {CALL_ASKED} bytes with maxBytes above {MAX_BYTES} in all; this one asks for {} more",
+                MAX_BYTES + 1
+            )),
+            "{e}"
+        );
+        assert_eq!(calls.count, 2, "a refused fetch isn't counted");
+        // Nor is one refused for waiting for too many at once (the browser).
+        let mut waiting = Calls::for_plugin("eng-budget-waiting");
+        waiting.pending = (0..MAX_PENDING).map(|i| format!("eng-budget-waiting https://w.example.org/{i}")).collect();
+        TEST.with(|t| t.set((false, false)));
+        let e = waiting.fetch(&json!({"url": "https://w.example.org/more", "maxBytes": MAX_ASKED}));
+        TEST.with(|t| t.set((false, true)));
+        assert!(e.unwrap_err().contains(&format!("at most {MAX_PENDING} documents at once")));
+        assert_eq!((waiting.count, waiting.asked), (0, 0), "given back");
+        // The same for a large fetch the desktop app leaves off the frame, which doesn't wait (a
+        // small one waits instead: `Calls::small_fits`).
+        let mut app = Calls::for_plugin("eng-budget-waiting").leaving(true);
+        app.pending = waiting.pending.clone();
+        let e = app.fetch(&json!({"url": "https://w.example.org/more", "maxBytes": MAX_ASKED})).unwrap_err();
+        assert!(e.contains(&format!("at most {MAX_PENDING} documents at once")), "{e}");
+        assert_eq!((app.count, app.asked), (0, 0), "given back");
+        // A new call starts again.
+        assert_eq!(Calls::for_plugin("eng-budget").fetch(&json!({"url": url, "maxBytes": MAX_ASKED})).unwrap()["text"], "x");
+    }
+
+    /// On the desktop a small fetch is left off the frame only while the call's pending answers fit
+    /// the cache for its next run (#4605): past [`MAX_PENDING`], or past what the cache keeps, it
+    /// waits, as before, instead of failing or being fetched again run after run.
+    #[test]
+    fn the_desktop_waits_for_a_small_fetch_past_what_its_next_run_finds() {
+        let asked = Asked::read(&json!({"url": "https://w.example.org/a"})).unwrap();
+        let mut app = Calls::for_plugin("eng-small-fits").leaving(true);
+        assert!(app.small_fits(&asked), "an empty call leaves it");
+        app.small_pending = 3 * MAX_BYTES;
+        assert!(app.small_fits(&asked), "4 at the default limit: 16 MiB counted twice");
+        app.small_pending = 4 * MAX_BYTES;
+        assert!(!app.small_fits(&asked), "a 5th would push the first out before the next run");
+        app.small_pending = 0;
+        app.pending = (0..MAX_PENDING).map(|i| format!("eng-small-fits https://w.example.org/{i}")).collect();
+        assert!(!app.small_fits(&asked), "past MAX_PENDING it waits rather than fails");
+    }
+
+    /// On the desktop a fetch within [`MAX_BYTES`] that asks not to wait (`"wait": false`) leaves the
+    /// frame too (#4605): it answers pending, as one over the limit does, instead of waiting for the
+    /// network on the window's thread; a POST given it does too. A wrong `wait` is refused.
+    #[test]
+    fn the_desktop_leaves_a_small_fetch_off_the_frame() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/small", listener.local_addr().unwrap());
+        TEST.with(|t| t.set((true, true)));
+        let mut app = Calls::for_plugin("eng-small-app").leaving(true);
+        let answer = app.fetch(&json!({"url": url, "wait": false})).unwrap();
+        let refused = app.fetch(&json!({"url": url, "wait": "no"})).unwrap_err();
+        let post = app.fetch(&json!({"url": url, "method": "POST", "body": "{}", "wait": false})).unwrap();
+        TEST.with(|t| t.set((false, true)));
+        assert_eq!(answer["pending"], true, "{answer}");
+        assert_eq!(refused, "wait must be true or false");
+        assert_eq!(post["pending"], true, "a POST takes wait too: {post}");
+        assert_eq!(app.pending.len(), 2);
+        drop(listener);
+    }
+
+    /// A POST is sent once for each time a command run sends it: two alike in one run are two,
+    /// its next runs read their answers, and one whose answer is gone by then is an error, not a
+    /// second POST. Natively each POST is sent, in one run too.
+    #[test]
+    fn a_post_is_sent_once_for_each_time_a_run_sends_it() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{base}/post");
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = sent.clone();
+        #[expect(clippy::disallowed_methods, reason = "a test's server answers on a thread of its own")]
+        std::thread::spawn(move || {
+            let mut failed: Vec<Vec<u8>> = Vec::new();
+            for mut s in listener.incoming().flatten() {
+                let (mut req, mut buf) = (Vec::new(), [0u8; 1024]);
+                // The head and its 2-byte body.
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") || !req.ends_with(b"{}") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(buf.get(..n).unwrap_or_default()),
+                    }
+                }
+                let body = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst).to_string();
+                // Each `/once…` address fails its first time.
+                let line = req.split(|b| *b == b'\r').next().unwrap_or_default().to_vec();
+                let first = line.starts_with(b"POST /once") && !failed.contains(&line);
+                let status = if first { "500 Internal Server Error" } else { "200 OK" };
+                if first {
+                    failed.push(line);
+                }
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let post = json!({"url": url, "method": "POST", "body": "{}"});
+        let sends = || sent.load(std::sync::atomic::Ordering::SeqCst);
+        // Natively, where no run waits for what a call left (the command line): each is sent.
+        TEST.with(|t| t.set((true, true)));
+        Calls::for_plugin("eng-post-run").in_run(7).fetch(&post).unwrap();
+        Calls::for_plugin("eng-post-run").in_run(7).fetch(&post).unwrap();
+        assert_eq!(sends(), 2);
+        // In the desktop app, where the command may run again: waited for, and read by that run.
+        let app = || Calls::for_plugin("eng-post-app").leaving(true).in_run(8);
+        assert_eq!(app().fetch(&post).unwrap()["text"], "2");
+        assert_eq!(app().fetch(&post).unwrap()["text"], "2");
+        assert_eq!(sends(), 3, "not sent again for the next run");
+        // The browser: two alike in one run, then its next runs.
+        TEST.with(|t| t.set((true, false)));
+        let mut first = Calls::for_plugin("eng-post-run").in_run(0);
+        let run = first.run();
+        for _ in 0..2 {
+            assert_eq!(first.fetch(&post).unwrap()["pending"], true);
+        }
+        let t0 = Instant::now();
+        while !first.pending.iter().all(|k| cache().landed(k)) && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polling for both POSTs to land
+        }
+        let answers = |calls: &mut Calls| -> Vec<String> {
+            let mut got: Vec<String> = (0..2).map(|_| calls.fetch(&post).unwrap()["text"].as_str().unwrap().to_string()).collect();
+            got.sort();
+            got
+        };
+        for _ in 0..2 {
+            assert_eq!(answers(&mut Calls::for_plugin("eng-post-run").in_run(run)), ["3", "4"]);
+        }
+        assert_eq!(sends(), 5, "each sent once, read by every next run");
+        // Its answer dropped: an error, not sent again.
+        cache().entries.retain(|e| !e.url.starts_with("eng-post-"));
+        // Asked again in the same run (a plugin that catches the error), it is refused again.
+        let mut rerun = Calls::for_plugin("eng-post-run").in_run(run);
+        for _ in 0..3 {
+            let e = rerun.fetch(&post).unwrap_err();
+            assert!(e.contains(NOT_SENT_TWICE), "{e}");
+        }
+        TEST.with(|t| t.set((true, true)));
+        let mut rerun = app();
+        for _ in 0..2 {
+            let e = rerun.fetch(&post).unwrap_err();
+            assert!(e.contains(NOT_SENT_TWICE), "{e}");
+        }
+        assert_eq!((rerun.count, rerun.posts.len()), (0, 0), "nothing fetched: given back");
+        assert_eq!(sends(), 5);
+        // A POST tried again after an error: the next run, later than an error is usually kept,
+        // reads the error and then the answer, as the first run did.
+        let once = json!({"url": format!("{base}/once"), "method": "POST", "body": "{}"});
+        let retry = || Calls::for_plugin("eng-post-retry").leaving(true).in_run(11);
+        let mut first = retry();
+        assert!(first.fetch(&once).unwrap_err().contains("http status: 500"));
+        assert_eq!(first.fetch(&once).unwrap()["text"], "6");
+        for e in cache().entries.iter_mut().filter(|e| e.url.starts_with("eng-post-retry ")) {
+            e.at = Instant::now().checked_sub(ERROR_TTL + Duration::from_secs(1)).unwrap();
+        }
+        let mut next = retry();
+        let e = next.fetch(&once).unwrap_err();
+        assert!(e.contains("http status: 500"), "{e}");
+        assert_eq!(next.fetch(&once).unwrap()["text"], "6");
+        assert_eq!(sends(), 7);
+        // The same in the browser, where the POST and its retry are made off the frame.
+        let once = json!({"url": format!("{base}/once-web"), "method": "POST", "body": "{}"});
+        let web = || Calls::for_plugin("eng-post-retry-web").in_run(12);
+        let landed = |calls: &Calls| {
+            let t0 = Instant::now();
+            while !calls.pending.iter().all(|k| cache().landed(k)) && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: polling for the POST to land
+            }
+        };
+        TEST.with(|t| t.set((true, false)));
+        let mut first = web();
+        assert_eq!(first.fetch(&once).unwrap()["pending"], true);
+        landed(&first);
+        let mut second = web();
+        assert!(second.fetch(&once).unwrap_err().contains("http status: 500"));
+        assert_eq!(second.fetch(&once).unwrap()["pending"], true, "the retry");
+        landed(&second);
+        for e in cache().entries.iter_mut().filter(|e| e.url.starts_with("eng-post-retry-web ")) {
+            e.at = Instant::now().checked_sub(ERROR_TTL + Duration::from_secs(1)).unwrap();
+        }
+        let mut third = web();
+        let e = third.fetch(&once).unwrap_err();
+        assert!(e.contains("http status: 500"), "{e}");
+        assert_eq!(third.fetch(&once).unwrap()["text"], "8");
+        assert_eq!(sends(), 9);
+        TEST.with(|t| t.set((true, true)));
+        TEST.with(|t| t.set((false, true)));
     }
 
     #[test]
     fn each_plugin_has_answers_of_its_own() {
         let mut c = Cache::default();
         let url = "https://cache.test/t?token=1";
-        c.keep(&key("one", url), Ok(json!({"text": "secret"})));
+        c.keep(&key("one", url), Ok(json!({"text": "secret"})), false);
         assert!(c.get(&key("one", url)).is_some());
         assert!(c.get(&key("two", url)).is_none(), "another plugin's answer");
     }
@@ -1595,7 +2587,7 @@ mod tests {
     fn the_cache_is_bounded_and_keeps_errors_briefly() {
         let mut c = Cache::default();
         for i in 0..CACHE_ENTRIES + 10 {
-            c.keep(&format!("https://cache.test/{i}"), Ok(json!({"text": ""})));
+            c.keep(&format!("https://cache.test/{i}"), Ok(json!({"text": ""})), false);
         }
         assert!(c.get("https://cache.test/0").is_none(), "the oldest went first");
         assert!(c.get(&format!("https://cache.test/{}", CACHE_ENTRIES + 9)).is_some());
@@ -1607,7 +2599,7 @@ mod tests {
             c.in_flight.push(("https://cache.test/lost".into(), lost));
             assert!(c.landed("https://cache.test/lost"));
         }
-        c.keep("https://cache.test/err", Err("HTTP 500".into()));
+        c.keep("https://cache.test/err", Err("HTTP 500".into()), false);
         assert!(c.landed("https://cache.test/err"));
         // An address no longer fetched counts as landed even once its answer is gone: the
         // command waiting for it runs again (and fetches it again) instead of waiting forever.
@@ -1622,9 +2614,24 @@ mod tests {
         // Large answers count by their bytes.
         let big = "x".repeat(MAX_BYTES / 2);
         for i in 0..40 {
-            c.keep(&format!("https://cache.test/big{i}"), Ok(json!({"text": big})));
+            c.keep(&format!("https://cache.test/big{i}"), Ok(json!({"text": big})), false);
         }
         assert!(c.entries.iter().map(|e| e.size).sum::<usize>() <= CACHE_BYTES);
         assert!(c.get("https://cache.test/big39").is_some());
+    }
+
+    #[test]
+    fn web_addresses_within_bounds_elements_and_addresses() {
+        let ok_params = json!({"ids": ["a", "b", "c"], "url": "https://example.org/a.png"});
+        let ok = web_addresses_within(&ok_params, 10, 2).unwrap();
+        assert_eq!(ok, vec!["https://example.org/a.png"]);
+
+        let many_elements = json!({"ids": [1, 2, 3, 4, 5, 6]});
+        let too_many_elements = web_addresses_within(&many_elements, 5, 10).unwrap_err();
+        assert!(too_many_elements.contains("over 5 values"), "{too_many_elements}");
+
+        let many_urls = json!({"urls": ["https://a.example/1", "https://a.example/2", "https://a.example/3"]});
+        let too_many_urls = web_addresses_within(&many_urls, 50, 2).unwrap_err();
+        assert!(too_many_urls.contains("over 2 web addresses"), "{too_many_urls}");
     }
 }

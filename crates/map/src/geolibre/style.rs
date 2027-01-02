@@ -65,6 +65,10 @@ pub fn apply(layer: &mut Layer, record: &Value, report: &mut Report) {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
+            off: Default::default(),
+            other_off: false,
+            heading: None,
         };
     } else if mode == "graduated" {
         let mut pairs: Vec<_> =
@@ -98,6 +102,7 @@ pub fn apply(layer: &mut Layer, record: &Value, report: &mut Report) {
                     .collect(),
                 class_strokes: Default::default(),
                 class_fills: Default::default(),
+                off: Default::default(),
             };
         } else {
             report.approximated(&name, "graduated style has no numeric stops; using base symbol");
@@ -117,9 +122,14 @@ pub fn apply(layer: &mut Layer, record: &Value, report: &mut Report) {
             report.approximated(&name, "proportional sizing is supported only for point markers; using a fixed width");
         } else if mode == "single" || mode.is_empty() {
             if layer.dataset.field_index(field).and_then(|fi| layer.dataset.fields.get(fi)).is_some_and(|f| f.ty.is_numeric()) {
-                layer.renderer = Renderer::Proportional { field: field.into(), base: symbol, min, max, min_size, max_size };
+                layer.renderer =
+                    Renderer::Proportional { field: field.into(), base: symbol, min, max, min_size, max_size, legend_values: Vec::new() };
                 sized = true;
-                report.approximated(&name, "proportional sizes use area scaling instead of MapLibre linear radius scaling");
+                if max <= min {
+                    report.approximated(&name, "proportional size range is empty (its largest value isn't above its smallest); every point with a value is drawn at the size for the middle value, scaled by area (not MapLibre's linear radius), one without at the base symbol's");
+                } else {
+                    report.approximated(&name, "proportional sizes use area scaling instead of MapLibre linear radius scaling");
+                }
             } else {
                 report.approximated(&name, format!("size field {field} is absent or not numeric; using a fixed size"));
             }
@@ -145,6 +155,7 @@ pub fn apply(layer: &mut Layer, record: &Value, report: &mut Report) {
                     min_size,
                     max_size,
                     scaling: crate::symbol_by::SizeScaling::Radius,
+                    legend_values: Vec::new(),
                 });
                 sized = true;
             }

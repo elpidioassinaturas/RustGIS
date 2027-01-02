@@ -1,6 +1,7 @@
 //! Tested against a fake Keycloak on this computer: no request leaves it, and no real account
 //! or password is used.
 #![cfg(not(target_arch = "wasm32"))]
+#![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 
 use super::*;
 use std::io::{Read, Write};
@@ -153,31 +154,89 @@ fn a_refused_sign_in_says_why_without_the_password_and_keeps_the_one_before() {
     logout();
 }
 
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    let crc = !crc;
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    out.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn token_responses_bound_decompressed_size_and_bypass_proxies() {
+    let _turn = crate::cache::turn();
+    logout();
+    assert!(native::agent().config().proxy().is_none());
+    // A small gzipped JSON response whose decompressed payload exceeds the 1 MiB limit is rejected.
+    let pad = "a".repeat((1 << 20) + 1024);
+    let big = format!(r#"{{"access_token":"tok","expires_in":1800,"refresh_token":"ref","pad":"{pad}"}}"#);
+    let gz = gzip_bytes(big.as_bytes());
+    assert!(gz.len() < 16 << 10, "compressed payload stays small: {}", gz.len());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_request(&mut stream);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&gz);
+        }
+    });
+    let err = login_at(&format!("http://{addr}/token"), USER, PASSWORD, None).unwrap_err();
+    let _ = server.join();
+    assert!(err.contains("larger than"), "{err}");
+    assert_eq!(authorization(DATA), None);
+}
+
 /// The web app sends the sign-in itself and lands its answer: kept as a sign-in made here is,
 /// renewed at CDSE's token endpoint, and a refusal or a server error leaves the one before.
 #[test]
 fn a_sign_in_answer_sent_from_the_browser_is_kept_like_one_made_here() {
     let _turn = crate::cache::turn();
     logout();
-    let info = login_answer(&format!(" {USER} "), 200, grant("web-access", "web-refresh", 30, 3600).as_bytes()).unwrap();
+    let info = login_answer(&sending(), &format!(" {USER} "), 200, grant("web-access", "web-refresh", 30, 3600).as_bytes()).unwrap();
     assert_eq!(info.username, USER);
     assert_eq!(authorization(DATA).as_deref(), Some("Bearer web-access"));
     let due = renewal_due().unwrap();
     assert_eq!(due.endpoint, TOKEN_URL);
     assert!(due.body.contains("refresh_token=web-refresh"), "{}", due.body);
-    let e = login_answer(USER, 401, br#"{"error":"invalid_grant","error_description":"Invalid user credentials"}"#).unwrap_err();
+    let e =
+        login_answer(&sending(), USER, 401, br#"{"error":"invalid_grant","error_description":"Invalid user credentials"}"#).unwrap_err();
     assert_eq!(e, "Copernicus Data Space refused the sign-in: Invalid user credentials");
-    let e = login_answer(USER, 502, b"<html>bad gateway</html>").unwrap_err();
+    let e = login_answer(&sending(), USER, 502, b"<html>bad gateway</html>").unwrap_err();
     assert!(e.contains("HTTP 502") && !e.contains("<html>"), "{e}");
-    let e = login_answer(USER, 200, b"<html>a proxy's page</html>").unwrap_err();
+    let e = login_answer(&sending(), USER, 200, b"<html>a proxy's page</html>").unwrap_err();
     assert!(e.contains("not a token") && !e.contains("<html>"), "{e}");
     assert_eq!(authorization(DATA).as_deref(), Some("Bearer web-access"), "a failed sign-in leaves the one before");
     assert!(!is_remembered(), "a sign-in from the browser is never remembered");
     logout();
     assert_eq!(authorization(DATA), None);
-    // Until the web app can sign in, its refusal sends the user where they can.
+    // A sign-out while a sign-in is on its way wins: the late answer isn't kept.
+    let sent = sending();
+    logout();
+    let e = login_answer(&sent, USER, 200, grant("late-access", "late-refresh", 30, 3600).as_bytes()).unwrap_err();
+    assert!(e.contains("Signed out while"), "{e}");
+    assert_eq!(authorization(DATA), None, "a sign-in answered after a sign-out isn't kept");
+    assert!(signed_in().is_none());
+    // The web app signs in from its panel: its refusal sends the user there.
     let web = refused_message_in(DATA, true);
-    assert!(web.contains("f.tif: Copernicus Data Space asks for a sign-in") && web.contains("the web app can't sign in yet"), "{web}");
+    assert!(
+        web.ends_with(
+            "f.tif: Copernicus Data Space asks for a sign-in for this file: sign in with a free account in Home › Add › Web Data › Copernicus Data Space…"
+        ),
+        "{web}"
+    );
     assert!(refused_message(DATA).ends_with("sign in with a free account (copernicus.login)"), "{}", refused_message(DATA));
 }
 
@@ -495,4 +554,16 @@ fn a_remembered_sign_in_that_couldnt_be_deleted_is_never_signed_in_with() {
     assert_eq!(restore(), Restored::Nothing);
     assert_eq!(authorization_fresh(DATA), None);
     assert!(asked.recv_timeout(Duration::from_millis(200)).is_err(), "the earlier password is never sent");
+}
+
+/// A remembered sign-in the store couldn't delete after it was refused, found damaged or signed
+/// out of is never tried again, so it doesn't count as one a request can use (#2378).
+#[test]
+fn a_remembered_sign_in_that_is_never_tried_again_is_not_usable() {
+    assert!(usable_remembered(Known::Kept { retry_at: 0 }));
+    assert!(usable_remembered(Known::Kept { retry_at: 4_000_000_000 }));
+    assert!(!usable_remembered(Known::Kept { retry_at: i64::MAX }));
+    for k in [Known::Unread, Known::Nothing, Known::Unreadable] {
+        assert!(!usable_remembered(k));
+    }
 }

@@ -130,7 +130,7 @@ fn lod_landcover_matches_full_geometry_at_several_zooms_and_densities() {
             assert!(centre < 3.0, "cell-centre difference {centre} at {across}px, density {ppp}");
             if across == 3.0 || (across == 30.0 && ppp == 1.0) {
                 let mut omitted = base.clone();
-                omitted.layers[0].dataset.features[42 * 84 + 42].geometry = None;
+                omitted.layers[0].dataset.features.set_geometry(42 * 84 + 42, None, &mut rustgis_data::ZmDrops::default());
                 let missing = render(&mut unthinned(&omitted), &view).unwrap();
                 let local = local_difference(&expected.pixmap, &missing.pixmap);
                 let centre = cell_center_difference(&expected.pixmap, &missing.pixmap, &view);
@@ -149,8 +149,15 @@ fn lod_landcover_matches_full_geometry_at_several_zooms_and_densities() {
                 got.pixmap.save_png(format!("{dir}/lod-{across}-{ppp}.png")).unwrap();
                 expected.pixmap.save_png(format!("{dir}/full-{across}-{ppp}.png")).unwrap();
             }
-            // Enabling an exact consumer restores full projection, while the fill stays identical.
+            // Labels alone project each polygon as it is labelled (#4178): the fill stays identical
+            // and the full projection stays lazy.
             map.layers[0].labels.enabled = true;
+            let labelled = render(&mut map, &view).unwrap();
+            assert_eq!(got.pixmap.data(), labelled.pixmap.data());
+            assert!(map.layers[0].projected_cache().is_empty());
+            // Another exact consumer (labels that are obstacles) restores full projection, while the
+            // fill stays identical.
+            map.layers[0].labels.obstacle_weight = 1;
             let exact = render(&mut map, &view).unwrap();
             assert_eq!(got.pixmap.data(), exact.pixmap.data());
             assert!(!map.layers[0].projected_cache().is_empty());
@@ -165,11 +172,13 @@ fn lod_display_survives_rejected_frame_and_returns_without_rebuilding() {
     // Every other vertex raised about a metre (by its own position, so shared vertices and ring
     // ends stay together): zoomed in a thousand times, a pixel is about 0.2 m and simplifying
     // keeps nearly every vertex, so that frame's level is rejected; zoomed out it drops them.
-    for f in map.layers[0].dataset.features.iter_mut() {
-        if let Some(g) = f.geometry.as_mut() {
-            *g = g.map_coords(&|c: Coord| Coord::new(c.x, c.y + if ((c.x * 1e7).round() as i64) % 2 == 0 { 1e-5 } else { 0.0 }));
+    map.layers[0].dataset.features.edit_rows(|rows| {
+        for f in rows.iter_mut() {
+            if let Some(g) = f.geometry.as_mut() {
+                *g = g.map_coords(&|c: Coord| Coord::new(c.x, c.y + if ((c.x * 1e7).round() as i64) % 2 == 0 { 1e-5 } else { 0.0 }));
+            }
         }
-    }
+    });
     let view = View {
         width: 420.0,
         height: 320.0,
@@ -222,7 +231,8 @@ fn lod_landcover_whole_frame_benchmark() {
     };
     let mut full = unthinned(&base);
     let mut exact = base.clone();
-    exact.layers[0].labels.enabled = true; // No label field: forces full projection without labels.
+    exact.layers[0].labels.enabled = true;
+    exact.layers[0].labels.obstacle_weight = 1; // Forces the full projection: labels alone no longer do.
     let mut fast = base.clone();
     for (name, map) in [("unthinned", &mut full), ("labelled exact projection cache", &mut exact), ("preprojection LOD", &mut fast)] {
         let start = web_time::Instant::now();
@@ -238,4 +248,33 @@ fn lod_landcover_whole_frame_benchmark() {
         let background = &first.pixmap.data()[..4];
         assert!(first.pixmap.data().as_chunks::<4>().0.iter().any(|p| p != background), "benchmark must contain rendered polygons");
     }
+}
+
+/// The land cover held in UTM zone 37S, drawn on a map in that system: plain drawing takes display
+/// copies simplified from its own rows, with no full copy of the layer on the map, and draws what
+/// the full geometry draws.
+#[test]
+fn lod_display_of_a_layer_held_in_the_maps_system() {
+    let utm = rustgis_data::raster::Crs::Epsg(32737);
+    let mut map = landcover(84);
+    // Drawn on Web Mercator first, with labels, which need the projected copy.
+    map.layers[0].dataset.hold_in(utm).unwrap();
+    map.layers[0].labels.enabled = true;
+    let e = map.layers[0].extent();
+    let mercator =
+        View { width: 420.0, height: 320.0, pixels_per_point: 1.0, sky: false, camera: Camera::new(lonlat_to_merc(e.center()), 100.0) };
+    render(&mut map, &mercator).unwrap();
+    assert!(!map.layers[0].projected_cache().is_empty());
+    map.layers[0].labels.enabled = false;
+    map.set_projection(rustgis_map::Projection::Custom("EPSG:32737".into()));
+    let mut full = unthinned(&map);
+    let e = map.layers[0].dataset.extent();
+    let view =
+        View { width: 420.0, height: 320.0, pixels_per_point: 1.0, sky: false, camera: Camera::new(e.center(), e.width() / 420.0 * 1.2) };
+    let expected = render(&mut full, &view).unwrap();
+    let got = render(&mut map, &view).unwrap();
+    assert!(map.layers[0].projected_cache().is_empty(), "plain drawing keeps no copy of the layer, nor Web Mercator's");
+    assert!(map.layers[0].display_cache().is_some());
+    let (mean, _) = difference(&expected.pixmap, &got.pixmap);
+    assert!(mean < 3.0, "mean channel difference {mean}");
 }

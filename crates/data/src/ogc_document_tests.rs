@@ -16,7 +16,7 @@ fn requests(service: &Service) -> Vec<String> {
         Offer::Features { url } => vec![url.clone()],
         Offer::Coverage(c) => vec![
             describe_coverage_url(c),
-            get_coverage_url(c, &CoverageInfo { format: "image/tiff".into(), axes: None, bbox: None }, [1.0, 2.0, 3.0, 4.0]),
+            get_coverage_url(c, &CoverageInfo { format: "image/tiff".into(), axes: None, bbox: None, native: None }, [1.0, 2.0, 3.0, 4.0]),
         ],
         other => panic!("unexpected offer: {other:?}"),
     };
@@ -146,7 +146,11 @@ fn oversized_same_origin_document_targets_fail_closed() {
             Offer::Features { url } => vec![url.clone()],
             Offer::Coverage(c) => vec![
                 describe_coverage_url(c),
-                get_coverage_url(c, &CoverageInfo { format: "image/tiff".into(), axes: None, bbox: None }, [1.0, 2.0, 3.0, 4.0]),
+                get_coverage_url(
+                    c,
+                    &CoverageInfo { format: "image/tiff".into(), axes: None, bbox: None, native: None },
+                    [1.0, 2.0, 3.0, 4.0],
+                ),
             ],
             other => panic!("unexpected offer: {other:?}"),
         };
@@ -272,7 +276,7 @@ fn parsed_fragment_wfs_offer_reads_all_offset_pages() {
         let joined: serde_json::Value = serde_json::from_slice(&joined).unwrap();
         let ids: Vec<_> = joined["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["a.1", "a.2", "a.3"]);
-        assert_eq!(note, None);
+        assert!(note.is_empty(), "{note:?}");
     }
 }
 

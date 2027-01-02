@@ -97,7 +97,7 @@ pub fn pane(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let area = if st.here { view } else { None };
     let shown = cubes::select(&all, Some(st.theme.as_str()), area, Some(st.query.as_str())).unwrap_or_default();
     if let Some(e) = &st.error {
-        ui.label(egui::RichText::new(e.as_str()).color(egui::Color32::from_rgb(0xC0, 0x30, 0x30)).small());
+        crate::diagnosticlog::error_line(ui, e, |text| text.color(egui::Color32::from_rgb(0xC0, 0x30, 0x30)).small());
     }
     if let Some(i) = &st.info {
         ui.label(egui::RichText::new(i.as_str()).weak());
@@ -112,7 +112,7 @@ pub fn pane(app: &mut RustGisApp, ui: &mut egui::Ui) {
             ui.separator();
             let title = ui.label(egui::RichText::new(e.name.as_str()).strong());
             // A JAXA Earth collection's licence is read once its entry comes into view.
-            let shown = ui.is_rect_visible(title.rect);
+            let visible = ui.is_rect_visible(title.rect);
             ui.label(egui::RichText::new(format!("{} · {} · {} · {}", e.provider, period(e), e.step, e.resolution)).small());
             let source = match &e.source {
                 Source::Stac { collection, asset } => format!("STAC {collection} · {asset}"),
@@ -122,12 +122,14 @@ pub fn pane(app: &mut RustGisApp, ui: &mut egui::Ui) {
                 if e.credit.is_empty() { e.license.clone() } else { crate::i18n::fmt("Credit: {credit}", &[("credit", &e.credit)]) };
             ui.label(egui::RichText::new(format!("{source} · {terms}")).small().color(t.text_dim));
             ui.horizontal_wrapped(|ui| {
-                // A cube is read on the desktop: the browser can't add one yet, nor work out a
-                // trend over a collection.
+                // A cube is added to the time slider on the desktop: the browser can't add one
+                // yet. It works out a STAC cube's trend (#3883), not a Zarr variable's.
                 let desktop = !cfg!(target_arch = "wasm32");
                 let why = tl!("The desktop app adds data cubes");
                 // A STAC cube is read where the map is; a Zarr variable whole.
                 let stac = matches!(e.source, Source::Stac { .. });
+                let trends = desktop || stac;
+                let trend_why = tl!("The desktop app works out a Zarr cube's trend");
                 let (add_tip, trend_tip) = if stac {
                     (
                         tl!("Adds the cube where the map is, following the time slider through its dates"),
@@ -148,16 +150,16 @@ pub fn pane(app: &mut RustGisApp, ui: &mut egui::Ui) {
                     action = Some((false, (*e).clone()));
                 }
                 if ui
-                    .add_enabled(desktop, egui::Button::new(tl!("Trend Analysis…")))
+                    .add_enabled(trends, egui::Button::new(tl!("Trend Analysis…")))
                     .on_hover_text(trend_tip)
-                    .on_disabled_hover_text(why)
+                    .on_disabled_hover_text(trend_why)
                     .clicked()
                 {
                     action = Some((true, (*e).clone()));
                 }
                 ui.hyperlink_to(tl!("About"), e.about.as_str());
                 if !e.credit.is_empty() {
-                    licence_link(ui, e, shown);
+                    licence_link(ui, e, visible);
                 }
             });
         }
@@ -175,7 +177,7 @@ fn jaxa_line(ui: &mut egui::Ui, t: &crate::theme::Tokens) {
         jaxa::Status::Unread => {}
         jaxa::Status::Reading => {
             ui.label(egui::RichText::new(tl!("Reading JAXA Earth's catalog…")).small().color(t.text_dim));
-            // The tile cache's waker comes with the map view, which a layout, the model builder
+            // The tile cache's waker comes with the map view, which a layout, the model designer
             // or the catalog view keeps from drawing: look again until the catalog is read.
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -203,23 +205,30 @@ fn jaxa_line(ui: &mut egui::Ui, t: &crate::theme::Tokens) {
             }
         }
         jaxa::Status::Failed(why) => {
+            let cause = crate::diagnosticlog::plain_cause(&why);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(crate::i18n::fmt("JAXA Earth's catalog couldn't be read: {why}", &[("why", &why)]))
-                        .small()
-                        .color(egui::Color32::from_rgb(0xC0, 0x30, 0x30)),
+                    egui::RichText::new(crate::i18n::fmt(
+                        "JAXA Earth's catalog couldn't be read: {why}",
+                        &[("why", cause.as_deref().unwrap_or(&why))],
+                    ))
+                    .small()
+                    .color(egui::Color32::from_rgb(0xC0, 0x30, 0x30)),
                 );
                 if ui.small_button(tl!("Try again")).clicked() {
                     jaxa::retry();
                 }
             });
+            if cause.is_some() {
+                ui.push_id("jaxa_failed", |ui| crate::diagnosticlog::message_details(ui, &why));
+            }
         }
     }
 }
 
-/// A JAXA Earth cube's licence: its collection's own once read (asked for when `shown`), JAXA's
+/// A JAXA Earth cube's licence: its collection's own once read (asked for when `visible`), JAXA's
 /// terms when it can't be.
-fn licence_link(ui: &mut egui::Ui, e: &Entry, shown: bool) {
+fn licence_link(ui: &mut egui::Ui, e: &Entry, visible: bool) {
     match jaxa::licence(&e.url) {
         Some(Ok(l)) => {
             let tip = l.title.clone().unwrap_or_else(|| l.url.clone());
@@ -231,14 +240,11 @@ fn licence_link(ui: &mut egui::Ui, e: &Entry, shown: bool) {
         }
         None => {
             // Not in tests, which read nothing from the web.
-            #[cfg(not(test))]
-            if shown {
+            if visible && !cfg!(test) {
                 jaxa::fetch_licence(&e.url);
                 // As for the catalog: look again until the licence is read.
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             }
-            #[cfg(test)]
-            let _ = shown;
             ui.label(egui::RichText::new(tl!("Licence…")).small().weak());
         }
     }
@@ -257,6 +263,8 @@ fn typed_period(app: &RustGisApp) -> Result<Option<(String, String)>, String> {
 /// Adds a cube (`cube.open`): a STAC cube where the map is, a Zarr variable whole.
 fn add(app: &mut RustGisApp, e: &Entry) {
     app.ui.cubes.info = None;
+    // Not as it lands: a later add may have failed meanwhile.
+    app.ui.cubes.error = None;
     let mut p = json!({"id": e.id});
     if matches!(e.source, Source::Stac { .. }) {
         p["bbox"] = json!("view");
@@ -272,24 +280,29 @@ fn add(app: &mut RustGisApp, e: &Entry) {
             return;
         }
     }
-    match app.run("cube.open", p) {
-        Ok(r) => {
-            let st = &mut app.ui.cubes;
-            st.error = None;
-            let (start, end) = (r["start"].as_str().unwrap_or(""), r["end"].as_str().unwrap_or(""));
-            st.info = Some(match &e.source {
-                Source::Stac { .. } => crate::i18n::fmt(
-                    "{layers} tiles, {dates} dates from {start} to {end}: the time slider steps through them",
-                    &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string()), ("start", start), ("end", end)],
-                ),
-                Source::Zarr { .. } => {
-                    crate::i18n::fmt("Added from {start} to {end}: the time slider steps through it", &[("start", start), ("end", end)])
-                }
-            });
-            app.map.invalidate();
+    crate::zarrui::tell_when_run(app, "cube.open", p, |app, landed| {
+        let result = match landed {
+            crate::Landed::Ran(result) => result,
+            crate::Landed::NotRun(why) => Err(why),
+        };
+        match result {
+            Ok(r) => {
+                let st = &mut app.ui.cubes;
+                let (start, end) = (r["start"].as_str().unwrap_or(""), r["end"].as_str().unwrap_or(""));
+                st.info = Some(match r.get("tiles") {
+                    Some(_) => crate::i18n::fmt(
+                        "{layers} tiles, {dates} dates from {start} to {end}: the time slider steps through them",
+                        &[("layers", &r["layers"].to_string()), ("dates", &r["dates"].to_string()), ("start", start), ("end", end)],
+                    ),
+                    None => {
+                        crate::i18n::fmt("Added from {start} to {end}: the time slider steps through it", &[("start", start), ("end", end)])
+                    }
+                });
+                app.map.invalidate();
+            }
+            Err(why) => app.ui.cubes.error = Some(why),
         }
-        Err(why) => app.ui.cubes.error = Some(why),
-    }
+    });
 }
 
 /// Takes a cube to Trend Analysis, with the period typed (a trend needs one).

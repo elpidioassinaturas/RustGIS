@@ -5,6 +5,82 @@ use rustgis_geom::Coord;
 use rustgis_map::view::{ColorVision, ViewEffects, Weather};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
+/// Brightness, contrast and saturation as numbers a colour is worked out with: the view's
+/// ([`ViewEffects`]) and a layer's own ([`rustgis_map::effects::Tone`]) alike.
+#[derive(Clone, Copy)]
+pub(crate) struct Adjust {
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+}
+
+impl Adjust {
+    /// From settings of -100 to 100, 0 as it is.
+    fn new(brightness: f64, contrast: f64, saturation: f64) -> Adjust {
+        Adjust {
+            brightness: (brightness / 100.0) as f32,
+            contrast: (1.0 + contrast / 100.0) as f32,
+            saturation: (1.0 + saturation / 100.0) as f32,
+        }
+    }
+
+    /// A layer's tone, held to its range; `None` when it changes nothing.
+    pub(crate) fn of(tone: Option<&rustgis_map::effects::Tone>) -> Option<Adjust> {
+        tone.map(|t| t.drawn()).filter(|t| t.shows()).map(|t| Adjust::new(t.brightness, t.contrast, t.saturation))
+    }
+
+    /// A colour (each channel 0 to 1) with its contrast and brightness changed, then its
+    /// saturation, about its luminance.
+    fn rgb(self, mut rgb: [f32; 3]) -> [f32; 3] {
+        for v in &mut rgb {
+            *v = ((*v - 0.5) * self.contrast + 0.5 + self.brightness).clamp(0.0, 1.0);
+        }
+        let l = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        for v in &mut rgb {
+            *v = (l + (*v - l) * self.saturation).clamp(0.0, 1.0);
+        }
+        rgb
+    }
+
+    /// [`Adjust::rgb`] mixed with the colour as it was: `share` of 255 of it.
+    fn part(self, rgb: [f32; 3], share: u8) -> [f32; 3] {
+        let (mut to, k) = (self.rgb(rgb), f32::from(share) / 255.0);
+        if share < 255 {
+            to.iter_mut().zip(rgb).for_each(|(t, was)| *t = was + (*t - was) * k);
+        }
+        to
+    }
+
+    /// A colour with its alpha as it was, changed by `share` of 255.
+    pub(crate) fn color(self, c: rustgis_map::Rgba, share: u8) -> rustgis_map::Rgba {
+        let [r, g, b, a] = c.0;
+        let [r, g, b] = self.part([r, g, b].map(|v| f32::from(v) / 255.0), share).map(|v| (v * 255.0).round() as u8);
+        rustgis_map::Rgba([r, g, b, a])
+    }
+
+    /// Every pixel of a layer drawn alone, its alpha as it was, each changed by the `share` of 255
+    /// its place in the picture gives (0: left as it is): on several threads for a large picture.
+    pub(crate) fn pixels(self, pm: &mut Pixmap, share: impl Fn(usize) -> u8 + Sync) {
+        let n = pm.pixels().len();
+        let threads = crate::raster::threads_for(n);
+        let size = n.div_ceil(threads).max(1);
+        crate::raster::each_chunk(threads, pm.pixels_mut().chunks_mut(size).enumerate(), |(chunk, part)| {
+            for (i, px) in part.iter_mut().enumerate() {
+                let (a, share) = (px.alpha(), share(chunk * size + i));
+                if a == 0 || share == 0 {
+                    continue;
+                }
+                let d = px.demultiply();
+                let rgb = self.part([d.red(), d.green(), d.blue()].map(|v| f32::from(v) / 255.0), share);
+                let [r, g, b] = rgb.map(|v| (v * f32::from(a)).round() as u8);
+                if let Some(p) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                    *px = p;
+                }
+            }
+        });
+    }
+}
+
 /// Applies the effects (and the colour vision simulation, when given) to a drawn map.
 /// `lonlat(x, y)` gives the longitude/latitude under a pixel, if any.
 pub fn apply(pm: &mut Pixmap, fx: &ViewEffects, vision: ColorVision, lonlat: &dyn Fn(f64, f64) -> Option<Coord>) {
@@ -24,12 +100,8 @@ pub fn apply(pm: &mut Pixmap, fx: &ViewEffects, vision: ColorVision, lonlat: &dy
         return;
     }
     let (w, h) = (pm.width() as f32, pm.height() as f32);
-    let (b, c, sat, sepia) = (
-        (fx.brightness / 100.0) as f32,
-        (1.0 + fx.contrast / 100.0) as f32,
-        (1.0 + fx.saturation / 100.0) as f32,
-        (fx.sepia / 100.0).clamp(0.0, 1.0) as f32,
-    );
+    let tone = Adjust::new(fx.brightness, fx.contrast, fx.saturation);
+    let sepia = (fx.sepia / 100.0).clamp(0.0, 1.0) as f32;
     // sRGB to linear and back, from lookup tables (4096 steps) instead of powf per pixel.
     const STEPS: usize = 4096;
     let table = |f: fn(f32) -> f32| -> Vec<f32> { (0..STEPS).map(|i| f(i as f32 / (STEPS - 1) as f32)).collect() };
@@ -53,13 +125,7 @@ pub fn apply(pm: &mut Pixmap, fx: &ViewEffects, vision: ColorVision, lonlat: &dy
         let d = px.demultiply();
         let mut rgb = [d.red() as f32 / 255.0, d.green() as f32 / 255.0, d.blue() as f32 / 255.0];
         if adjust {
-            for v in &mut rgb {
-                *v = ((*v - 0.5) * c + 0.5 + b).clamp(0.0, 1.0);
-            }
-            let l = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-            for v in &mut rgb {
-                *v = (l + (*v - l) * sat).clamp(0.0, 1.0);
-            }
+            rgb = tone.rgb(rgb);
             if sepia > 0.0 {
                 let s = [
                     0.393 * rgb[0] + 0.769 * rgb[1] + 0.189 * rgb[2],
@@ -139,11 +205,27 @@ pub fn sun_elevation(c: Coord, t: f64) -> f64 {
 
 /// [`sun_elevation`] with the day of the year already worked out.
 fn sun_elevation_on(c: Coord, t: f64, doy: f64) -> f64 {
-    let decl = (-23.44f64).to_radians() * ((360.0 / 365.0) * (doy + 10.0)).to_radians().cos();
-    let utc_hours = (t / 3600.0).rem_euclid(24.0);
-    let hour_angle = ((utc_hours - 12.0) * 15.0 + c.x).to_radians();
+    let (decl, hour_angle) = sun_angles(c, t, doy);
     let lat = c.y.to_radians();
     (lat.sin() * decl.sin() + lat.cos() * decl.cos() * hour_angle.cos()).asin().to_degrees()
+}
+
+/// The sun's declination and its hour angle at a place and time (radians).
+fn sun_angles(c: Coord, t: f64, doy: f64) -> (f64, f64) {
+    let decl = (-23.44f64).to_radians() * ((360.0 / 365.0) * (doy + 10.0)).to_radians().cos();
+    let utc_hours = (t / 3600.0).rem_euclid(24.0);
+    (decl, ((utc_hours - 12.0) * 15.0 + c.x).to_radians())
+}
+
+/// The sun's azimuth (degrees clockwise from north, 0 to 360) and elevation (degrees) at a place
+/// and time, as good as [`sun_elevation`].
+pub fn sun_position(c: Coord, t: f64) -> (f64, f64) {
+    let doy = day_of_year((t / 86_400.0).clamp(-1e7, 1e7));
+    let (decl, hour_angle) = sun_angles(c, t, doy);
+    let lat = c.y.to_radians();
+    let east = -decl.cos() * hour_angle.sin();
+    let north = decl.sin() * lat.cos() - decl.cos() * lat.sin() * hour_angle.cos();
+    (east.atan2(north).to_degrees().rem_euclid(360.0), sun_elevation_on(c, t, doy))
 }
 
 /// Darkens the night side; twilight fades over the six degrees below the horizon.
@@ -312,6 +394,15 @@ mod tests {
         let noon = 1_710_936_000.0; // 2024-03-20 12:00 UTC
         assert!(sun_elevation(Coord::new(0.0, 0.0), noon) > 80.0);
         assert!(sun_elevation(Coord::new(0.0, 0.0), noon + 43_200.0) < -80.0);
+        // From 45° N that noon the sun stands due south, 45° up; six hours before it rises in the
+        // east, six hours after it sets in the west. From 45° S it is due north at noon.
+        let off = |a: f64, b: f64| ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs();
+        for (lat, hours, azimuth, elevation) in
+            [(45.0, 0.0, 180.0, 45.0), (45.0, -6.0, 90.0, 0.0), (45.0, 6.0, 270.0, 0.0), (-45.0, 0.0, 0.0, 45.0)]
+        {
+            let (a, e) = sun_position(Coord::new(0.0, lat), noon + hours * 3600.0);
+            assert!(off(a, azimuth) < 1.0 && (e - elevation).abs() < 1.0, "{lat}, {hours} h: {a}, {e}");
+        }
         let mut pm = Pixmap::new(40, 40).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(200, 60, 60, 255));
         let fx = ViewEffects { vignette: true, sepia: 50.0, weather: Weather::Fog, ..ViewEffects::default() };

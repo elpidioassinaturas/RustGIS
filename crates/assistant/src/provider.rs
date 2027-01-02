@@ -1,5 +1,5 @@
 //! Model providers: building the HTTP request for a conversation and reading the reply, for the
-//! four wire formats the assistant speaks (OpenAI Chat Completions, which OpenRouter, Ollama and
+//! wire formats the assistant speaks (Bedrock Converse, OpenAI Chat Completions, which OpenRouter, Ollama and
 //! most local servers also speak; OpenAI Responses, which the ChatGPT sign-in uses; Anthropic
 //! Messages; Gemini `generateContent`).
 //!
@@ -7,6 +7,7 @@
 //! thread and the browser sends with its `fetch`.
 
 use crate::Error;
+use crate::attach::Picture;
 use rustgis_engine::data::secrets::{Secret, SecretError, SecretStore};
 use serde_json::{Map, Value, json};
 
@@ -15,6 +16,10 @@ use serde_json::{Map, Value, json};
 pub enum Api {
     /// `POST {base}/chat/completions`.
     OpenAi,
+    /// Bedrock Runtime. Only Converse can replay its signed content blocks.
+    Converse,
+    /// Bedrock Mantle Chat Completions, with strict function arguments.
+    Mantle,
     /// `POST {base}/responses` (streamed): the OpenAI Responses API, as a ChatGPT plan's sign-in uses it.
     Responses,
     /// `POST {base}/v1/messages`.
@@ -26,6 +31,8 @@ pub enum Api {
 /// A provider the settings offer, with its defaults.
 pub struct Preset {
     pub id: &'static str,
+    /// Who operates the service and the privacy considerations for its default account.
+    pub description: &'static str,
     pub label: &'static str,
     pub api: Api,
     pub base_url: &'static str,
@@ -46,6 +53,7 @@ pub struct Preset {
 pub const PRESETS: &[Preset] = &[
     Preset {
         id: "anthropic",
+        description: "Anthropic's own API, from the makers of Claude. API requests aren't used for training; content may be kept for safety checks, with exceptions to the standard 30-day deletion period.",
         label: "Anthropic",
         api: Api::Anthropic,
         base_url: "https://api.anthropic.com",
@@ -58,6 +66,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "openai",
+        description: "OpenAI's own API, from the makers of GPT. API requests aren't used for training by default; abuse monitoring logs may be kept up to 30 days, with legal and safety exceptions.",
         label: "OpenAI",
         api: Api::OpenAi,
         base_url: "https://api.openai.com/v1",
@@ -70,6 +79,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "chatgpt",
+        description: "OpenAI's models, billed to your ChatGPT plan. On a personal plan, ChatGPT's \"Improve the model\" setting decides whether requests are used for training; Business, Enterprise and Edu plans aren't trained on by default.",
         label: "ChatGPT (sign in)",
         api: Api::Responses,
         base_url: crate::chatgpt::API,
@@ -84,6 +94,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "gemini",
+        description: "Google's own API. With a free key, Google may use requests to improve its products and people may read them; a Cloud project with billing turns that off. In the EEA, Switzerland and the UK, paid-service data terms also cover free use.",
         label: "Google Gemini",
         api: Api::Gemini,
         base_url: "https://generativelanguage.googleapis.com/v1beta",
@@ -96,6 +107,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "openrouter",
+        description: "A US gateway to hundreds of models. OpenRouter doesn't keep request content by default. With Private routing on (the default), RustGIS asks it to skip endpoints that may train on requests.",
         label: "OpenRouter",
         api: Api::OpenAi,
         base_url: "https://openrouter.ai/api/v1",
@@ -108,6 +120,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "ollama",
+        description: "Models you run with Ollama on this computer or a server of your own. Requests go to the server at the chosen address; its models and configuration determine any onward use.",
         label: "Ollama (local)",
         api: Api::OpenAi,
         base_url: "http://localhost:11434/v1",
@@ -120,6 +133,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "custom",
+        description: "Any service or local server that speaks OpenAI's API. What happens to requests is up to the service at the chosen address.",
         label: "OpenAI-compatible",
         api: Api::OpenAi,
         base_url: "http://localhost:1234/v1",
@@ -132,6 +146,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "requesty",
+        description: "A UK gateway to hundreds of models, which can move to another service when one fails. It logs requests up to 30 days by default; you can turn that off for each key. Some upstreams train on requests on paid plans too; Requesty may also train on free-plan requests.",
         label: "Requesty",
         api: Api::OpenAi,
         base_url: "https://router.requesty.ai/v1",
@@ -144,6 +159,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "trustedrouter",
+        description: "A US gateway to models from many services, run on servers whose software can be checked independently. The gateway doesn't keep request content; each service behind it follows its own policy and may keep or train on requests.",
         label: "TrustedRouter",
         api: Api::OpenAi,
         base_url: "https://api.trustedrouter.com/v1",
@@ -156,6 +172,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "opper",
+        description: "A Swedish gateway to hundreds of models, built for keeping data in the EU. It doesn't store request content by default, but a model name without a route prefix may run outside the EU.",
         label: "Opper",
         api: Api::OpenAi,
         base_url: "https://api.opper.ai/v3/compat",
@@ -164,6 +181,60 @@ pub const PRESETS: &[Preset] = &[
         url_env: "",
         keyless: false,
         key_url: "https://platform.opper.ai",
+        login: false,
+    },
+    Preset {
+        id: "mistral",
+        description: "Mistral AI's own API, from France. Paid API requests aren't used for training by default; on a free account, turn training off under Privacy in the admin panel. Labs and Preview models may train regardless of that setting.",
+        label: "Mistral",
+        api: Api::OpenAi,
+        base_url: "https://api.mistral.ai/v1",
+        // Small 4 is generally available; Large 4 is a preview with different training terms.
+        model: "mistral-small-2603",
+        key_env: &["MISTRAL_API_KEY"],
+        url_env: "",
+        keyless: false,
+        key_url: "https://console.mistral.ai/api-keys",
+        login: false,
+    },
+    Preset {
+        id: "ollama-cloud",
+        description: "Open models that Ollama runs in its cloud, mainly in the United States and at times in Europe. Ollama says it doesn't store or log prompts and responses and doesn't train on them; it keeps usage metadata.",
+        label: "Ollama Cloud",
+        api: Api::OpenAi,
+        base_url: "https://ollama.com/v1",
+        // In the cloud catalog with tools; direct requests use the catalog's names, without `-cloud`.
+        model: "gpt-oss:120b",
+        key_env: &["OLLAMA_API_KEY"],
+        url_env: "",
+        keyless: false,
+        key_url: "https://ollama.com/settings/keys",
+        login: false,
+    },
+    Preset {
+        id: "bedrock",
+        description: crate::bedrock::PRIVACY,
+        label: "Amazon Bedrock Runtime",
+        api: Api::Converse,
+        base_url: "https://bedrock-runtime.us-east-1.amazonaws.com",
+        model: "us.amazon.nova-lite-v1:0",
+        key_env: &["AWS_BEARER_TOKEN_BEDROCK"],
+        url_env: "RUSTGIS_BEDROCK_URL",
+        keyless: false,
+        key_url: "https://console.aws.amazon.com/bedrock/home#/api-keys",
+        login: false,
+    },
+    Preset {
+        id: "bedrock-mantle",
+        description: crate::bedrock::PRIVACY,
+        label: "Amazon Bedrock Mantle",
+        api: Api::Mantle,
+        base_url: "https://bedrock-mantle.us-east-1.api.aws/v1",
+        model: "openai.gpt-oss-20b",
+        key_env: &["AWS_BEARER_TOKEN_BEDROCK"],
+        url_env: "RUSTGIS_BEDROCK_MANTLE_URL",
+        keyless: false,
+        key_url: "https://console.aws.amazon.com/bedrock/home#/api-keys",
         login: false,
     },
 ];
@@ -191,9 +262,67 @@ pub struct Config {
     /// Whether the catalog offers reasoning for the selected model (`Some(false)` also turns it off
     /// for a Chat Completions model that refused it alongside tools: see [`refuses_reasoning_with_tools`]).
     pub reasoning: Option<bool>,
+    /// How hard the model thinks, as the ChatGPT catalog names it; empty for [`DEFAULT_EFFORT`].
+    pub effort: String,
+    /// The efforts the catalog offers for the selected model; empty when it doesn't say.
+    pub efforts: Vec<String>,
+    /// OpenRouter routing excludes endpoints that collect request data by default.
+    pub openrouter_private: bool,
     /// Requested tool output token estimate (default 10,000); the 24,000-token hard limit still applies.
     pub tool_output_token_limit: usize,
+    /// When a run pauses to ask whether to go on ([`Config::pause_after`]).
+    pub pause: Pause,
 }
+
+/// The steps (replies that call tools) after which a run pauses when each request is billed.
+pub const METERED_STEPS: u32 = 50;
+
+/// The environment variable that sets when runs pause.
+pub const PAUSE_ENV: &str = "RUSTGIS_ASSISTANT_PAUSE_AFTER";
+
+/// The most steps a pause may be set to.
+pub const MAX_PAUSE: u32 = 10_000;
+
+/// When a run pauses to ask whether to go on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pause {
+    /// After [`METERED_STEPS`] where requests are billed, never on a plan or a local model.
+    #[default]
+    ByBilling,
+    Never,
+    /// After this many steps.
+    After(u32),
+}
+
+impl Pause {
+    /// The choice as the preferences keep it, and as `RUSTGIS_ASSISTANT_PAUSE_AFTER` gives it: a
+    /// number of steps, `off` or `default`. Anything else is the default too.
+    pub fn from_pref(text: Option<&str>) -> Pause {
+        match text.map(str::trim) {
+            Some("off") => Pause::Never,
+            Some(n) => n.parse().ok().filter(|n| (1..=MAX_PAUSE).contains(n)).map_or(Pause::ByBilling, Pause::After),
+            None => Pause::ByBilling,
+        }
+    }
+
+    /// Whether `text` is a choice [`Pause::from_pref`] reads, not one it falls back from.
+    pub fn understood(text: &str) -> bool {
+        matches!(text.trim(), "off" | "default") || Pause::from_pref(Some(text)) != Pause::ByBilling
+    }
+
+    /// The choice in the form the preferences keep.
+    pub fn to_pref(self) -> String {
+        match self {
+            // Not empty: an empty preference counts as unset, so the environment's would win.
+            Pause::ByBilling => "default".into(),
+            Pause::Never => "off".into(),
+            Pause::After(n) => n.to_string(),
+        }
+    }
+}
+
+/// The reasoning effort on a ChatGPT plan unless another is chosen.
+pub const DEFAULT_EFFORT: &str = "medium";
 
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -202,6 +331,23 @@ impl std::fmt::Debug for Config {
 }
 
 impl Config {
+    /// The effort requests ask for: the one chosen where the model takes it, else the default, else
+    /// the first it takes.
+    pub fn effort_sent(&self) -> &str {
+        // A catalog that doesn't say takes the default alone: another might be refused.
+        let takes = |e: &str| (self.efforts.is_empty() && e == DEFAULT_EFFORT) || self.efforts.iter().any(|x| x == e);
+        match self.effort.trim() {
+            chosen if takes(chosen) => chosen,
+            _ if takes(DEFAULT_EFFORT) => DEFAULT_EFFORT,
+            _ => self.efforts.first().map_or(DEFAULT_EFFORT, String::as_str),
+        }
+    }
+
+    /// Whether an effort was asked for that isn't sent, because the model doesn't list it.
+    pub fn effort_dropped(&self) -> bool {
+        self.login() && self.reasoning != Some(false) && !self.effort.trim().is_empty() && self.effort.trim() != self.effort_sent()
+    }
+
     /// The preset's defaults, with a key and base URL from the environment where set. A sign-in
     /// provider's account is not read here: its tokens are in the system keychain, which may block
     /// (`chatgpt::load_any`, then [`Config::sign_in`]).
@@ -210,6 +356,12 @@ impl Config {
         let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let key = p.key_env.iter().find_map(|k| env(k)).unwrap_or_default();
         let mut base_url = if p.url_env.is_empty() { None } else { env(p.url_env) }.unwrap_or_else(|| p.base_url.to_string());
+        if crate::bedrock::selected(p.id)
+            && env(p.url_env).is_none()
+            && let Some(region) = env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION"))
+        {
+            base_url = p.base_url.replace("us-east-1", &region);
+        }
         // `OLLAMA_BASE_URL` names the server, not its OpenAI-compatible API.
         if p.id == "ollama" && !base_url.trim_end_matches('/').ends_with("/v1") {
             base_url = format!("{}/v1", base_url.trim_end_matches('/'));
@@ -223,10 +375,29 @@ impl Config {
             client_id: String::new(),
             session: String::new(),
             reasoning: None,
+            effort: env("RUSTGIS_ASSISTANT_EFFORT").unwrap_or_default(),
+            efforts: Vec::new(),
+            openrouter_private: env("RUSTGIS_OPENROUTER_DATA_COLLECTION").as_deref() != Some("allow"),
             tool_output_token_limit: env("RUSTGIS_ASSISTANT_TOOL_OUTPUT_TOKEN_LIMIT")
                 .and_then(|s| s.parse().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(crate::tools::DEFAULT_OUTPUT_TOKENS),
+            pause: Pause::from_pref(env(PAUSE_ENV).as_deref()),
+        }
+    }
+
+    /// Whether each request is billed: not those on a ChatGPT plan, nor to a server on this
+    /// computer or its network.
+    pub fn metered(&self) -> bool {
+        !self.login() && !local_url(&self.base_url)
+    }
+
+    /// The steps after which a run pauses to ask whether to go on; `None` for never.
+    pub fn pause_after(&self) -> Option<u32> {
+        match self.pause {
+            Pause::ByBilling => self.metered().then_some(METERED_STEPS),
+            Pause::Never => None,
+            Pause::After(n) => Some(n.max(1)),
         }
     }
 
@@ -254,6 +425,12 @@ impl Config {
         preset(&self.provider).is_some_and(|p| p.login)
     }
 
+    /// Bedrock model discovery needs a trusted address and credentials even
+    /// while the user is still choosing a model.
+    pub fn models_missing(&self) -> Option<&'static str> {
+        if crate::bedrock::selected(&self.provider) { crate::bedrock::checked_endpoint(self, false).err() } else { None }
+    }
+
     /// Why this configuration can't be used yet, if it can't.
     pub fn missing(&self) -> Option<&'static str> {
         let keyless = preset(&self.provider).is_some_and(|p| p.keyless);
@@ -263,6 +440,8 @@ impl Config {
             Some("Enter the provider's address.")
         } else if self.key.trim().is_empty() && self.login() {
             Some("Sign in with your ChatGPT account.")
+        } else if crate::bedrock::selected(&self.provider) {
+            crate::bedrock::checked_endpoint(self, true).err()
         } else if self.key.trim().is_empty() && !keyless {
             Some("Enter an API key.")
         } else {
@@ -274,6 +453,9 @@ impl Config {
         self.base_url.trim().trim_end_matches('/')
     }
 }
+
+/// OpenRouter-only routing preference; missing values keep the privacy filter enabled.
+pub const OPENROUTER_PRIVATE_PREF: &str = "assistant_openrouter_private";
 
 /// The desktop preference naming the provider it uses (`prefs.json`).
 pub const PROVIDER_PREF: &str = "assistant_provider";
@@ -302,9 +484,28 @@ pub fn saved_provider(prefs: &Map<String, Value>) -> Option<&'static str> {
 }
 
 /// The first key-using provider whose API key `config` finds (the environment's, for
-/// `Config::from_env`). A sign-in is chosen, not assumed.
+/// `Config::from_env`). A sign-in is chosen, not assumed, and so is Ollama Cloud: its
+/// `OLLAMA_API_KEY` is often set where only a local Ollama server runs, and alone it must not send
+/// requests to ollama.com instead. Likewise, a Bedrock key shared by two
+/// services never chooses either of them on its own.
 pub fn first_keyed(config: impl Fn(&str) -> Config) -> Option<&'static str> {
-    PRESETS.iter().find(|p| !p.login && !config(p.id).key.is_empty()).map(|p| p.id)
+    PRESETS
+        .iter()
+        .find(|p| !p.login && p.id != "ollama-cloud" && !crate::bedrock::selected(p.id) && !config(p.id).key.is_empty())
+        .map(|p| p.id)
+}
+
+/// Whether the web app can use the provider: a sign-in needs a server on this computer,
+/// ollama.com refuses requests from web pages (its CORS preflight), and the native Bedrock
+/// transport is unavailable here.
+pub fn works_in_browser(p: &Preset) -> bool {
+    !p.login && p.id != "ollama-cloud" && !crate::bedrock::selected(p.id)
+}
+
+/// Whether a saved or environment choice of provider can be used: one that exists and, in the web
+/// app (`web`), [`works_in_browser`]. A choice that can't falls back to the default.
+pub fn usable_choice(id: &str, web: bool) -> bool {
+    preset(id).is_some_and(|p| !web || works_in_browser(p))
 }
 
 /// The provider a command-line run uses: the explicit choice, then the environment's choice, then
@@ -353,8 +554,8 @@ pub struct HttpRequest {
 
 /// The response headers the assistant reads and keeps: retry hints and request ids. No others
 /// are stored (cookies and the like never are).
-pub const KEPT_HEADERS: [&str; 6] =
-    ["retry-after", "retry-after-ms", "x-request-id", "openai-request-id", "x-oai-request-id", "request-id"];
+pub const KEPT_HEADERS: [&str; 7] =
+    ["retry-after", "retry-after-ms", "x-request-id", "openai-request-id", "x-oai-request-id", "request-id", "x-amzn-requestid"];
 
 /// What came back.
 #[derive(Clone, PartialEq)]
@@ -375,7 +576,7 @@ impl HttpResponse {
 
     /// The provider's id for this request, for support requests.
     pub fn request_id(&self) -> Option<&str> {
-        ["x-request-id", "openai-request-id", "x-oai-request-id", "request-id"].into_iter().find_map(|h| self.header(h))
+        ["x-request-id", "openai-request-id", "x-oai-request-id", "request-id", "x-amzn-requestid"].into_iter().find_map(|h| self.header(h))
     }
 }
 
@@ -401,7 +602,11 @@ pub fn retry_delay(resp: &Result<HttpResponse, crate::Error>, attempt: u32) -> O
     let r = match resp {
         Ok(r) => r,
         // The diagnostic text is independent of transport classification.
-        Err(e) => return (e.transport == Some(crate::error::TransportFailure::Connection)).then_some(backoff),
+        Err(e) => {
+            let transient = e.shape == "bedrock_stream_start"
+                && matches!(e.code.as_deref(), Some("throttlingException" | "serviceUnavailableException" | "internalServerException"));
+            return (transient || e.transport == Some(crate::error::TransportFailure::Connection)).then_some(backoff);
+        }
     };
     if !matches!(r.status, 408 | 429 | 500 | 502 | 503 | 504 | 529) {
         return None;
@@ -471,23 +676,6 @@ fn date_delay(at: i64, now: Option<i64>) -> f64 {
     now.map_or(f64::INFINITY, |now| at.saturating_sub(now).max(0) as f64)
 }
 
-#[cfg(test)]
-mod retry_clock_tests {
-    #[test]
-    fn a_date_that_does_not_exist_is_not_a_wait() {
-        // 31 February once rolled over to 3 March.
-        assert_eq!(super::http_date_wait("Sun, 31 Feb 2030 00:00:00 GMT"), None);
-    }
-
-    #[test]
-    fn missing_clock_never_shortens_a_valid_http_date_wait() {
-        assert!(super::date_delay(1000, None).is_infinite());
-        assert_eq!(super::date_delay(1000, Some(998)), 2.0);
-        assert_eq!(super::date_delay(1000, Some(1002)), 0.0);
-        assert!(super::date_delay(1000, Some(1)) > 120.0);
-    }
-}
-
 /// Seconds since 1970 now, where there is a clock to read (not in the browser).
 fn now_unix() -> Option<i64> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -509,7 +697,9 @@ pub const MAX_STREAM: usize = 64 << 20;
 
 /// The largest reply to read for `req`: [`MAX_STREAM`] when it asks for an event stream.
 pub fn reply_limit(req: &HttpRequest) -> usize {
-    let stream = req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/event-stream"));
+    let stream = req.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("accept") && (v.contains("text/event-stream") || v.contains("application/vnd.amazon.eventstream"))
+    });
     if stream { MAX_STREAM } else { MAX_RESPONSE }
 }
 
@@ -528,9 +718,18 @@ pub fn allowed_url(url: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    if https {
-        return true;
-    }
+    https || local_authority(authority)
+}
+
+/// Whether `url` is a server on this computer or the local network.
+fn local_url(url: &str) -> bool {
+    let url = url.trim();
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    rest.and_then(|r| r.split(['/', '?', '#']).next()).is_some_and(|a| !a.contains('@') && local_authority(a))
+}
+
+/// Whether an address's host (and port) is this computer or the local network.
+fn local_authority(authority: &str) -> bool {
     let host = if let Some(v6) = authority.strip_prefix('[') {
         v6.split(']').next().unwrap_or("")
     } else {
@@ -580,12 +779,70 @@ pub struct ToolResult {
     pub name: String,
     pub content: String,
     pub error: bool,
+    /// Pictures the call gave back (`view_map`), sent after its text.
+    pub images: Vec<ToolImage>,
+}
+
+/// A PNG a tool gave back, with its size in pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ToolImage {
+    /// What stands in its place once it's no longer sent.
+    pub fn caption(&self) -> String {
+        format!("map image, {} × {}, no longer attached", self.width, self.height)
+    }
+
+    pub(crate) fn base64(&self) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(&self.png)
+    }
+
+    fn data_url(&self) -> String {
+        format!("data:image/png;base64,{}", self.base64())
+    }
+}
+
+/// The images of `rs`, as one user message's content: a line naming each call, then its image.
+/// Chat Completions and Responses take images only from the user.
+fn images_message(rs: &[ToolResult], text: &str, image: impl Fn(&ToolImage) -> Value) -> Option<Value> {
+    let parts: Vec<Value> = rs
+        .iter()
+        .flat_map(|r| r.images.iter().map(move |i| (r, i)))
+        .flat_map(|(r, i)| [json!({"type": text, "text": format!("Image from {} (call {}):", r.name, r.id)}), image(i)])
+        .collect();
+    (!parts.is_empty()).then(|| json!({"role": "user", "content": parts}))
+}
+
+/// A user turn's content in a provider's parts: each picture after a line naming it, then the
+/// text (left out when empty and there are pictures: providers refuse an empty text part).
+pub(crate) fn user_parts(
+    text: &str,
+    pictures: &[Picture],
+    text_part: impl Fn(&str) -> Value,
+    image_part: impl Fn(&Picture) -> Value,
+) -> Vec<Value> {
+    let mut parts = Vec::new();
+    for (i, p) in pictures.iter().enumerate() {
+        let name = crate::compact::escape_user(&p.name);
+        parts.push(text_part(&format!("Picture {} the user attached: {name} ({} × {})", i + 1, p.width, p.height)));
+        parts.push(image_part(p));
+    }
+    if !text.is_empty() || parts.is_empty() {
+        parts.push(text_part(text));
+    }
+    parts
 }
 
 /// One turn of the conversation, in no provider's format.
 #[derive(Clone, Debug)]
 pub enum Turn {
-    User(String),
+    /// The user's message, and the pictures they attached to it ([`crate::attach`]).
+    User(String, Vec<Picture>),
     Assistant {
         text: String,
         calls: Vec<ToolCall>,
@@ -624,6 +881,10 @@ impl Note {
 
 /// Every [`Note`] template RustGIS writes (the interface's catalogs translate each).
 pub const NOTE_TEMPLATES: &[&str] = &[
+    "An export finished after its run ended: {result}",
+    "The reply contains {count} content parts of type {kind} that aren't displayed.",
+    "The reply contains {count} content parts of {types} further type(s) that aren't displayed.",
+    "OpenRouter found no endpoint matching your data policy. Check Private routing in the Assistant's OpenRouter settings (under Advanced on the desktop) or your OpenRouter privacy settings.",
     "The reply reached its length limit.",
     "The provider's content filter stopped the reply.",
     "The reply stopped early ({reason}).",
@@ -636,7 +897,27 @@ pub const NOTE_TEMPLATES: &[&str] = &[
     "The provider returned HTTP {status}; trying again in {seconds} s.",
     "The connection failed; trying again in {seconds} s.",
     "The model sent an empty reply; ask again, or try another model.",
-    "Stopped after {steps} steps; say \"continue\" to go on.",
+    "The model doesn't read images: the map's pictures go to it as their captions, and view_map is off for it.",
+    "This Bedrock model receives captions for earlier map pictures. You can still attach user pictures on compatible models.",
+    "This model doesn't read images: the pictures go to it as their names only. Pick a model that reads images to show them.",
+    "A message takes at most {most} pictures: {names} left out.",
+    "Attached {name}, sent at {size} (from {from}).",
+    "Attached {name} ({size}).",
+    "{name}: a picture can be at most {limit} MiB",
+    "{name}: a picture must be a PNG, JPEG or WebP file",
+    "{name}: a picture can be at most {limit} pixels a side",
+    "{name}: the picture can't be read ({why})",
+    "{name}: the picture's pixels don't match its size",
+    "{name}: the picture is empty",
+    "{name}: the picture can't be read: its decoder failed",
+    "{name}: the picture wasn't read: the system refused a thread to read it on; attach it again",
+    "{name}: the picture needs more than {limit} MiB to read",
+    "Pictures you attached don't go to a subagent: it gets the task's text only.",
+    "Pictures you attached don't go to {agent}: it gets the task's text only.",
+    "{name}: the picture can't be encoded ({why})",
+    "{name}: the picture is too heavy to send, even drawn small",
+    "Paused after {steps} steps.",
+    "Paused: the same action failed {n} times ({action}).",
     "Stopped.",
 ];
 
@@ -669,16 +950,90 @@ impl std::fmt::Display for Note {
     }
 }
 
+/// Set by [`gemini_assembled`] on counts that output came after: they leave that output out.
+const STALE_USAGE: &str = "rustgisStale";
+
+/// The tokens a request took, as the provider counts them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// What was sent, cached or not.
+    pub input: u64,
+    /// What came back, reasoning included.
+    pub output: u64,
+    /// Some of the requests counted didn't say what they took: the counts are less than it was.
+    pub partial: bool,
+}
+
+impl Usage {
+    /// The counts in a reply, in whichever API's form it has them. `None` when it has none.
+    fn of(reply: &Value) -> Option<Usage> {
+        // A count given but unreadable makes the total short, as one not given does.
+        let mut unread = false;
+        // Gemini counts that output came after leave it out.
+        let stale = reply.get("usageMetadata").and_then(|u| u.get(STALE_USAGE)) == Some(&Value::Bool(true));
+        let mut count = |v: &Value, key: &str| match v.get(key) {
+            None | Some(Value::Null) => None,
+            Some(n) => {
+                let n = n.as_u64();
+                unread |= n.is_none();
+                n
+            }
+        };
+        let (input, output) = match (reply.get("usage"), reply.get("usageMetadata")) {
+            (Some(u), _) if u.is_object() => {
+                // One spelling a side, never two added: Anthropic's input_tokens leaves out what
+                // the cache read and wrote, which are added to it; else OpenAI's prompt_tokens.
+                let input = match count(u, "input_tokens") {
+                    Some(n) => Some(
+                        ["cache_read_input_tokens", "cache_creation_input_tokens"]
+                            .iter()
+                            .filter_map(|k| count(u, k))
+                            .fold(n, u64::saturating_add),
+                    ),
+                    None => count(u, "prompt_tokens"),
+                };
+                let output = count(u, "output_tokens").or_else(|| count(u, "completion_tokens"));
+                (input, output)
+            }
+            (_, Some(u)) => {
+                let input = count(u, "promptTokenCount");
+                let output = match (count(u, "candidatesTokenCount"), count(u, "thoughtsTokenCount")) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+                };
+                (input, output)
+            }
+            _ => return None,
+        };
+        // One count without the other is a total that is short, not a zero.
+        (input.is_some() || output.is_some()).then(|| Usage {
+            input: input.unwrap_or(0),
+            output: output.unwrap_or(0),
+            partial: input.is_none() || output.is_none() || unread || stale,
+        })
+    }
+
+    pub(crate) fn add(&mut self, more: Usage) {
+        self.input = self.input.saturating_add(more.input);
+        self.output = self.output.saturating_add(more.output);
+        self.partial |= more.partial;
+    }
+}
+
 /// A reply read from the provider.
 #[derive(Clone, Debug)]
 pub struct Reply {
     pub text: String,
     pub calls: Vec<ToolCall>,
     pub native: Value,
+    /// Nonfatal diagnostics about content the interface cannot display.
+    pub notes: Vec<Note>,
     /// Why the reply stopped early (length limit, a refusal), if it did.
     pub cut: Option<Note>,
     /// A failed terminal response accompanying partial text.
     pub failure: Option<Error>,
+    /// The tokens it took, if the provider says.
+    pub usage: Option<Usage>,
 }
 
 /// Replies may be long (tables, explanations) but are never documents.
@@ -687,7 +1042,8 @@ const MAX_TOKENS: u32 = 16_000;
 /// The request asking the model for its next turn.
 pub fn chat_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDef]) -> HttpRequest {
     match cfg.api() {
-        Api::OpenAi => openai_request(cfg, system, turns, tools),
+        Api::Converse => crate::bedrock::converse(cfg, system, turns, tools),
+        Api::OpenAi | Api::Mantle => openai_request(cfg, system, turns, tools),
         Api::Responses => responses_request(cfg, system, turns, tools),
         Api::Anthropic => anthropic_request(cfg, system, turns, tools),
         Api::Gemini => gemini_request(cfg, system, turns, tools),
@@ -709,7 +1065,8 @@ pub fn parse_reply(api: Api, resp: &HttpResponse) -> Result<Reply, Error> {
 fn parse_reply_inner(api: Api, resp: &HttpResponse) -> Result<Reply, Error> {
     let parse = match api {
         Api::Responses => return responses_reply(resp),
-        Api::OpenAi => openai_reply,
+        Api::OpenAi | Api::Converse => |v: &Value| openai_reply(v, false),
+        Api::Mantle => |v: &Value| openai_reply(v, true),
         Api::Anthropic => anthropic_reply,
         Api::Gemini => gemini_reply,
     };
@@ -724,7 +1081,12 @@ fn parse_reply_inner(api: Api, resp: &HttpResponse) -> Result<Reply, Error> {
         e.request_id = resp.request_id().map(str::to_string);
         return Err(e);
     }
-    parse(&v).map_err(Error::from)
+    let usage = Usage::of(&v);
+    let mut reply = parse(&v)?;
+    if api == Api::Converse {
+        reply.native = v["converseContent"].clone();
+    }
+    Ok(Reply { usage, ..reply })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -739,7 +1101,7 @@ fn assembled(api: Api, body: &[u8]) -> Option<Value> {
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         return serde_json::from_str(trimmed).ok();
     }
-    let events = sse_events(&text);
+    let events = sse_events(&text, api == Api::Mantle);
     if events.is_empty() {
         return None;
     }
@@ -755,7 +1117,7 @@ fn assembled(api: Api, body: &[u8]) -> Option<Value> {
         );
     }
     Some(match api {
-        Api::OpenAi => openai_assembled(&events),
+        Api::OpenAi | Api::Mantle | Api::Converse => openai_assembled(&events, api == Api::Mantle),
         Api::Anthropic => anthropic_assembled(&events),
         Api::Gemini => gemini_assembled(&events),
         // Read event by event by its own parser.
@@ -769,7 +1131,7 @@ fn assembled(api: Api, body: &[u8]) -> Option<Value> {
 fn stream_ended(api: Api, text: &str, events: &[Value]) -> bool {
     let set = |v: Option<&Value>| v.is_some_and(|v| !v.is_null());
     match api {
-        Api::OpenAi => {
+        Api::OpenAi | Api::Mantle | Api::Converse => {
             text.lines().any(|l| l.strip_prefix("data:").map(str::trim) == Some("[DONE]"))
                 || events
                     .iter()
@@ -786,19 +1148,45 @@ fn stream_ended(api: Api, text: &str, events: &[Value]) -> bool {
 }
 
 /// Chat Completions chunks: content and reasoning deltas, and calls whose arguments come in
-/// pieces, by index.
-fn openai_assembled(events: &[Value]) -> Value {
-    let (mut content, mut reasoning, mut finish) = (String::new(), String::new(), Value::Null);
-    let mut calls: Vec<(String, String, String)> = Vec::new();
+/// pieces, by index. `strict` (Bedrock Mantle) answers a stream error instead of clamping an index
+/// past the 256 slots or skipping an arguments piece that isn't a string.
+fn openai_assembled(events: &[Value], strict: bool) -> Value {
+    let (mut content, mut reasoning, mut finish) = (Value::Null, String::new(), Value::Null);
+    let mut calls: Vec<(String, String, String, bool)> = Vec::new();
+    // The last chunk's, which has no choices.
+    let usage = events.iter().rev().find_map(|e| e.get("usage").filter(|u| u.is_object()));
     for e in events {
         for choice in e.get("choices").and_then(Value::as_array).into_iter().flatten() {
             let delta = choice.get("delta").unwrap_or(&Value::Null);
-            content.push_str(delta.get("content").and_then(Value::as_str).unwrap_or(""));
+            if let Some(next) = delta.get("content").filter(|v| !v.is_null() && v.as_str() != Some("")) {
+                match (&mut content, next) {
+                    (Value::String(text), Value::String(more)) => text.push_str(more),
+                    (Value::Array(parts), Value::Array(more)) => parts.extend(more.iter().cloned()),
+                    (Value::Array(parts), Value::String(text)) => parts.push(json!({"type":"text", "text":text})),
+                    (Value::String(text), Value::Array(parts)) => {
+                        let mut all = vec![json!({"type":"text", "text":text})];
+                        all.extend(parts.iter().cloned());
+                        content = json!(all);
+                    }
+                    (Value::Null, Value::String(_) | Value::Array(_)) => content = next.clone(),
+                    _ => {}
+                }
+            }
             reasoning.push_str(delta.get("reasoning_content").and_then(Value::as_str).unwrap_or(""));
             for tc in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
                 let id = tc.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
                 // By its index; without one (some local servers), a new id starts a new call.
-                let i = match tc.get("index").and_then(Value::as_u64) {
+                let index = tc.get("index").and_then(Value::as_u64);
+                // Strict: an index past the 256 slots, or one that isn't a JSON integer from 0 up
+                // (`1.0` neither), fails the reply instead of sharing slot 255 or the last call
+                // (`null` counts as no index).
+                if strict
+                    && tc.get("index").is_some_and(|v| !v.is_null())
+                    && !matches!(index.and_then(|i| usize::try_from(i).ok()), Some(i) if i < 256)
+                {
+                    return json!({"error":{"message":"Invalid Bedrock Mantle stream event."}});
+                }
+                let i = match index {
                     Some(i) => usize::try_from(i).unwrap_or(0).min(255),
                     None => match (id, calls.last()) {
                         // A call whose id comes after its first piece is still that call.
@@ -811,6 +1199,7 @@ fn openai_assembled(events: &[Value]) -> Value {
                     calls.push(Default::default());
                 }
                 if let Some(c) = calls.get_mut(i) {
+                    c.3 = true;
                     if let Some(id) = id {
                         c.0 = id.to_string();
                     }
@@ -818,7 +1207,12 @@ fn openai_assembled(events: &[Value]) -> Value {
                     if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str).filter(|_| c.1.is_empty()) {
                         c.1.push_str(name);
                     }
-                    c.2.push_str(tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or(""));
+                    match tc.pointer("/function/arguments") {
+                        Some(Value::String(piece)) => c.2.push_str(piece),
+                        Some(_) if strict => return json!({"error":{"message":"Invalid Bedrock Mantle stream event."}}),
+                        // Not a string: read as an empty piece, as before.
+                        Some(_) | None => {}
+                    }
                 }
             }
             if let Some(f) = choice.get("finish_reason").filter(|f| !f.is_null()) {
@@ -826,19 +1220,25 @@ fn openai_assembled(events: &[Value]) -> Value {
             }
         }
     }
-    let mut message = json!({"role": "assistant", "content": if content.is_empty() { Value::Null } else { json!(content) }});
-    // Slots no piece named (a stray index) are no call.
-    calls.retain(|c| !c.1.is_empty());
+    // Empty-text deltas are never stored, but an all-empty array (`"content": []`) is: it is no
+    // content, and replayed as `[]` it would ride along in every later request.
+    if content.as_str() == Some("") || content.as_array().is_some_and(Vec::is_empty) {
+        content = Value::Null;
+    }
+    let mut message = json!({"role": "assistant", "content": content});
+    // Slots no piece named (a stray index) are no call; Mantle keeps touched slots so
+    // incomplete calls fail batch validation instead of being dropped silently.
+    calls.retain(|c| if strict { c.3 } else { !c.1.is_empty() });
     if !calls.is_empty() {
         message["tool_calls"] = calls
             .into_iter()
-            .map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}))
+            .map(|(id, name, args, _)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}))
             .collect();
     }
     if !reasoning.is_empty() {
         message["reasoning_content"] = json!(reasoning);
     }
-    json!({"choices": [{"finish_reason": finish, "message": message}]})
+    json!({"choices": [{"finish_reason": finish, "message": message}], "usage": usage})
 }
 
 /// Anthropic events: content blocks started, extended by deltas (text, tool input JSON,
@@ -886,6 +1286,14 @@ fn anthropic_assembled(events: &[Value]) -> Value {
                 for (k, v) in e.get("delta").and_then(Value::as_object).into_iter().flatten() {
                     message[k] = v.clone();
                 }
+                // The counts at the end replace those of the start, kind by kind.
+                // Unreadable ones too, so the reading of them says the total is short.
+                for (k, v) in e.get("usage").and_then(Value::as_object).into_iter().flatten() {
+                    if !message["usage"].is_object() {
+                        message["usage"] = json!({});
+                    }
+                    message["usage"][k] = v.clone();
+                }
             }
             _ => {}
         }
@@ -914,6 +1322,26 @@ fn gemini_assembled(events: &[Value]) -> Value {
     let mut parts: Vec<Value> = Vec::new();
     let mut finish = Value::Null;
     let mut feedback = Value::Null;
+    // The last counts given; a chunk without a count (null, `{}`, only nulls) doesn't hide them.
+    // Output that comes after them isn't in them, and a later count that can't be read is missing
+    // from them, so the total is then short.
+    let counted =
+        events.iter().rposition(|e| e.get("usageMetadata").and_then(Value::as_object).is_some_and(|u| u.values().any(Value::is_u64)));
+    let usage = counted.and_then(|i| events.get(i)).and_then(|e| e.get("usageMetadata")).cloned().map(|mut u| {
+        let later = events.get(counted.map_or(0, |i| i + 1)..).unwrap_or_default();
+        let more = later.iter().any(|e| e.pointer("/candidates/0/content/parts").and_then(Value::as_array).is_some_and(|p| !p.is_empty()));
+        // A later count given but unreadable makes the total short too, as it would in that chunk.
+        let unreadable = later.iter().any(|e| {
+            ["promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount"]
+                .iter()
+                .any(|k| e.pointer(&format!("/usageMetadata/{k}")).is_some_and(|v| !v.is_null() && !v.is_u64()))
+        });
+        let more = more || unreadable;
+        if let (true, Some(o)) = (more, u.as_object_mut()) {
+            o.insert(STALE_USAGE.into(), Value::Bool(true));
+        }
+        u
+    });
     for e in events {
         if let Some(f) = e.get("promptFeedback") {
             feedback = f.clone();
@@ -927,7 +1355,7 @@ fn gemini_assembled(events: &[Value]) -> Value {
     if parts.is_empty() && finish.is_null() {
         return json!({"promptFeedback": feedback});
     }
-    json!({"candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": finish}]})
+    json!({"candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": finish}], "usageMetadata": usage})
 }
 
 /// A streamed reply's text so far, for showing while it arrives (what runs is read from the
@@ -966,7 +1394,7 @@ impl StreamPreview {
             self.text.push_str(&self.delta(&v));
             // Previews stay small: the whole reply is read separately.
             if self.text.len() > MAX_RESPONSE {
-                let cut = (0..=MAX_RESPONSE).rev().find(|i| self.text.is_char_boundary(*i)).unwrap_or(0);
+                let cut = self.text.floor_char_boundary(MAX_RESPONSE);
                 self.text.truncate(cut);
             }
         }
@@ -982,11 +1410,13 @@ impl StreamPreview {
         self.text.len() > before
     }
 
+    /// Extracts visible text from one event. Native thinking and signatures are assembled by
+    /// the completed-response parser rather than streamed into the answer.
     fn delta(&self, v: &Value) -> String {
         let s = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or("").to_string();
         match self.api {
             Api::Responses if v.get("type").and_then(Value::as_str) == Some("response.output_text.delta") => s("/delta"),
-            Api::OpenAi => s("/choices/0/delta/content"),
+            Api::OpenAi | Api::Mantle | Api::Converse => openai_content_text(v.pointer("/choices/0/delta/content")),
             Api::Anthropic if s("/delta/type") == "text_delta" => s("/delta/text"),
             Api::Gemini => v
                 .pointer("/candidates/0/content/parts")
@@ -1031,12 +1461,28 @@ fn header(k: &str, v: &str) -> (String, String) {
 // ---------------------------------------------------------------------------------------------
 // OpenAI Chat Completions
 
+/// Builds streamed Chat Completions with OpenRouter privacy filtering and Mistral call identifiers.
 fn openai_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDef]) -> HttpRequest {
     let mut messages = vec![json!({"role": "system", "content": system})];
     for t in turns {
         match t {
-            Turn::User(text) => messages.push(json!({"role": "user", "content": text})),
-            Turn::Assistant { native: Some((Api::OpenAi, m)), .. } => messages.push(m.clone()),
+            Turn::User(text, pictures) if pictures.is_empty() => messages.push(json!({"role": "user", "content": text})),
+            Turn::User(text, pictures) => messages.push(json!({"role": "user", "content": user_parts(
+                text,
+                pictures,
+                |t| json!({"type": "text", "text": t}),
+                |p| json!({"type": "image_url", "image_url": {"url": p.data_url()}}),
+            )})),
+            Turn::Assistant { native: Some((api @ (Api::OpenAi | Api::Mantle), m)), .. } if *api == cfg.api() => {
+                let mut message = m.clone();
+                // Mistral thinking/signature blocks are not valid assistant content for other
+                // compatible APIs. Keep the original turn; send only its visible text there.
+                if cfg.provider != "mistral" && message.get("content").is_some_and(Value::is_array) {
+                    let text = openai_content_text(message.get("content"));
+                    message["content"] = if text.is_empty() { Value::Null } else { json!(text) };
+                }
+                messages.push(message);
+            }
             Turn::Assistant { text, calls, .. } => {
                 let mut m = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
                 if !calls.is_empty() {
@@ -1051,14 +1497,26 @@ fn openai_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDef])
                 for r in rs {
                     messages.push(json!({"role": "tool", "tool_call_id": r.id, "content": r.content}));
                 }
+                messages.extend(images_message(rs, "text", |i| json!({"type": "image_url", "image_url": {"url": i.data_url()}})));
             }
         }
+    }
+    if cfg.provider == "mistral" {
+        mistral_call_ids(&mut messages);
     }
     let tools: Vec<Value> = tools
         .iter()
         .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}))
         .collect();
     let mut body = json!({"model": cfg.model.trim(), "messages": messages, "stream": true});
+    // OpenAI counts a stream's tokens only when asked. Other servers aren't: some refuse fields
+    // they don't know.
+    if cfg.provider == "openai" && preset("openai").is_some_and(|p| cfg.base() == p.base_url) {
+        body["stream_options"] = json!({"include_usage": true});
+    }
+    if cfg.provider == "openrouter" && cfg.openrouter_private {
+        body["provider"] = json!({"data_collection": "deny"});
+    }
     // Some servers refuse an empty tool list.
     if !tools.is_empty() {
         body["tools"] = json!(tools);
@@ -1066,6 +1524,13 @@ fn openai_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDef])
         if cfg.reasoning == Some(false) {
             body["reasoning_effort"] = json!("none");
         }
+    }
+    if cfg.provider == "bedrock-mantle" {
+        body["stream"] = json!(crate::bedrock::streaming());
+        if body["stream"] == true {
+            body["stream_options"] = json!({"include_usage":true});
+        }
+        return crate::bedrock::request(cfg, json_body(&body));
     }
     let mut headers = vec![header("Content-Type", "application/json"), header("Accept", "text/event-stream")];
     if !cfg.key.trim().is_empty() {
@@ -1081,33 +1546,155 @@ pub fn refuses_reasoning_with_tools(e: &Error) -> bool {
     e.status == Some(400) && (e.param.as_deref() == Some("reasoning_effort") || e.detail.to_lowercase().contains("reasoning_effort"))
 }
 
-fn openai_reply(v: &Value) -> Result<Reply, String> {
+/// Mistral requires nine alphanumeric characters for call ids. Rewrite both sides only on the
+/// outgoing copy, including native messages from another OpenAI-compatible provider. Picture
+/// captions keep original ids as provenance; API call/result references use the mapped ids. Ordinals
+/// avoid truncation/hash collisions; a request cannot hold 16^9 distinct calls in memory.
+/// Format requirement: <https://huggingface.co/mistralai/Mistral-Large-Instruct-2407>.
+fn mistral_call_ids(messages: &mut [Value]) {
+    let mut ids = std::collections::BTreeMap::<String, String>::new();
+    for message in messages {
+        for call in message.get_mut("tool_calls").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(id) = call.get_mut("id").filter(|id| id.is_string()) {
+                let next = format!("{:09x}", ids.len());
+                let mapped = ids.entry(id.as_str().unwrap_or_default().to_string()).or_insert(next);
+                *id = json!(mapped);
+            }
+        }
+        if let Some(id) = message.get_mut("tool_call_id").filter(|id| id.is_string()) {
+            let next = format!("{:09x}", ids.len());
+            let mapped = ids.entry(id.as_str().unwrap_or_default().to_string()).or_insert(next);
+            *id = json!(mapped);
+        }
+    }
+}
+
+/// Whether the provider refused a request for the images in it (a model or server that doesn't
+/// read them). Asked only of a request that carried images. The error names images as a word
+/// (not "vision" in "revision") and says they aren't taken: not supported, or no image input
+/// (Ollama's "missing data required for image input", vLLM's "not a multimodal model" and, for a
+/// server started with `--limit-mm-per-prompt` at 0 images, "At most 0 image(s) may be provided in
+/// one prompt", OpenAI's "image_url is only supported by certain models", "Images are not
+/// supported by this model").
+/// An error about one image, its format, decoding, size or fetching, or one that asks to retry
+/// ("Error processing image_url; please retry", "image decoder does not support WebP") is not
+/// a refusal: the model reads images, and the picture is what failed.
+pub fn refuses_images(e: &Error) -> bool {
+    let detail = e.detail.to_lowercase();
+    let words: Vec<&str> = detail.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).collect();
+    let names_images = words.iter().any(|w| matches!(*w, "image" | "images" | "image_url" | "vision" | "multimodal" | "multi-modal"));
+    let refused = [
+        "not supported",
+        "does not support",
+        "doesn't support",
+        "is only supported by",
+        "unknown variant",
+        "image input",
+        "not a multimodal",
+        "not multimodal",
+        "at most 0 image",
+    ]
+    .iter()
+    .any(|p| detail.contains(p));
+    let about_one_image = ["format", "decod", "corrupt", "invalid image", "too large", "size", "dimension", "retry", "download", "fetch"]
+        .iter()
+        .any(|p| detail.contains(p));
+    matches!(e.status, Some(400 | 404 | 415 | 422 | 500)) && names_images && refused && !about_one_image
+}
+
+/// Visible text from Chat Completions string content or typed blocks. Thinking/signatures stay
+/// in the native message for replay; they never become the displayed answer or stream preview.
+fn openai_content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// Counts unsupported display parts once per type. Thinking is native replay metadata;
+/// other non-text parts remain native too, but their omission from the answer must be visible.
+fn openai_content_notes(content: Option<&Value>) -> Vec<Note> {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for part in content.and_then(Value::as_array).into_iter().flatten() {
+        let kind = part.get("type").and_then(Value::as_str).unwrap_or("unknown");
+        if kind == "thinking" || (kind == "text" && part.get("text").is_some_and(Value::is_string)) {
+            continue;
+        }
+        *counts.entry(kind.to_string()).or_default() += 1;
+    }
+    // The server names the type: shown with control characters as spaces, and cut when long, so
+    // a note stays a line. Types are counted as sent, so two that look alike stay two.
+    let shown = |kind: &str| {
+        let kind: String = kind.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        if kind.chars().nth(MAX_KIND_CHARS).is_some() {
+            format!("{}…", kind.chars().take(MAX_KIND_CHARS).collect::<String>())
+        } else {
+            kind
+        }
+    };
+    let mut notes: Vec<Note> = counts
+        .iter()
+        .take(MAX_KIND_NOTES)
+        .map(|(kind, count)| {
+            Note::with(
+                "The reply contains {count} content parts of type {kind} that aren't displayed.",
+                [("count", count.to_string()), ("kind", shown(kind))],
+            )
+        })
+        .collect();
+    // Past a few types, the rest share one note, so a server can't fill the transcript.
+    let others: Vec<usize> = counts.values().skip(MAX_KIND_NOTES).copied().collect();
+    if !others.is_empty() {
+        notes.push(Note::with(
+            "The reply contains {count} content parts of {types} further type(s) that aren't displayed.",
+            [("count", others.iter().sum::<usize>().to_string()), ("types", others.len().to_string())],
+        ));
+    }
+    notes
+}
+
+/// The most characters of a server's content-part type a note names.
+const MAX_KIND_CHARS: usize = 40;
+/// The most content-part types named in a note each; the rest share one note.
+const MAX_KIND_NOTES: usize = 5;
+
+/// Reads Chat Completions, retaining native typed content for the next request.
+fn openai_reply(v: &Value, mantle: bool) -> Result<Reply, String> {
     let choice = v.get("choices").and_then(|c| c.get(0)).ok_or("the reply has no choices")?;
     let msg = choice.get("message").ok_or("the reply has no message")?;
-    let text = msg.get("content").and_then(Value::as_str).unwrap_or("").to_string();
-    let calls = msg
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let f = c.get("function");
-                    let args = f.and_then(|f| f.get("arguments"));
-                    ToolCall {
-                        id: c.get("id").and_then(Value::as_str).map_or_else(|| format!("call_{i}"), str::to_string),
-                        name: f.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("").to_string(),
-                        // Arguments come as JSON text; some servers send an object.
-                        args: match args {
-                            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({"_unparsed": s})),
-                            Some(other) => other.clone(),
-                            None => json!({}),
-                        },
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let text = openai_content_text(msg.get("content"));
+    let notes = openai_content_notes(msg.get("content"));
+    let mut calls = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for c in msg["tool_calls"].as_array().into_iter().flatten() {
+        let id = c["id"].as_str();
+        let f = &c["function"];
+        let name = f["name"].as_str().unwrap_or_default();
+        let args = match f.get("arguments") {
+            Some(Value::String(s)) => match serde_json::from_str(s) {
+                Ok(value) => value,
+                Err(_) if mantle => return Err("Malformed Bedrock Mantle tool arguments.".into()),
+                Err(_) => json!({"_unparsed":s}),
+            },
+            Some(other) => other.clone(),
+            None if mantle => return Err("Missing Bedrock Mantle tool arguments.".into()),
+            None => json!({}),
+        };
+        if mantle
+            && (choice["finish_reason"] != "tool_calls"
+                || !id.is_some_and(|id| !id.trim().is_empty() && ids.insert(id))
+                || name.trim().is_empty()
+                || !args.is_object())
+        {
+            return Err("Invalid or incomplete Bedrock Mantle tool call.".into());
+        }
+        calls.push(ToolCall { id: id.map_or_else(|| format!("call_{}", calls.len()), str::to_string), name: name.to_string(), args });
+    }
     let cut = match choice.get("finish_reason").and_then(Value::as_str) {
         Some("length") => Some(Note::new("The reply reached its length limit.")),
         Some("content_filter") => Some(Note::new("The provider's content filter stopped the reply.")),
@@ -1118,7 +1705,7 @@ fn openai_reply(v: &Value) -> Result<Reply, String> {
     if let Some(o) = native.as_object_mut() {
         o.retain(|k, _| matches!(k.as_str(), "role" | "content" | "tool_calls" | "reasoning_content"));
     }
-    Ok(Reply { text, calls, native, cut, failure: None })
+    Ok(Reply { text, calls, native, notes, cut, failure: None, usage: None })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1135,7 +1722,12 @@ fn responses_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDe
     let mut input = Vec::new();
     for t in turns {
         match t {
-            Turn::User(text) => input.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})),
+            Turn::User(text, pictures) => input.push(json!({"type": "message", "role": "user", "content": user_parts(
+                text,
+                pictures,
+                |t| json!({"type": "input_text", "text": t}),
+                |p| json!({"type": "input_image", "image_url": p.data_url()}),
+            )})),
             Turn::Assistant { native: Some((Api::Responses, items)), .. } => {
                 input.extend(items.as_array().cloned().unwrap_or_default());
             }
@@ -1150,6 +1742,10 @@ fn responses_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDe
             Turn::Results(rs) => {
                 for r in rs {
                     input.push(json!({"type": "function_call_output", "call_id": r.id, "output": r.content}));
+                }
+                if let Some(mut m) = images_message(rs, "input_text", |i| json!({"type": "input_image", "image_url": i.data_url()})) {
+                    m["type"] = json!("message");
+                    input.push(m);
                 }
             }
         }
@@ -1170,7 +1766,7 @@ fn responses_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDe
     });
     // Older catalogs omit the capability; keep the existing behavior in that case.
     if cfg.reasoning != Some(false) {
-        body["reasoning"] = json!({"effort": "medium"});
+        body["reasoning"] = json!({"effort": cfg.effort_sent()});
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
     if !functions.is_empty() {
@@ -1189,7 +1785,7 @@ fn responses_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDe
 }
 
 /// The `data:` payloads of a server-sent event stream, parsed.
-fn sse_events(body: &str) -> Vec<Value> {
+fn sse_events(body: &str, strict: bool) -> Vec<Value> {
     let mut events = Vec::new();
     let normalized = body.replace("\r\n", "\n");
     for block in normalized.split("\n\n") {
@@ -1197,8 +1793,11 @@ fn sse_events(body: &str) -> Vec<Value> {
         if data.is_empty() {
             continue;
         }
-        if let Ok(v) = serde_json::from_str::<Value>(&data.join("\n")) {
+        let data = data.join("\n");
+        if let Ok(v) = serde_json::from_str::<Value>(&data) {
             events.push(v);
+        } else if strict && data.trim() != "[DONE]" {
+            return vec![json!({"error":{"message":"Invalid Bedrock Mantle stream event."}})];
         }
     }
     events
@@ -1227,7 +1826,7 @@ fn responses_reply(resp: &HttpResponse) -> Result<Reply, Error> {
     let events = if text.trim_start().starts_with('{') {
         serde_json::from_str::<Value>(&text).ok().map(|v| vec![json!({"type": if v.get("status").and_then(Value::as_str) == Some("completed") { "response.completed" } else { "response.incomplete" }, "response": v})]).unwrap_or_default()
     } else {
-        sse_events(&text)
+        sse_events(&text, false)
     };
     for e in &events {
         match e.get("type").and_then(Value::as_str) {
@@ -1330,7 +1929,7 @@ fn responses_reply(resp: &HttpResponse) -> Result<Reply, Error> {
         })
         .collect();
     let failure = (!completed && last.get("error").is_some_and(Value::is_object)).then(|| Error::response(&last, resp));
-    Ok(Reply { text, calls, native: Value::Array(native), cut, failure })
+    Ok(Reply { text, calls, native: Value::Array(native), notes: Vec::new(), cut, failure, usage: Usage::of(&last) })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1359,7 +1958,15 @@ fn anthropic_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDe
     };
     for t in turns {
         match t {
-            Turn::User(text) => push("user", vec![json!({"type": "text", "text": text})]),
+            Turn::User(text, pictures) => push(
+                "user",
+                user_parts(
+                    text,
+                    pictures,
+                    |t| json!({"type": "text", "text": t}),
+                    |p| json!({"type": "image", "source": {"type": "base64", "media_type": p.mime, "data": p.base64()}}),
+                ),
+            ),
             Turn::Assistant { native: Some((Api::Anthropic, content)), .. } => {
                 push("assistant", content.as_array().cloned().unwrap_or_default());
             }
@@ -1375,7 +1982,19 @@ fn anthropic_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDe
             }
             Turn::Results(rs) => push(
                 "user",
-                rs.iter().map(|r| json!({"type": "tool_result", "tool_use_id": r.id, "content": r.content, "is_error": r.error})).collect(),
+                rs.iter()
+                    .map(|r| {
+                        let content = if r.images.is_empty() {
+                            json!(r.content)
+                        } else {
+                            let images = r.images.iter().map(
+                                |i| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": i.base64()}}),
+                            );
+                            std::iter::once(json!({"type": "text", "text": r.content})).chain(images).collect()
+                        };
+                        json!({"type": "tool_result", "tool_use_id": r.id, "content": content, "is_error": r.error})
+                    })
+                    .collect(),
             ),
         }
     }
@@ -1437,7 +2056,7 @@ fn anthropic_reply(v: &Value) -> Result<Reply, String> {
     if v.get("stop_reason").and_then(Value::as_str) == Some("refusal") {
         calls.clear();
     }
-    Ok(Reply { text, calls, native: Value::Array(content.clone()), cut, failure: None })
+    Ok(Reply { text, calls, native: Value::Array(content.clone()), notes: Vec::new(), cut, failure: None, usage: None })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1481,7 +2100,12 @@ fn gemini_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDef])
     let mut contents = Vec::new();
     for t in turns {
         match t {
-            Turn::User(text) => contents.push(json!({"role": "user", "parts": [{"text": text}]})),
+            Turn::User(text, pictures) => contents.push(json!({"role": "user", "parts": user_parts(
+                text,
+                pictures,
+                |t| json!({"text": t}),
+                |p| json!({"inlineData": {"mimeType": p.mime, "data": p.base64()}}),
+            )})),
             Turn::Assistant { native: Some((Api::Gemini, c)), .. } => contents.push(c.clone()),
             Turn::Assistant { text, calls, .. } => {
                 let mut parts = Vec::new();
@@ -1508,6 +2132,10 @@ fn gemini_request(cfg: &Config, system: &str, turns: &[Turn], tools: &[ToolDef])
                         json!({"functionResponse": f})
                     })
                     .collect();
+                // Pictures follow the responses, in the same content.
+                let images =
+                    rs.iter().flat_map(|r| &r.images).map(|i| json!({"inlineData": {"mimeType": "image/png", "data": i.base64()}}));
+                let parts: Vec<Value> = parts.into_iter().chain(images).collect();
                 contents.push(json!({"role": "user", "parts": parts}));
             }
         }
@@ -1568,7 +2196,7 @@ fn gemini_reply(v: &Value) -> Result<Reply, String> {
     if native.get("role").is_none() {
         native["role"] = json!("model");
     }
-    Ok(Reply { text, calls, native, cut, failure: None })
+    Ok(Reply { text, calls, native, notes: Vec::new(), cut, failure: None, usage: None })
 }
 
 /// `v` if it is an object, else an empty one (providers require objects for tool input).
@@ -1583,6 +2211,7 @@ fn object(v: &Value) -> Value {
 pub fn models_request(cfg: &Config) -> HttpRequest {
     let key = cfg.key.trim();
     match cfg.api() {
+        Api::Converse | Api::Mantle => crate::bedrock::request(cfg, None),
         Api::OpenAi => {
             let mut headers = Vec::new();
             if !key.is_empty() {
@@ -1610,14 +2239,21 @@ pub fn models_request(cfg: &Config) -> HttpRequest {
     }
 }
 
+pub(crate) const MAX_MODELS: usize = 2000;
+
 /// The model ids in a model list, sorted.
 pub fn parse_models(api: Api, resp: &HttpResponse) -> Result<Vec<String>, String> {
+    parse_models_with_notice(api, resp).map(|(ids, _)| ids)
+}
+
+/// A refresh can return usable models even if profile discovery was interrupted.
+pub fn parse_models_with_notice(api: Api, resp: &HttpResponse) -> Result<(Vec<String>, Option<String>), String> {
     let v: Value = serde_json::from_slice(&resp.body).map_err(|_| http_error(resp))?;
     if !(200..300).contains(&resp.status) {
         return Err(error_message(&v).unwrap_or_else(|| http_error(resp)));
     }
     let mut ids: Vec<String> = match api {
-        Api::OpenAi | Api::Anthropic => v
+        Api::OpenAi | Api::Mantle | Api::Converse | Api::Anthropic => v
             .get("data")
             .and_then(Value::as_array)
             .into_iter()
@@ -1656,8 +2292,12 @@ pub fn parse_models(api: Api, resp: &HttpResponse) -> Result<Vec<String>, String
         ids.sort();
         ids.dedup();
     }
-    ids.truncate(2000);
-    Ok(ids)
+    ids.truncate(MAX_MODELS);
+    let notice = (api == Api::Converse && v["profilesIncomplete"] == true).then(|| {
+        let cause = v["profileIssue"].as_str().map_or_else(String::new, |reason| format!("{reason}. "));
+        format!("{cause}The Bedrock profile list is incomplete. Refresh again or enter a profile ID or ARN manually.")
+    });
+    Ok((ids, notice))
 }
 
 /// A model offered by the selected ChatGPT registration.
@@ -1669,6 +2309,8 @@ pub struct Model {
     pub name: String,
     /// Reasoning support, or unknown for older catalogs.
     pub reasoning: Option<bool>,
+    /// The reasoning efforts it takes; empty for catalogs that don't say.
+    pub efforts: Vec<String>,
 }
 
 /// Reads the visible ChatGPT catalog, in server order.
@@ -1688,7 +2330,15 @@ pub fn parse_catalog(resp: &HttpResponse) -> Result<Vec<Model>, Error> {
                 .get("supports_reasoning")
                 .and_then(Value::as_bool)
                 .or_else(|| m.get("supported_reasoning_levels").and_then(Value::as_array).map(|a| !a.is_empty()));
-            Some(Model { id: id.into(), name: m.get("display_name").and_then(Value::as_str).unwrap_or(id).into(), reasoning })
+            // Each a name, or an object with one.
+            let efforts = m.get("supported_reasoning_levels").and_then(Value::as_array).into_iter().flatten();
+            let efforts = efforts
+                .filter_map(|l| l.as_str().or_else(|| l.get("effort").and_then(Value::as_str)))
+                .filter(|l| !l.is_empty() && l.len() <= 32)
+                .take(16)
+                .map(str::to_string)
+                .collect();
+            Some(Model { id: id.into(), name: m.get("display_name").and_then(Value::as_str).unwrap_or(id).into(), reasoning, efforts })
         })
         .take(2000)
         .collect())
@@ -1698,7 +2348,25 @@ pub fn parse_catalog(resp: &HttpResponse) -> Result<Vec<Model>, Error> {
 pub fn use_catalog(cfg: &mut Config, models: &[Model], explicit: bool) {
     let selected = models.iter().find(|m| m.id == cfg.model).or_else(|| if explicit { None } else { models.first() });
     cfg.reasoning = selected.and_then(|m| m.reasoning);
+    cfg.efforts = selected.map(|m| m.efforts.clone()).unwrap_or_default();
     if let Some(model) = selected {
         cfg.model = model.id.clone();
+    }
+}
+
+#[cfg(test)]
+mod retry_clock_tests {
+    #[test]
+    fn a_date_that_does_not_exist_is_not_a_wait() {
+        // 31 February once rolled over to 3 March.
+        assert_eq!(super::http_date_wait("Sun, 31 Feb 2030 00:00:00 GMT"), None);
+    }
+
+    #[test]
+    fn missing_clock_never_shortens_a_valid_http_date_wait() {
+        assert!(super::date_delay(1000, None).is_infinite());
+        assert_eq!(super::date_delay(1000, Some(998)), 2.0);
+        assert_eq!(super::date_delay(1000, Some(1002)), 0.0);
+        assert!(super::date_delay(1000, Some(1)) > 120.0);
     }
 }

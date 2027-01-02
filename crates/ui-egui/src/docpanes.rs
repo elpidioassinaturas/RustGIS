@@ -31,6 +31,13 @@ pub struct DocState {
     /// Cell text being edited, by (notebook, cell), with the cell text it started from: saved
     /// when the field loses focus, and dropped if the cell changed underneath (undo, a command).
     pub edits: HashMap<(usize, usize), (String, String)>,
+    /// The text cell shown as its source, being written; the others show their Markdown.
+    pub writing: Option<(usize, usize)>,
+    /// The cell to put the cursor in once it is drawn.
+    pub focus_cell: Option<(usize, usize)>,
+    /// Command cells' outputs as shown, by (notebook, cell), at `outputs_revision`.
+    pub outputs: HashMap<(usize, usize), String>,
+    pub outputs_revision: u64,
     /// Image outputs of notebook cells, by a hash of their base64 PNG.
     pub images: HashMap<u64, NotebookImage>,
     /// The hash of each (notebook, cell, image) at `image_revision`, so a payload is hashed once
@@ -72,7 +79,11 @@ fn run(app: &mut RustGisApp, id: &str, p: Value) -> Option<Value> {
 fn message(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     if let Some((m, err)) = &app.docs.message {
         let c = if *err { Color32::from_rgb(0xC0, 0x30, 0x30) } else { t.text_dim };
-        ui.label(egui::RichText::new(m.as_str()).small().color(c));
+        if *err {
+            crate::diagnosticlog::error_line(ui, m, |text| text.small().color(c));
+        } else {
+            ui.label(egui::RichText::new(m.as_str()).small().color(c));
+        }
     }
 }
 
@@ -182,7 +193,12 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         });
         if let Some(text) = &body_now {
-            let resp = ui.add(egui::TextEdit::multiline(&mut app.docs.body).desired_rows(3).desired_width(ui.available_width()));
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut app.docs.body)
+                    .hint_text(tl!("Page text"))
+                    .desired_rows(3)
+                    .desired_width(ui.available_width()),
+            );
             let v = app.docs.body.clone();
             if let Some(fresh) = field(app, resp, "text", v, text) {
                 app.docs.body = fresh;
@@ -198,7 +214,7 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if let Some(fresh) = field(app, resp, "notes", v, &page.notes) {
             app.docs.notes = fresh;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let input_label = ui.label(tl!("Seconds"));
             let resp = ui
                 .add(egui::DragValue::new(&mut app.docs.seconds).update_while_editing(false).range(0.5..=3600.0).speed(0.5))
@@ -242,10 +258,13 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
     });
     ui.horizontal(|ui| {
+        // The field leaves the button its width, whatever the language.
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let button = crate::widgets::text_w(ui, tl!("Video"), font) + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
         ui.add(
             egui::TextEdit::singleline(&mut app.docs.video_source)
                 .hint_text(tl!("Video file or URL"))
-                .desired_width(ui.available_width() - 60.0),
+                .desired_width((ui.available_width() - button).max(0.0)),
         );
         if ui.button(tl!("Video")).clicked() {
             let source = app.docs.video_source.trim().to_string();
@@ -280,9 +299,16 @@ fn preview(app: &mut RustGisApp, ui: &mut Ui, i: usize, t: &Tokens) {
         let drawn_at = rustgis_engine::render::rustgis_tiles::cache::generation();
         let (drawn, said) = rustgis_engine::render::shadows_said(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rustgis_engine::cmd::presentation::draw_page(s, i, page, 30.0)))
-                .unwrap_or_else(|_| Err("the preview failed unexpectedly".into()))
+                .unwrap_or_else(|payload| Err(crate::bug("the preview", payload.as_ref())))
         });
         crate::layoutview::say_frame_shadows(app, &said);
+        // A bug's failure, said once as it's made (the pane draws it each frame), so Messages
+        // keeps its details.
+        if let Err(e) = &drawn
+            && rustgis_engine::data::incident::named(e).is_some()
+        {
+            app.session.notify(e.clone(), true);
+        }
         let tex = drawn.map(|pm| {
             let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
             ui.ctx().load_texture("presentation_preview", img, egui::TextureOptions::LINEAR)
@@ -295,18 +321,81 @@ fn preview(app: &mut RustGisApp, ui: &mut Ui, i: usize, t: &Tokens) {
     let tex = match &app.docs.preview {
         Some((_, Ok(tex))) => tex,
         Some((_, Err(e))) => {
-            ui.label(egui::RichText::new(e.as_str()).small().color(Color32::from_rgb(0xC0, 0x30, 0x30)));
+            ui.push_id("preview_error", |ui| {
+                crate::diagnosticlog::error_line(ui, e, |text| text.small().color(Color32::from_rgb(0xC0, 0x30, 0x30)))
+            });
             return;
         }
         None => return,
     };
-    let size = tex.size_vec2();
+    let size = tex.resolution_vec2();
     let w = ui.available_width().min(320.0);
     let h = w * size.y / size.x.max(1.0);
     let id = tex.id();
     egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.border)).show(ui, |ui| {
         ui.image((id, vec2(w, h)));
     });
+}
+
+/// The longest text cell drawn as Markdown, which is laid out each frame; a longer one shows its
+/// source.
+const MAX_MARKDOWN: usize = 20_000;
+
+/// Whether a text cell of `source` shows as Markdown.
+fn shows_markdown(source: &str) -> bool {
+    !source.trim().is_empty() && source.chars().nth(MAX_MARKDOWN).is_none()
+}
+
+/// Saves the typing in cell `c` of notebook `n`, if any; whether none is left. What the notebook
+/// refuses (it is too long, say) stays, to be put right. A cell changed since it was typed in keeps
+/// its change, as when it is drawn.
+fn save_cell(app: &mut RustGisApp, (n, c): (usize, usize)) -> bool {
+    let Some((text, from)) = app.docs.edits.remove(&(n, c)) else { return true };
+    let now = app.session.project.notebooks.get(n).and_then(|nb| nb.cells.get(c)).map(|c| c.source.as_str());
+    if text == from || now != Some(from.as_str()) {
+        return true;
+    }
+    let saved = run(app, "notebook.editCell", json!({"notebook": n, "cell": c, "source": text})).is_some();
+    if !saved {
+        app.docs.edits.insert((n, c), (text, from));
+    }
+    saved
+}
+
+/// Saves the typing in every cell of every notebook, before cells change places or another is
+/// opened; whether all of it is saved.
+fn save_typing(app: &mut RustGisApp) -> bool {
+    let typed: Vec<_> = app.docs.edits.keys().copied().collect();
+    let refused = typed.into_iter().find(|cell| !save_cell(app, *cell));
+    if refused.is_none() {
+        app.docs.writing = None;
+        app.docs.focus_cell = None;
+    }
+    refused.is_none()
+}
+
+/// Opens cell `k` of notebook `i` for writing, the typing in others saved; not while some isn't.
+fn write_in(app: &mut RustGisApp, i: usize, k: usize) {
+    if !save_typing(app) {
+        return;
+    }
+    app.docs.writing = Some((i, k));
+    app.docs.focus_cell = Some((i, k));
+}
+
+/// Shift+Enter in cell `k` of notebook `i`, its typing saved: runs a command cell and goes on to
+/// the next cell, adding one after the last, as Jupyter does.
+fn run_and_go_on(app: &mut RustGisApp, i: usize, k: usize, runs: bool) {
+    let Some(nb) = app.session.project.notebooks.get(i) else { return };
+    // Added before the run, which on the desktop lands later: the cell it runs keeps its place.
+    let next = k + 1 < nb.cells.len() || (runs && run(app, "notebook.addCell", json!({"notebook": i, "kind": "code"})).is_some());
+    if next {
+        write_in(app, i, k + 1);
+    }
+    if runs {
+        run(app, "notebook.run", json!({"notebook": i, "cell": k}));
+        app.map.invalidate();
+    }
 }
 
 pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
@@ -326,10 +415,10 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let names: Vec<String> = app.session.project.notebooks.iter().map(|r| r.name.clone()).collect();
     // A Python (or other language) notebook from Jupyter: its code cells are shown, not run.
     let language = app.session.project.notebooks.get(i).and_then(|nb| nb.language_label());
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("nb_pick")
             .selected_text(names.get(i).map_or("", |s| s.as_str()))
-            .width(ui.available_width() - 130.0)
+            .width((ui.available_width() - 230.0).max(120.0))
             .show_ui(ui, |ui| {
                 for (j, n) in names.iter().enumerate() {
                     if ui.selectable_label(j == i, n.as_str()).clicked() {
@@ -346,6 +435,9 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if ui.small_button(tl!("Save As…")).clicked() {
             let _ = app.run("ui.saveItem", json!({"kind": "notebook"}));
         }
+        if ui.small_button(tl!("Clear Outputs")).clicked() {
+            run(app, "notebook.clearOutputs", json!({"notebook": i}));
+        }
     });
     if let Some(lang) = &language {
         let hint =
@@ -355,60 +447,123 @@ pub fn notebook(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // One cell's shown fields are copied at a time (the commands below need the app), not the
     // whole notebook, nor the cell's Jupyter fields, which can hold megabytes of outputs.
     let n = app.session.project.notebooks.get(i).map_or(0, |nb| nb.cells.len());
+    if app.docs.outputs_revision != app.session.revision {
+        app.docs.outputs_revision = app.session.revision;
+        app.docs.outputs.clear();
+    }
     for k in 0..n {
         let (session, docs) = (&app.session, &mut app.docs);
         let Some(c) = session.project.notebooks.get(i).and_then(|nb| nb.cells.get(k)) else { break };
         let (images, hidden) = cell_images(docs, ui.ctx(), session.revision, (i, k), c);
-        let cell = Cell { kind: c.kind, source: c.source.clone(), output: c.output.clone(), error: c.error, jupyter: None };
+        let cell =
+            Cell { kind: c.kind, source: c.source.clone(), output: c.output.clone(), error: c.error, jupyter: None, ran: c.run_count() };
+        let output = cell.output.as_deref().map(|out| {
+            let shown = || if language.is_none() { rustgis_engine::cmd::notebook::readable_output(out) } else { out.to_string() };
+            docs.outputs.entry((i, k)).or_insert_with(shown).clone()
+        });
+        let as_markdown = cell.kind == CellKind::Markdown && shows_markdown(&cell.source);
         egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.border)).corner_radius(4).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            // What follows is drawn once every button that changes the cells was looked at.
+            let mut moved = false;
+            let name = ui.horizontal_wrapped(|ui| {
                 let kind = match (cell.kind, &language) {
                     (CellKind::Code, Some(lang)) => lang.clone(),
                     (CellKind::Code, None) => tl!("Commands").to_string(),
                     (CellKind::Markdown, _) => tl!("Text").to_string(),
                 };
-                ui.label(egui::RichText::new(kind).small().color(t.text_dim));
+                let kind = match cell.ran.filter(|_| cell.kind == CellKind::Code) {
+                    Some(count) => crate::i18n::fmt("{kind} [{count}]", &[("kind", &kind), ("count", &count.to_string())]),
+                    None => kind,
+                };
+                let name = ui.label(egui::RichText::new(kind).small().color(t.text_dim)).id;
                 if cell.kind == CellKind::Code && language.is_none() && ui.small_button(tl!("Run")).clicked() {
                     // Save an edit in progress first.
-                    if let Some((text, _)) = app.docs.edits.remove(&(i, k)) {
-                        run(app, "notebook.editCell", json!({"notebook": i, "cell": k, "source": text}));
+                    if save_cell(app, (i, k)) {
+                        run(app, "notebook.run", json!({"notebook": i, "cell": k}));
+                        app.map.invalidate();
+                        // Its result is drawn in the next frame.
+                        ui.ctx().request_repaint();
                     }
-                    run(app, "notebook.run", json!({"notebook": i, "cell": k}));
-                    app.map.invalidate();
+                }
+                if as_markdown && ui.small_button(tl!("Edit")).clicked() {
+                    write_in(app, i, k);
+                }
+                for (label, to) in [(tl!("Move Up"), k.checked_sub(1)), (tl!("Move Down"), Some(k + 1).filter(|to| *to < n))] {
+                    if ui.add_enabled(to.is_some(), egui::Button::new(label).small()).clicked()
+                        && let Some(to) = to
+                        && save_typing(app)
+                    {
+                        run(app, "notebook.moveCell", json!({"notebook": i, "cell": k, "to": to}));
+                        moved = true;
+                    }
                 }
                 if ui.small_button(tl!("Delete")).clicked() {
                     // Other cells' typing is saved before the cells after this one move up.
-                    app.docs.edits.remove(&(i, k));
-                    let pending: Vec<_> = app.docs.edits.drain().collect();
-                    for ((n, c), (text, _)) in pending {
-                        run(app, "notebook.editCell", json!({"notebook": n, "cell": c, "source": text}));
+                    let own = app.docs.edits.remove(&(i, k));
+                    if !save_typing(app) {
+                        // Nothing is deleted, so its own typing stays too.
+                        app.docs.edits.extend(own.map(|own| ((i, k), own)));
+                    } else {
+                        run(app, "notebook.removeCell", json!({"notebook": i, "cell": k}));
+                        moved = true;
                     }
-                    run(app, "notebook.removeCell", json!({"notebook": i, "cell": k}));
                 }
+                name
             });
+            // The cell drawn is no longer the one at its place: the next frame draws them all.
+            if moved {
+                ui.ctx().request_repaint();
+                return;
+            }
             if app.docs.edits.get(&(i, k)).is_some_and(|(_, from)| *from != cell.source) {
                 app.docs.edits.remove(&(i, k));
             }
+            if as_markdown && app.docs.writing != Some((i, k)) {
+                let shown = ui.scope(|ui| crate::assistantpane::reply(ui, &cell.source, t, k, false)).response;
+                if ui.rect_contains_pointer(shown.rect)
+                    && ui.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary))
+                {
+                    write_in(app, i, k);
+                }
+                return;
+            }
             let mut text = app.docs.edits.get(&(i, k)).map_or_else(|| cell.source.clone(), |(t, _)| t.clone());
-            let edit = egui::TextEdit::multiline(&mut text).desired_rows(2).desired_width(ui.available_width());
+            let id = ui.make_persistent_id(("notebook_cell", i, k));
+            // Taken before the box sees it, where it would be a line break.
+            let done = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter));
+            let edit = egui::TextEdit::multiline(&mut text).id(id).desired_rows(2).desired_width(ui.available_width());
             let edit = if cell.kind == CellKind::Code { edit.code_editor() } else { edit };
-            let resp = ui.add(edit);
+            let resp = ui.add(edit).labelled_by(name.inner).on_hover_text(match (cell.kind, &language) {
+                (CellKind::Code, None) => tl!("Shift+Enter runs the cell and goes on to the next"),
+                _ => tl!("Shift+Enter finishes the cell and goes on to the next"),
+            });
+            if app.docs.focus_cell == Some((i, k)) {
+                app.docs.focus_cell = None;
+                resp.request_focus();
+                resp.scroll_to_me(None);
+            }
             if resp.changed() {
                 app.docs.edits.insert((i, k), (text.clone(), cell.source.clone()));
             }
-            if resp.lost_focus()
-                && let Some((text, _)) = app.docs.edits.remove(&(i, k))
-                && text != cell.source
-            {
-                run(app, "notebook.editCell", json!({"notebook": i, "cell": k, "source": text}));
+            if done {
+                resp.surrender_focus();
             }
-            if let Some(out) = &cell.output {
+            let saved = !(done || resp.lost_focus()) || save_cell(app, (i, k));
+            // Open while it holds typing the notebook refused, which it would hide.
+            if app.docs.writing == Some((i, k)) && (done || !resp.has_focus()) && !app.docs.edits.contains_key(&(i, k)) {
+                app.docs.writing = None;
+            }
+            if done && saved {
+                run_and_go_on(app, i, k, cell.kind == CellKind::Code && language.is_none());
+                ui.ctx().request_repaint();
+            }
+            if let Some(out) = &output {
                 let c = if cell.error { Color32::from_rgb(0xC0, 0x30, 0x30) } else { t.text_dim };
                 ui.label(egui::RichText::new(out.as_str()).small().monospace().color(c));
             }
             for tex in images {
-                let size = tex.size_vec2();
+                let size = tex.resolution_vec2();
                 let w = size.x.min(ui.available_width()).max(1.0);
                 ui.image((tex.id(), vec2(w, w * size.y / size.x.max(1.0))));
             }
@@ -466,7 +621,7 @@ fn cell_images(
     }
     let max_side = ctx.input(|i| i.max_texture_side).min(MAX_IMAGE_SIDE as usize) as u32;
     let used = |docs: &DocState| -> usize {
-        docs.images.values().map(|e| if let NotebookImage::Shown(t) = e { t.size()[0] * t.size()[1] * 4 } else { 0 }).sum()
+        docs.images.values().map(|e| if let NotebookImage::Shown(t) = e { t.resolution()[0] * t.resolution()[1] * 4 } else { 0 }).sum()
     };
     let (mut out, mut hidden) = (Vec::new(), 0);
     for (j, png) in cell.images().iter().enumerate() {
@@ -551,7 +706,7 @@ fn decode_png(png: &[u8], max_side: u32) -> Option<egui::ColorImage> {
 /// Shared items (Publish › Share As › Jobs) with their Manage tools, and the data stores.
 pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     message(app, ui, t);
-    let items = app.session.project.shared.clone();
+    let items: Vec<_> = app.session.project.shared.iter().filter(|i| i.published()).cloned().collect();
     if items.is_empty() {
         ui.label(
             egui::RichText::new(tl!("Nothing shared yet. Publish › Share As makes web maps, layers, styles, scenes and more.")).weak(),
@@ -560,8 +715,12 @@ pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     for it in items.iter().rev() {
         egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.border)).corner_radius(4).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let label = rustgis_engine::cmd::sharing::KINDS.iter().find(|k| k.0 == it.kind).map_or("File", |k| k.2);
-            ui.label(egui::RichText::new(format!("{} · {}", it.name, tl!(label))).font(semibold(12.0)));
+            let label = match it.kind.as_str() {
+                "geolens" => tl_raw!("GeoLens layer"),
+                "geolensMap" => tl_raw!("GeoLens map"),
+                kind => rustgis_engine::cmd::sharing::KINDS.iter().find(|k| k.0 == kind).map_or_else(|| tl_raw!("File"), |k| tl_raw!(k.2)),
+            };
+            ui.label(egui::RichText::new(crate::i18n::shaped(&format!("{} · {label}", it.name))).font(semibold(12.0)));
             ui.label(egui::RichText::new(&it.path).small().color(t.text_dim));
             let manage = match it.kind.as_str() {
                 "webMap" => Some(("Save Web Map", "share.saveWebMap")),
@@ -597,16 +756,37 @@ pub fn shares(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     ui.horizontal(|ui| {
-        if ui.button(tl!("Add Data Store…")).clicked()
-            && let Some(dir) = crate::filedialog::FileDialog::new().pick_folder()
-        {
-            run(app, "share.dataStore", json!({"path": dir.display().to_string()}));
+        if ui.button(tl!("Add Data Store…")).clicked() {
+            let opened = app.session.opened;
+            let _ = app.ask_folder(None, move |app, picked| {
+                let Some(dir) = picked else { return Ok(Value::Null) };
+                if app.session.opened != opened {
+                    crate::stale_pick(app, crate::tl!("the project"));
+                    return Ok(Value::Null);
+                }
+                let _ = run(app, "share.dataStore", json!({"path": dir}));
+                Ok(Value::Null)
+            });
         }
-        if !stores.is_empty()
-            && ui.button(tl!("Upload File…")).clicked()
-            && let Some(f) = crate::filedialog::FileDialog::new().pick_file()
-        {
-            run(app, "share.upload", json!({"path": f.display().to_string()}));
+        if !stores.is_empty() && ui.button(tl!("Upload File…")).clicked() {
+            let opened = app.session.opened;
+            let store = app.session.project.data_stores.first().map(|d| (d.name.clone(), d.path.clone()));
+            let _ = app.ask_open_file(None, &[], None, move |app, picked| {
+                let Some(f) = picked else { return Ok(Value::Null) };
+                if app.session.opened != opened {
+                    crate::stale_pick(app, crate::tl!("the project"));
+                    return Ok(Value::Null);
+                }
+                let Some((name, path)) = store else { return Ok(Value::Null) };
+                let same =
+                    app.session.project.data_stores.iter().find(|d| d.name.eq_ignore_ascii_case(&name)).is_some_and(|d| d.path == path);
+                if !same {
+                    crate::stale_pick(app, crate::tl!("the data store"));
+                    return Ok(Value::Null);
+                }
+                let _ = run(app, "share.upload", json!({"path": f, "store": name}));
+                Ok(Value::Null)
+            });
         }
     });
 }
@@ -628,6 +808,194 @@ mod tests {
         bytes
     }
 
+    /// The buttons of a page's rows end where its text fields do at the width the pane opens at:
+    /// Delete was cut off there (#5310).
+    #[test]
+    fn a_pages_buttons_fit_the_presentation_pane() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("presentation.new", Value::Null).unwrap();
+        app.run("ui.pane.presentation", Value::Null).unwrap();
+        // The page's text field has no name for screen readers yet, which the check would fail.
+        let builder = egui_kittest::Harness::builder().with_accessibility_check(false);
+        let mut h = builder.with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let right = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Title").rect().right();
+        // The first Delete is the presentation's own.
+        for label in ["Delete", "Video"] {
+            for button in h.get_all_by_role_and_label(egui::accesskit::Role::Button, label) {
+                let end = button.rect().right();
+                assert!(end <= right + 0.5, "{label} ends at {end}, past the fields' {right}");
+            }
+        }
+    }
+
+    /// The Notebook pane shows text cells as they read and lets one be written, runs a cell with
+    /// Shift+Enter and goes on to a new one, and moves cells with their typing (#1056).
+    #[test]
+    fn a_notebook_is_written_run_and_rearranged_from_its_pane() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut app = RustGisApp::with_sample();
+        app.run("notebook.new", json!({"name": "Trip"})).unwrap();
+        app.run("notebook.editCell", json!({"cell": 1, "source": "map.goToXY {\"lon\": 3, \"lat\": 4}"})).unwrap();
+        app.run("ui.pane.notebook", Value::Null).unwrap();
+        let builder = egui_kittest::Harness::builder().with_accessibility_check(false);
+        let mut h = builder.with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let cells = |h: &egui_kittest::Harness<'_, RustGisApp>| -> Vec<(String, Option<u64>)> {
+            h.state().session.project.notebooks[0].cells.iter().map(|c| (c.source.clone(), c.run_count())).collect()
+        };
+        // The heading reads as one; Edit shows its source, and Shift+Enter puts it back.
+        let boxes = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_all_by_role(egui::accesskit::Role::MultilineTextInput).count();
+        assert_eq!(boxes(&h), 1, "only the commands are a text box");
+        // The ribbon has an Edit of its own, above.
+        h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Edit").last().unwrap().click();
+        h.run_steps(3);
+        assert_eq!(boxes(&h), 2);
+        let typed = |h: &mut egui_kittest::Harness<'_, RustGisApp>, text: &str| {
+            h.event(egui::Event::Text(text.into()));
+            h.run_steps(2);
+        };
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        typed(&mut h, "## Day one");
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!((boxes(&h), cells(&h)[0].0.as_str()), (1, "## Day one"));
+
+        // The cursor went on to the commands: Shift+Enter there runs them and adds a cell.
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+        h.run_steps(3);
+        let now = cells(&h);
+        assert_eq!((now.len(), now[1].1, now[2].0.as_str()), (3, Some(1), ""), "{:?}", h.state().docs.message);
+        assert!(!now[1].0.contains('\n'), "no line break is typed");
+        assert!((h.state().session.map().center_lonlat().x - 3.0).abs() < 1e-6);
+        assert!(h.query_by_label("Commands [1]").is_some());
+
+        // Typing in the new cell is kept as the cell moves up.
+        typed(&mut h, "map.zoomIn {}");
+        let up: Vec<_> = h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Move Up").collect();
+        assert!(up[0].accesskit_node().is_disabled(), "the first cell has nowhere to go");
+        up[2].click();
+        h.run_steps(3);
+        assert_eq!(cells(&h).iter().map(|c| c.0.as_str()).collect::<Vec<_>>()[1], "map.zoomIn {}");
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Clear Outputs").click();
+        h.run_steps(3);
+        assert!(cells(&h).iter().all(|c| c.1.is_none()));
+        // A cell's buttons fit the pane.
+        let pane = h.get_all_by_role(egui::accesskit::Role::MultilineTextInput).next().unwrap().rect().right();
+        for label in ["Delete", "Move Down", "Clear Outputs"] {
+            for button in h.get_all_by_role_and_label(egui::accesskit::Role::Button, label) {
+                assert!(button.rect().right() <= pane + 8.0, "{label}");
+            }
+        }
+    }
+
+    /// Going from cell to cell keeps what was typed: Shift+Enter opens a text cell next, opening
+    /// another saves the first, and a cell put before one typed in isn't written over (#1056).
+    #[test]
+    fn a_notebooks_typing_stays_with_its_cell() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("notebook.new", json!({"name": "Trip"})).unwrap();
+        for (kind, source) in [("markdown", "One"), ("markdown", "Two")] {
+            app.run("notebook.addCell", json!({"kind": kind, "source": source})).unwrap();
+        }
+        app.run("ui.pane.notebook", Value::Null).unwrap();
+        let builder = egui_kittest::Harness::builder().with_accessibility_check(false);
+        let mut h = builder.with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let source = |h: &egui_kittest::Harness<'_, RustGisApp>, k: usize| h.state().session.project.notebooks[0].cells[k].source.clone();
+        // From a text cell to the text cell after it.
+        super::write_in(h.state_mut(), 0, 2);
+        h.run_steps(3);
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().docs.writing, Some((0, 3)));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text("Second".into()));
+        h.run_steps(2);
+        // The first text cell's Edit (the ribbon has one of its own, above).
+        let edits: Vec<_> = h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Edit").collect();
+        edits[edits.len() - 2].click();
+        h.run_steps(3);
+        assert_eq!((source(&h, 3).as_str(), h.state().docs.writing), ("Second", Some((0, 2))));
+
+        // Typing for a cell another has taken the place of, and typing back to what was there.
+        let app = h.state_mut();
+        let depth = app.session.undo_depth();
+        app.docs.edits.insert((0, 2), ("Mine".into(), "Before".into()));
+        app.docs.edits.insert((0, 3), ("Second".into(), "Second".into()));
+        super::save_typing(app);
+        assert_eq!((source(&h, 2).as_str(), source(&h, 3).as_str()), ("One", "Second"));
+        assert_eq!(h.state().session.undo_depth(), depth);
+
+        // Typing the notebook refuses isn't lost, and no other cell is opened over it.
+        let app = h.state_mut();
+        let long = "x".repeat(200_001);
+        app.docs.writing = Some((0, 3));
+        app.docs.edits.insert((0, 3), (long.clone(), "Second".into()));
+        super::write_in(app, 0, 2);
+        assert_eq!((app.docs.writing, app.docs.edits.get(&(0, 3)).map(|(t, _)| t.len())), (Some((0, 3)), Some(long.len())));
+        assert!(app.docs.message.as_ref().is_some_and(|(_, error)| *error));
+        h.run_steps(3);
+        assert!(h.state().docs.edits.contains_key(&(0, 3)) && h.state().docs.writing == Some((0, 3)));
+        // Nor is the typing of a cell whose Delete that stops.
+        let was = source(&h, 1);
+        h.state_mut().docs.edits.insert((0, 1), ("map.zoomIn {}".repeat(20_000), was));
+        let cells = h.state().session.project.notebooks[0].cells.len();
+        h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Delete").nth(1).unwrap().click();
+        h.run_steps(3);
+        assert_eq!(h.state().session.project.notebooks[0].cells.len(), cells);
+        assert!(h.state().docs.edits.contains_key(&(0, 1)) && h.state().docs.edits.contains_key(&(0, 3)));
+
+        // The length is counted in characters.
+        assert!(super::shows_markdown(&"地".repeat(super::MAX_MARKDOWN)));
+        assert!(!super::shows_markdown(&"地".repeat(super::MAX_MARKDOWN + 1)));
+    }
+
+    /// Analyze keeps an item for what it lists, before anything is published.
+    #[test]
+    fn the_shared_items_leave_out_one_only_analyzed() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        for (id, kind, name, project) in
+            [(1, "geolensMap", "Sent", "/a.rgis"), (2, "geolensMap", "Listed", ""), (3, "geolens", "Cities", "/a.rgis")]
+        {
+            let item = json!({"id": id, "kind": kind, "name": name, "source": name, "path": "", "created": 0.0, "updated": 0.0, "bytes": 0,
+                "remote": {"server": "https://gis.example.org/api", "connection": "c", "dataset_key": format!("k{id}"), "project": project}});
+            app.session.project.shared.push(serde_json::from_value(item).unwrap());
+        }
+        app.run("ui.pane.shares", Value::Null).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        assert!(h.query_by_label("Sent · GeoLens map").is_some() && h.query_by_label("Cities · GeoLens layer").is_some());
+        assert!(h.query_by_label_contains("Listed").is_none());
+    }
+
     #[test]
     fn notebook_images_decode_within_limits() {
         use base64::Engine;
@@ -639,7 +1007,7 @@ mod tests {
         let decode = |b64: &str, side| png_bytes(b64).and_then(|p| decode_png(&p, side));
         let dimensions = |b64: &str, side| png_bytes(b64).and_then(|p| png_dimensions(&p, side));
         let small = decode(&format!("{}\n", b64(&png(1, 1))), MAX_IMAGE_SIDE).expect("a small PNG decodes, line break and all");
-        assert_eq!(small.size, [1, 1]);
+        assert_eq!(small.resolution(), [1, 1]);
         // A header claiming a huge image is refused before anything that size is allocated.
         assert!(decode(&b64(&png(100_000, 100_000)), MAX_IMAGE_SIDE).is_none());
         // Nor one over the GPU's largest texture.

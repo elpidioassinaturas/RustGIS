@@ -1,5 +1,106 @@
 {
   "$defs": {
+    "AreaConflict": {
+      "description": "A feature a sync or a Bring Back of an offline area changed in one place and found changed in\nthe other too, with the version that lost (#2468).",
+      "properties": {
+        "at": {
+          "description": "When it was found, in seconds since 1970, as [`OfflineArea::synced`].",
+          "format": "double",
+          "type": "number"
+        },
+        "feature": {
+          "description": "The feature, by its id in the map.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "geometry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Geometry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ConflictKind"
+        },
+        "layer": {
+          "description": "The layer, by id, in the area's map, and its name then.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "layer_name": {
+          "type": "string"
+        },
+        "m": {
+          "description": "The measure (M) of each vertex, as `z` gives the heights.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "package": {
+          "description": "The field package that brought it ([`FieldOrigin::package`]); empty for a sync, or for a\npackage made before packages had one.",
+          "type": "string"
+        },
+        "shape": {
+          "description": "Whether the shape lost too: then [`AreaConflict::geometry`] is the shape that lost, in\nlongitude/latitude (`None`: it had none).",
+          "type": "boolean"
+        },
+        "values": {
+          "description": "The values that lost, by field name.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/Value"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "z": {
+          "description": "The height (Z) of each vertex of [`AreaConflict::geometry`], as a feature's `z`: absent when\nit has none. A project that has one requires `feature-heights`.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "at",
+        "layer",
+        "layer_name",
+        "feature",
+        "kind"
+      ],
+      "type": "object"
+    },
     "Basemap": {
       "description": "The backdrop drawn under every layer. Each is drawn from the built-in world outline.",
       "enum": [
@@ -13,16 +114,45 @@
     },
     "Blend": {
       "description": "How a layer's pixels combine with what's beneath.",
-      "enum": [
-        "Normal",
-        "Multiply",
-        "Screen",
-        "Overlay",
-        "Darken",
-        "Lighten",
-        "Difference"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "Normal",
+            "Multiply",
+            "Screen",
+            "Overlay",
+            "Darken",
+            "Lighten",
+            "Difference"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "Add",
+          "description": "The two colours summed, up to white (QGIS's Addition; Plus or Linear Dodge elsewhere). A\ndocument saving it requires `blend-add`.",
+          "type": "string"
+        },
+        {
+          "const": "SoftLight",
+          "description": "Darkens below mid grey and lightens above it, gently; mid grey changes nothing. A document\nsaving this or one of the next three requires `blend-tones`.",
+          "type": "string"
+        },
+        {
+          "const": "HardLight",
+          "description": "As Soft Light, but stronger: Overlay with the two layers swapped.",
+          "type": "string"
+        },
+        {
+          "const": "Color",
+          "description": "The layer's hue and saturation, with the brightness of what's beneath.",
+          "type": "string"
+        },
+        {
+          "const": "Luminosity",
+          "description": "The layer's brightness, with the hue and saturation of what's beneath.",
+          "type": "string"
+        }
+      ]
     },
     "Bookmark": {
       "properties": {
@@ -71,6 +201,31 @@
       ],
       "type": "object"
     },
+    "ConflictKind": {
+      "description": "What happened to a feature changed in both places, and so which version an\n[`AreaConflict`] keeps.",
+      "oneOf": [
+        {
+          "const": "replaced",
+          "description": "Edited in both places: the field's version went in, and the values the map had lost.",
+          "type": "string"
+        },
+        {
+          "const": "deleted",
+          "description": "Deleted in the field after a change in the map: deleted, and the map's feature lost.",
+          "type": "string"
+        },
+        {
+          "const": "kept",
+          "description": "Deleted in the field after a change in the map: kept, and only the deletion lost.",
+          "type": "string"
+        },
+        {
+          "const": "dropped",
+          "description": "Edited in the field but deleted in the map meanwhile: left deleted, and the field's edits\nlost.",
+          "type": "string"
+        }
+      ]
+    },
     "Coord": {
       "description": "A 2-D coordinate.",
       "properties": {
@@ -95,7 +250,8 @@
         {
           "enum": [
             "LonLat",
-            "WebMercator"
+            "WebMercator",
+            "Engineering"
           ],
           "type": "string"
         },
@@ -146,8 +302,20 @@
         }
       ]
     },
+    "CrsBlock": {
+      "description": "What a dataset records of its heights' vertical coordinate system: its PROJJSON, or that the\nfile didn't give one.",
+      "properties": {
+        "vertical": {
+          "$ref": "#/$defs/SavedVertical"
+        }
+      },
+      "required": [
+        "vertical"
+      ],
+      "type": "object"
+    },
     "Dataset": {
-      "description": "A feature class: a named table of features sharing a schema and geometry type.\nGeometry coordinates are always WGS 84 longitude/latitude, including datasets created by\ntools and plugins. Projected source coordinates must be normalized before insertion.",
+      "description": "A feature class: a named table of features sharing a schema and geometry type.\nIts geometry is in the system it holds its coordinates in ([`Dataset::held_in`]): a file's\nown system for a file read in one (and a saved project keeps it), WGS 84 longitude/latitude\nfor one without, for features drawn or made by tools and plugins, and for a project saved by\nan older release.",
       "properties": {
         "crs": {
           "anyOf": [
@@ -158,12 +326,32 @@
               "type": "null"
             }
           ],
-          "description": "The coordinate system it was read in, when that isn't longitude/latitude. Its geometry is\nalways longitude/latitude; this is what an export writes by default."
+          "description": "The coordinate system it was read in, when that isn't longitude/latitude: what an export\nwrites by default. Its geometry is in [`Dataset::held_in`], which is this system for a file\nread now or a project saved by this release, and longitude/latitude for one a project saved\nby an older release holds."
+        },
+        "crs_block": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrsBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The vertical coordinate system of its heights, that they are above the ellipsoid of the\ndatum of [`Dataset::held_in`], or that it has heights in a system the file didn't give\n([`crs_block::CrsBlock`]). Changed with the heights by [`Dataset::convert_heights`]. Its\nhorizontal system is [`Dataset::held_in`]. Saved as `crs_block`, for a window onto a source too\n(which a source read again doesn't give back), and requires `crs-block`."
         },
         "crs_incomplete": {
           "default": false,
           "description": "Import lost geometry while interpreting source coordinates. Defining a projection cannot\nrecover it; import the original file with a CRS override instead. Kept across project saves.",
           "type": "boolean"
+        },
+        "dbf_encoding": {
+          "default": null,
+          "description": "Explicit dBASE encoding used to interpret the source text.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "features": {
           "$ref": "#/$defs/Features"
@@ -177,8 +365,17 @@
         "geometry_type": {
           "$ref": "#/$defs/GeometryType"
         },
+        "held_in": {
+          "$ref": "#/$defs/Crs",
+          "default": "LonLat",
+          "description": "The system its geometry is in ([`Dataset::coord_crs`]): longitude/latitude unless it was\nput in another with [`Dataset::hold_in`]. A project saves its features in it, exactly,\nwith the system beside them (`held_in`, absent for longitude/latitude, as every release\nsaved them before), so a saved dataset reads back held as it was; a project with one\nrequires `native-coordinates`."
+        },
         "name": {
           "type": "string"
+        },
+        "polygon_on_left": {
+          "description": "The source says each polygon lies on the left of its rings as they run (GeoParquet's\n`orientation: counterclockwise`, SQL Server's `geography` left-hand rule): a ring that loops\naround a pole without being cut at ±180° encloses the side on its left, a hole the side on\nits right, where otherwise the smaller side is inside ([`rustgis_geom::LoopSide`], #1354).\nThe rings themselves are kept as read. Saved as `polygon_on_left` when set, which requires\n`polygon-on-left`.",
+          "type": "boolean"
         },
         "source": {
           "default": null,
@@ -211,6 +408,45 @@
       "description": "A date and time as ISO 8601 text, years 1 to 9999, with its offset (Z, +02:00) when it has one, without one when it has none, maybe with spaces around it. The pattern can't tell a day that doesn't exist (2026-02-30) or an instant before year 1 or past year 9999 once its offset is applied (0001-01-01T00:00:00+01:00); the reader refuses them.",
       "pattern": "^\\s*([1-9][0-9]{3}|0[1-9][0-9]{2}|00[1-9][0-9]|000[1-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([Tt ]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\\.[0-9]{1,6}0*)?)?([Zz]|[+-]((0[0-9]|1[0-7])(:?[0-5][0-9])?|18(:?00)?))?)?\\s*$",
       "type": "string"
+    },
+    "DropShadow": {
+      "description": "A soft shadow under a vector layer's drawing (#3734): the layer's shapes, offset across and\ndown, blurred and tinted, drawn just beneath it. Sizes are in points, as strokes and markers\nare, so the view and a layout at another resolution look alike. Labels cast none. A key left\nout of a saved one takes its default.",
+      "properties": {
+        "blur": {
+          "default": 2.0,
+          "description": "How far the edge spreads, in points (0 to [`SHADOW_BLUR_POINTS`]; 0: a hard edge).",
+          "format": "double",
+          "type": "number"
+        },
+        "color": {
+          "$ref": "#/$defs/Rgba",
+          "default": [
+            0,
+            0,
+            0,
+            255
+          ],
+          "description": "Its colour; a translucent one is drawn with its alpha times `opacity`."
+        },
+        "dx": {
+          "default": 1.0,
+          "description": "The offset across (right) and down, in points ([`SHADOW_OFFSET_POINTS`] either way).",
+          "format": "double",
+          "type": "number"
+        },
+        "dy": {
+          "default": 1.5,
+          "format": "double",
+          "type": "number"
+        },
+        "opacity": {
+          "default": 0.5,
+          "description": "0 to 1.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
     },
     "DuckdbOrigin": {
       "description": "Where a layer from DuckDB came from: a query, or a table of a database.",
@@ -255,6 +491,73 @@
       "required": [
         "family"
       ],
+      "type": "object"
+    },
+    "EarthEngineSource": {
+      "description": "What an Earth Engine layer shows (#5550), as `ee.add` takes it: a tile layer's, whose map Earth\nEngine keeps for a few hours, so that it can be made again (`ee.renew`), and where the cells of\na raster read from a box came from. Never the sign-in. Read from a project as it is: `ee.renew`\nchecks it as `ee.add` does.",
+      "properties": {
+        "asset": {
+          "description": "A stored image's asset ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bands": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "bbox": {
+          "description": "The box a raster was read from (west, south, east, north, in degrees) and its cells' size.",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "cellSize": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "expression": {
+          "description": "In its place, the expression graph of a computed image, as JSON text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "description": "The values drawn from the palette's first colour (or black) to its last (or full colour).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "palette": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "Extent": {
@@ -318,6 +621,36 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "m": {
+          "default": null,
+          "description": "The measure (M) of each vertex, as `z` gives the heights.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "z": {
+          "default": null,
+          "description": "The height (Z) of each vertex of the geometry, in the order the geometry lists them;\n`null` for a vertex without one. Absent when the feature has no heights. A project that\nhas one requires `feature-heights`.",
+          "items": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
@@ -347,6 +680,17 @@
         },
         "ty": {
           "$ref": "#/$defs/FieldType"
+        },
+        "zone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Zone"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a date-time field, the time zone its values without one are in (`None`: taken as UTC).\nThe values stay as written; it is read only where one has to be a moment\n([`ValueRef::moment_key`]), and saved in the project, never in the data."
         }
       },
       "required": [
@@ -362,7 +706,24 @@
           "type": "string"
         },
         "generation": {
-          "description": "The area's [`OfflineArea::generation`] when the package was made. Bring Back accepts the\npackage only while the area still has it. Empty for a package made before packages carried\none.",
+          "description": "The area's [`OfflineArea::generation`] when the package was made. Bring Back accepts a\npackage without a list of its changes only while the area still has it. Empty for a package\nmade before packages carried one.",
+          "type": "string"
+        },
+        "ids": {
+          "additionalProperties": false,
+          "description": "The highest feature id each of the package's layers had when it was made, by layer id: a\nfeature added in the field is given an id above it, even after the features with the\nhighest ids are deleted, so it is never taken for one the package gave.",
+          "patternProperties": {
+            "^\\d+$": {
+              "format": "uint64",
+              "maximum": 9223372036854775806,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "package": {
+          "description": "This package's own identity, new for each package made: Bring Back refuses a package whose\nidentity its area has brought back already ([`OfflineArea::returned`]), and the phone finds\nthe copy of the rows it was given by it. Empty for a package made before packages had one.",
           "type": "string"
         },
         "project": {
@@ -422,7 +783,6 @@
       "description": "The files of a source as they were at a moment: each one's name, size and SHA-256 hash, and\nthe files that weren't there. A Shapefile is its `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg`\n(the ones its reader opens); a GeoJSON file is itself. Only the contents count: a file\ncopied, touched or moved to another disk with the same bytes is the same file.",
       "properties": {
         "files": {
-          "description": "Each file by its name beside the source (`parcels.dbf`), with its stamp, or `None` for\none that wasn't there, so a `.prj` added since counts as a change too.",
           "items": {
             "maxItems": 2,
             "minItems": 2,
@@ -708,6 +1068,20 @@
           "minimum": -9223372036854775808,
           "type": "integer"
         },
+        "not_whole": {
+          "description": "The keys of the loaded rows whose stored geometry holds more than the feature does: parts that\nweren't read, or a curve. Missing in a project means unknown until Discard Edits reloads the rows.",
+          "items": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "uniqueItems": true
+        },
         "path": {
           "description": "Absolute when loaded; relative to a project saved beside it.",
           "type": "string"
@@ -770,6 +1144,11 @@
           "const": "utm",
           "description": "The UTM zones (WGS 84) and their latitude bands, with the Norway and Svalbard exceptions,\nand in each zone its own eastings and northings once few zones are in view.",
           "type": "string"
+        },
+        {
+          "const": "mgrs",
+          "description": "The MGRS grid (NGA.STND.0037): the UTM zones and bands as grid zone designations, and in\neach of a few in view its own grid at a power of ten that suits the scale (100 km to\n100 m), the 100 km lines heavier, named by grid zone designation or 100 km square. Nothing\nis drawn in the polar areas (UPS) yet.",
+          "type": "string"
         }
       ]
     },
@@ -828,6 +1207,51 @@
       ],
       "type": "object"
     },
+    "Join": {
+      "description": "A table or layer joined to a layer by a key.",
+      "properties": {
+        "field": {
+          "description": "The layer's key field.",
+          "type": "string"
+        },
+        "from": {
+          "description": "The standalone table or layer of the same map that is joined, by its name now.",
+          "type": "string"
+        },
+        "from_field": {
+          "description": "The joined side's key field.",
+          "type": "string"
+        },
+        "from_id": {
+          "description": "The id of that table or layer, so the project read again finds it under another name, or\nbeside another that has its name. Looked up only as a project file is read, opened or\nimported from, and for a layer of the same file as a saved map is imported: elsewhere the\nnumber names something else.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "from_table": {
+          "description": "Whether `from` is a standalone table, else a layer: its name alone never picks the other\nkind. `None` (not said) reads either.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "What the joined fields' names begin with: the joined table's or layer's name when the join\nwas added.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "from",
+        "field",
+        "from_field"
+      ],
+      "type": "object"
+    },
     "LabelDisplay": {
       "description": "Map-wide label switches.",
       "properties": {
@@ -877,6 +1301,20 @@
           "description": "The saved connection it was added from (its id, in the app's preferences): a layer whose\nsource is read again logs in with that connection's login, and a project opened where\nthe connection or its login is missing asks for one. Empty for a layer that came from no\nconnection. Never a secret.",
           "type": "string"
         },
+        "credit": {
+          "description": "Who the data is from, for the map's credit line and a publication's sources: `None` takes\nwhat the file says (a GeoTIFF's Copyright tag), `Some(\"\")` shows none, and other text\nreplaces it. At most [`MAX_CREDIT`] characters when typed (`layer.credit`); a layer made from\nothers has all of theirs ([`Self::set_credits`]).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credit_sources": {
+          "description": "The credits of the layers this one was made from, each as it was given, when the credit it\nshows joins several. A credit's own text is never taken apart to find them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "dataset": {
           "$ref": "#/$defs/Dataset"
         },
@@ -904,6 +1342,14 @@
           },
           "type": "array"
         },
+        "exclusions": {
+          "description": "What the user said is fine in it for Needs attention, with why ([`exclusions`]): shared by\nthe layer's copies, as the features are, until a command changes it.",
+          "items": true,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "expanded": {
           "default": true,
           "description": "Whether the Layers pane shows the legend classes.",
@@ -921,9 +1367,17 @@
           "default": null,
           "description": "Polygons drawn extruded."
         },
+        "feature_blend": {
+          "$ref": "#/$defs/Blend",
+          "description": "How each feature of a feature layer is drawn over those before it, onto the layer's own\npicture, which [`Layer::blend`] then blends with what's beneath (#2521)."
+        },
         "fill_layers": {
           "$ref": "#/$defs/Lenient",
           "description": "A polygon layer's stacked fills, drawn bottom first inside each polygon in place of its\nsymbol's fill (none: that fill alone); the outline is drawn over them (see\n[`fills::FillLayer`])."
+        },
+        "fill_outline_level": {
+          "$ref": "#/$defs/Lenient",
+          "description": "When a polygon layer draws in levels, the level its outlines draw at: every feature's\noutline goes down with that level's fills, over them (QGIS's outline layer at a pass of its\nown, so outlines lie over every neighbour's fill). `None` draws each outline with its\nfeature's top fill, over it, as with levels off."
         },
         "geometry_rev": {
           "default": 0,
@@ -932,6 +1386,17 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "glow": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OuterGlow"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A soft glow drawn round the layer (#3734); vector layers only."
         },
         "gpkg": {
           "anyOf": [
@@ -958,6 +1423,17 @@
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
+        },
+        "inverted": {
+          "description": "A polygon layer filled outside its polygons (#882 piece 8d): each class's polygons are cut\nout of the view and the rest filled with the class's symbol, for a mask around a study\narea. Their outlines are drawn along each feature, or along the merged edges where the\nlayer is also [`Layer::merged`]. Selection, labels and editing keep the features\nthemselves. Drawn only without per-feature styles ([`Layer::inverts`]).",
+          "type": "boolean"
+        },
+        "joins": {
+          "description": "Tables and layers joined by a key (#4161), their fields after the layer's own in `dataset`\nwhile they are found; saved without those columns.",
+          "items": {
+            "$ref": "#/$defs/Join"
+          },
+          "type": "array"
         },
         "labels": {
           "$ref": "#/$defs/Open"
@@ -989,6 +1465,10 @@
             "number",
             "null"
           ]
+        },
+        "merged": {
+          "description": "Its features of one class merged before they're drawn ([`merge`], #882 piece 8d):\npolygons as one shape without the outlines between neighbours, lines joined end to end.\nSelection, labels and editing keep the features themselves. Drawn only by polygon and line\nlayers without per-feature styles ([`Layer::merges`]).",
+          "type": "boolean"
         },
         "min_scale": {
           "default": null,
@@ -1036,6 +1516,17 @@
           ],
           "description": "Set for raster layers (whose `dataset` is empty)."
         },
+        "raster_mask": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ValueMask"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A raster whose values say where this layer shows (#3147); `layer.mask` sets this or\n`mask`, never both."
+        },
         "reference_scale": {
           "description": "The scale (1:N) its symbol and label sizes are set for: drawn at another scale they grow\nand shrink with the map, as on paper (QGIS's reference scale). `None`: they keep their\nsize on screen.",
           "format": "double",
@@ -1062,6 +1553,17 @@
           },
           "type": "array"
         },
+        "shadow": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DropShadow"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A soft shadow drawn under the layer (#3734); vector layers only."
+        },
         "size_by": {
           "anyOf": [
             {
@@ -1085,7 +1587,7 @@
           "description": "Set for streamed layers, whose `dataset` holds the features of the last view read."
         },
         "stroke_levels": {
-          "description": "Draws the stacked strokes in levels (symbol levels): every feature's strokes of one\n[`LineStroke::level`] before any of the next, so road casings join under the cores\ninstead of cutting across them where lines meet.",
+          "description": "Draws the layer in levels (symbol levels): every feature's strokes, or every point's marks,\nof one [`LineStroke::level`] before any of the next, so road casings join under the cores\ninstead of cutting across them where lines meet.",
           "type": "boolean"
         },
         "symbol_by": {
@@ -1101,7 +1603,7 @@
               "type": "null"
             }
           ],
-          "description": "Set for a layer read whole from a Shapefile or GeoJSON file (its `dataset.source`): the\nfile and the layer as they were when last in step, to tell edits the file lacks and\nchanges made to the file since."
+          "description": "Set for a layer read whole from a Shapefile, GeoJSON file or GeoParquet (its `dataset.source`): the\nfile and the layer as they were when last in step, to tell edits the file lacks and\nchanges made to the file since."
         },
         "time": {
           "anyOf": [
@@ -1113,6 +1615,17 @@
             }
           ],
           "description": "Bound to the map's time slider: only features whose date is in its window draw."
+        },
+        "tone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tone"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its colours greyed, lightened or changed in contrast (#5200); raster layers only."
         },
         "transparency": {
           "description": "0 = opaque, 100 = invisible.",
@@ -1137,6 +1650,16 @@
     "LayerGroup": {
       "description": "Related layers under one name (#413): a collapsible folder in the Layers pane whose\nvisibility, transparency and scale range apply on top of each child's own. Children stay\nordinary layers, kept together in the drawing order; a layer belongs to one group at most.\nA group may sit in another (#836, `parent`): its layers, and its subgroups' at any depth,\nstay together in the drawing order, and every group above it applies too.",
       "properties": {
+        "before": {
+          "description": "For an empty group, the id of the sibling (layer or group) at its level it sits directly\nabove (#4065); `None` places it at the end of its level. Always `None` while the group\nholds layers.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "children": {
           "default": [],
           "description": "The children's layer ids (the layers directly in it, not its subgroups').",
@@ -1262,6 +1785,17 @@
           "default": true,
           "type": "boolean"
         },
+        "graticule_color": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rgba"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The graticule's color (with its opacity): none is the basemap palette's."
+        },
         "graticule_crs": {
           "description": "A measured graticule's coordinate system (`EPSG:2056`, WKT or a PROJ string): none is the\nmap's own when it is projected, else the UTM zone (WGS 84) at the view's centre.",
           "type": [
@@ -1269,9 +1803,13 @@
             "null"
           ]
         },
+        "graticule_on_top": {
+          "description": "The graticule's lines drawn over the map's layers and web tile layers (just under the\nlabels), rather than with the basemap under them, where filled layers hide them.",
+          "type": "boolean"
+        },
         "graticule_type": {
           "$ref": "#/$defs/GraticuleType",
-          "description": "What the graticule draws: latitudes and longitudes, a measured grid or the UTM zones."
+          "description": "What the graticule draws: latitudes and longitudes, a measured grid, the UTM zones or MGRS."
         },
         "groups": {
           "description": "Layer groups (#413).",
@@ -1304,6 +1842,24 @@
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
+        },
+        "offline_area_id": {
+          "description": "The home project's offline area this map edits, independent of the tab title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paper": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rgba"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The blank basemap's paper (#2532): its colour where a blank map would draw white, so a\nmap frame can sit on a coloured page. Drawn opaque ([`Map::blank_paper`]); only kept with\n[`Basemap::Blank`]."
         },
         "popup_mode": {
           "$ref": "#/$defs/PopupMode",
@@ -1342,6 +1898,13 @@
             "array",
             "null"
           ]
+        },
+        "themes": {
+          "description": "Saved sets of visible layers and groups (#4887).",
+          "items": {
+            "$ref": "#/$defs/MapTheme"
+          },
+          "type": "array"
         },
         "thumbnail": {
           "description": "The map's thumbnail (base64 PNG).",
@@ -1399,8 +1962,41 @@
       ],
       "type": "object"
     },
+    "MapTheme": {
+      "description": "Which layers of its map were visible when the theme was recorded.",
+      "properties": {
+        "groups": {
+          "description": "Its layer groups, by id.",
+          "items": {
+            "$ref": "#/$defs/ThemeItem"
+          },
+          "type": "array"
+        },
+        "layers": {
+          "description": "The map's layers, by id.",
+          "items": {
+            "$ref": "#/$defs/ThemeItem"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "tiles": {
+          "description": "Its web tile layers, which have no saved id: by name, so one is only told apart where\n[`Map::theme_state`] says.",
+          "items": {
+            "$ref": "#/$defs/ThemeTile"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "Model": {
-      "description": "A model: geoprocessing steps run in order. A parameter value `%n` stands for the output layer\nof step n (1-based). A model drawn in ModelBuilder keeps its `graph` too, which is what runs;\n`steps` then holds the same tools in run order, for older versions and web tools.",
+      "description": "A model: geoprocessing steps run in order. A parameter value `%n` stands for the output layer\nof step n (1-based). A model drawn in Model Designer keeps its `graph` too, which is what runs;\n`steps` then holds the same tools in run order, for older versions and web tools.",
       "properties": {
         "graph": {
           "anyOf": [
@@ -1453,7 +2049,7 @@
       "type": "object"
     },
     "ModelGraph": {
-      "description": "A model as ModelBuilder draws it: input, tool and output nodes joined by edges from an output\nport to an input port (see `crate::model`).",
+      "description": "A model as Model Designer draws it: input, tool and output nodes joined by edges from an output\nport to an input port (see `crate::model`).",
       "properties": {
         "edges": {
           "default": [],
@@ -1595,6 +2191,13 @@
     "OfflineArea": {
       "description": "A map's data clipped to an extent, to take into the field.",
       "properties": {
+        "conflicts": {
+          "description": "The versions that lost when a sync or a Bring Back of the area found a feature changed both\nhere and in the field, oldest first: kept so they can be looked at again after the notice\nis gone (Data › Offline › Conflicts), until they are dismissed.",
+          "items": {
+            "$ref": "#/$defs/AreaConflict"
+          },
+          "type": "array"
+        },
         "created": {
           "format": "double",
           "type": "number"
@@ -1607,12 +2210,25 @@
           "$ref": "#/$defs/Extent"
         },
         "generation": {
-          "description": "Which state of the area its field packages were made from: given when a package is first\nmade of the area, and replaced at every sync or Bring Back. A package comes back only while\nthe area still has the one it was made with, so a second copy of a package, or a second\nreturn, can't undo or repeat what the first brought home. Empty until a package is made.",
+          "description": "Which state of the area its field packages were made from: given when a package is first\nmade of the area, and replaced at every sync or Bring Back. A package without a list of its\nchanges, compared with the area as last synced, comes back only while the area still has the\none it was made with, so it can't undo or repeat what came home since. Empty until a package\nis made.",
           "type": "string"
         },
         "id": {
           "description": "Persistent identity, independent of the editable display name.",
           "type": "string"
+        },
+        "ids": {
+          "additionalProperties": false,
+          "description": "The highest feature id each layer of its map had in any field package made of the area, by\nlayer id: a feature added to the map here is given an id above it, so a package still out\nnever takes one added since for a feature it was given.",
+          "patternProperties": {
+            "^\\d+$": {
+              "format": "uint64",
+              "maximum": 9223372036854775806,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
         },
         "map": {
           "description": "The map it came from (by name).",
@@ -1620,6 +2236,13 @@
         },
         "name": {
           "type": "string"
+        },
+        "returned": {
+          "description": "The identities ([`FieldOrigin::package`]) of the field packages of this area already\nbrought back: each comes back once, so its changes can't be applied twice.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "synced": {
           "default": 0.0,
@@ -1638,6 +2261,40 @@
     },
     "Open": {
       "description": "Any object: this schema doesn't describe its fields.",
+      "type": "object"
+    },
+    "OuterGlow": {
+      "description": "A soft glow round a vector layer's drawing (#3734): the layer's shapes, widened by the spread,\nblurred and tinted, drawn just beneath it (over its drop shadow, when it has one). Sizes are in\npoints, as [`DropShadow`]'s are. Labels cast none. A key left out of a saved one takes its\ndefault.",
+      "properties": {
+        "blur": {
+          "default": 3.0,
+          "description": "How far the edge spreads, in points (0 to [`SHADOW_BLUR_POINTS`]; 0: a hard edge).",
+          "format": "double",
+          "type": "number"
+        },
+        "color": {
+          "$ref": "#/$defs/Rgba",
+          "default": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "description": "Its colour; a translucent one is drawn with its alpha times `opacity`."
+        },
+        "opacity": {
+          "default": 0.9,
+          "description": "0 to 1.",
+          "format": "double",
+          "type": "number"
+        },
+        "spread": {
+          "default": 1.0,
+          "description": "How far the shapes are widened before the blur, in points (0 to [`GLOW_SPREAD_POINTS`]).",
+          "format": "double",
+          "type": "number"
+        }
+      },
       "type": "object"
     },
     "PopupMode": {
@@ -1794,6 +2451,11 @@
           "type": "string"
         },
         {
+          "const": "Engineering",
+          "description": "A local engineering drawing's plane (#1971): Web Mercator's flat map read as metres, with\nno basemap or graticule.",
+          "type": "string"
+        },
+        {
           "additionalProperties": false,
           "description": "Another flat projection: a preset id (see [`crate::projection::PRESETS`]) with any\nparameters (`robinson +lon_0=150`), `EPSG:<code>`, `ESRI:<code>` or `local:lon,lat`.",
           "properties": {
@@ -1812,16 +2474,37 @@
       "description": "A raster layer's data source and style.",
       "properties": {
         "crs": {
-          "description": "The coordinate system given for a file or store that doesn't say: for a raster GDAL reads\n(applied when it's read again from its path), and for a Zarr slice (which its series and\nsummaries read the store with; a slice kept as its GeoTIFF's bytes has it written in).",
+          "description": "The coordinate system given for a file or store that doesn't say: for a raster GDAL reads\n(applied when it's read again from its path), an ASCII grid (path or embedded bytes), and for a Zarr slice (which its series and\nsummaries read the store with; a slice kept as its GeoTIFF's bytes has it written in).",
           "type": [
             "string",
             "null"
           ]
         },
+        "earth_engine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EarthEngineSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a raster read from a box of an Earth Engine image (#5550): the image, box and cell size."
+        },
         "embedded": {
           "description": "The original file, kept in the project when there is no path (a browser upload).",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "embedded_same": {
+          "description": "Only in a saved map: the id of an earlier layer whose embedded file this one shares, written\ninstead of the file again (see [`shared_files`]). Reading gives it that file and clears it.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -1832,6 +2515,9 @@
             "string",
             "null"
           ]
+        },
+        "georef": {
+          "description": "For a scan fitted to control points and kept adjustable: the fit (the `raster.georeference`\nparameters that make it: points, transform, systems, resampling). The layer's file or bytes\nstay the scan; its warped pixels are not saved, they are made again from the file as the\nproject opens (see [`set_georef_applier`])."
         },
         "in_place": {
           "description": "`path` is a cloud-optimised GeoTIFF's web address, read in place: the layer holds an\noverview of it (its statistics, histograms and tools read that), and the map reads the part\nin view as it draws (see [`set_in_place_reader`]).",
@@ -1873,6 +2559,32 @@
           "description": "The style is the file's own look once its pixels land (a layer added before they have;\nsaved with a project saved before they did, so it opens in that look still).",
           "type": "boolean"
         },
+        "rows": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RowsOf"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For the rows of a box read from a GRIB record (#3055): the record's address, range and box,\nsaved with the box's cells the layer holds, so a project reopened says which window it is."
+        },
+        "scaled": {
+          "description": "Its bands' scales and offsets (GDAL's metadata or a `.aux.xml` sidecar) are applied as its\npixels are read, so its values are in the units the file says they mean\n([`Raster::to_physical`]), read whole or in place (its overview, and what the map and\nidentify read of the file, [`Raster::applied_scales`]). A layer saved without it (every one\nsaved before RustGIS read them, and one read in place before it scaled those) keeps the values as\nstored.",
+          "type": "boolean"
+        },
+        "scan_exif": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScanExif"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The scan was laid out with its JPEG orientation applied. Older projects placed\nthe stored pixels, even when a mirror or square turn left the size unchanged.\nAn extent placement embeds the turned pixels and keeps their file grid here."
+        },
         "style": {
           "$ref": "#/$defs/Open"
         },
@@ -1893,10 +2605,142 @@
             }
           ],
           "description": "A Zarr variable that follows the time slider: its slice is the step the slider shows,\nread by the engine as the slider moves (opengeos/RustGIS#554)."
+        },
+        "turn": {
+          "description": "For a scan with a `placement`: the degrees clockwise, as seen on the map, it is turned about the centre of that box\n(#5932). The box stays the unturned one; the pixels are the file's, turned and laid over it again as the project opens.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "undef_kept": {
+          "description": "For a GrADS descriptor read from its path: its cells equal to `UNDEF` are kept as values,\nwith no no-data value (`\"undef\": false`, #3888), so a read of it again keeps them too.",
+          "type": "boolean"
         }
       },
       "required": [
         "style"
+      ],
+      "type": "object"
+    },
+    "Resampling": {
+      "description": "How screen pixels pick raster values.",
+      "oneOf": [
+        {
+          "const": "Nearest",
+          "description": "The nearest pixel: crisp cells, right for categories.",
+          "type": "string"
+        },
+        {
+          "const": "Bilinear",
+          "description": "Blend the four nearest pixels: smooth, for continuous data.",
+          "type": "string"
+        }
+      ]
+    },
+    "Rgba": {
+      "items": {
+        "format": "uint8",
+        "maximum": 255,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "type": "array"
+    },
+    "RowsOf": {
+      "description": "Where the cells of a raster read by rows came from (#3055): a GRIB record's `url`, the\noctets of its range (`bytes`, first and last, as `layer.addUrl` takes them) and the box read\n(`bbox`, west, south, east, north in degrees; west greater than east across the antimeridian).",
+      "properties": {
+        "bbox": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "bytes": {
+          "items": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "bytes",
+        "bbox"
+      ],
+      "type": "object"
+    },
+    "SavedVertical": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VerticalWord"
+        },
+        {
+          "additionalProperties": true,
+          "description": "A PROJJSON `VerticalCRS` (PROJJSON v0.7).",
+          "type": "object"
+        },
+        {
+          "description": "A word a later release may give, kept as it is.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScanExif": {
+      "description": "The mapping back to a scan's file pixels when an extent placement embeds\na GeoTIFF of the displayed pixels. The TIFF itself has no JPEG orientation.",
+      "properties": {
+        "orientation": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reduction": {
+          "description": "Full display width, height and sampling step of a reduced scan.",
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "orientation"
       ],
       "type": "object"
     },
@@ -1968,6 +2812,20 @@
     "SourceLayer": {
       "description": "A streamed layer's source.",
       "properties": {
+        "columns": {
+          "description": "A GeoParquet's nested columns read as fields (`columns` of Add Data, #3889), read again\nwhen it is reopened.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dbf_encoding": {
+          "description": "A Shapefile's dBASE encoding override, reapplied when its path is reopened.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "duckdb": {
           "anyOf": [
             {
@@ -2005,6 +2863,17 @@
           ],
           "description": "For a layer read through GDAL: the original file, converted again into the cache when the\nconverted copy is gone (desktop only)."
         },
+        "lidar_crs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Crs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A LAS/LAZ CRS override, reapplied when the linked file or embedded upload is reopened."
+        },
         "mysql": {
           "anyOf": [
             {
@@ -2015,6 +2884,17 @@
             }
           ],
           "description": "For a layer read live from a MySQL or MariaDB table (desktop only)."
+        },
+        "parquet_crs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Crs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The coordinate system a GeoParquet's coordinates are read in (`crs` of Add Data), whatever\nthe file declares, reapplied when it is reopened."
         },
         "path": {
           "default": null,
@@ -2034,6 +2914,16 @@
             }
           ],
           "description": "For a layer read live from a PostGIS table (desktop only)."
+        },
+        "saved_count": {
+          "description": "Feature count when this linked source was last saved or opened (`None` for older projects,\nembedded uploads, live databases, or sources that did not report a count). Used on reopen\nand Reload Data to report when features have disappeared from a linked file (#5509).",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "shapefile_crs": {
           "anyOf": [
@@ -2136,11 +3026,21 @@
       "type": "object"
     },
     "Synced": {
-      "description": "A layer kept in the project that was read whole from a file it can be written back to (a\nShapefile or GeoJSON file), as it and the file were at their last sync, when it was read: so\nit can tell whether it has edits the file lacks and whether the file changed since.",
+      "description": "A layer kept in the project that was read whole from a file it can be written back to (a\nShapefile, GeoJSON file or GeoParquet), as it and the file were at their last sync, when it was read: so\nit can tell whether it has edits the file lacks and whether the file changed since.",
       "properties": {
         "files": {
           "$ref": "#/$defs/FileSync",
           "description": "The files, as they were."
+        },
+        "native": {
+          "description": "For a layer held in a system of its own, its [`native_digest`] then, which is compared\ninstead of [`Synced::rows`] when there is one: it hashes the coordinates as held, so it\ntakes no conversion of the whole layer, and it still matches once the conversion to\nlongitude/latitude changes (a datum grid downloaded). `rows` is kept beside it for the\nreleases before it, which compare that. Such a release saves the project again without\nit, which loses nothing it needs: the record is then compared by `rows`, as before.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "rows": {
           "description": "The layer's [`rows_digest`] then: the file's as it read then too.",
@@ -2170,9 +3070,36 @@
           ],
           "default": null
         },
+        "crs_block": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrsBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The vertical system of its heights (`Dataset::crs_block`)."
+        },
         "crs_incomplete": {
           "default": false,
           "type": "boolean"
+        },
+        "dbf_encoding": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "definition_query": {
+          "default": null,
+          "description": "SQL where clause filtering the table's rows for tools and exports (`Table::definition_query`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "features": {
           "items": {
@@ -2189,6 +3116,18 @@
         "geometry_type": {
           "$ref": "#/$defs/GeometryType"
         },
+        "held_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Crs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The system its features are in, when not longitude/latitude (`Dataset::held_in`)."
+        },
         "id": {
           "default": 0,
           "format": "uint32",
@@ -2198,6 +3137,11 @@
         },
         "name": {
           "type": "string"
+        },
+        "polygon_on_left": {
+          "default": false,
+          "description": "Its source says each polygon lies on the left of its rings (`Dataset::polygon_on_left`).",
+          "type": "boolean"
         },
         "source": {
           "default": null,
@@ -2264,6 +3208,41 @@
       ],
       "type": "object"
     },
+    "ThemeItem": {
+      "description": "A layer or group a theme records.",
+      "properties": {
+        "id": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "visible": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "visible"
+      ],
+      "type": "object"
+    },
+    "ThemeTile": {
+      "description": "A web tile layer a theme records.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "visible": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "visible"
+      ],
+      "type": "object"
+    },
     "TileKind": {
       "description": "What a tile layer's address points at.",
       "oneOf": [
@@ -2323,6 +3302,17 @@
           "description": "The saved connection it was added from (its id, in the app's preferences), so a project\nreopened later logs in with that connection's login and never needs a token in its\naddress. Empty for a layer that came from no connection. Never a secret.",
           "type": "string"
         },
+        "earthEngine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EarthEngineSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What it shows of Earth Engine (#5550), shared by the copies Undo keeps."
+        },
         "expanded": {
           "description": "Expanded in the Layers pane, its legend and source layers showing.",
           "type": "boolean"
@@ -2348,6 +3338,13 @@
         "legends": {
           "$ref": "#/$defs/Lenient",
           "description": "Its legend pictures (a WMS or WMTS layer's, from its service's default style, or given to\n`map.addTiles`): the Layers pane shows the one for the map's scale under it, as ArcGIS\nPro's Contents pane does. Web addresses only, at most [`MAX_LEGENDS`](rustgis_data::ogc::MAX_LEGENDS)."
+        },
+        "mask": {
+          "description": "A polygon layer (by name) outside whose shapes this layer is hidden (#2530), as a feature\nor raster layer's `mask` hides it; no polygon layer of that name, and it draws whole.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "maxZoom": {
           "default": 19,
@@ -2386,6 +3383,10 @@
           "description": "A transparent layer meant to sit over a basemap (labels, roads, traffic).",
           "type": "boolean"
         },
+        "resampling": {
+          "$ref": "#/$defs/Resampling",
+          "description": "How its pictures are drawn at a size other than their own: smooth (bilinear), as every\ntile layer was before, or crisp, each of the picture's pixels a block (#2804)."
+        },
         "singleImage": {
           "description": "A layer drawn on request ([`TileLayer::on_request`]: a WMS, a map service's export) asked\nfor one picture of the view instead of tiles (#1162), so its symbols and labels aren't cut\nat tile edges. Where that can't be (the globe, a tilted map, a projection its service\ndoesn't offer) it is drawn in tiles. Off in a project saved before: tiles, as then.",
           "type": "boolean"
@@ -2413,6 +3414,14 @@
           "description": "The date `url` was last filled with.",
           "format": "double",
           "type": "number"
+        },
+        "timePublic": {
+          "description": "The dates of `time_urls`, in order, whose files are public (a STAC item's `s3://` assets,\n#5922): read anonymously, whatever login the other dates' take. Kept in one form by\n[`TileLayer::settle_public_dates`], and empty when the whole layer is `anonymous`.",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "array"
         },
         "timeUrl": {
           "description": "A URL with date placeholders (`{date:YYYY-MM-DD}`), filled from the time slider into\n`url` at each step.",
@@ -2443,6 +3452,17 @@
           "description": "`y` counts from the south (TMS).",
           "type": "boolean"
         },
+        "tone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tone"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Its colours greyed, lightened or changed in contrast (#5200)."
+        },
         "url": {
           "description": "The URL template, TileJSON or style address.",
           "type": "string"
@@ -2456,6 +3476,60 @@
         "name",
         "kind",
         "url"
+      ],
+      "type": "object"
+    },
+    "Tone": {
+      "description": "A raster or tile layer's colours adjusted (#5200): greyed, lightened or darkened, its contrast\nchanged. Each is -100 to 100, 0 as the layer is, and means what it does in\n[`crate::view::ViewEffects`], which adjusts the whole view. Transparency isn't touched. A key\nleft out of a saved one is 0.",
+      "properties": {
+        "brightness": {
+          "description": "-100: black; 100: white.",
+          "format": "double",
+          "type": "number"
+        },
+        "contrast": {
+          "description": "-100: one flat grey; 100: twice the contrast.",
+          "format": "double",
+          "type": "number"
+        },
+        "mask": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToneMask"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only inside, or only outside, a polygon layer's shapes; the whole layer when left out."
+        },
+        "saturation": {
+          "description": "-100: greys; 100: twice as vivid.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "ToneMask": {
+      "description": "Where a [`Tone`] applies (#5200): inside a polygon layer's shapes, or outside them.",
+      "properties": {
+        "feather": {
+          "description": "How far past the shapes' edge, in millimetres on the page, the inside fades out (0: cut\nthere), as a [`ValueMask`]'s range does past its ends; the outside is the rest.",
+          "format": "double",
+          "type": "number"
+        },
+        "inside": {
+          "default": true,
+          "type": "boolean"
+        },
+        "layer": {
+          "description": "The polygon layer, by name, as a layer's own mask names one ([`crate::Map::mask_polygon_layer`]).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "layer"
       ],
       "type": "object"
     },
@@ -2545,6 +3619,42 @@
         }
       ]
     },
+    "ValueMask": {
+      "description": "A layer shown only where a raster's values are in a range (#3147): read at its first band, as\nthe map draws that raster. Either end may be open. Past an end the layer fades out over\n`feather` (in the raster's units) instead of being cut; `inside: false` shows it outside the\nrange instead. Where the raster has no value, the layer is hidden either way.",
+      "properties": {
+        "feather": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "inside": {
+          "default": true,
+          "type": "boolean"
+        },
+        "max": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "raster": {
+          "description": "The raster layer, by name, as a polygon mask names its layer.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "raster"
+      ],
+      "type": "object"
+    },
     "Versions": {
       "items": {
         "maxItems": 3,
@@ -2572,6 +3682,24 @@
         "type": "array"
       },
       "type": "array"
+    },
+    "VerticalWord": {
+      "oneOf": [
+        {
+          "const": "unknown",
+          "description": "Heights in a vertical system the file didn't give.",
+          "type": "string"
+        },
+        {
+          "const": "ellipsoidal",
+          "description": "Heights above the ellipsoid of the dataset's own datum.",
+          "type": "string"
+        }
+      ]
+    },
+    "Zone": {
+      "description": "A time zone's name in the IANA database, such as America/Chicago. The reader refuses one it doesn't know.",
+      "type": "string"
     }
   },
   "$id": "https://raw.githubusercontent.com/opengeos/RustGIS/main/schema/project.schema.json",
@@ -2583,6 +3711,21 @@
       "maximum": 18446744073709551615,
       "minimum": 0,
       "type": "integer"
+    },
+    "coordinate_system": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Crs"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The project's coordinate system (#2032 C3a): new maps are drawn in it, when a map can be,\nand new empty layers hold their coordinates in it. Maps and layers already in the project\nkeep theirs. `None`: new maps in Web Mercator and new layers in longitude/latitude, as\nbefore there was one. Saved with [`PROJECT_CRS`], which an older reader refuses rather\nthan saving the project again without it."
+    },
+    "crs_from_first_layer": {
+      "description": "While the project has no coordinate system, the first layer added with one of its own\ngives it its system ([`Project::coordinate_system`]), and an empty map still in Web\nMercator is drawn in it. On for a new project ([`Project::new`]); off for one saved\nwithout it, which keeps what it saved. Saved with [`PROJECT_CRS`] only once the project\nhas a system: until then, it changes nothing an older reader draws, holds or saves.",
+      "type": "boolean"
     },
     "data_stores": {
       "default": [],
@@ -2702,6 +3845,16 @@
       },
       "type": "array"
     },
+    "open_layout": {
+      "description": "The layout shown when the project was saved, an index into `layouts`; none is the map\nview. Kept as the session's open layout after each command, and opened with the project.",
+      "format": "uint",
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "origin_id": {
       "description": "Persistent home-project identity for offline returns; legacy projects acquire it when packaged.",
       "type": "string"
@@ -2736,12 +3889,20 @@
         "enum": [
           "terrain-block",
           "terrain-block-shape",
+          "terrain-block-polygon",
           "terrain-water",
           "terrain-water-shore",
+          "terrain-block-water",
+          "terrain-block-water-bed",
+          "terrain-block-walls-layer",
+          "terrain-block-walls-top",
           "shaded-relief-effects",
           "normalized-legend-urls",
+          "tile-style-file",
           "field-origin",
           "slope-percent",
+          "terrain-method",
+          "terrain-edges",
           "shaded-relief-light",
           "table-export-order",
           "tabulate-intersection-unit",
@@ -2749,15 +3910,220 @@
           "layout-element-background",
           "classified-point-size",
           "picture-markers",
+          "layer-group",
+          "graticule-mgrs",
+          "graticule-on-top",
+          "graticule-color",
+          "snapping-modes",
+          "raster-shared-files",
+          "ascii-grid-crs",
+          "geotiff-crs",
+          "grads-undef-kept",
+          "grads-grid",
           "layout-element-ink",
           "layout-element-wrap",
+          "layout-text-block",
+          "layout-text-justify",
+          "layout-text-polygon",
+          "layout-text-markup",
+          "layout-text-markup-size",
+          "layout-text-literal",
+          "layout-curved-lines",
+          "layout-chart-data",
+          "layout-chart-look",
+          "layout-chart-classes",
+          "layout-chart-stack",
+          "layout-chart-facing",
+          "layout-chart-outline",
+          "layout-chart-treemap",
+          "layout-chart-percent",
+          "layout-chart-range",
+          "layout-table-look",
+          "layout-table-rows",
+          "layout-table-in-frame",
+          "layout-colorbar-labels",
+          "layout-colorbar-classes",
+          "layout-north-arrow-font",
+          "layout-scale-bar-font",
+          "layout-scale-bar-halo",
+          "layout-north-arrow-halo",
+          "layout-north-arrow-svg",
+          "layout-text-halo",
+          "layout-text-outline",
+          "layout-text-hatch",
+          "layout-legend-halo",
+          "layout-scale-bar-division-value",
+          "layout-element-rotation",
+          "layout-grid-halo",
+          "layout-grid-labels-outside",
+          "layout-grid-step-y",
+          "layout-multi-grid",
           "field-generation",
+          "field-package",
+          "field-conflicts",
+          "offline-map-area-id",
           "crs-wkt",
-          "zarr-window"
+          "zarr-window",
+          "grib-rows-source",
+          "blank-paper",
+          "blank-paper-white",
+          "layout-frame-border",
+          "layout-section",
+          "layout-profile",
+          "layout-section-line",
+          "layout-profile-fills",
+          "layout-section-scale",
+          "layout-section-points",
+          "layout-profile-highlight",
+          "layout-bivariate",
+          "layout-bivariate-shares",
+          "native-coordinates",
+          "crs-block",
+          "polygon-on-left",
+          "feature-heights",
+          "engineering-crs",
+          "layout-text-size",
+          "layout-legend-fit",
+          "layout-legend-class-labels",
+          "layout-legend-hidden-classes",
+          "layout-legend-headings",
+          "layout-legend-class-titles",
+          "layout-legend-class-texts",
+          "layout-legend-class-fields",
+          "layout-legend-patches",
+          "layout-legend-counts",
+          "layout-legend-subtitle",
+          "layout-legend-patch-size",
+          "layout-legend-patch-shape",
+          "layout-legend-line-patch",
+          "layout-legend-scaling",
+          "layout-legend-wrap",
+          "layout-legend-font",
+          "layout-legend-level-style",
+          "layout-legend-level-size",
+          "layout-legend-nested-sizes",
+          "layout-extent-indicators",
+          "layout-extent-numbers",
+          "layout-map-graticule",
+          "layout-frame-theme",
+          "layout-extent-fill",
+          "layout-frame-layer-shape",
+          "layout-frame-shape-buffer",
+          "layout-frame-shape-selected",
+          "layout-legend-order",
+          "layout-legend-column-breaks",
+          "layout-legend-one-row",
+          "layout-picture-source",
+          "dbf-encoding",
+          "field-time-zone",
+          "lidar-crs-override",
+          "parquet-columns",
+          "parquet-crs-override",
+          "parquet-geometry-column",
+          "layout-scale-bar-details",
+          "label-guide",
+          "label-weight",
+          "project-crs",
+          "dggs-system",
+          "raster-pmtiles-format",
+          "model-layer-lists",
+          "label-clearance",
+          "svg-markers",
+          "label-duplicates",
+          "label-stack",
+          "label-shrink",
+          "label-overrun",
+          "label-along-line",
+          "label-repel",
+          "label-repel-breaks",
+          "label-callout-from",
+          "label-priority",
+          "label-callout-line",
+          "layer-raster-mask",
+          "layer-shadow",
+          "layer-glow",
+          "layer-tone",
+          "layer-tone-mask",
+          "layer-joins",
+          "gpkg-not-whole",
+          "layer-credit",
+          "layer-credit-sources",
+          "add-data-credit",
+          "attention-exclusions",
+          "unique-keep-order",
+          "unique-heading",
+          "classes-switched-off",
+          "fill-levels",
+          "line-arrows",
+          "line-gradients",
+          "line-gradient-expressions",
+          "tile-resampling",
+          "tile-source-style",
+          "pmtiles-flavour",
+          "raster-mosaic-operator",
+          "tile-mask",
+          "earth-engine-source",
+          "earth-engine-composite",
+          "layout-page-color",
+          "layout-day-first-date",
+          "layout-publication-language",
+          "layout-publication-scale",
+          "layout-publication-locator-map",
+          "layout-text-statistics",
+          "layout-publication-parts",
+          "layout-publication-legend",
+          "shaded-relief-shadow-softness",
+          "shaded-relief-aerial",
+          "shaded-relief-terrain-type",
+          "shaded-relief-flats",
+          "layout-publication-crs",
+          "shaded-relief-generalize",
+          "shaded-relief-texture",
+          "shaded-relief-rock-hachures",
+          "project-open-layout",
+          "label-obstacles",
+          "line-width-by-field",
+          "shaded-relief-light-color",
+          "raster-tone-curve",
+          "shaded-relief-adapt",
+          "heat-map",
+          "raster-relief-preset",
+          "raster-scaled",
+          "tile-public-dates",
+          "scan-exif",
+          "scan-fit",
+          "scan-turn",
+          "point-clusters",
+          "features-merged",
+          "polygons-inverted",
+          "layout-element-anchor",
+          "point-displacement",
+          "displacement-centre-outline",
+          "shared-item-remote",
+          "shared-item-map",
+          "raster-class-style",
+          "raster-classify-manual",
+          "layout-element-shadow",
+          "layout-ellipse-shadow",
+          "layout-frame-picture-text-shadow",
+          "keyframe-turn",
+          "shaded-relief-z-scaling",
+          "empty-group-order",
+          "map-themes",
+          "table-definition-query",
+          "shaded-relief-tones",
+          "layout-picture-clip",
+          "blend-add",
+          "feature-blend",
+          "blend-tones",
+          "select-table",
+          "delete-table-rows",
+          "raster-color-stops",
+          "size-legend-values"
         ],
         "type": "string"
       },
-      "maxItems": 256,
+      "maxItems": 512,
       "type": [
         "array",
         "null"
@@ -2820,12 +4186,20 @@
   "x-rustgis-capabilities": [
     "terrain-block",
     "terrain-block-shape",
+    "terrain-block-polygon",
     "terrain-water",
     "terrain-water-shore",
+    "terrain-block-water",
+    "terrain-block-water-bed",
+    "terrain-block-walls-layer",
+    "terrain-block-walls-top",
     "shaded-relief-effects",
     "normalized-legend-urls",
+    "tile-style-file",
     "field-origin",
     "slope-percent",
+    "terrain-method",
+    "terrain-edges",
     "shaded-relief-light",
     "table-export-order",
     "tabulate-intersection-unit",
@@ -2833,11 +4207,216 @@
     "layout-element-background",
     "classified-point-size",
     "picture-markers",
+    "layer-group",
+    "graticule-mgrs",
+    "graticule-on-top",
+    "graticule-color",
+    "snapping-modes",
+    "raster-shared-files",
+    "ascii-grid-crs",
+    "geotiff-crs",
+    "grads-undef-kept",
+    "grads-grid",
     "layout-element-ink",
     "layout-element-wrap",
+    "layout-text-block",
+    "layout-text-justify",
+    "layout-text-polygon",
+    "layout-text-markup",
+    "layout-text-markup-size",
+    "layout-text-literal",
+    "layout-curved-lines",
+    "layout-chart-data",
+    "layout-chart-look",
+    "layout-chart-classes",
+    "layout-chart-stack",
+    "layout-chart-facing",
+    "layout-chart-outline",
+    "layout-chart-treemap",
+    "layout-chart-percent",
+    "layout-chart-range",
+    "layout-table-look",
+    "layout-table-rows",
+    "layout-table-in-frame",
+    "layout-colorbar-labels",
+    "layout-colorbar-classes",
+    "layout-north-arrow-font",
+    "layout-scale-bar-font",
+    "layout-scale-bar-halo",
+    "layout-north-arrow-halo",
+    "layout-north-arrow-svg",
+    "layout-text-halo",
+    "layout-text-outline",
+    "layout-text-hatch",
+    "layout-legend-halo",
+    "layout-scale-bar-division-value",
+    "layout-element-rotation",
+    "layout-grid-halo",
+    "layout-grid-labels-outside",
+    "layout-grid-step-y",
+    "layout-multi-grid",
     "field-generation",
+    "field-package",
+    "field-conflicts",
+    "offline-map-area-id",
     "crs-wkt",
-    "zarr-window"
+    "zarr-window",
+    "grib-rows-source",
+    "blank-paper",
+    "blank-paper-white",
+    "layout-frame-border",
+    "layout-section",
+    "layout-profile",
+    "layout-section-line",
+    "layout-profile-fills",
+    "layout-section-scale",
+    "layout-section-points",
+    "layout-profile-highlight",
+    "layout-bivariate",
+    "layout-bivariate-shares",
+    "native-coordinates",
+    "crs-block",
+    "polygon-on-left",
+    "feature-heights",
+    "engineering-crs",
+    "layout-text-size",
+    "layout-legend-fit",
+    "layout-legend-class-labels",
+    "layout-legend-hidden-classes",
+    "layout-legend-headings",
+    "layout-legend-class-titles",
+    "layout-legend-class-texts",
+    "layout-legend-class-fields",
+    "layout-legend-patches",
+    "layout-legend-counts",
+    "layout-legend-subtitle",
+    "layout-legend-patch-size",
+    "layout-legend-patch-shape",
+    "layout-legend-line-patch",
+    "layout-legend-scaling",
+    "layout-legend-wrap",
+    "layout-legend-font",
+    "layout-legend-level-style",
+    "layout-legend-level-size",
+    "layout-legend-nested-sizes",
+    "layout-extent-indicators",
+    "layout-extent-numbers",
+    "layout-map-graticule",
+    "layout-frame-theme",
+    "layout-extent-fill",
+    "layout-frame-layer-shape",
+    "layout-frame-shape-buffer",
+    "layout-frame-shape-selected",
+    "layout-legend-order",
+    "layout-legend-column-breaks",
+    "layout-legend-one-row",
+    "layout-picture-source",
+    "dbf-encoding",
+    "field-time-zone",
+    "lidar-crs-override",
+    "parquet-columns",
+    "parquet-crs-override",
+    "parquet-geometry-column",
+    "layout-scale-bar-details",
+    "label-guide",
+    "label-weight",
+    "project-crs",
+    "dggs-system",
+    "raster-pmtiles-format",
+    "model-layer-lists",
+    "label-clearance",
+    "svg-markers",
+    "label-duplicates",
+    "label-stack",
+    "label-shrink",
+    "label-overrun",
+    "label-along-line",
+    "label-repel",
+    "label-repel-breaks",
+    "label-callout-from",
+    "label-priority",
+    "label-callout-line",
+    "layer-raster-mask",
+    "layer-shadow",
+    "layer-glow",
+    "layer-tone",
+    "layer-tone-mask",
+    "layer-joins",
+    "gpkg-not-whole",
+    "layer-credit",
+    "layer-credit-sources",
+    "add-data-credit",
+    "attention-exclusions",
+    "unique-keep-order",
+    "unique-heading",
+    "classes-switched-off",
+    "fill-levels",
+    "line-arrows",
+    "line-gradients",
+    "line-gradient-expressions",
+    "tile-resampling",
+    "tile-source-style",
+    "pmtiles-flavour",
+    "raster-mosaic-operator",
+    "tile-mask",
+    "earth-engine-source",
+    "earth-engine-composite",
+    "layout-page-color",
+    "layout-day-first-date",
+    "layout-publication-language",
+    "layout-publication-scale",
+    "layout-publication-locator-map",
+    "layout-text-statistics",
+    "layout-publication-parts",
+    "layout-publication-legend",
+    "shaded-relief-shadow-softness",
+    "shaded-relief-aerial",
+    "shaded-relief-terrain-type",
+    "shaded-relief-flats",
+    "layout-publication-crs",
+    "shaded-relief-generalize",
+    "shaded-relief-texture",
+    "shaded-relief-rock-hachures",
+    "project-open-layout",
+    "label-obstacles",
+    "line-width-by-field",
+    "shaded-relief-light-color",
+    "raster-tone-curve",
+    "shaded-relief-adapt",
+    "heat-map",
+    "raster-relief-preset",
+    "raster-scaled",
+    "tile-public-dates",
+    "scan-exif",
+    "scan-fit",
+    "scan-turn",
+    "point-clusters",
+    "features-merged",
+    "polygons-inverted",
+    "layout-element-anchor",
+    "point-displacement",
+    "displacement-centre-outline",
+    "shared-item-remote",
+    "shared-item-map",
+    "raster-class-style",
+    "raster-classify-manual",
+    "layout-element-shadow",
+    "layout-ellipse-shadow",
+    "layout-frame-picture-text-shadow",
+    "keyframe-turn",
+    "shaded-relief-z-scaling",
+    "empty-group-order",
+    "map-themes",
+    "table-definition-query",
+    "shaded-relief-tones",
+    "layout-picture-clip",
+    "blend-add",
+    "feature-blend",
+    "blend-tones",
+    "select-table",
+    "delete-table-rows",
+    "raster-color-stops",
+    "size-legend-values"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

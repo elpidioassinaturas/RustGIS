@@ -66,6 +66,15 @@ fn choice(ui: &mut egui::Ui, id: &str, value: &mut String, choices: &[(&str, &st
     changed
 }
 
+/// The `edit.calculateGeometry` parameters for the form, with `epsg` the code typed. The code is
+/// for projected X and Y only: sent with an area, perimeter or length, it would measure them planar
+/// in it (#4050), and the dialog measures them on the ellipsoid.
+fn params(f: &Form, epsg: Option<u32>) -> serde_json::Value {
+    json!({"layer": f.layer, "field": f.field.trim(), "create": f.create, "overwrite": f.overwrite,
+        "property": f.property, "unit": f.unit, "epsg": epsg.filter(|_| f.unit == "projected"),
+        "scope": if f.selected { "selected" } else { "all" }})
+}
+
 /// Shows the dialog while it is open and runs `edit.calculateGeometry` on Calculate.
 pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     let Some(mut f) = app.dialogs.geometry.take() else { return };
@@ -98,7 +107,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             {
                 egui::Grid::new("geometry_form").num_columns(2).min_col_width(72.0).spacing(egui::vec2(8.0, 8.0)).show(ui, |ui| {
                     ui.label(tl!("Layer"));
-                    ui.label(&name);
+                    ui.label(crate::i18n::shaped(&name));
                     ui.end_row();
                     let previous = (f.property.clone(), f.unit.clone());
                     let property_label = ui.label(tl!("Property"));
@@ -195,7 +204,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                     ui.checkbox(&mut f.overwrite, tl!("Overwrite existing values"));
                 }
                 if let Some(error) = &f.error {
-                    ui.colored_label(t.red, error);
+                    crate::diagnosticlog::error_line(ui, error, |text| text.color(t.red));
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -215,13 +224,10 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     if calculate && f.unit == "projected" && epsg.is_none() {
         f.error = Some(tl!("Enter an EPSG code as a number, such as 32650").to_string());
     } else if calculate {
-        let p = json!({"layer": f.layer, "field": f.field.trim(), "create": f.create, "overwrite": f.overwrite,
-            "property": f.property, "unit": f.unit, "epsg": epsg, "scope": if f.selected { "selected" } else { "all" }});
-        match app.run("edit.calculateGeometry", p) {
-            Ok(result) => {
-                app.session.notify(crate::i18n::fmt("Calculated {rows} features", &[("rows", &result["rows"].to_string())]), false);
-                close = true;
-            }
+        match app.run_by_user("edit.calculateGeometry", params(&f, epsg)) {
+            // The count is said when the measures are written: at once where they are made here,
+            // or as they land from the desktop's worker (#4568).
+            Ok(_) => close = true,
             Err(error) => f.error = Some(error),
         }
     }
@@ -229,5 +235,34 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         app.dialogs.open = None;
     } else {
         app.dialogs.geometry = Some(f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The EPSG code typed goes with projected X and Y only: an area is measured on the ellipsoid
+    /// whatever the box holds (#4050).
+    #[test]
+    fn the_epsg_code_goes_with_projected_coordinates_only() {
+        let mut app = RustGisApp::with_sample();
+        let layer = |app: &RustGisApp, name: &str| app.session.map().layers.iter().find(|l| l.name == name).unwrap().id;
+        let countries = layer(&app, "Countries");
+        let mut f = Form::new(&app.session, countries).unwrap();
+        f.property = "area".into();
+        f.unit = "km2".into();
+        f.selected = false;
+        let area = params(&f, Some(32650));
+        assert_eq!(area["epsg"], serde_json::Value::Null);
+        let mark = app.session.notice_mark();
+        app.run("edit.calculateGeometry", area).unwrap();
+        assert!(!app.session.notices_since(mark).iter().any(|n| n.text.contains("measured planar")), "on the ellipsoid");
+        let mut f = Form::new(&app.session, layer(&app, "Cities")).unwrap();
+        f.property = "x".into();
+        f.unit = "projected".into();
+        assert_eq!(params(&f, Some(32650))["epsg"], 32650);
+        f.unit = "deg".into();
+        assert_eq!(params(&f, Some(32650))["epsg"], serde_json::Value::Null);
     }
 }

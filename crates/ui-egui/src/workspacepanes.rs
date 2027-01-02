@@ -12,16 +12,33 @@ use crate::theme::{Tokens, regular, semibold};
 pub struct WorkspaceState {
     pub task: String,
     pub task_step: usize,
+    /// Monotonic generation bumped when the Tasks pane switches tasks, edits/reorders steps, or
+    /// starts a new step run, so a late background step completion never updates another task (#4846).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub task_run_gen: u64,
+    /// Whether `ws.message` currently holds the pending "Running…" status for the active background
+    /// task step, so invalidating ownership clears it instead of leaving it stuck (#4846).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub task_run_pending: bool,
     /// The steps recorded so far while Record Task is on.
     pub recording: Option<Vec<rustgis_engine::project::TaskStep>>,
+    /// Monotonic generation bumped each time a new recording starts, so background exports from
+    /// an earlier recording never append into a later one (#2643).
+    pub recording_gen: u64,
     /// The recording reached a task's 200 steps (and said so).
     pub recording_full: bool,
     /// The recording said that Undo keeps a recorded step.
     pub recording_undo_said: bool,
     /// Layer names the recording said two layers share.
     pub recording_shared_said: Vec<String>,
+    /// Renewals skipped because the layer had no unique selector in this recording.
+    pub recording_skipped_renewals: usize,
     /// The recording said a step keeps a `key` parameter.
     pub recording_key_said: bool,
+    /// The recording said that a paste of copied layers or a symbology isn't recorded.
+    pub recording_paste_said: bool,
+    /// The recording said that a paste of copied features isn't recorded.
+    pub recording_feature_paste_said: bool,
     /// The name typed for the task being recorded.
     pub record_name: String,
     /// The Tasks pane shows its editing controls.
@@ -32,6 +49,16 @@ pub struct WorkspaceState {
     pub profile_layer: String,
     pub profile_lines: String,
     pub profile: Option<Value>,
+    /// What [`Self::profile`] was asked of, which Add to Layout reads its line from (#5194).
+    pub(crate) profile_source: Option<crate::profilelayout::ProfileSource>,
+    /// The Profile pane's latest profile asked for: only its answer may be shown there (#4740).
+    pub profile_request: u64,
+    /// The place of the profile sample the pointer is over on the Profile pane's chart, which the
+    /// map marks (#2329). The pane sets it each time it is drawn and [`end_frame`] clears it when no
+    /// frame drew the pane, so it is never kept past the pane's closing.
+    pub profile_cursor: Option<rustgis_engine::geom::Coord>,
+    /// The Profile pane was drawn in this frame ([`end_frame`] reads and clears it).
+    pub profile_drawn: bool,
     /// The Time Series pane's Zarr layer, and the series read at points (`zarr.series`), newest last.
     pub series_layer: String,
     pub series: Vec<Value>,
@@ -55,11 +82,70 @@ pub struct WorkspaceState {
     /// command) turns the split off, undoing that brings it back, and deleting other maps
     /// doesn't move it. Read it through `mapview::split_map`.
     pub split: Option<String>,
+    /// The second map in a window of its own (#3930): [`crate::splitwindow`].
+    pub(crate) split_window: crate::detach::Detached,
     pub playing: Option<(f64, usize)>,
+    /// What the animation started playing on: the map's camera's bearing and pitch, where a
+    /// keyframe saved without them stays, as the export keeps them (#4497); and which map of which
+    /// project (`Session::opened`), so playing stops when either changes.
+    pub play_held: crate::mapview::PlayHeld,
     /// Diagnostics (refreshed every second) and infographics (when the view or data change),
     /// with what they were worked out for.
     pub diagnostics: Option<(f64, Value)>,
     pub infographic: Option<([f64; 4], Value)>,
+    /// The Infographics pane's charts (#3678), kept while the view moves.
+    pub charts: crate::infocharts::InfoCharts,
+}
+
+/// Runs a profile from the Profile pane (#4740). On the desktop, over a raster read in place from a
+/// file, the part of the file under the line is read on a thread of its own first, with the reads'
+/// progress and Cancel, and the profile shown as it lands ([`profile_ran`]); any other runs here at
+/// once. Each is numbered, so an older one landing late doesn't replace a newer one.
+fn run_profile(app: &mut RustGisApp, command: &'static str, p: Value) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if rustgis_engine::cmd::workspace::profile_reads_ahead(&app.session, command, &p) {
+        let _ = start_profile_read(app, command, p);
+        return;
+    }
+    app.ws.profile_request = app.ws.profile_request.wrapping_add(1);
+    app.ws.profile_source = Some(crate::profilelayout::ProfileSource::of(app, command, &p));
+    app.ws.profile = run(app, command, p).and_then(first_profile);
+}
+
+/// Starts the file read for either the pane or a profile command invoked by ID.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start_profile_read(app: &mut RustGisApp, command: &'static str, p: Value) -> Result<Value, String> {
+    app.ws.profile_request = app.ws.profile_request.wrapping_add(1);
+    (app.ws.profile, app.ws.message) = (None, None);
+    app.ws.profile_source = Some(crate::profilelayout::ProfileSource::of(app, command, &p));
+    crate::readjob::run_profile(app, command, p, app.ws.profile_request)
+}
+
+/// The profile the pane draws of what a `profile.*` command answered: Profile Along Selected Lines
+/// answers one a line, and the pane draws the first.
+fn first_profile(v: Value) -> Option<Value> {
+    match v {
+        Value::Array(a) => a.into_iter().next(),
+        v => Some(v),
+    }
+}
+
+/// Shows the profile numbered `request` as its read lands, or why it didn't run, unless the pane
+/// has asked for another since.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn profile_ran(app: &mut RustGisApp, request: u64, landed: crate::Landed) {
+    app.map.invalidate();
+    if app.ws.profile_request != request {
+        return;
+    }
+    let r = match landed {
+        crate::Landed::Ran(r) => r,
+        crate::Landed::NotRun(why) => Err(why),
+    };
+    match r {
+        Ok(v) => (app.ws.profile, app.ws.message) = (first_profile(v), None),
+        Err(e) => (app.ws.profile, app.ws.message) = (None, Some((e, true))),
+    }
 }
 
 fn heading(ui: &mut Ui, text: &str) {
@@ -71,7 +157,60 @@ fn heading(ui: &mut Ui, text: &str) {
 fn message(app: &RustGisApp, ui: &mut Ui) {
     if let Some((m, err)) = &app.ws.message {
         let c = if *err { Color32::from_rgb(0xC0, 0x30, 0x30) } else { ui.visuals().weak_text_color() };
-        ui.label(egui::RichText::new(m.as_str()).small().color(c));
+        if *err {
+            crate::diagnosticlog::error_line(ui, m, |text| text.small().color(c));
+        } else {
+            ui.label(egui::RichText::new(m.as_str()).small().color(c));
+        }
+    }
+}
+
+/// Bumps the Tasks pane's step-run ownership generation so earlier background completions do not
+/// overwrite a newly selected task or step, and clears any pending "Running…" status owned by the
+/// invalidated run (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+fn bump_task_run(ws: &mut WorkspaceState) -> u64 {
+    if ws.task_run_pending {
+        ws.message = None;
+        ws.task_run_pending = false;
+    }
+    ws.task_run_gen = ws.task_run_gen.wrapping_add(1);
+    ws.task_run_gen
+}
+
+/// Switching tasks shows `name` in the Tasks pane from its first step. A step being edited is closed, and
+/// one still running no longer writes to the pane.
+pub(crate) fn show_task(app: &mut RustGisApp, name: &str) {
+    let ws = &mut app.ws;
+    if ws.task == name {
+        return;
+    }
+    ws.task = name.to_string();
+    ws.task_step = 0;
+    if ws.task_edit.take().is_some() {
+        app.session.notify(tl!("The task changed. The unsaved step edit was discarded."), false);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = bump_task_run(ws);
+}
+
+/// Updates the Tasks pane after a background single-step `task.run` lands or is cancelled, only
+/// when the initiating task and request generation still own the pane (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn task_step_ran(app: &mut RustGisApp, task: &str, step: usize, request: u64, landed: crate::Landed) {
+    app.map.invalidate();
+    if app.ws.task != task || app.ws.task_run_gen != request {
+        return;
+    }
+    app.ws.task_run_pending = false;
+    match landed {
+        crate::Landed::Ran(Ok(_)) => {
+            app.ws.task_step = step + 1;
+            app.ws.message = Some((crate::i18n::fmt("Step {n} done", &[("n", &(step + 1).to_string())]), false));
+        }
+        crate::Landed::Ran(Err(e)) | crate::Landed::NotRun(e) => {
+            app.ws.message = Some((e, true));
+        }
     }
 }
 
@@ -107,6 +246,8 @@ pub fn follow_move(app: &mut RustGisApp, from: usize, to: usize) {
         edit.0 = swap(edit.0);
     }
     app.ws.task_step = swap(app.ws.task_step);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = bump_task_run(&mut app.ws);
 }
 
 /// After a step is deleted: an edit open on it closes, one open on a later step (and the current
@@ -127,6 +268,8 @@ pub fn follow_delete(app: &mut RustGisApp, deleted: usize) {
     // Deleting the last step leaves the current one on the step before it.
     let n = app.session.project.tasks.iter().find(|t| t.name == app.ws.task).map_or(0, |t| t.steps.len());
     app.ws.task_step = app.ws.task_step.min(n.saturating_sub(1));
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = bump_task_run(&mut app.ws);
 }
 
 /// Record Task: the button that starts or stops recording, and how far it has got.
@@ -162,16 +305,14 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     message(app, ui);
     record_row(app, ui, t);
     let tasks = app.session.project.tasks.clone();
+    if !tasks.iter().any(|t| t.name == app.ws.task) {
+        show_task(app, tasks.first().map_or("", |t| t.name.as_str()));
+    }
     if tasks.is_empty() {
         ui.label(
             egui::RichText::new(tl!("No tasks yet. Record one, or make one from your geoprocessing history with Analyze › Task.")).weak(),
         );
         return;
-    }
-    if !tasks.iter().any(|t| t.name == app.ws.task) {
-        app.ws.task = tasks.first().map(|t| t.name.clone()).unwrap_or_default();
-        app.ws.task_step = 0;
-        app.ws.task_edit = None;
     }
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("task_pick")
@@ -180,9 +321,7 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .show_ui(ui, |ui| {
                 for t in &tasks {
                     if ui.selectable_label(t.name == app.ws.task, t.name.as_str()).clicked() {
-                        app.ws.task = t.name.clone();
-                        app.ws.task_step = 0;
-                        app.ws.task_edit = None;
+                        show_task(app, &t.name);
                     }
                 }
             })
@@ -212,6 +351,8 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     // Clicking a step's title makes it the current one, to read it.
                     if ui.add(egui::Label::new(title).sense(Sense::click())).clicked() {
                         app.ws.task_step = i;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let _ = bump_task_run(&mut app.ws);
                     }
                     if app.ws.task_editing {
                         // (`RustGisApp::run` keeps the open edit on its step: `follow_move`, `follow_delete`.)
@@ -222,6 +363,8 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             run(app, "task.moveStep", json!({"task": name, "step": i, "to": i + 1}));
                         }
                         if ui.small_button(tl!("Edit")).on_hover_text(tl!("Edit the title and instructions")).clicked() {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let _ = bump_task_run(&mut app.ws);
                             app.ws.task_edit = Some((i, st.title.clone(), st.instructions.clone()));
                             app.ws.task_step = i;
                         }
@@ -235,16 +378,42 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             .on_hover_text(tl!("Show where this step's command is, to do it yourself"))
                             .clicked()
                         {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let _ = bump_task_run(&mut app.ws);
                             app.ws.task_step = i;
                             let said = crate::showme::start(app, st);
                             app.ws.message = Some((said, false));
                         }
-                        if ui.small_button(tl!("Run")).on_hover_text(tl!("Do the step for me")).clicked()
-                            && run(app, "task.run", json!({"task": name, "step": i})).is_some()
-                        {
-                            app.ws.task_step = i + 1;
-                            app.ws.message = Some((crate::i18n::fmt("Step {n} done", &[("n", &(i + 1).to_string())]), false));
-                            app.map.invalidate();
+                        if ui.small_button(tl!("Run")).on_hover_text(tl!("Do the step for me")).clicked() {
+                            let step_params = json!({"task": name, "step": i});
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let background =
+                                app.reads_off_frame && rustgis_engine::cmd::items::task_reads_ahead(&app.session, &step_params);
+                            #[cfg(target_arch = "wasm32")]
+                            let background = false;
+                            if background {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    let request = bump_task_run(&mut app.ws);
+                                    app.ws.message = Some((tl!("Running…").to_string(), false));
+                                    app.ws.task_run_pending = true;
+                                    if let Err(e) = crate::readjob::run_task_step(app, step_params, name.clone(), i, request)
+                                        && app.ws.task == name
+                                        && app.ws.task_run_gen == request
+                                    {
+                                        app.ws.task_run_pending = false;
+                                        app.ws.message = Some((e, true));
+                                    }
+                                }
+                            } else {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let _ = bump_task_run(&mut app.ws);
+                                if run(app, "task.run", step_params).is_some() {
+                                    app.ws.task_step = i + 1;
+                                    app.ws.message = Some((crate::i18n::fmt("Step {n} done", &[("n", &(i + 1).to_string())]), false));
+                                    app.map.invalidate();
+                                }
+                            }
                         }
                     }
                 });
@@ -303,8 +472,9 @@ pub fn tasks(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// The Workflow Manager: jobs with their status.
 pub fn jobs(app: &mut RustGisApp, ui: &mut Ui, _t: &Tokens) {
     message(app, ui);
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut app.ws.job_name).hint_text(tl!("New job name")).desired_width(170.0));
+    ui.horizontal_wrapped(|ui| {
+        let width = crate::widgets::fit(ui, 170.0);
+        ui.add(egui::TextEdit::singleline(&mut app.ws.job_name).hint_text(tl!("New job name")).desired_width(width));
         if ui.button(tl!("Add Job")).on_hover_text(tl!("The job covers the map view")).clicked() {
             let name = app.ws.job_name.trim().to_string();
             if run(app, "job.new", json!({"name": name, "viewExtent": true})).is_some() {
@@ -359,6 +529,25 @@ pub fn jobs(app: &mut RustGisApp, ui: &mut Ui, _t: &Tokens) {
 
 /// Elevation profiles, drawn as a chart.
 pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let before = app.ws.profile_cursor.take();
+    app.ws.profile_drawn = true;
+    profile_pane(app, ui, t);
+    if app.ws.profile_cursor != before {
+        // The map is in the root viewport, and this pane can be in a window of its own.
+        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+/// The end of a frame of the app's window, once every pane and window has been drawn: the marker
+/// the Profile pane asked of the map goes unless the pane was drawn in this frame (it closed). The
+/// map, drawn before a pane window, can show it for one frame more, so the next frame is asked for.
+pub fn end_frame(app: &mut RustGisApp, ctx: &egui::Context) {
+    if !std::mem::take(&mut app.ws.profile_drawn) && app.ws.profile_cursor.take().is_some() {
+        ctx.request_repaint();
+    }
+}
+
+fn profile_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     message(app, ui);
     let map = app.session.map();
     let rasters: Vec<String> = map.layers.iter().filter(|l| l.is_raster()).map(|l| l.name.clone()).collect();
@@ -372,10 +561,10 @@ pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         return;
     }
     egui::ComboBox::from_id_salt("prof_layer")
-        .selected_text(app.ws.profile_layer.as_str())
+        .selected_text(crate::i18n::shaped(&app.ws.profile_layer))
         .show_ui(ui, |ui| {
             for r in &rasters {
-                ui.selectable_value(&mut app.ws.profile_layer, r.clone(), r.as_str());
+                ui.selectable_value(&mut app.ws.profile_layer, r.clone(), crate::i18n::shaped(r));
             }
         })
         .response
@@ -403,35 +592,36 @@ pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     for (purpose, cmd) in [("p_auto", "profile.autoComplete"), ("p_cross", "profile.crossSection")] {
         if let Some(pts) = done(app, purpose, 2) {
             app.workflow.pick = None;
-            app.ws.profile = run(app, cmd, json!({"layer": layer, "points": pts}));
+            run_profile(app, cmd, json!({"layer": layer, "points": pts}));
         }
     }
     if let Some(pts) = done(app, "p_create", 2)
         && ui.button(tl!("Finish Profile")).clicked()
     {
         app.workflow.pick = None;
-        app.ws.profile = run(app, "profile.create", json!({"layer": layer, "points": pts}));
+        run_profile(app, "profile.create", json!({"layer": layer, "points": pts}));
     }
     ui.horizontal(|ui| {
         if !lines.contains(&app.ws.profile_lines) {
             app.ws.profile_lines = lines.first().cloned().unwrap_or_default();
         }
         egui::ComboBox::from_id_salt("prof_lines")
-            .selected_text(app.ws.profile_lines.as_str())
+            .selected_text(crate::i18n::shaped(&app.ws.profile_lines))
             .width(120.0)
             .show_ui(ui, |ui| {
                 for l in &lines {
-                    ui.selectable_value(&mut app.ws.profile_lines, l.clone(), l.as_str());
+                    ui.selectable_value(&mut app.ws.profile_lines, l.clone(), crate::i18n::shaped(l));
                 }
             })
             .response
             .on_hover_text(tl!("Layer"));
         if ui.button(tl!("Along Selected Line")).clicked() {
-            app.ws.profile = run(app, "profile.alongLine", json!({"layer": layer, "lines": app.ws.profile_lines}));
+            let p = json!({"layer": layer, "lines": app.ws.profile_lines});
+            run_profile(app, "profile.alongLine", p);
         }
         if ui.button(tl!("All Selected")).clicked() {
-            app.ws.profile = run(app, "profile.alongSelected", json!({"layer": layer, "lines": app.ws.profile_lines}))
-                .and_then(|v| v.as_array().and_then(|a| a.first().cloned()));
+            let p = json!({"layer": layer, "lines": app.ws.profile_lines});
+            run_profile(app, "profile.alongSelected", p);
         }
     });
     let Some(p) = app.ws.profile.clone() else { return };
@@ -446,28 +636,59 @@ pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let len = p["length"].as_f64().unwrap_or(1.0);
     // A degenerate profile still needs a plotting span; its reported length stays unchanged.
     let plot_len = if len > 0.0 { len } else { 1.0 };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, t.canvas);
     let to = |(d, z): (f64, f64)| {
         pos2(
-            rect.min.x + 6.0 + (d / plot_len) as f32 * (rect.width() - 12.0),
-            rect.max.y - 16.0 - ((z - lo) / (hi - lo)) as f32 * (rect.height() - 30.0),
+            rect.min.x + PROFILE_MARGIN + (d / plot_len) as f32 * (rect.width() - 2.0 * PROFILE_MARGIN),
+            rect.max.y - PROFILE_BASE - ((z - lo) / (hi - lo)) as f32 * (rect.height() - PROFILE_TOP - PROFILE_BASE),
         )
     };
     let line: Vec<egui::Pos2> = pts.iter().map(|p| to(*p)).collect();
-    painter.add(egui::Shape::mesh(area_under(&line, rect.max.y - 16.0, t.accent.gamma_multiply(0.18))));
+    painter.add(egui::Shape::mesh(area_under(&line, rect.max.y - PROFILE_BASE, t.accent.gamma_multiply(0.18))));
     painter.add(egui::Shape::line(line, egui::Stroke::new(2.0, t.accent)));
-    let fmt = |v: f64| crate::measure_units::elevation(v, app.ui.measurement_imperial);
-    painter.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, fmt(hi), regular(10.0), t.text_dim);
-    painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, fmt(lo), regular(10.0), t.text_dim);
+    // The pointer over the chart: the sample nearest it, read out and, where it has a place, marked
+    // on the map (#2329).
+    let imperial = app.ui.measurement_imperial;
+    let fmt = |v: f64| crate::measure_units::elevation(v, imperial);
+    let hover_at = resp
+        .hover_pos()
+        .filter(|_| rect.width() > 2.0 * PROFILE_MARGIN)
+        .map(|at| f64::from((at.x - rect.min.x - PROFILE_MARGIN) / (rect.width() - 2.0 * PROFILE_MARGIN)) * plot_len);
+    let samples = if hover_at.is_some() { profile_samples(&p) } else { Vec::new() };
+    let hovered = hover_at.and_then(|d| nearest_sample(&samples, d));
+    app.ws.profile_cursor = hovered.and_then(|s| s.at);
+    let readout = hovered.map(|s| {
+        let elevation = s.elevation.map_or_else(|| tl!("no data").to_string(), fmt);
+        let distance = crate::measure_units::distance(s.distance, imperial);
+        crate::i18n::fmt("Distance {distance} · elevation {elevation}", &[("distance", &distance), ("elevation", &elevation)])
+    });
+    // The readout is the chart's value for a screen reader as well.
+    resp.widget_info(|| egui::WidgetInfo {
+        current_text_value: readout.clone(),
+        ..egui::WidgetInfo::labeled(egui::Role::Image, true, tl!("Elevation profile"))
+    });
+    painter.text(rect.left_top() + vec2(PROFILE_MARGIN, 4.0), egui::Align2::LEFT_TOP, fmt(hi), regular(10.0), t.text_dim);
+    painter.text(rect.left_bottom() + vec2(PROFILE_MARGIN, -4.0), egui::Align2::LEFT_BOTTOM, fmt(lo), regular(10.0), t.text_dim);
     painter.text(
-        rect.right_bottom() + vec2(-6.0, -4.0),
+        rect.right_bottom() + vec2(-PROFILE_MARGIN, -4.0),
         egui::Align2::RIGHT_BOTTOM,
         crate::measure_units::distance(len, app.ui.measurement_imperial),
         regular(10.0),
         t.text_dim,
     );
+    if let (Some(s), Some(readout)) = (hovered, readout) {
+        let x = to((s.distance, lo)).x;
+        painter.line_segment(
+            [pos2(x, rect.min.y + PROFILE_GUIDE_TOP), pos2(x, rect.max.y - PROFILE_BASE)],
+            egui::Stroke::new(1.0, t.text_dim),
+        );
+        if let Some(z) = s.elevation {
+            painter.circle_filled(to((s.distance, z)), PROFILE_DOT_RADIUS, t.accent);
+        }
+        painter.text(pos2(rect.center().x, rect.min.y + PROFILE_TEXT_INSET), egui::Align2::CENTER_TOP, readout, regular(10.0), t.text);
+    }
     ui.label(
         egui::RichText::new(crate::i18n::fmt(
             "Length {length} · gain {gain} · loss {loss}",
@@ -479,6 +700,7 @@ pub fn profile(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         ))
         .small(),
     );
+    crate::profilelayout::button(app, ui);
 }
 
 /// A summary over time running on a thread of its own: Cancel, the slices read, and the result.
@@ -488,10 +710,13 @@ pub struct Reducing {
     /// Its place among the project's downloads: a summary that lands after another project
     /// opened is dropped.
     pub id: u64,
+    /// The map it was asked on ([`rustgis_engine::map::Map::instance_id`]): a summary that lands
+    /// with another map in view is dropped, as `layer.addZarr` adds to the map in view.
+    pub map: u64,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The summary as a GeoTIFF, and what reading its slices said, which the GeoTIFF doesn't carry.
-    pub result: std::sync::Arc<std::sync::Mutex<Option<Result<(Vec<u8>, Vec<String>), String>>>>,
+    pub result: std::sync::Arc<std::sync::Mutex<Option<Result<(Vec<u8>, rustgis_engine::data::loss::Notes), String>>>>,
 }
 
 /// A point's series read on a thread of its own (opengeos/RustGIS#2282): the steps read and
@@ -508,7 +733,7 @@ pub struct SeriesReading {
 /// A series read on its thread, as `zarr.series` answers it, and what reading it said (a read
 /// that fails said it too).
 #[cfg(not(target_arch = "wasm32"))]
-pub type SeriesResult = (Result<Value, String>, Vec<String>);
+pub type SeriesResult = (Result<Value, String>, Vec<rustgis_engine::data::loss::Note>);
 
 /// Starts reading the series at `at` under the Time Series pane's layer on a thread of its own: a
 /// wrong request is said at once, and the read lands through [`land_series`].
@@ -560,13 +785,13 @@ pub fn land_series(app: &mut RustGisApp) -> bool {
         app.ws.message = Some((tl!("The time series was stopped: another project was opened").to_string(), false));
         return false;
     }
-    let Some((res, notes)) = r.result.lock().ok().and_then(|mut g| g.take()) else { return true };
+    let Some((res, notes)) = r.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return true };
     let cancelled = r.control.is_cancelled();
     app.ws.series_reading = None;
     // What reading it said, though it then failed; not for a read that was cancelled.
     if !cancelled {
         for n in notes {
-            app.session.warn(n);
+            app.session.say_warning(n);
         }
     }
     match res {
@@ -605,6 +830,70 @@ fn series_progress(app: &mut RustGisApp, ui: &mut Ui) -> bool {
     true
 }
 
+/// The room left and right of the Profile pane's chart, in points.
+const PROFILE_MARGIN: f32 = 6.0;
+/// The room under the chart's baseline for the distance, and above it for the hover guide.
+const PROFILE_BASE: f32 = 16.0;
+/// The room above the line for the top label, in points.
+const PROFILE_TOP: f32 = 14.0;
+const PROFILE_GUIDE_TOP: f32 = 16.0;
+/// How far the readout stands from the chart's top, and the size of the dot on the curve.
+const PROFILE_TEXT_INSET: f32 = 4.0;
+const PROFILE_DOT_RADIUS: f32 = 3.5;
+/// The ring the map draws at the hovered sample: its radius, its white halo's and its centre dot's.
+const CURSOR_RING_RADIUS: f32 = 8.0;
+const CURSOR_HALO_RADIUS: f32 = CURSOR_RING_RADIUS + 1.5;
+const CURSOR_DOT_RADIUS: f32 = 2.5;
+
+/// One sample of a profile (`profile.*`): its distance along the path, its elevation (none where
+/// the raster has no data) and its place, when it gives a finite longitude and latitude.
+struct ProfileSample {
+    distance: f64,
+    elevation: Option<f64>,
+    at: Option<rustgis_engine::geom::Coord>,
+}
+
+/// The samples of a profile's result that have a finite distance, in their order.
+fn profile_samples(profile: &Value) -> Vec<ProfileSample> {
+    let Some(rows) = profile["samples"].as_array() else { return Vec::new() };
+    rows.iter()
+        .filter_map(|s| {
+            let at = Option::zip(s["lon"].as_f64(), s["lat"].as_f64())
+                .map(|(lon, lat)| rustgis_engine::geom::Coord::new(lon, lat))
+                .filter(|c| c.is_finite());
+            Some(ProfileSample { distance: s["distance"].as_f64()?, elevation: s["elevation"].as_f64(), at })
+        })
+        .collect()
+}
+
+/// The sample nearest `distance` along the path, which the samples follow in order (the profile
+/// commands give them so); the earlier one at a tie. None for a distance that isn't a number or no
+/// samples.
+fn nearest_sample(samples: &[ProfileSample], distance: f64) -> Option<&ProfileSample> {
+    if distance.is_nan() {
+        return None;
+    }
+    let after = samples.partition_point(|s| s.distance < distance);
+    let before = after.checked_sub(1).and_then(|i| samples.get(i));
+    match (before, samples.get(after)) {
+        (Some(b), Some(a)) => Some(if distance - b.distance <= a.distance - distance { b } else { a }),
+        (b, a) => b.or(a),
+    }
+}
+
+/// The marker on the map for the profile sample the pointer is over on the Profile pane's chart.
+pub fn paint_cursor(
+    app: &RustGisApp,
+    p: &egui::Painter,
+    t: &Tokens,
+    to_screen: impl Fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>,
+) {
+    let Some(sp) = app.ws.profile_cursor.and_then(to_screen) else { return };
+    p.circle_filled(sp, CURSOR_DOT_RADIUS, t.accent);
+    p.circle_stroke(sp, CURSOR_HALO_RADIUS, egui::Stroke::new(1.0, Color32::WHITE));
+    p.circle_stroke(sp, CURSOR_RING_RADIUS, egui::Stroke::new(2.0, t.accent));
+}
+
 /// The area between a profile's line and its base, as one quad (two triangles) per segment: a
 /// filled path is drawn as a fan from its first point, which only fills a convex shape, and the
 /// area under a profile rarely is.
@@ -628,14 +917,23 @@ fn area_under(line: &[egui::Pos2], base: f32, colour: Color32) -> egui::Mesh {
 pub fn land_summary(app: &mut RustGisApp) -> bool {
     use std::sync::atomic::Ordering;
     let Some(r) = &app.ws.reducing else { return false };
-    let Some(res) = r.result.lock().ok().and_then(|mut g| g.take()) else { return true };
+    let Some(res) = r.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return true };
     let (root, variable, name, id) = (r.run.root.clone(), r.run.variable.clone(), r.run.name.clone(), r.id);
     // A run the user cancelled stops quietly: no error for it.
     let cancelled = r.cancel.load(Ordering::Relaxed);
+    let same_map = app.session.map().instance_id() == r.map;
     app.ws.reducing = None;
     match res {
         // Cancelled as it finished: nothing added either.
         Ok(_) if cancelled => app.session.download_failed(id),
+        // Another map of the same project in view: its layer would go there. Said in Messages too,
+        // so a closed pane doesn't hide it.
+        Ok(_) if !same_map && app.session.download_is_pending(id) => {
+            app.session.download_failed(id);
+            let said = tl!("The summary finished with another map in view, so it wasn't added").to_string();
+            app.session.notify(said.clone(), true);
+            app.ws.message = Some((said, true));
+        }
         // Added to the project it was run in: one opened meanwhile doesn't get it.
         Ok((tif, lost)) => {
             if app.session.download_landed(id, tif) {
@@ -646,8 +944,9 @@ pub fn land_summary(app: &mut RustGisApp) -> bool {
                 // layer's read notices are said: its GeoTIFF doesn't carry it.
                 if added.is_some() {
                     let layer = app.session.active_layer.and_then(|id| app.session.map().layer(id)).map_or(name, |l| l.name.clone());
+                    // Each with its code, as a layer's read notices are said.
                     for loss in lost {
-                        app.session.notify(crate::i18n::fmt("{layer}: {notice}", &[("layer", &layer), ("notice", &loss)]), false);
+                        app.session.say(loss.map_text(|t| crate::i18n::fmt("{layer}: {notice}", &[("layer", &layer), ("notice", &t)])));
                     }
                 }
             } else {
@@ -742,8 +1041,14 @@ fn summarise(app: &mut RustGisApp, ui: &mut Ui) {
             match rustgis_engine::cmd::zarr::reduce_start(&app.session, &p) {
                 Ok(job) => {
                     let id = app.session.download_started();
-                    let r =
-                        Reducing { run: job.clone(), id, cancel: Default::default(), done: Default::default(), result: Default::default() };
+                    let r = Reducing {
+                        run: job.clone(),
+                        id,
+                        map: app.session.map().instance_id(),
+                        cancel: Default::default(),
+                        done: Default::default(),
+                        result: Default::default(),
+                    };
                     let (cancel, done, result) = (r.cancel.clone(), r.done.clone(), r.result.clone());
                     // A panic on the thread (a hostile store) lands as an error, so the run always
                     // ends; a thread the system can't start is said.
@@ -778,6 +1083,20 @@ fn summarise(app: &mut RustGisApp, ui: &mut Ui) {
 /// The most series the Time Series pane keeps (one line each).
 const MAX_SERIES: usize = 6;
 
+/// Exports the time series as CSV to the path picked.
+#[cfg(not(target_arch = "wasm32"))]
+fn export_series_csv(app: &mut RustGisApp) {
+    let text = series_csv(&app.ws.series);
+    let _ = app.ask_save("time_series.csv", &["csv"], tl!("Time series"), move |app, picked| {
+        let Some(path) = picked else { return Ok(Value::Null) };
+        app.ws.message = Some(match std::fs::write(&path, text) {
+            Ok(()) => (crate::i18n::fmt("Saved {path}", &[("path", &path)]), false),
+            Err(e) => (crate::i18n::fmt("{path}: {error}", &[("path", &path), ("error", &e.to_string())]), true),
+        });
+        Ok(Value::Null)
+    });
+}
+
 /// A Zarr variable's time series at points clicked on the map (opengeos/RustGIS#555): a line a
 /// point, the time slider's step marked, and a click on the chart takes the slider there.
 pub fn time_series(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
@@ -787,7 +1106,7 @@ pub fn time_series(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let layers: Vec<String> = map
         .layers
         .iter()
-        .filter(|l| l.raster.as_ref().is_some_and(|r| r.time_zarr.is_some() || r.subdataset.as_deref().is_some_and(|s| s.contains('['))))
+        .filter(|l| l.raster.as_ref().is_some_and(rustgis_engine::map::RasterLayer::is_zarr))
         .map(|l| l.name.clone())
         .collect();
     if layers.is_empty() {
@@ -801,10 +1120,10 @@ pub fn time_series(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         app.ws.series_layer = layers.first().cloned().unwrap_or_default();
     }
     egui::ComboBox::from_id_salt("series_layer")
-        .selected_text(app.ws.series_layer.as_str())
+        .selected_text(crate::i18n::shaped(&app.ws.series_layer))
         .show_ui(ui, |ui| {
             for l in &layers {
-                ui.selectable_value(&mut app.ws.series_layer, l.clone(), l.as_str());
+                ui.selectable_value(&mut app.ws.series_layer, l.clone(), crate::i18n::shaped(l));
             }
         })
         .response
@@ -816,7 +1135,15 @@ pub fn time_series(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.horizontal_wrapped(|ui| {
         let active = app.workflow.pick.as_ref().is_some_and(|p| p.purpose == "ts_point");
         // One series read at a time: the next point is picked once it ends (or is cancelled).
-        if ui.add_enabled(!reading, egui::Button::selectable(active, tl!("Pick a Point"))).clicked() {
+        // A local engineering drawing's map has no place on the globe to read a series at (#1971).
+        let drawing = app.session.map().projection == rustgis_engine::map::Projection::Engineering;
+        let pick = ui.add_enabled(!reading && !drawing, egui::Button::selectable(active, tl!("Pick a Point")));
+        let pick = if drawing {
+            pick.on_disabled_hover_text(tl!("A local engineering drawing's map has no place on the globe to pick a point on"))
+        } else {
+            pick
+        };
+        if pick.clicked() {
             app.workflow.pick =
                 if active { None } else { Some(crate::analysispane::Pick { purpose: "ts_point", needed: 1, points: Vec::new() }) };
         }
@@ -825,13 +1152,8 @@ pub fn time_series(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 app.ws.series.clear();
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if ui.button(tl!("Export CSV…")).clicked()
-                && let Some(path) = crate::dialogs::pick_save("time_series.csv", &["csv"], tl!("Time series"))
-            {
-                app.ws.message = Some(match std::fs::write(&path, series_csv(&app.ws.series)) {
-                    Ok(()) => (crate::i18n::fmt("Saved {path}", &[("path", &path)]), false),
-                    Err(e) => (format!("{path}: {e}"), true),
-                });
+            if ui.button(tl!("Export CSV…")).clicked() {
+                export_series_csv(app);
             }
         }
     });
@@ -1014,6 +1336,7 @@ pub fn diagnostics(app: &mut RustGisApp, ui: &mut Ui, _t: &Tokens) {
 /// Infographics: cards summarising what's in view.
 pub fn infographics(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.label(egui::RichText::new(tl!("Live summary of the features in view.")).small().color(t.text_dim));
+    crate::infocharts::section(app, ui, t);
     // Worked out again only when the view or the data change.
     let cam = app.session.map().camera;
     // The revision changes with every edit, undo and redo (the undo depth stops at its limit).
@@ -1025,7 +1348,7 @@ pub fn infographics(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     for card in v["layers"].as_array().cloned().unwrap_or_default() {
         egui::Frame::NONE.fill(t.canvas).corner_radius(8).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(card["layer"].as_str().unwrap_or("")).font(semibold(13.0)));
+            ui.label(egui::RichText::new(crate::i18n::shaped(card["layer"].as_str().unwrap_or(""))).font(semibold(13.0)));
             ui.label(
                 egui::RichText::new(crate::i18n::fmt("{n} features in view", &[("n", &card["count"].to_string())]))
                     .size(20.0)
@@ -1050,6 +1373,9 @@ pub fn infographics(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.painter().rect_filled(egui::Rect::from_min_size(r.min, vec2(80.0 * (c / max) as f32, 10.0)), 2.0, t.accent);
                     ui.label(egui::RichText::new(format!("{} ({c})", x["value"].as_str().unwrap_or(""))).small());
                 });
+            }
+            if let Some(id) = card["layerId"].as_u64().and_then(|id| u32::try_from(id).ok()) {
+                crate::infocharts::offer(app, ui, id);
             }
         });
         ui.add_space(6.0);
@@ -1076,7 +1402,7 @@ pub fn catalog_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         items.push(("run", tk.name.clone(), "Task", None));
     }
     for m in &p.models {
-        items.push(("modelbuilder", m.name.clone(), "Model", Some(json!({"cmd": "ui.modelBuilder", "name": m.name}))));
+        items.push(("modelbuilder", m.name.clone(), "Model", Some(json!({"cmd": "ui.modelDesigner", "name": m.name}))));
     }
     for f in &p.folders {
         items.push(("add_folder", f.clone(), "Folder", None));
@@ -1105,9 +1431,19 @@ pub fn catalog_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     t.accent,
                 );
                 let short: String = name.chars().take(20).collect();
-                ui.painter().text(pos2(r.center().x, r.min.y + 72.0), egui::Align2::CENTER_CENTER, short, semibold(12.0), t.text);
+                ui.painter().text(
+                    pos2(r.center().x, r.min.y + 72.0),
+                    egui::Align2::CENTER_CENTER,
+                    crate::i18n::shaped(&short),
+                    semibold(12.0),
+                    t.text,
+                );
                 ui.painter().text(pos2(r.center().x, r.min.y + 90.0), egui::Align2::CENTER_CENTER, tl!(*kind), regular(10.5), t.text_dim);
-                let resp = if app.ws.item_popups { resp.on_hover_text(format!("{} · {name}", tl!(*kind))) } else { resp };
+                let resp = if app.ws.item_popups {
+                    resp.on_hover_text(crate::i18n::shaped(&format!("{} · {name}", tl_raw!(*kind))))
+                } else {
+                    resp
+                };
                 if resp.double_clicked() {
                     open = action.clone();
                 }
@@ -1125,9 +1461,162 @@ pub fn catalog_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A profile over a raster read in place (invoked by command ID or from the Profile pane)
+    /// reads the file on a thread of its own, then shows it as it lands (#4740): a wall only the
+    /// file has tops it, and no overview is said. A newer profile answered at once isn't replaced
+    /// by the older one landing late, and one whose read can't start is refused, said in the pane.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_profile_by_id_and_from_the_pane_reads_the_file_first() {
+        use rustgis_engine::data::{loss::LossCode, raster};
+        const N: u32 = 256;
+        let grid = |n: u32, z: Vec<f32>| {
+            let cell = 2560.0 / f64::from(n);
+            let gt = raster::GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: cell, pixel_height: -cell };
+            raster::Raster::new("dem", n, n, vec![z], gt, raster::Crs::from_epsg(32631).unwrap(), None, raster::ColorHint::Gray, "Float32")
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        // The file has a wall two cells wide; the overview the layer holds is flat.
+        let file = grid(N, (0..N * N).map(|i| if matches!(i % N, 128 | 129) { 150.0 } else { 100.0 }).collect());
+        raster::cogwrite::write_file(&file, 0, &path).unwrap();
+        let mut held = grid(64, vec![100.0; 64 * 64]);
+        held.overview = Some((N, N));
+        held.set_embedded_source_revision(raster::FileRevision::of(&path).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.session.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        let layer = app.session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+        (layer.tiled, layer.data) = (true, Some(rustgis_engine::data::raster::LayerPixels::new(std::sync::Arc::new(held))));
+        let flat = dir.path().join("flat.tif");
+        raster::cogwrite::write_file(&grid(64, vec![100.0; 64 * 64]), 0, &flat).unwrap();
+        app.session.run("layer.addData", &json!({"path": flat.display().to_string()})).unwrap();
+        app.reads_off_frame = true;
+        let at = |x: f64| {
+            let c = file.transformer().to_lonlat(rustgis_engine::geom::Coord::new(500_000.0 + x, 5_448_725.0)).unwrap();
+            json!([c.x, c.y])
+        };
+        let params = json!({"layer": "dem", "points": [at(105.0), at(2455.0)], "samples": 1000});
+        let on_flat = json!({"layer": "flat", "points": [at(105.0), at(2455.0)], "samples": 1000});
+        let landed = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while crate::readjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the profile never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the read to land
+            }
+        };
+        let top = |app: &RustGisApp| app.ws.profile.as_ref().and_then(|p| p["max"].as_f64());
+        // This is the window's thread, as `run_inner` marks it: the command waits for no file here.
+        app.session.statistics_need_read_ahead(true);
+        app.run("profile.create", params.clone()).unwrap();
+        assert_eq!(crate::readjob::under_way(&app), Some("Create Profile"), "read on its thread first");
+        assert!(app.ws.profile.is_none(), "the profile comes as it lands: {:?}", app.ws.profile);
+        landed(&mut app);
+        assert!(top(&app).is_some_and(|z| z > 140.0), "the file's wall tops it: {:?} {:?}", top(&app), app.ws.message);
+        // A newer profile over a raster held whole, answered at once while this one is read: it stays.
+        run_profile(&mut app, "profile.create", params.clone());
+        run_profile(&mut app, "profile.create", on_flat);
+        let flat_top = |app: &RustGisApp| top(app).is_some_and(|z| (z - 100.0).abs() < 1e-6);
+        assert!(flat_top(&app), "{:?} {:?}", top(&app), app.ws.message);
+        landed(&mut app);
+        assert!(flat_top(&app), "the older profile replaced it: {:?}", top(&app));
+        // A read whose thread can't start isn't made on the frame instead: refused, said in the pane.
+        app.reads.fail_spawn = true;
+        let err = app.run("profile.create", params.clone()).unwrap_err();
+        let said = app.ws.message.clone().map(|(m, _)| m).unwrap_or_default();
+        assert!(
+            err.contains("worker could not start") && said.contains("worker could not start") && app.ws.profile.is_none(),
+            "{err:?} {said:?} {:?}",
+            app.ws.profile
+        );
+        run_profile(&mut app, "profile.create", params);
+        let said = app.ws.message.clone().map(|(m, _)| m).unwrap_or_default();
+        assert!(said.contains("worker could not start") && app.ws.profile.is_none(), "{said:?} {:?}", app.ws.profile);
+        assert!(app.session.notices.iter().all(|n| n.loss() != Some(LossCode::ApproximatedOverview)), "{:?}", app.session.notices);
+    }
+
+    /// Both `profile.alongLine` and `profile.alongSelected`, whether started from the Profile pane
+    /// or by command ID, keep the lines selected when the read began even if the map selection
+    /// changes to a disjoint flat line before the read lands (#5854).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_profile_along_selected_lines_keeps_its_selection_from_the_pane_and_by_id() {
+        use rustgis_engine::data::{loss::LossCode, raster};
+        const N: u32 = 256;
+        let grid = |n: u32, z: Vec<f32>| {
+            let cell = 2560.0 / f64::from(n);
+            let gt = raster::GeoTransform { origin_x: 500_000.0, origin_y: 5_450_000.0, pixel_width: cell, pixel_height: -cell };
+            raster::Raster::new("dem", n, n, vec![z], gt, raster::Crs::from_epsg(32631).unwrap(), None, raster::ColorHint::Gray, "Float32")
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        let file = grid(N, (0..N * N).map(|i| if matches!(i % N, 128 | 129) { 150.0 } else { 100.0 }).collect());
+        raster::cogwrite::write_file(&file, 0, &path).unwrap();
+        let mut held = grid(64, vec![100.0; 64 * 64]);
+        held.overview = Some((N, N));
+        held.set_embedded_source_revision(raster::FileRevision::of(&path).unwrap());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.session.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        let layer = app.session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+        (layer.tiled, layer.data) = (true, Some(rustgis_engine::data::raster::LayerPixels::new(std::sync::Arc::new(held))));
+        let at = |x: f64| {
+            let c = file.transformer().to_lonlat(rustgis_engine::geom::Coord::new(500_000.0 + x, 5_448_725.0)).unwrap();
+            json!([c.x, c.y])
+        };
+        let trails = dir.path().join("Trails.geojson");
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [at(105.0), at(2455.0)]}},
+                {"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [at(50.0), at(400.0)]}},
+            ]
+        });
+        std::fs::write(&trails, fc.to_string()).unwrap();
+        app.session.run("layer.addData", &json!({"path": trails.display().to_string(), "name": "Trails"})).unwrap();
+        app.reads_off_frame = true;
+        app.session.statistics_need_read_ahead(true);
+        let landed = |app: &mut RustGisApp| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while crate::readjob::land(app) {
+                assert!(std::time::Instant::now() < end, "the profile never landed");
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the read to land
+            }
+        };
+        let top = |app: &RustGisApp| app.ws.profile.as_ref().and_then(|p| p["max"].as_f64());
+        let params = json!({"layer": "dem", "lines": "Trails", "samples": 1000});
+        for command in ["profile.alongLine", "profile.alongSelected"] {
+            for via_pane in [false, true] {
+                app.session.map_mut().layers.iter_mut().find(|l| l.name == "Trails").unwrap().selection = vec![0];
+                app.ws.profile = None;
+                let mark = app.session.notice_mark();
+                if via_pane {
+                    run_profile(&mut app, command, params.clone());
+                } else {
+                    app.run(command, params.clone()).unwrap();
+                }
+                assert!(crate::readjob::under_way(&app).is_some(), "{command} via_pane={via_pane}: expected background read");
+                app.session.map_mut().layers.iter_mut().find(|l| l.name == "Trails").unwrap().selection = vec![1];
+                landed(&mut app);
+                assert!(
+                    top(&app).is_some_and(|z| z > 140.0),
+                    "{command} via_pane={via_pane}: expected pinned wall row, got {:?} {:?}",
+                    top(&app),
+                    app.ws.message
+                );
+                assert!(
+                    app.session.notices_since(mark).iter().all(|n| n.loss() != Some(LossCode::ApproximatedOverview)),
+                    "{command} via_pane={via_pane}: unexpected overview fallback: {:?}",
+                    app.session.notices_since(mark)
+                );
+            }
+        }
+    }
 
     /// The area under a profile is filled segment by segment: every triangle stays between two
     /// neighbouring samples and between the line and the base, however the line bends.
@@ -1159,6 +1648,30 @@ mod tests {
             .sum();
         assert!((area - 1550.0).abs() < 1e-3, "{area}");
         assert!(area_under(&line[..1], 100.0, Color32::WHITE).vertices.is_empty());
+    }
+
+    /// The pointer's distance picks the nearest sample, the earlier at a tie, the ends past them.
+    #[test]
+    fn nearest_sample_picks_the_closest_distance() {
+        let at = rustgis_engine::geom::Coord::new(1.0, 2.0);
+        let samples = profile_samples(&json!({"samples": [
+            {"distance": 0, "lon": 1.0, "lat": 2.0, "elevation": 5},
+            {"distance": 100, "elevation": null},
+            {"distance": "far", "elevation": 1},
+            {"distance": 200, "lon": null, "lat": 2.0, "elevation": 7},
+        ]}));
+        // The one with no distance is left out; one with no place or elevation is kept.
+        assert_eq!(samples.iter().map(|s| s.distance).collect::<Vec<_>>(), [0.0, 100.0, 200.0]);
+        assert_eq!(samples.first().and_then(|s| s.at), Some(at));
+        assert!(samples.iter().skip(1).all(|s| s.at.is_none()));
+        let pick = |d: f64| nearest_sample(&samples, d).map(|s| s.distance);
+        assert_eq!(pick(40.0), Some(0.0));
+        assert_eq!(pick(50.0), Some(0.0), "a tie goes to the earlier sample");
+        assert_eq!(pick(160.0), Some(200.0));
+        assert_eq!((pick(-30.0), pick(9e9)), (Some(0.0), Some(200.0)));
+        assert_eq!(pick(f64::NAN), None);
+        assert_eq!(nearest_sample(&[], 1.0).map(|s| s.distance), None);
+        assert!(profile_samples(&json!({})).is_empty());
     }
 
     #[test]
@@ -1301,7 +1814,7 @@ mod tests {
             .map()
             .layer_by_name("t mean 2001-01-01–2001-03-01")
             .and_then(|l| l.raster.as_ref())
-            .and_then(|r| r.data.clone());
+            .and_then(|r| r.preview_ok("test fixture").cloned());
         assert_eq!(mean.map(|d| d.bands[0].data[0]), Some(108.0));
         // A summary is no slice of the variable: Time Series doesn't offer it as one.
         let summary = h.state().session.map().layer_by_name("t mean 2001-01-01–2001-03-01").and_then(|l| l.raster.as_ref());
@@ -1392,6 +1905,68 @@ mod tests {
         }
         // The frame it landed in drew the pane before it: more show the chart and its buttons.
         h.run_steps(2);
+    }
+
+    /// A summary over time that finishes with another map in view adds nothing to either map and
+    /// says so; one that finishes on its own map adds its layer (#5699).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_summary_that_lands_on_another_map_is_not_added() {
+        use egui_kittest::kittest::Queryable;
+        for switch in [true, false] {
+            let (base, gate, _asked) = gated_store();
+            let set_gate = |open: bool| {
+                let (o, cv) = &*gate;
+                *o.lock().unwrap() = open;
+                cv.notify_all();
+            };
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.addZarr", json!({"url": format!("{base}/air.zarr"), "variable": "t", "time": true, "name": "air"})).unwrap();
+            app.run("map.new", json!({"name": "Other"})).unwrap();
+            app.session.project.active_map = 0;
+            app.ws.series_layer = "air".into();
+            let layers = |app: &RustGisApp| app.session.project.maps.iter().map(|m| m.layers.len()).collect::<Vec<_>>();
+            let had = layers(&app);
+            // The layer's first step was read with the gate open; the summary's others wait.
+            set_gate(false);
+            let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_size(egui::vec2(420.0, 600.0)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    let t = crate::theme::Tokens::get(ui.ctx());
+                    time_series(app, ui, &t);
+                },
+                app,
+            );
+            h.run_steps(2);
+            h.get_by_label("Summarise over time").click();
+            h.run_steps(2);
+            h.get_by_label("Summarise").click();
+            h.run_steps(1);
+            assert!(h.state().ws.reducing.is_some(), "{:?}", h.state().ws.message);
+            if switch {
+                h.state_mut().session.project.active_map = 1;
+            }
+            let mark = h.state().session.notice_mark();
+            set_gate(true);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.state().ws.reducing.is_some() {
+                assert!(std::time::Instant::now() < end, "the summary never landed");
+                h.run_steps(1);
+                // As the app's frame does: on the other map the pane no longer draws the section.
+                land_summary(h.state_mut());
+                std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for the summary to land
+            }
+            let app = h.state();
+            let said = "The summary finished with another map in view, so it wasn't added";
+            let now: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+            if switch {
+                assert_eq!(layers(app), had, "{now:?}");
+                assert_eq!(app.ws.message, Some((said.to_string(), true)));
+                assert_eq!(now, [said]);
+            } else {
+                assert_eq!(layers(app), [had[0] + 1, had[1]], "{now:?} {:?}", app.ws.message);
+                assert!(!now.contains(&said), "{now:?}");
+            }
+        }
     }
 
     /// The Time Series pane reads a point's series off the frame (opengeos/RustGIS#2282): while a

@@ -8,6 +8,19 @@ to host yourself (see [Installation](../docs/installation.md#self-host-the-web-a
 and `cli.Dockerfile`, the command line's image. `.github/workflows/docker.yml` publishes both to
 ghcr.io.
 
+`mcpb/manifest.json` describes the MCP bundle (`rustgis-mcp-<version>-<os>-<arch>.mcpb`) that
+`package.sh` makes on every platform: `rustgis-cli` with that manifest, which clients such as
+Claude Desktop install as an MCP server (see [MCP Server](../docs/mcp.md)); its Data folder
+setting is passed as `--folder`. `package.sh` fills in
+its `@VERSION@`, `@PLATFORM@` and `@EXE@`, and the Release workflow's `mcpb` job checks each bundle
+with the MCPB tools. The bundles carry no signature of their own (`mcpb sign`), so clients show
+them as unsigned; the macOS `rustgis-cli` inside is signed and notarized like the CLI tarball.
+
+`pypi/rustgis-mcp/` is the `rustgis-mcp` package on PyPI, which only installs the `rustgis` package
+of the same version and gives its MCP server the command `rustgis-mcp`, so `uvx rustgis-mcp` and
+the MCP Registry's PyPI listing start it. Its `stamp.py` writes the workspace's version into it;
+`.github/workflows/python.yml` builds it and uploads it to PyPI after `rustgis`.
+
 ## Package managers
 
 After each release build, `.github/workflows/package-managers.yml` publishes the release to four
@@ -34,6 +47,12 @@ Each folder has the script that writes the package for a version:
 - `winget/` holds reference copies of the manifests; winget-releaser writes each new version
   from the previous one in winget-pkgs.
 
+To publish a release again to one channel, run the workflow by hand with its name:
+
+```sh
+gh workflow run package-managers.yml -R opengeos/RustGIS -f tag=v0.1.0 -f channel=copr
+```
+
 ### Trying a package locally
 
 ```sh
@@ -58,7 +77,8 @@ packaging/homebrew/render.sh 0.1.0 SHA256SUMS /tmp/tap && brew style /tmp/tap/Ca
   *My Account › SSH Public Key*.
 - **COPR**: the project `giswqs/rustgis` builds for the Fedora x86_64 and aarch64 chroots.
   `COPR_CONFIG` is the whole block from <https://copr.fedorainfracloud.org/api/>; the token
-  expires after 180 days, so renew the secret when the COPR job fails to authenticate.
+  expires after 180 days, so renew the secret when the COPR job fails to authenticate. The job
+  waits for the build and fails if any chroot does.
 - **winget**: `WINGET_TOKEN` is a classic token with the `public_repo` scope for the account
   owning the `winget-pkgs` fork (giswqs/winget-pkgs). The first version (0.1.0) was submitted
   by hand with `komac submit packaging/winget`.

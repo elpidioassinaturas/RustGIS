@@ -1,6 +1,9 @@
 //! Attribute values and field definitions.
 
+use std::borrow::Cow;
+
 use crate::date::{Date, DateTime};
+use crate::zone::Zone;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,14 +47,61 @@ pub struct Field {
     /// Display name (the field alias).
     #[serde(default)]
     pub alias: Option<String>,
+    /// For a date-time field, the time zone its values without one are in (`None`: taken as UTC).
+    /// The values stay as written; it is read only where one has to be a moment
+    /// ([`ValueRef::moment_key`]), and saved in the project, never in the data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<Zone>,
+}
+
+/// A moment as values are matched and ordered by it ([`ValueRef::same_moment_key`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Moment {
+    /// Microseconds since 1970, UTC.
+    pub at: i64,
+    /// The clock time it was written as, when clocks in its field's zone skip that time.
+    pub skipped: Option<i64>,
+}
+
+/// By instant; at one instant a skipped time, whose clock time reads earlier than the one it falls
+/// at, comes first.
+impl Ord for Moment {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.at, self.skipped.is_none(), self.skipped).cmp(&(other.at, other.skipped.is_none(), other.skipped))
+    }
+}
+
+impl PartialOrd for Moment {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Field {
     pub fn new(name: impl Into<String>, ty: FieldType) -> Self {
-        Field { name: name.into(), ty, alias: None }
+        Field { name: name.into(), ty, alias: None, zone: None }
     }
     pub fn display(&self) -> &str {
         self.alias.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// Whose clock a date-time without a zone reads ([`ValueRef::cmp_moments`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clock {
+    /// Nobody said: a literal, or a value worked out. It is in the zone of what it meets.
+    #[default]
+    Unsaid,
+    /// A field's: its zone, or UTC when it has none set.
+    Field(Option<Zone>),
+}
+
+impl Clock {
+    fn zone(self) -> Option<Zone> {
+        match self {
+            Clock::Unsaid => None,
+            Clock::Field(zone) => zone,
+        }
     }
 }
 
@@ -69,28 +119,360 @@ pub enum Value {
 }
 
 impl Serialize for Value {
+    /// As [`ValueRef`]'s: a number that isn't finite is written as null in human-readable output.
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.view().serialize(s)
+    }
+}
+
+/// A value read where it is stored: a number, yes/no or date copied, text borrowed. What a layer's
+/// rows hand out ([`crate::Features::value`], [`crate::RowRef::value`],
+/// [`crate::Features::column`]), so reading a cell never copies its text. It compares, shows and
+/// reads as a number as the [`Value`] it views does; [`ValueRef::to_value`] (or `Value::from`)
+/// makes an owned copy for a caller that keeps it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ValueRef<'a> {
+    #[default]
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(&'a str),
+    Bool(bool),
+    Date(Date),
+    DateTime(DateTime),
+}
+
+impl<'a> From<&'a Value> for ValueRef<'a> {
+    #[inline]
+    fn from(v: &'a Value) -> ValueRef<'a> {
+        v.view()
+    }
+}
+
+impl<'a> From<&&'a Value> for ValueRef<'a> {
+    #[inline]
+    fn from(v: &&'a Value) -> ValueRef<'a> {
+        v.view()
+    }
+}
+
+impl<'a> From<&ValueRef<'a>> for ValueRef<'a> {
+    #[inline]
+    fn from(v: &ValueRef<'a>) -> ValueRef<'a> {
+        *v
+    }
+}
+
+impl From<ValueRef<'_>> for Value {
+    #[inline]
+    fn from(v: ValueRef<'_>) -> Value {
+        v.to_value()
+    }
+}
+
+impl PartialEq<Value> for ValueRef<'_> {
+    #[inline]
+    fn eq(&self, other: &Value) -> bool {
+        *self == other.view()
+    }
+}
+
+impl PartialEq<&Value> for ValueRef<'_> {
+    #[inline]
+    fn eq(&self, other: &&Value) -> bool {
+        *self == other.view()
+    }
+}
+
+impl PartialEq<ValueRef<'_>> for Value {
+    #[inline]
+    fn eq(&self, other: &ValueRef<'_>) -> bool {
+        self.view() == *other
+    }
+}
+
+impl PartialEq<ValueRef<'_>> for &Value {
+    #[inline]
+    fn eq(&self, other: &ValueRef<'_>) -> bool {
+        self.view() == *other
+    }
+}
+
+impl Serialize for ValueRef<'_> {
     /// As its variant, except that a number that isn't finite (NaN, infinity), which JSON can't
     /// write, is written as null: JSON writes it as `null` in its place, which a number can't be
     /// read from, so the file holding it wouldn't open. Saving says how many
     /// ([`crate::Dataset::unsaved_numbers`]).
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            ValueRef::Float(f) if !f.is_finite() && s.is_human_readable() => s.serialize_unit_variant("Value", 0, "Null"),
+            ValueRef::Null => s.serialize_unit_variant("Value", 0, "Null"),
+            ValueRef::Int(i) => s.serialize_newtype_variant("Value", 1, "Int", &i),
+            ValueRef::Float(f) => s.serialize_newtype_variant("Value", 2, "Float", &f),
+            ValueRef::Text(t) => s.serialize_newtype_variant("Value", 3, "Text", t),
+            ValueRef::Bool(b) => s.serialize_newtype_variant("Value", 4, "Bool", &b),
+            ValueRef::Date(d) => s.serialize_newtype_variant("Value", 5, "Date", &d),
+            ValueRef::DateTime(t) => s.serialize_newtype_variant("Value", 6, "DateTime", &t),
+        }
+    }
+}
+
+impl<'a> ValueRef<'a> {
+    /// An owned copy, for a caller that keeps the value.
+    #[inline]
+    pub fn to_value(self) -> Value {
         match self {
-            Value::Float(f) if !f.is_finite() && s.is_human_readable() => s.serialize_unit_variant("Value", 0, "Null"),
-            Value::Null => s.serialize_unit_variant("Value", 0, "Null"),
-            Value::Int(i) => s.serialize_newtype_variant("Value", 1, "Int", i),
-            Value::Float(f) => s.serialize_newtype_variant("Value", 2, "Float", f),
-            Value::Text(t) => s.serialize_newtype_variant("Value", 3, "Text", t),
-            Value::Bool(b) => s.serialize_newtype_variant("Value", 4, "Bool", b),
-            Value::Date(d) => s.serialize_newtype_variant("Value", 5, "Date", d),
-            Value::DateTime(t) => s.serialize_newtype_variant("Value", 6, "DateTime", t),
+            ValueRef::Null => Value::Null,
+            ValueRef::Int(i) => Value::Int(i),
+            ValueRef::Float(f) => Value::Float(f),
+            ValueRef::Text(t) => Value::Text(t.to_owned()),
+            ValueRef::Bool(b) => Value::Bool(b),
+            ValueRef::Date(d) => Value::Date(d),
+            ValueRef::DateTime(t) => Value::DateTime(t),
+        }
+    }
+
+    /// [`ValueRef::to_value`], copying text fallibly.
+    pub(crate) fn try_to_value(self) -> Result<Value, std::collections::TryReserveError> {
+        match self {
+            ValueRef::Text(t) => {
+                let mut text = String::new();
+                text.try_reserve_exact(t.len())?;
+                text.push_str(t);
+                Ok(Value::Text(text))
+            }
+            other => Ok(other.to_value()),
+        }
+    }
+
+    /// The text of a text value.
+    #[inline]
+    pub fn as_str(self) -> Option<&'a str> {
+        match self {
+            ValueRef::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Whether human-readable output must substitute Null for this numeric value.
+    #[inline]
+    pub fn is_non_finite(self) -> bool {
+        matches!(self, ValueRef::Float(value) if !value.is_finite())
+    }
+
+    pub fn as_f64(self) -> Option<f64> {
+        match self {
+            ValueRef::Int(i) => Some(i as f64),
+            ValueRef::Float(f) if f.is_finite() => Some(f),
+            ValueRef::Bool(b) => Some(if b { 1.0 } else { 0.0 }),
+            ValueRef::Text(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_null(self) -> bool {
+        matches!(self, ValueRef::Null)
+    }
+
+    /// The value as a file writes it in text: a number in full, as the shortest text that reads
+    /// back as the same number, and nothing for null. [`Display`](std::fmt::Display) is for
+    /// showing a value, and rounds numbers to 6 decimals.
+    pub fn to_file_text(self) -> String {
+        match self {
+            ValueRef::Null => String::new(),
+            ValueRef::Float(f) => f.to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    /// [`to_file_text`](ValueRef::to_file_text), a text value's own text borrowed rather than
+    /// copied.
+    pub fn file_text(self) -> Cow<'a, str> {
+        match self {
+            ValueRef::Text(t) => Cow::Borrowed(t),
+            other => Cow::Owned(other.to_file_text()),
+        }
+    }
+
+    /// The value as it is shown ([`Display`](std::fmt::Display)), a text value's own text
+    /// borrowed rather than copied.
+    pub fn shown_text(self) -> Cow<'a, str> {
+        match self {
+            ValueRef::Text(t) => Cow::Borrowed(t),
+            other => Cow::Owned(other.to_string()),
+        }
+    }
+
+    /// How a date or date-time compares: microseconds since 1970, a date at its midnight and a
+    /// time without a zone as if it were UTC. `None` for other values.
+    #[inline]
+    pub fn temporal_key(self) -> Option<i64> {
+        match self {
+            ValueRef::Date(d) => Some(d.sort_key()),
+            ValueRef::DateTime(t) => Some(t.sort_key()),
+            _ => None,
+        }
+    }
+
+    /// The moment a date or date-time of a field in `zone` is, in microseconds since 1970: its
+    /// own when it has an offset, otherwise its clock time there (a date's, its midnight). With no
+    /// zone it is [`temporal_key`](Self::temporal_key).
+    #[inline]
+    pub fn moment_key(self, zone: Option<Zone>) -> Option<i64> {
+        let key = self.temporal_key()?;
+        match (self, zone) {
+            (ValueRef::DateTime(t), Some(_)) if t.offset().is_some() => Some(key),
+            (_, Some(z)) => Some(z.instant(key)),
+            (_, None) => Some(key),
+        }
+    }
+
+    /// What a date or date-time of a field in `zone` is equal by, wherever values are matched or
+    /// grouped: its [`moment_key`](Self::moment_key), and its clock time too when clocks there skip
+    /// it, so that 02:30 on the day clocks go forward isn't 03:30, whatever the other values are.
+    pub fn same_moment_key(self, zone: Option<Zone>) -> Option<Moment> {
+        let at = self.moment_key(zone)?;
+        let wall = match self {
+            ValueRef::DateTime(t) if t.offset().is_none() => Some(t.micros()),
+            _ => None,
+        };
+        let skipped = wall.zip(zone).filter(|(wall, zone)| zone.offset(*wall).1 == crate::zone::Shown::Skipped).map(|(wall, _)| wall);
+        Some(Moment { at, skipped })
+    }
+
+    /// Orders two values as moments when one is a date or date-time and the other is one too (or
+    /// text that reads as one), and either is of a field with a time zone; `None` otherwise, for
+    /// the usual order. A literal, a day or a text without a zone is in the other's: `seen <
+    /// '2026-03-05'` means that day where `seen` was recorded. A date-time of a field with no zone
+    /// set is in UTC. Two clock times in one zone compare as they read.
+    pub fn cmp_moments(self, clock: Clock, other: ValueRef<'_>, others: Clock) -> Option<std::cmp::Ordering> {
+        fn read(v: ValueRef<'_>) -> Option<DateTime> {
+            match v {
+                ValueRef::Text(s) => DateTime::parse(s),
+                ValueRef::Date(d) => Some(DateTime::from_date(d)),
+                ValueRef::DateTime(t) => Some(t),
+                _ => None,
+            }
+        }
+        // Only a date-time can have been recorded by a clock: a day, or text, is one where it is asked.
+        let said = |v: ValueRef<'_>, clock: Clock| if matches!(v, ValueRef::DateTime(_)) { clock } else { Clock::Unsaid };
+        let (clock, others) = (said(self, clock), said(other, others));
+        let (mine, theirs) = (clock.zone(), others.zone());
+        if (mine.is_none() && theirs.is_none()) || (self.temporal_key().is_none() && other.temporal_key().is_none()) {
+            return None;
+        }
+        let zone = |own: Clock, others: Option<Zone>| if own == Clock::Unsaid { others } else { own.zone() };
+        let (a_zone, b_zone) = (zone(clock, theirs), zone(others, mine));
+        let (a, b) = (read(self)?, read(other)?);
+        let one_clock = match (a_zone, b_zone) {
+            (Some(a), Some(b)) => a.same_clock(b),
+            (a, b) => a == b,
+        };
+        if one_clock && a.offset().is_none() && b.offset().is_none() {
+            return Some(a.sort_key().cmp(&b.sort_key()));
+        }
+        Some(ValueRef::DateTime(a).moment_key(a_zone).cmp(&ValueRef::DateTime(b).moment_key(b_zone)))
+    }
+
+    /// The comparison keys of two values when one is a date or date-time and the other is one
+    /// too, or text that reads as one (`'2026-01-01'`, `'2026-01-01T12:00Z'`): how
+    /// `issued >= '2026-01-01'` compares dates. `None` otherwise, so text that isn't a full date
+    /// (`'2026'`, `''`) compares as text.
+    pub fn temporal_keys(self, other: ValueRef<'_>) -> Option<(i64, i64)> {
+        fn key(v: ValueRef<'_>) -> Option<i64> {
+            match v {
+                ValueRef::Text(s) => DateTime::parse(s).map(DateTime::sort_key),
+                v => v.temporal_key(),
+            }
+        }
+        if self.temporal_key().is_none() && other.temporal_key().is_none() {
+            return None;
+        }
+        Some((key(self)?, key(other)?))
+    }
+
+    pub fn to_json(self) -> serde_json::Value {
+        match self {
+            ValueRef::Null => serde_json::Value::Null,
+            ValueRef::Int(i) => i.into(),
+            ValueRef::Float(f) => serde_json::Number::from_f64(f).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null),
+            ValueRef::Text(s) => s.into(),
+            ValueRef::Bool(b) => b.into(),
+            ValueRef::Date(_) | ValueRef::DateTime(_) => self.to_string().into(),
+        }
+    }
+
+    /// Whether it asks for null: null itself, or text that is empty or `<null>`, as
+    /// [`Value::parse`] and the table take it. Such a value becoming null is no loss, so
+    /// nothing reports or refuses it.
+    pub fn asks_null(self) -> bool {
+        match self {
+            ValueRef::Null => true,
+            ValueRef::Text(t) => t.trim().is_empty() || t.trim().eq_ignore_ascii_case("<null>"),
+            _ => false,
+        }
+    }
+
+    /// Whether this value, put in a decimal (Double) field, comes out rounded: a whole number past
+    /// 2^53, written as digits (with or without `.0`) and held only exactly, or a number written as
+    /// text with more significant digits than a decimal holds ([`double_holds`](crate::io::double_holds)):
+    /// `9007199254740993.0` and `12345678901234567000.0` are; `0.1`, `1e3` and
+    /// `1.2345678901234567e19`, which says only its 17 digits, aren't.
+    pub fn rounds_as_double(self) -> bool {
+        match self {
+            // i128 holds both exactly.
+            ValueRef::Int(i) => (i as f64) as i128 != i128::from(i),
+            ValueRef::Text(t) => {
+                let t = t.trim();
+                if !t.parse::<f64>().is_ok_and(f64::is_finite) {
+                    return false;
+                }
+                // A whole number written with a decimal point (`12345678901234567000.0`) is held
+                // only exactly, as one written without it is.
+                match t.split_once('.') {
+                    Some((whole, zeros)) if whole.bytes().any(|b| b.is_ascii_digit()) && zeros.bytes().all(|b| b == b'0') => {
+                        !crate::io::double_holds(whole)
+                    }
+                    _ => !crate::io::double_holds(t),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The yes/no value this value is, as a yes/no field holds it: a yes/no as it is, a whole
+    /// number yes unless it is 0, text one of the [`yes_no`](Value::yes_no) words; anything else
+    /// (`0.5`, `maybe`, a date, null) is neither.
+    pub fn as_yes_no(self) -> Option<bool> {
+        match self {
+            ValueRef::Bool(b) => Some(b),
+            ValueRef::Int(i) => Some(i != 0),
+            ValueRef::Float(f) if f.is_finite() && f.fract() == 0.0 => Some(f != 0.0),
+            ValueRef::Text(t) => Value::yes_no(t),
+            _ => None,
         }
     }
 }
 
 impl Value {
+    /// The value viewed as [`ValueRef`], its text borrowed: the methods below read it so.
+    #[inline]
+    pub fn view(&self) -> ValueRef<'_> {
+        match self {
+            Value::Null => ValueRef::Null,
+            Value::Int(i) => ValueRef::Int(*i),
+            Value::Float(f) => ValueRef::Float(*f),
+            Value::Text(t) => ValueRef::Text(t),
+            Value::Bool(b) => ValueRef::Bool(*b),
+            Value::Date(d) => ValueRef::Date(*d),
+            Value::DateTime(t) => ValueRef::DateTime(*t),
+        }
+    }
+
     /// Whether human-readable output must substitute Null for this numeric value.
     pub fn is_non_finite(&self) -> bool {
-        matches!(self, Value::Float(value) if !value.is_finite())
+        self.view().is_non_finite()
     }
 
     /// Parses a typed numeric source field without truncating or clamping its numbers. Integer
@@ -107,50 +489,24 @@ impl Value {
         Self::parse(text, ty)
     }
 
+    /// As [`ValueRef::as_f64`].
     pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Value::Int(i) => Some(*i as f64),
-            Value::Float(f) if f.is_finite() => Some(*f),
-            Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            Value::Text(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
-            _ => None,
-        }
+        self.view().as_f64()
     }
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
-    /// The value as a file writes it in text: a number in full, as the shortest text that reads
-    /// back as the same number, and nothing for null. [`Display`](std::fmt::Display) is for
-    /// showing a value, and rounds numbers to 6 decimals.
+    /// As [`ValueRef::to_file_text`].
     pub fn to_file_text(&self) -> String {
-        match self {
-            Value::Null => String::new(),
-            Value::Float(f) => f.to_string(),
-            other => other.to_string(),
-        }
+        self.view().to_file_text()
     }
-    /// How a date or date-time compares: microseconds since 1970, a date at its midnight and a
-    /// time without a zone as if it were UTC. `None` for other values.
+    /// As [`ValueRef::temporal_key`].
     pub fn temporal_key(&self) -> Option<i64> {
-        match self {
-            Value::Date(d) => Some(d.sort_key()),
-            Value::DateTime(t) => Some(t.sort_key()),
-            _ => None,
-        }
+        self.view().temporal_key()
     }
-    /// The comparison keys of two values when one is a date or date-time and the other is one
-    /// too, or text that reads as one (`'2026-01-01'`, `'2026-01-01T12:00Z'`): how
-    /// `issued >= '2026-01-01'` compares dates. `None` otherwise, so text that isn't a full date
-    /// (`'2026'`, `''`) compares as text.
+    /// As [`ValueRef::temporal_keys`].
     pub fn temporal_keys(&self, other: &Value) -> Option<(i64, i64)> {
-        let key = |v: &Value| match v {
-            Value::Text(s) => DateTime::parse(s).map(DateTime::sort_key),
-            v => v.temporal_key(),
-        };
-        if self.temporal_key().is_none() && other.temporal_key().is_none() {
-            return None;
-        }
-        Some((key(self)?, key(other)?))
+        self.view().temporal_keys(other.view())
     }
     /// Converts a JSON value to an attribute value.
     pub fn from_json(v: &serde_json::Value) -> Value {
@@ -165,25 +521,13 @@ impl Value {
             other => Value::Text(other.to_string()),
         }
     }
+    /// As [`ValueRef::to_json`].
     pub fn to_json(&self) -> serde_json::Value {
-        match self {
-            Value::Null => serde_json::Value::Null,
-            Value::Int(i) => (*i).into(),
-            Value::Float(f) => serde_json::Number::from_f64(*f).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null),
-            Value::Text(s) => s.clone().into(),
-            Value::Bool(b) => (*b).into(),
-            Value::Date(_) | Value::DateTime(_) => self.to_string().into(),
-        }
+        self.view().to_json()
     }
-    /// Whether it asks for null: null itself, or text that is empty or `<null>`, as
-    /// [`parse`](Value::parse) and the table take it. Such a value becoming null is no loss, so
-    /// nothing reports or refuses it.
+    /// As [`ValueRef::asks_null`].
     pub fn asks_null(&self) -> bool {
-        match self {
-            Value::Null => true,
-            Value::Text(t) => t.trim().is_empty() || t.trim().eq_ignore_ascii_case("<null>"),
-            _ => false,
-        }
+        self.view().asks_null()
     }
     /// [`parse`](Value::parse), for dates held as text in a file or a text field: a date field also
     /// takes a midnight without a zone (`2026-03-05T00:00:00`), which says only its day.
@@ -229,9 +573,59 @@ impl Value {
         }
     }
 
+    /// As [`ValueRef::rounds_as_double`].
+    pub fn rounds_as_double(&self) -> bool {
+        self.view().rounds_as_double()
+    }
+
+    /// Whether a number written as text has a fraction, read from its digits (not from the
+    /// decimal it parses to, which can round one away): `2.5`, `2.0000000000000001` and
+    /// `2.0000000000000000001e0` have; `2`, `2.000` and `1e3` haven't. Text that isn't a number
+    /// written out in digits (`inf`, `x`) has none.
+    pub fn text_has_fraction(text: &str) -> bool {
+        let t = text.trim().trim_start_matches(['-', '+']);
+        let (mantissa, exp) = match t.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i64>().ok()),
+            None => (t, Some(0)),
+        };
+        let Some(exp) = exp else { return false };
+        let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        if !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) || whole.len() + frac.len() == 0 {
+            return false;
+        }
+        // The digits past the point once the exponent moves it: a fraction when any isn't 0.
+        let digits = format!("{whole}{frac}");
+        let past = i64::try_from(frac.len()).unwrap_or(i64::MAX).saturating_sub(exp);
+        let kept = i64::try_from(digits.len()).unwrap_or(0).saturating_sub(past.max(0));
+        match usize::try_from(kept) {
+            Ok(kept) => digits.get(kept..).is_some_and(|f| f.bytes().any(|b| b != b'0')),
+            // The point moves past every digit: all of them are fraction.
+            Err(_) => digits.bytes().any(|b| b != b'0'),
+        }
+    }
+
+    /// As [`ValueRef::as_yes_no`].
+    pub fn as_yes_no(&self) -> Option<bool> {
+        self.view().as_yes_no()
+    }
+
+    /// The yes/no value text says, ignoring case and spaces around it: `true`, `t`, `yes`, `y` and
+    /// `1` are true; `false`, `f`, `no`, `n` and `0` are false; other text is neither.
+    pub fn yes_no(text: &str) -> Option<bool> {
+        let text = text.trim();
+        if ["true", "t", "yes", "y", "1"].iter().any(|word| text.eq_ignore_ascii_case(word)) {
+            Some(true)
+        } else if ["false", "f", "no", "n", "0"].iter().any(|word| text.eq_ignore_ascii_case(word)) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// Parses user text into a value of `ty` (empty → Null). Text a number field can't hold,
     /// including a non-finite Double (`NaN`, `inf`), is Null. Dates are ISO 8601: `YYYY-MM-DD`
     /// for a date; that, a time and an optional zone for a date-time. Text that isn't one is Null.
+    /// A yes/no field takes the words of [`yes_no`](Value::yes_no); other text is Null, not false.
     pub fn parse(text: &str, ty: FieldType) -> Value {
         let t = text.trim();
         if t.is_empty() || t.eq_ignore_ascii_case("<null>") {
@@ -244,7 +638,7 @@ impl Value {
                 .or_else(|| t.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64))
                 .map_or(Value::Null, Value::Int),
             FieldType::Double => t.parse::<f64>().ok().filter(|f| f.is_finite()).map_or(Value::Null, Value::Float),
-            FieldType::Boolean => Value::Bool(matches!(t.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "y")),
+            FieldType::Boolean => Value::yes_no(t).map_or(Value::Null, Value::Bool),
             FieldType::Text => Value::Text(t.to_string()),
             FieldType::Date => Date::parse(t).map(Value::Date).unwrap_or(Value::Null),
             FieldType::DateTime => DateTime::parse(t).map(Value::DateTime).unwrap_or(Value::Null),
@@ -252,64 +646,617 @@ impl Value {
     }
 }
 
+/// A coordinate from a table cell: a number, or text holding one, written with a decimal point
+/// or (when it has no point) a single decimal comma, as spreadsheets in many languages do. A comma
+/// never separates thousands: `1,234` is 1.234 (refusing it would refuse `1234,567` too), and
+/// `1,234.5` is not a number.
+pub fn coordinate<'a>(v: impl Into<ValueRef<'a>>) -> Option<f64> {
+    let n = match v.into() {
+        ValueRef::Int(i) => i as f64,
+        ValueRef::Float(f) => f,
+        ValueRef::Text(t) => {
+            let t = t.trim();
+            match t.parse::<f64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    let (whole, fraction) = t.split_once(',')?;
+                    if t.contains('.') || fraction.contains(',') {
+                        return None;
+                    }
+                    // Common coordinates fit on the stack. A longer cell can
+                    // use at most one fallibly allocated copy within scratch.
+                    let mut short = [0u8; 64];
+                    let mut long = Vec::new();
+                    let plain = if let Some(bytes) = short.get_mut(..t.len()) {
+                        bytes.copy_from_slice(t.as_bytes());
+                        bytes
+                    } else {
+                        if crate::memory::allocation_block(t.len()) > crate::memory::thread_scratch() {
+                            return None;
+                        }
+                        long.try_reserve_exact(t.len()).ok()?;
+                        long.extend_from_slice(t.as_bytes());
+                        long.as_mut_slice()
+                    };
+                    *plain.get_mut(whole.len())? = b'.';
+                    std::str::from_utf8(plain).ok()?.parse().ok()?
+                }
+            }
+        }
+        ValueRef::Null | ValueRef::Bool(_) | ValueRef::Date(_) | ValueRef::DateTime(_) => return None,
+    };
+    n.is_finite().then_some(n)
+}
+
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Value::Null => write!(f, "<Null>"),
-            Value::Int(i) => write!(f, "{i}"),
-            Value::Float(v) => {
+        self.view().fmt(f)
+    }
+}
+
+impl std::fmt::Display for ValueRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            ValueRef::Null => write!(f, "<Null>"),
+            ValueRef::Int(i) => write!(f, "{i}"),
+            ValueRef::Float(v) => {
                 if v.fract() == 0.0 && v.abs() < 1e15 {
                     write!(f, "{v:.0}")
                 } else {
                     write!(f, "{}", (v * 1e6).round() / 1e6)
                 }
             }
-            Value::Text(s) => write!(f, "{s}"),
-            Value::Bool(b) => write!(f, "{}", if *b { "True" } else { "False" }),
-            Value::Date(d) => write!(f, "{d}"),
-            Value::DateTime(t) => write!(f, "{t}"),
+            ValueRef::Text(s) => write!(f, "{s}"),
+            ValueRef::Bool(b) => write!(f, "{}", if b { "True" } else { "False" }),
+            ValueRef::Date(d) => write!(f, "{d}"),
+            ValueRef::DateTime(t) => write!(f, "{t}"),
         }
     }
 }
 
 impl PartialOrd for Value {
+    /// As [`ValueRef`]'s order.
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.view().partial_cmp(&other.view())
+    }
+}
+
+impl PartialOrd for ValueRef<'_> {
     /// Dates by instant (also against date text), numbers as numbers, nulls first, then text
     /// ignoring case. Two date-times at one instant with different offsets are `Equal` here but
     /// not `==`, which compares what is stored (see [`DateTime`]).
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         use std::cmp::Ordering;
-        if let Some((a, b)) = self.temporal_keys(other) {
+        if let Some((a, b)) = self.temporal_keys(*other) {
             return Some(a.cmp(&b));
         }
         // Whole numbers order exactly: through f64, neighbours above 2^53 would tie. A whole
         // number against any other number is exact too, so equal values stay transitive and a
         // sort by this order stays total.
-        if let (Value::Int(a), Value::Int(b)) = (self, other) {
-            return Some(a.cmp(b));
+        if let (ValueRef::Int(a), ValueRef::Int(b)) = (*self, *other) {
+            return Some(a.cmp(&b));
         }
         match (self.as_f64(), other.as_f64()) {
-            (Some(a), Some(b)) if !matches!(self, Value::Text(_)) || !matches!(other, Value::Text(_)) => match (self, other) {
+            (Some(a), Some(b)) if !matches!(self, ValueRef::Text(_)) || !matches!(other, ValueRef::Text(_)) => match (*self, *other) {
                 // Whole-number text against a whole number reads as the integer it spells.
-                (Value::Int(i), Value::Text(t)) => match t.trim().parse::<i64>() {
+                (ValueRef::Int(i), ValueRef::Text(t)) => match t.trim().parse::<i64>() {
                     Ok(j) => Some(i.cmp(&j)),
-                    Err(_) => int_cmp_f64(*i, b),
+                    Err(_) => int_cmp_f64(i, b),
                 },
-                (Value::Text(t), Value::Int(i)) => match t.trim().parse::<i64>() {
-                    Ok(j) => Some(j.cmp(i)),
-                    Err(_) => int_cmp_f64(*i, a).map(Ordering::reverse),
+                (ValueRef::Text(t), ValueRef::Int(i)) => match t.trim().parse::<i64>() {
+                    Ok(j) => Some(j.cmp(&i)),
+                    Err(_) => int_cmp_f64(i, a).map(Ordering::reverse),
                 },
-                (Value::Int(i), _) => int_cmp_f64(*i, b),
-                (_, Value::Int(i)) => int_cmp_f64(*i, a).map(Ordering::reverse),
+                (ValueRef::Int(i), _) => int_cmp_f64(i, b),
+                (_, ValueRef::Int(i)) => int_cmp_f64(i, a).map(Ordering::reverse),
                 _ => a.partial_cmp(&b),
             },
-            _ => match (self, other) {
-                (Value::Null, Value::Null) => Some(Ordering::Equal),
-                (Value::Null, _) => Some(Ordering::Less),
-                (_, Value::Null) => Some(Ordering::Greater),
-                _ => Some(self.to_string().to_lowercase().cmp(&other.to_string().to_lowercase())),
+            _ => match (*self, *other) {
+                (ValueRef::Null, ValueRef::Null) => Some(Ordering::Equal),
+                (ValueRef::Null, _) => Some(Ordering::Less),
+                (_, ValueRef::Null) => Some(Ordering::Greater),
+                // Each letter folded on its own (`fold_case`), as `cmp_values` and text `=` do.
+                _ => {
+                    let (a, b) = (self.to_string(), other.to_string());
+                    Some(a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case)))
+                }
             },
         }
     }
+}
+
+/// A character as texts compare it ignoring letter case: lowered on its own, not with the rest of
+/// its word, then taken as the letter Unicode's simple case folding (`CaseFolding.txt`) gives
+/// where that differs from the lower case. So a final `ς` is `σ`, and `ΟΔΟΣ`, `οδοσ` and `οδος`
+/// all compare equal; `ſ` is `s`, `µ` is `μ`, and the Greek and old Cyrillic letter variants are
+/// their letter. These are all such letters as of Unicode 16.
+pub fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().map(|l| match l {
+        'ς' => 'σ',
+        'ſ' => 's',
+        'ẛ' => 'ṡ',
+        'µ' => 'μ',
+        '\u{345}' | '\u{1FBE}' => 'ι',
+        'ϐ' => 'β',
+        'ϑ' => 'θ',
+        'ϕ' => 'φ',
+        'ϖ' => 'π',
+        'ϰ' => 'κ',
+        'ϱ' => 'ρ',
+        'ϵ' => 'ε',
+        'ᲀ' => 'в',
+        'ᲁ' => 'д',
+        'ᲂ' => 'о',
+        'ᲃ' => 'с',
+        'ᲄ' | 'ᲅ' => 'т',
+        'ᲆ' => 'ъ',
+        'ᲇ' => 'ѣ',
+        'ᲈ' => 'ꙋ',
+        l => l,
+    })
+}
+
+/// Orders any two values: nulls, then numbers (true and false as 1 and 0) by value, then dates and
+/// date-times by instant (and then by their text), then text by its lower case ([`fold_case`]) and then by
+/// character code. Numbers equal in value are ordered by kind (1 before 1.0). This is a total
+/// order, whatever mix of kinds a field holds (text that reads as a number is still text), so an
+/// order made with it never depends on how the values came. [`PartialOrd`] isn't one: it reads
+/// text as a number beside a number, and compares a number that isn't finite as its text.
+pub fn cmp_values<'a, 'b>(x: impl Into<ValueRef<'a>>, y: impl Into<ValueRef<'b>>) -> std::cmp::Ordering {
+    cmp_value_refs(x.into(), y.into())
+}
+
+/// Orders two texts by their letters, each folded on its own ([`fold_case`]). A sort compares its
+/// texts many times over, so the ASCII letters both start with are compared as bytes: each folds to
+/// its own lower case alone, and equal ones don't change the order of what follows them. From the
+/// first other letter in either text, both are folded letter by letter: `ſ` sorts as `s`.
+fn cmp_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let same = x.iter().zip(y).take_while(|(p, q)| p.is_ascii() && p.eq_ignore_ascii_case(q)).count();
+    let (p, q) = (x.get(same), y.get(same));
+    if p.is_none_or(u8::is_ascii) && q.is_none_or(u8::is_ascii) {
+        // A text that ends here is the start of the other, and comes first.
+        return p.map(u8::to_ascii_lowercase).cmp(&q.map(u8::to_ascii_lowercase));
+    }
+    // Only ASCII precedes `same`, so a letter starts there in both texts.
+    let (a, b) = a.get(same..).zip(b.get(same..)).unwrap_or((a, b));
+    a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case))
+}
+
+/// A value as a sort compares it many times over, in [`cmp_values`]'s order, with the first 16
+/// bytes of a text's folded letters ([`fold_case`]) taken once: most texts differ there, and only
+/// those that start alike are compared by [`cmp_values`], which folds as it goes without a copy.
+struct SortKey<'a> {
+    value: ValueRef<'a>,
+    /// [`SortKey::prefix`].
+    prefix: u128,
+}
+
+impl<'a> SortKey<'a> {
+    fn new(value: ValueRef<'a>) -> Self {
+        let mut bytes = [0u8; 16];
+        if let ValueRef::Text(t) = value {
+            if t.is_ascii() {
+                for (slot, b) in bytes.iter_mut().zip(t.bytes()) {
+                    *slot = b.to_ascii_lowercase();
+                }
+            } else {
+                let mut at = 0;
+                let mut utf8 = [0u8; 4];
+                'fill: for c in t.chars().flat_map(fold_case) {
+                    for b in c.encode_utf8(&mut utf8).bytes() {
+                        let Some(slot) = bytes.get_mut(at) else { break 'fill };
+                        *slot = b;
+                        at += 1;
+                    }
+                }
+            }
+        }
+        Self { value, prefix: u128::from_be_bytes(bytes) }
+    }
+
+    /// The kind of value, the first thing [`cmp_values`] orders by: nulls, numbers, dates, texts.
+    fn rank(&self) -> u8 {
+        match self.value {
+            ValueRef::Null => 0,
+            ValueRef::Date(_) | ValueRef::DateTime(_) => 2,
+            ValueRef::Text(_) => 3,
+            _ => 1,
+        }
+    }
+
+    /// The first 16 bytes of a text's folded letters as UTF-8, as a number that orders as they do:
+    /// a shorter text is padded with zeros. Two texts whose numbers differ order as the numbers
+    /// do; only those that start alike need comparing in full. 0 for other values.
+    fn prefix(&self) -> u128 {
+        self.prefix
+    }
+
+    /// As [`cmp_values`] orders the two values.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.value, other.value) {
+            (ValueRef::Text(_), ValueRef::Text(_)) => self.prefix.cmp(&other.prefix).then_with(|| cmp_values(self.value, other.value)),
+            (x, y) => cmp_value_refs(x, y),
+        }
+    }
+}
+
+/// A value as it is stored, to find the rows that hold the same one: a column often repeats its
+/// values, and each is compared once however many rows hold it.
+#[derive(PartialEq, Eq, Hash)]
+enum Stored<'a> {
+    Null,
+    Int(i64),
+    Float(u64),
+    Text(&'a str),
+    Bool(bool),
+    Date(crate::date::Date),
+    DateTime(DateTime),
+}
+
+impl<'a> From<ValueRef<'a>> for Stored<'a> {
+    fn from(v: ValueRef<'a>) -> Self {
+        match v {
+            ValueRef::Null => Self::Null,
+            ValueRef::Int(i) => Self::Int(i),
+            ValueRef::Float(f) => Self::Float(f.to_bits()),
+            ValueRef::Text(t) => Self::Text(t),
+            ValueRef::Bool(b) => Self::Bool(b),
+            ValueRef::Date(d) => Self::Date(d),
+            ValueRef::DateTime(t) => Self::DateTime(t),
+        }
+    }
+}
+
+/// Rows a sort puts in order on one thread: below this the threads cost more than they save, and
+/// a run of this many is sorted, or merged, between two looks at Cancel.
+const SORT_RUN: usize = 1 << 15;
+
+/// The most [`sort_rows`] holds for each row while it runs, counted from its buffers: about 50
+/// bytes for the rows' places, pairs and merge buffers, 60 more for a second column, and under 200
+/// for each different value, every value different at worst.
+const SORT_ROW_BYTES: u64 = 300;
+
+/// Rows [`sort_rows`] sorts with its workspace however little memory is free: about 300 MB.
+const SORT_PLANNED_FLOOR: usize = 1 << 20;
+
+/// Puts `rows` in the order [`cmp_values`] gives their values in each of the columns `descending`
+/// lists (`value(column, row)`), the greatest first in a column marked descending. A column is
+/// looked at only where those before it tie, and rows that tie on every one keep the order they
+/// came in: the order a stable sort comparing the columns in turn gives, whatever the threads.
+///
+/// Each value is read once, or twice for rows that start in order. In each column the values the
+/// rows hold are found (each once, however many rows hold it) and put in order, comparing texts
+/// by their first letters folded and only where those are alike letter by letter; the rows are
+/// then sorted by their values' places, as whole numbers. While it runs it holds about 50 bytes a
+/// row for one column (about 100 for several), and under 200 bytes for each different value of
+/// the column it is at; nothing once it returns. Where that ([`SORT_ROW_BYTES`] a row) is more than a job plans for, the rows are
+/// compared in pairs instead, slower, holding about 16 bytes a row.
+///
+/// Rows already in order, or in the reverse of it with no two equal, need one look along them and
+/// no sort. Long runs are sorted and merged on up to
+/// [`threads::for_items`](crate::threads::for_items) threads, and the work looks at Cancel ([`progress::check`](crate::progress::check)) between
+/// runs: cancelled, `rows` is left as it came.
+pub fn sort_rows<'a>(rows: &mut [usize], descending: &[bool], value: impl Fn(usize, usize) -> ValueRef<'a>) -> crate::Result<()> {
+    if descending.is_empty() || rows.len() < 2 || already_sorted(rows, descending, &value)? {
+        return Ok(());
+    }
+    if rows.len() > crate::memory::planned(SORT_PLANNED_FLOOR, usize::MAX, SORT_ROW_BYTES) {
+        return sort_rows_lean(rows, descending, &value);
+    }
+    // Each row's place: by the first column, then within each place by the next.
+    let mut place = places(rows, descending.first().copied().unwrap_or(false), |row| value(0, row))?;
+    for (column, &down) in descending.iter().enumerate().skip(1) {
+        let then = places(rows, down, |row| value(column, row))?;
+        let mut both: Vec<(usize, usize, usize)> = place.iter().zip(&then).enumerate().map(|(at, (&a, &b))| (a, b, at)).collect();
+        drop(then);
+        sort_in_runs(&mut both, &|a: &(usize, usize, usize), b: &(usize, usize, usize)| a.cmp(b))?;
+        let mut next = 0;
+        for (i, &(a, b, at)) in both.iter().enumerate() {
+            if i.checked_sub(1).and_then(|i| both.get(i)).is_some_and(|before| (before.0, before.1) != (a, b)) {
+                next += 1;
+            }
+            if let Some(p) = place.get_mut(at) {
+                *p = next;
+            }
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = place.into_iter().enumerate().map(|(at, p)| (p, at)).collect();
+    sort_in_runs(&mut pairs, &|a: &(usize, usize), b: &(usize, usize)| a.cmp(b))?;
+    let from: Vec<usize> = rows.to_vec();
+    for (slot, (_, at)) in rows.iter_mut().zip(&pairs) {
+        if let Some(&row) = from.get(*at) {
+            *slot = row;
+        }
+    }
+    Ok(())
+}
+
+/// [`sort_rows`]'s order where its workspace doesn't fit in the memory a job plans for
+/// ([`memory::planned`](crate::memory::planned)): the rows compared in pairs on this thread by
+/// [`cmp_values`], each value read at each comparison, slower but holding about 16 bytes a row (a
+/// copy of the rows to sort and a merge buffer as long). Runs of rows are sorted, then merged in
+/// passes; it looks at Cancel between runs and every [`SORT_RUN`] rows of a merge, and cancelled
+/// leaves `rows` as they came.
+fn sort_rows_lean<'a>(rows: &mut [usize], descending: &[bool], value: &impl Fn(usize, usize) -> ValueRef<'a>) -> crate::Result<()> {
+    let order = |a: &usize, b: &usize| {
+        descending.iter().enumerate().fold(std::cmp::Ordering::Equal, |o, (c, &down)| {
+            o.then_with(|| {
+                let o = cmp_values(value(c, *a), value(c, *b));
+                if down { o.reverse() } else { o }
+            })
+        })
+    };
+    let mut from = rows.to_vec();
+    for run in from.chunks_mut(SORT_RUN) {
+        crate::progress::check()?;
+        run.sort_by(order);
+    }
+    let mut into = vec![0usize; from.len()];
+    let mut width = SORT_RUN;
+    while width < from.len() {
+        let mut start = 0;
+        while start < from.len() {
+            let mid = (start + width).min(from.len());
+            let end = (start + 2 * width).min(from.len());
+            let (Some(left), Some(right), Some(out)) = (from.get(start..mid), from.get(mid..end), into.get_mut(start..end)) else {
+                break;
+            };
+            merge_checked(out, left, right, &order)?;
+            start = end;
+        }
+        std::mem::swap(&mut from, &mut into);
+        width = width.saturating_mul(2);
+    }
+    rows.copy_from_slice(&from);
+    Ok(())
+}
+
+/// Merges sorted `left` and `right` into `out` (as long as both), `left` first where they tie,
+/// looking at Cancel every [`SORT_RUN`] rows.
+fn merge_checked<T: Copy>(out: &mut [T], left: &[T], right: &[T], order: &impl Fn(&T, &T) -> std::cmp::Ordering) -> crate::Result<()> {
+    let (mut l, mut r) = (left.iter().peekable(), right.iter().peekable());
+    for (at, slot) in out.iter_mut().enumerate() {
+        if at % SORT_RUN == SORT_RUN - 1 {
+            crate::progress::check()?;
+        }
+        let take_right = match (l.peek(), r.peek()) {
+            (Some(a), Some(b)) => order(b, a).is_lt(),
+            (None, _) => true,
+            (_, None) => false,
+        };
+        let next = if take_right { r.next() } else { l.next() };
+        if let Some(v) = next {
+            *slot = *v;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `rows` are in [`sort_rows`]'s order already; in the reverse of it with no two equal,
+/// they are turned round and so are too. Stops at the first pair that is neither, which comes
+/// early in rows in no order.
+fn already_sorted<'a>(rows: &mut [usize], descending: &[bool], value: &impl Fn(usize, usize) -> ValueRef<'a>) -> crate::Result<bool> {
+    let directed = |o: std::cmp::Ordering, column: usize| if descending.get(column).copied().unwrap_or(false) { o.reverse() } else { o };
+    let (mut in_order, mut reversed) = (true, true);
+    // The row before and its key in the first column; later columns are read only where it ties.
+    let mut before: Option<(usize, SortKey<'a>)> = None;
+    for (at, &row) in rows.iter().enumerate() {
+        if at % SORT_RUN == 0 {
+            crate::progress::check()?;
+        }
+        let first = SortKey::new(value(0, row));
+        if let Some((b, key)) = &before {
+            let o = (1..descending.len()).fold(directed(key.cmp(&first), 0), |o, c| {
+                o.then_with(|| directed(SortKey::new(value(c, *b)).cmp(&SortKey::new(value(c, row))), c))
+            });
+            in_order &= o.is_le();
+            reversed &= o.is_gt();
+            if !in_order && !reversed {
+                return Ok(false);
+            }
+        }
+        before = Some((row, first));
+    }
+    if !in_order {
+        rows.reverse();
+    }
+    Ok(true)
+}
+
+/// The place of each of `rows`' values (`value(row)`) among them, in [`cmp_values`]'s order (or
+/// its reverse, `descending`): values that compare equal share one. Row for row with `rows`.
+fn places<'a>(rows: &[usize], descending: bool, value: impl Fn(usize) -> ValueRef<'a>) -> crate::Result<Vec<usize>> {
+    let mut found: std::collections::HashMap<Stored<'a>, usize, foldhash::fast::RandomState> = Default::default();
+    let mut keys: Vec<SortKey<'a>> = Vec::new();
+    let mut ids: Vec<usize> = Vec::with_capacity(rows.len());
+    for (at, &row) in rows.iter().enumerate() {
+        if at % SORT_RUN == 0 {
+            crate::progress::check()?;
+        }
+        let v = value(row);
+        let next = keys.len();
+        let id = *found.entry(Stored::from(v)).or_insert(next);
+        if id == next {
+            keys.push(SortKey::new(v));
+        }
+        ids.push(id);
+    }
+    drop(found);
+    // The values in order, by kind and first letters, then letter by letter where those tie.
+    let mut order: Vec<(u8, u128, usize)> = keys.iter().enumerate().map(|(id, k)| (k.rank(), k.prefix(), id)).collect();
+    sort_in_runs(&mut order, &|a: &(u8, u128, usize), b: &(u8, u128, usize)| {
+        (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| match (keys.get(a.2), keys.get(b.2)) {
+            (Some(x), Some(y)) => x.cmp(y),
+            _ => std::cmp::Ordering::Equal,
+        })
+    })?;
+    // Each value's place; values that compare equal (1 and 1.0 aren't: by kind) share one.
+    let mut place = vec![0usize; keys.len()];
+    let mut at = 0;
+    for (i, &(rank, prefix, id)) in order.iter().enumerate() {
+        if let Some(before) = i.checked_sub(1).and_then(|b| order.get(b))
+            && ((before.0, before.1) != (rank, prefix) || keys.get(before.2).zip(keys.get(id)).is_some_and(|(x, y)| x.cmp(y).is_ne()))
+        {
+            at += 1;
+        }
+        if let Some(p) = place.get_mut(id) {
+            *p = at;
+        }
+    }
+    drop((order, keys));
+    for id in &mut ids {
+        let p = place.get(*id).copied().unwrap_or(0);
+        *id = if descending { at - p } else { p };
+    }
+    Ok(ids)
+}
+
+/// Sorts `items` by `order`, a total order: runs of [`SORT_RUN`] sorted on the threads there are,
+/// then neighbouring runs merged, doubling their length each pass. Each run sorted, and each pair
+/// merged, looks at Cancel first. A thread the system refuses leaves its share to the others.
+fn sort_in_runs<T: Copy + Send + Sync>(items: &mut Vec<T>, order: &(impl Fn(&T, &T) -> std::cmp::Ordering + Sync)) -> crate::Result<()> {
+    let n = items.len();
+    if n <= SORT_RUN {
+        items.sort_unstable_by(order);
+        return Ok(());
+    }
+    on_threads(items.chunks_mut(SORT_RUN).collect(), |run| {
+        run.sort_unstable_by(order);
+    })?;
+    let mut spare: Vec<T> = items.clone();
+    let mut width = SORT_RUN;
+    while width < n {
+        let pairs = spare.chunks_mut(width.saturating_mul(2)).zip(items.chunks(width.saturating_mul(2))).collect();
+        on_threads(pairs, |(out, from): &mut (&mut [T], &[T])| {
+            let (left, right) = from.split_at(width.min(from.len()));
+            merge_into(out, left, right, order);
+        })?;
+        std::mem::swap(items, &mut spare);
+        width = width.saturating_mul(2);
+    }
+    Ok(())
+}
+
+/// Does `work` on each of `jobs`, on up to [`threads::for_items`](crate::threads::for_items)
+/// threads (this one among them), each job after a look at Cancel; a thread the system refuses
+/// leaves its share to the others.
+fn on_threads<J: Send>(jobs: Vec<J>, work: impl Fn(&mut J) + Sync) -> crate::Result<()> {
+    let threads = crate::threads::for_items(jobs.len());
+    let jobs: Vec<std::sync::Mutex<J>> = jobs.into_iter().map(std::sync::Mutex::new).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let probe = crate::progress::current();
+    let worker = || -> crate::Result<()> {
+        let _probe = crate::progress::install(probe.clone());
+        while let Some(job) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            crate::progress::check()?;
+            work(&mut job.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> =
+            (1..threads).filter_map(|_| std::thread::Builder::new().name("rustgis-sort".into()).spawn_scoped(scope, worker).ok()).collect();
+        let mine = worker();
+        // A helper that panicked left a job undone, and what follows would be wrong.
+        helpers
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err(crate::DataError::Format("a thread of the sort stopped unexpectedly".into()))))
+            .fold(mine, Result::and)
+    })
+}
+
+/// Writes `left` and `right`, each in order, into `out` in order; on a tie `left` first.
+fn merge_into<T: Copy>(out: &mut [T], left: &[T], right: &[T], order: &impl Fn(&T, &T) -> std::cmp::Ordering) {
+    let (mut l, mut r) = (left.iter().peekable(), right.iter().peekable());
+    for slot in out {
+        let next = match (l.peek(), r.peek()) {
+            (Some(a), Some(b)) if order(a, b) == std::cmp::Ordering::Greater => r.next(),
+            (Some(_), _) => l.next(),
+            (None, _) => r.next(),
+        };
+        if let Some(&v) = next {
+            *slot = v;
+        }
+    }
+}
+
+fn cmp_value_refs(x: ValueRef<'_>, y: ValueRef<'_>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    /// A number's kind, the tie-break between equal values: true/false, then whole, then decimal.
+    fn kind(v: ValueRef<'_>) -> u8 {
+        match v {
+            ValueRef::Bool(_) => 0,
+            ValueRef::Int(_) => 1,
+            _ => 2,
+        }
+    }
+    let rank = |v: ValueRef<'_>| match v {
+        ValueRef::Null => 0,
+        ValueRef::Date(_) | ValueRef::DateTime(_) => 2,
+        ValueRef::Text(_) => 3,
+        _ => 1,
+    };
+    rank(x).cmp(&rank(y)).then_with(|| match (x, y) {
+        // Equal values tie without building their texts: a column often repeats its dates.
+        (ValueRef::Date(_) | ValueRef::DateTime(_), _) => {
+            x.temporal_key().cmp(&y.temporal_key()).then_with(|| if x == y { Ordering::Equal } else { x.to_string().cmp(&y.to_string()) })
+        }
+        (ValueRef::Text(a), ValueRef::Text(b)) => cmp_folded(a, b).then_with(|| a.cmp(b)),
+        (ValueRef::Null, ValueRef::Null) => Ordering::Equal,
+        _ => cmp_number_refs(x, y).then_with(|| kind(x).cmp(&kind(y))),
+    })
+}
+
+/// Orders two numbers (true and false as 1 and 0) by value, exactly: a whole number against a
+/// decimal without rounding it to f64. Every NaN is one value, above all others; −0 is 0.
+pub fn cmp_number<'a, 'b>(x: impl Into<ValueRef<'a>>, y: impl Into<ValueRef<'b>>) -> std::cmp::Ordering {
+    cmp_number_refs(x.into(), y.into())
+}
+
+fn cmp_number_refs(x: ValueRef<'_>, y: ValueRef<'_>) -> std::cmp::Ordering {
+    /// A number as a whole number or a decimal.
+    enum N {
+        I(i64),
+        F(f64),
+    }
+    let n = |v: ValueRef<'_>| match v {
+        ValueRef::Bool(b) => N::I(i64::from(b)),
+        ValueRef::Int(i) => N::I(i),
+        ValueRef::Float(f) if f.is_nan() => N::F(f64::NAN),
+        ValueRef::Float(f) => N::F(f + 0.0),
+        ValueRef::Null | ValueRef::Text(_) | ValueRef::Date(_) | ValueRef::DateTime(_) => N::F(f64::NAN),
+    };
+    match (n(x), n(y)) {
+        (N::I(a), N::I(b)) => a.cmp(&b),
+        (N::F(a), N::F(b)) => a.total_cmp(&b),
+        (N::I(a), N::F(b)) => cmp_int_float(a, b),
+        (N::F(a), N::I(b)) => cmp_int_float(b, a).reverse(),
+    }
+}
+
+/// Orders a whole number against a decimal exactly; NaN is above every number.
+fn cmp_int_float(i: i64, f: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // 2^63: no i64 reaches it, every i64 is at least its negative.
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if f.is_nan() || f >= TWO_63 {
+        return Ordering::Less;
+    }
+    if f < -TWO_63 {
+        return Ordering::Greater;
+    }
+    let t = f.trunc();
+    // In range, so the truncated decimal is a whole number an i64 holds exactly.
+    i.cmp(&(t as i64)).then_with(|| {
+        if f > t {
+            Ordering::Less
+        } else if f < t {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    })
 }
 
 /// `i` against `f` exactly, without rounding `i` to the nearest f64: unknown for NaN.
@@ -583,6 +1530,263 @@ pub fn sort_class_values(values: &mut Vec<String>) {
 mod tests {
     use super::*;
 
+    /// Every letter that lowers to a variant of another letter folds to that letter, as Unicode's
+    /// case folding has it, and different letters stay different.
+    #[test]
+    fn letter_variants_fold_to_their_letter() {
+        let folded = |s: &str| s.chars().flat_map(fold_case).collect::<String>();
+        for (variant, letter) in [
+            ("ς", "Σ"),
+            ("ſ", "S"),
+            ("ẛ", "Ṡ"),
+            ("µ", "Μ"),
+            ("\u{345}", "Ι"),
+            ("\u{1FBE}", "Ι"),
+            ("ϐ", "Β"),
+            ("ϑ", "Θ"),
+            ("ϕ", "Φ"),
+            ("ϖ", "Π"),
+            ("ϰ", "Κ"),
+            ("ϱ", "Ρ"),
+            ("ϵ", "Ε"),
+            ("ᲀ", "В"),
+            ("ᲁ", "Д"),
+            ("ᲂ", "О"),
+            ("ᲃ", "С"),
+            ("ᲄ", "Т"),
+            ("ᲅ", "Т"),
+            ("ᲆ", "Ъ"),
+            ("ᲇ", "Ѣ"),
+            ("ᲈ", "Ꙋ"),
+        ] {
+            assert_eq!(folded(variant), folded(letter), "{variant} and {letter}");
+            assert_eq!(Value::Text(variant.into()).partial_cmp(&Value::Text(letter.into())), Some(std::cmp::Ordering::Equal));
+        }
+        assert_eq!(folded("Straße"), "straße");
+        assert_ne!(folded("s"), folded("ß"));
+        assert_ne!(folded("σ"), folded("ζ"));
+    }
+
+    /// Texts order ignoring letter case with a final sigma in either form: `ΟΔΟΣ` folds to the same
+    /// letters as `οδοσ` and `οδος`, and only then do character codes break the tie.
+    #[test]
+    fn texts_order_a_final_sigma_like_a_middle_one() {
+        use std::cmp::Ordering;
+        let (upper, final_sigma) = (Value::Text("ΟΔΟΣ".into()), Value::Text("οδος".into()));
+        assert_eq!(upper.partial_cmp(&final_sigma), Some(Ordering::Equal));
+        assert_eq!(upper.partial_cmp(&Value::Text("οδοσ".into())), Some(Ordering::Equal));
+        assert_eq!(cmp_values(&upper, &final_sigma), Ordering::Less);
+    }
+
+    /// Texts order as their letters folded one at a time and then by character code, whatever
+    /// mix of ASCII and other letters they hold and wherever the two first differ.
+    #[test]
+    fn texts_order_by_their_folded_letters_then_by_code() {
+        /// The order as it is defined, with every letter of both texts folded.
+        fn plainly(a: &str, b: &str) -> std::cmp::Ordering {
+            a.chars().flat_map(fold_case).cmp(b.chars().flat_map(fold_case)).then_with(|| a.cmp(b))
+        }
+        // An ASCII letter folds to its own lower case alone, so ASCII bytes can stand for letters.
+        for c in '\0'..='\x7f' {
+            assert_eq!(fold_case(c).collect::<Vec<_>>(), [c.to_ascii_lowercase()]);
+        }
+        let mut texts: Vec<String> = [
+            // Empty, a prefix of another, equal but for case.
+            "| |a|A|ab|AB|aB|abc|ABD|abk|abK|abl|Main Street 9|MAIN street 10|main street",
+            // The characters around the letters: `[` to `` ` `` lie between `Z` and `a`.
+            "z|Z|@|[|\\|]|^|_|`|{|~|\0|\x7f|a_|aZ|a[|A{|0|9|a0|a-b|a b",
+            // Other letters, some of which fold to ASCII ones (`ſ`, the Kelvin sign) or to two (`İ`).
+            "k|K|\u{212A}|\u{212A}a|ka|kb|s|S|ſ|ſa|sa|t|i|I|İ|ı|i\u{307}|i\u{307}a|ia|é|É|e\u{301}|E\u{301}|e|f|café|CAFÉ|cafe|cafz",
+            "Straße|STRASSE|strasse|straßE|ẞ|ß|ΟΔΟΣ|οδοσ|οδος|aΣ|aς|aσ|東京|東京都|a東|A東|😀|a😀|A😀b|\u{FFFF}|\u{10FFFF}",
+        ]
+        .iter()
+        .flat_map(|texts| texts.split('|'))
+        .map(String::from)
+        .collect();
+        // Short texts of a few letters, so that many pairs share a start or tie. Repeatable.
+        let letters: Vec<char> = "aAzZkKsSiI_[@{0ſßİéÉσςΣ\u{212A}\u{307}東😀".chars().collect();
+        let mut seed = 1_u64;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        for _ in 0..300 {
+            let len = next(7);
+            // Half of them ASCII alone.
+            let among = if next(2) == 0 { 15 } else { letters.len() };
+            texts.push((0..len).map(|_| letters[next(among)]).collect());
+        }
+        for a in &texts {
+            for b in &texts {
+                assert_eq!(cmp_values(ValueRef::Text(a), ValueRef::Text(b)), plainly(a, b), "{a:?} and {b:?}");
+            }
+        }
+    }
+
+    /// `sort_rows` gives the order a stable sort by `cmp_values` gives, ascending and descending,
+    /// whatever mix of values a field holds: nulls, numbers of each kind, NaN, dates, numbers in
+    /// text, ASCII and other letters, and ties, which keep the order the rows came in.
+    #[test]
+    fn sort_rows_orders_as_a_stable_sort_by_cmp_values() {
+        let date = |d| Value::Date(crate::date::Date::from_ymd(2024, 1, d).unwrap());
+        let mut kinds: Vec<Value> = vec![
+            Value::Null,
+            Value::Int(0),
+            Value::Int(-3),
+            Value::Int(i64::MAX),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(2.5),
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Bool(true),
+            Value::Bool(false),
+            date(1),
+            date(2),
+            Value::Text("2024-01-01".into()),
+        ];
+        let texts = "|1|10|9|01|1.0|-3|NaN|a|A|ab|AB|Main St|MAIN ST|main st|k|K|\u{212A}|ſ|s|S|Straße|STRASSE|ß|ΟΔΟΣ|οδος|é|É|e\u{301}|東京|😀|İ|i\u{307}|ı|zz|Zz|Ünïversität Straße 1|ÜNÏVERSITÄT STRASSE 1|ünïversität straße 1|Ünïversität Straße 2|Ünïversität Straße|ÜNÏVERSITÄT STRAẞE 1|Ελληνική Δημοκρατία α|ΕΛΛΗΝΙΚΗ ΔΗΜΟΚΡΑΤΙΑ Α|Ελληνική Δημοκρατία β";
+        kinds.extend(texts.split('|').map(|t| Value::Text(t.into())));
+        // Rows drawn from the kinds with repeats, so many tie. Repeatable.
+        let mut seed = 7_u64;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        // More rows than one thread sorts, so runs are sorted on threads and merged.
+        let column: Vec<Value> = (0..3 * SORT_RUN + 123).map(|_| kinds[next(kinds.len())].clone()).collect();
+        // All the rows, a few, and some of them in another order (a selection of rows).
+        let all: Vec<usize> = (0..column.len()).collect();
+        let few: Vec<usize> = (0..2000).collect();
+        let some: Vec<usize> = (0..SORT_RUN + 600).map(|_| next(column.len())).collect();
+        // Rows already in order, and in the reverse of it, with ties and without.
+        let mut up = all.clone();
+        up.sort_by(|a, b| cmp_values(&column[*a], &column[*b]));
+        let down: Vec<usize> = up.iter().rev().copied().collect();
+        let mut distinct = up.clone();
+        distinct.dedup_by(|a, b| cmp_values(&column[*a], &column[*b]).is_eq());
+        let distinct_down: Vec<usize> = distinct.iter().rev().copied().collect();
+        for rows in [all, few, some, up, down, distinct, distinct_down] {
+            for descending in [false, true] {
+                let mut want = rows.clone();
+                want.sort_by(|a, b| {
+                    let o = cmp_values(&column[*a], &column[*b]);
+                    if descending { o.reverse() } else { o }
+                });
+                let mut got = rows.clone();
+                sort_rows(&mut got, &[descending], |_, r| column[r].view()).unwrap();
+                assert_eq!(got, want, "descending {descending}");
+                let mut lean = rows.clone();
+                sort_rows_lean(&mut lean, &[descending], &|_, r| column[r].view()).unwrap();
+                assert_eq!(lean, want, "lean, descending {descending}");
+            }
+        }
+    }
+
+    /// Sorting by several columns gives the order a stable sort comparing them in turn gives, each
+    /// in its own direction: a later column only orders rows the earlier ones tie.
+    #[test]
+    fn sort_rows_by_several_columns_compares_them_in_turn() {
+        let texts = ["Main St", "MAIN ST", "main st", "Oak", "oak", "Straße", "STRASSE", "é", "É"];
+        let mut seed = 11_u64;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        let n = 2 * SORT_RUN + 77;
+        let first: Vec<Value> = (0..n).map(|_| Value::Text(texts[next(texts.len())].into())).collect();
+        let second: Vec<Value> = (0..n).map(|_| if next(9) == 0 { Value::Null } else { Value::Int(next(40) as i64) }).collect();
+        let third: Vec<Value> = (0..n).map(|_| Value::Float(next(3) as f64 / 2.0)).collect();
+        let columns = [&first, &second, &third];
+        let all: Vec<usize> = (0..n).collect();
+        let some: Vec<usize> = (0..SORT_RUN + 300).map(|_| next(n)).collect();
+        for rows in [all, some] {
+            for directions in
+                [vec![false, false], vec![true, false], vec![false, true, true], vec![true, true, false], vec![false, false, false]]
+            {
+                let mut want = rows.clone();
+                want.sort_by(|a, b| {
+                    directions
+                        .iter()
+                        .enumerate()
+                        .map(|(c, &down)| {
+                            let o = cmp_values(&columns[c][*a], &columns[c][*b]);
+                            if down { o.reverse() } else { o }
+                        })
+                        .find(|o| o.is_ne())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut got = rows.clone();
+                sort_rows(&mut got, &directions, |c, r| columns[c][r].view()).unwrap();
+                assert_eq!(got, want, "directions {directions:?}");
+                let mut lean = rows.clone();
+                sort_rows_lean(&mut lean, &directions, &|c, r| columns[c][r].view()).unwrap();
+                assert_eq!(lean, want, "lean, directions {directions:?}");
+                // Rows sorted already stay as they are.
+                let mut again = want.clone();
+                sort_rows(&mut again, &directions, |c, r| columns[c][r].view()).unwrap();
+                assert_eq!(again, want, "again {directions:?}");
+            }
+        }
+    }
+
+    /// A sort asked to stop stops, between runs, and leaves the rows as they came.
+    #[test]
+    fn sort_rows_stops_for_cancel_and_leaves_the_rows() {
+        let column: Vec<Value> = (0..4 * SORT_RUN).map(|i| Value::Text(format!("row {}", i % 977))).collect();
+        let rows: Vec<usize> = (0..column.len()).rev().collect();
+        for checks in [1, 3, 6, 10] {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(checks), ..Default::default() });
+            let _installed = crate::progress::install(Some(probe));
+            let mut got = rows.clone();
+            assert!(matches!(sort_rows(&mut got, &[false], |_, r| column[r].view()), Err(crate::DataError::Cancelled)), "after {checks}");
+            assert_eq!(got, rows);
+        }
+        // And the sort for little memory, between its comparisons.
+        for checks in [1, 2] {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(checks), ..Default::default() });
+            let _installed = crate::progress::install(Some(probe));
+            let mut got = rows.clone();
+            assert!(
+                matches!(sort_rows_lean(&mut got, &[false], &|_, r| column[r].view()), Err(crate::DataError::Cancelled)),
+                "lean, after {checks}"
+            );
+            assert_eq!(got, rows);
+        }
+    }
+
+    /// The sort for little memory stopped at any of its checks gives the cancel and the rows as they
+    /// came, never a half-sorted list or a panic: its comparison never changes its answers, however
+    /// it is stopped. Keys in no order, on more rows than one run, so it merges.
+    #[test]
+    fn the_lean_sort_stops_cleanly_at_each_of_its_checks() {
+        let mut seed = 3_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let column: Vec<Value> = (0..4 * SORT_RUN + 999).map(|_| Value::Text(format!("{:x}", next() % 50_000))).collect();
+        let rows: Vec<usize> = (0..column.len()).collect();
+        let mut want = rows.clone();
+        want.sort_by(|a, b| cmp_values(&column[*a], &column[*b]));
+        let mut cancelled = 0;
+        for checks in 1..=40 {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(checks), ..Default::default() });
+            let _installed = crate::progress::install(Some(probe));
+            let mut got = rows.clone();
+            match sort_rows_lean(&mut got, &[false], &|_, r| column[r].view()) {
+                Err(crate::DataError::Cancelled) => {
+                    assert_eq!(got, rows, "after {checks}");
+                    cancelled += 1;
+                }
+                Ok(()) => assert_eq!(got, want, "after {checks}: finished"),
+                Err(e) => panic!("after {checks}: {e}"),
+            }
+        }
+        assert!(cancelled >= 10, "stopped at {cancelled} points");
+    }
+
     /// Whole numbers order exactly against whole numbers and against decimals, so values equal to
     /// one another stay equal to the same things: a sort by this order never sees a contradiction.
     #[test]
@@ -609,6 +1813,18 @@ mod tests {
     #[test]
     fn values_stay_small() {
         assert_eq!(std::mem::size_of::<Value>(), 24);
+    }
+
+    /// Equal dates tie; a date and a date-time at its midnight keep one order, the date first.
+    #[test]
+    fn dates_at_one_instant_keep_one_order() {
+        use std::cmp::Ordering;
+        let d = Value::parse("2026-03-05", FieldType::Date);
+        let t = Value::parse("2026-03-05T00:00:00", FieldType::DateTime);
+        assert_eq!(cmp_values(&d, &d.clone()), Ordering::Equal);
+        assert_eq!(cmp_values(&t, &t.clone()), Ordering::Equal);
+        assert_eq!(cmp_values(&d, &t), Ordering::Less);
+        assert_eq!(cmp_values(&t, &d), Ordering::Greater);
     }
 
     #[test]
@@ -671,6 +1887,44 @@ mod tests {
             assert_eq!(Value::parse(text, FieldType::Integer), Value::Null, "{text}");
             assert!(matches!(Value::parse_source(text, FieldType::Integer), Value::Float(f) if !f.is_finite()));
             assert!(matches!(Value::parse_source(text, FieldType::Double), Value::Float(f) if !f.is_finite()));
+        }
+        for (text, said) in [(" Yes ", Some(true)), ("T", Some(true)), ("1", Some(true)), ("n", Some(false)), ("FALSE", Some(false))] {
+            assert_eq!(Value::yes_no(text), said, "{text}");
+            assert_eq!(Value::parse(text, FieldType::Boolean), Value::Bool(said.unwrap_or_default()), "{text}");
+        }
+        for (text, rounded) in [
+            ("9007199254740993.0", true),
+            ("12345678901234567000.0", true),
+            ("12345678901234567890", true),
+            ("9007199254740992.0", false),
+            ("0.1", false),
+            ("1e3", false),
+            ("1.2345678901234567e19", false),
+        ] {
+            assert_eq!(Value::Text(text.into()).rounds_as_double(), rounded, "{text}");
+        }
+        assert!(Value::Int((1 << 53) + 1).rounds_as_double() && !Value::Int(1 << 53).rounds_as_double());
+        for (text, fraction) in [
+            ("2.5", true),
+            ("-2.7", true),
+            ("2.0000000000000001", true),
+            ("2.0000000000000000001e0", true),
+            ("25e-1", true),
+            ("5e-1", true),
+            (".5", true),
+            ("2", false),
+            ("2.000", false),
+            ("1e3", false),
+            ("1.5e1", false),
+            ("2.50e1", false),
+            ("inf", false),
+            ("x", false),
+        ] {
+            assert_eq!(Value::text_has_fraction(text), fraction, "{text}");
+        }
+        for text in ["maybe", "2", "on", "yess"] {
+            assert_eq!(Value::yes_no(text), None, "{text}");
+            assert_eq!(Value::parse(text, FieldType::Boolean), Value::Null, "{text} is neither, not no");
         }
         assert_eq!(Value::parse("2.5", FieldType::Double), Value::Float(2.5));
         assert_eq!(Value::parse("2.5", FieldType::Integer), Value::Int(2));

@@ -10,7 +10,7 @@ pub const ABI: u32 = 1;
 
 /// Limits on what a manifest may declare.
 const MAX_COMMANDS: usize = 256;
-const MAX_TOOLS: usize = 64;
+const MAX_TOOLS: usize = 1_024;
 const MAX_PARAMS: usize = 64;
 const MAX_CHOICES: usize = 64;
 const MAX_TEXT: usize = 2_000;
@@ -109,6 +109,8 @@ pub enum FileMode {
     /// The file's full path, unread and of any size: process plugins only, which read it
     /// themselves (#1438).
     Path,
+    /// The full path of a file to write, which needn't exist: process plugins only (#3382).
+    Save,
 }
 
 impl FileMode {
@@ -203,24 +205,56 @@ pub struct CommandDecl {
     /// that takes longer, such as downloading a dataset.
     #[serde(default)]
     pub timeout: Option<u64>,
+    /// The sign-in the command's data needs, which RustGIS keeps for the user: its button shows a
+    /// key, green while that sign-in is kept and red while it is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<Login>,
+    /// For a dialog command with a `tabs` field: whether opening the dialog runs the command
+    /// immediately (default `true`, matching prior behaviour; set `false` to opt out so the
+    /// command waits until the user clicks a tab) (#2642).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub run_on_open: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// A sign-in RustGIS keeps for the user, which a plugin command can need (`commands[].login`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Login {
+    /// An Earthdata Login token (NASA's data hosts).
+    Earthdata,
+    /// A Copernicus Data Space Ecosystem sign-in.
+    Copernicus,
+    /// An ArcGIS session (ArcGIS Online or an Enterprise portal).
+    Arcgis,
 }
 
 fn no_params() -> String {
     "{}".into()
 }
 
-/// A tool parameter: the Tools pane turns its kind into a widget.
+/// A tool parameter, or a field of a command's dialog (`commands[].form`): the Tools pane and the
+/// dialog turn its kind into a widget.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParamDecl {
     pub name: String,
     pub label: String,
-    /// `layer`, `vectorLayer`, `polygonLayer`, `pointLayer`, `field`, `numericField`, `number`,
-    /// `text`, `choice`, `bool` or `file` (needs the `files` permission).
+    /// `layer`, `vectorLayer`, `polygonLayer`, `pointLayer`, `lineLayer`, `field`, `numericField`, `number`,
+    /// `text`, `choice`, `bool`, `file` or, for a process plugin, `folder` (the last two need the
+    /// `files` permission). A command's dialog takes a `folder` and a `file` in `save` mode only.
     pub kind: String,
     #[serde(default)]
     pub required: bool,
-    /// The default value (any JSON).
+    /// The default value (any JSON). For `file` in `save` mode, only the file name the Save As
+    /// picker starts with: no run takes it as a value.
     #[serde(default)]
     pub default: Option<serde_json::Value>,
     /// For `choice`: the choices.
@@ -229,11 +263,41 @@ pub struct ParamDecl {
     /// For `file`: the extensions the file picker offers (`nc`, `tif`); empty for any file.
     #[serde(default)]
     pub extensions: Vec<String>,
-    /// For `file`: whether the tool gets the file's contents (the default) or its path.
+    /// For `file`: whether the tool gets the file's contents (the default), the path of a file to
+    /// read, or the path of one to write.
     #[serde(default, skip_serializing_if = "FileMode::is_contents")]
     pub mode: FileMode,
     #[serde(default)]
     pub help: String,
+    /// For a `choice` in a command's dialog (`commands[].form`): drawn as a row of tabs, each of
+    /// which runs the command when clicked, instead of a drop-down and **Run**. Older RustGIS
+    /// versions ignore it and show the drop-down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tabs: bool,
+    /// For a tool's layer parameter: the coordinate system its features are given in, as
+    /// `host.features` reads its `crs` (#1934): `"layer"` (the layer's own), `"map"` (the map's)
+    /// or an EPSG code (`"EPSG:32637"`). Unset, or WGS 84, gives longitude/latitude as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<String>,
+    /// For a tool's layer parameter: its features come with their `measures` (#1969), as
+    /// `host.features` gives them ([`rustgis_data::exchange`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measures: bool,
+    /// For a tool's layer parameter: its collection says what its heights are in, in a
+    /// `verticalCrs`, as `host.features` gives it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vertical_crs: bool,
+}
+
+impl ParamDecl {
+    /// What its `crs` asks for ([`ParamDecl::crs`]); the default when it has none. The manifest
+    /// was checked when it was read, so a `crs` it can't read isn't there.
+    ///
+    /// Returns:
+    ///     What it asks for, or the `crs:` error for text that isn't a system.
+    pub fn asked_crs(&self) -> Result<rustgis_data::asked_crs::Asked, String> {
+        self.crs.as_deref().map_or(Ok(rustgis_data::asked_crs::Asked::Default), rustgis_data::asked_crs::Asked::parse_text)
+    }
 }
 
 /// A ribbon tab of the plugin's own, beside RustGIS's tabs.
@@ -297,21 +361,51 @@ pub enum Entry<'a> {
 }
 
 /// The parameter kinds a tool may use.
-pub const PARAM_KINDS: &[&str] =
-    &["layer", "vectorLayer", "polygonLayer", "pointLayer", "field", "numericField", "number", "text", "choice", "bool", "file"];
+pub const PARAM_KINDS: &[&str] = &[
+    "layer",
+    "vectorLayer",
+    "polygonLayer",
+    "pointLayer",
+    "lineLayer",
+    "field",
+    "numericField",
+    "number",
+    "text",
+    "choice",
+    "bool",
+    "file",
+    "folder",
+];
 
-/// The field kinds a command's dialog may use: a tool's, and raster layers (a command reads
-/// layers itself, by name, so a dialog can offer rasters too), but no `file` (a command that
-/// wants a file has host calls for it, behind the `files` permission).
-pub const FORM_KINDS: &[&str] =
-    &["layer", "vectorLayer", "polygonLayer", "pointLayer", "rasterLayer", "field", "numericField", "number", "text", "choice", "bool"];
+/// The field kinds a command's dialog may use: a tool's, raster layers (a command reads layers
+/// itself, by name, so a dialog can offer rasters too) and tables (`table`: a standalone table, or
+/// a layer that isn't a raster, by its name; #2334), and a process plugin's `folder` and `file` to
+/// write (`mode` `save`: #3382). A `file` the command would read isn't one: it has host calls for
+/// that, behind the `files` permission.
+pub const FORM_KINDS: &[&str] = &[
+    "layer",
+    "vectorLayer",
+    "polygonLayer",
+    "pointLayer",
+    "lineLayer",
+    "rasterLayer",
+    "table",
+    "field",
+    "numericField",
+    "number",
+    "text",
+    "choice",
+    "bool",
+    "file",
+    "folder",
+];
 
 /// The most extensions a `file` parameter may list.
 const MAX_EXTENSIONS: usize = 16;
 
 /// Whether a parameter kind names a layer (its features are passed to the tool).
 pub fn is_layer_kind(kind: &str) -> bool {
-    matches!(kind, "layer" | "vectorLayer" | "polygonLayer" | "pointLayer")
+    matches!(kind, "layer" | "vectorLayer" | "polygonLayer" | "pointLayer" | "lineLayer")
 }
 
 /// A geoprocessing tool the plugin adds (`plugin:<plugin>/<tool>`), listed in the
@@ -565,12 +659,28 @@ pub fn form_number_value(v: &serde_json::Value) -> Option<serde_json::Value> {
 /// Checks what a dialog's fields need beyond a tool parameter's, so that nothing is lost unseen:
 /// a default the field can show and send (a number, or a number written as text, for `number`;
 /// `true` or `false` for `bool`; one of its choices for `choice`; text for the other kinds), and
-/// a vector layer field (`vectorLayer`, `polygonLayer` or `pointLayer`) above each `field` or
-/// `numericField`, whose fields it lists, and required when the field is.
+/// a vector layer or table field (`vectorLayer`, `polygonLayer`, `pointLayer`, `lineLayer` or `table`) above
+/// each `field` or `numericField`, whose fields it lists, and required when the field is. A field
+/// drawn as tabs is a `choice`, and the only one of the form: each row of tabs would run the
+/// command. A `file` is one to write (`mode` `save`): a dialog hands a command a path, and has
+/// no way to give it the contents of a file.
 fn check_form(owner: &str, form: &[ParamDecl]) -> Result<(), String> {
     // The nearest layer field above: its kind, and whether it is required.
     let mut layer: Option<(&str, bool)> = None;
+    let mut tabs: Option<&str> = None;
     for p in form {
+        if p.tabs {
+            if p.kind != "choice" {
+                return Err(format!("plugin.json: {owner}: '{}' has tabs, which only a choice field can have", p.name));
+            }
+            if let Some(first) = tabs {
+                return Err(format!(
+                    "plugin.json: {owner}: '{}' has tabs, but '{first}' already has; a dialog has one row of tabs",
+                    p.name
+                ));
+            }
+            tabs = Some(&p.name);
+        }
         if let Some(d) = &p.default {
             let fits = match p.kind.as_str() {
                 "number" => form_number_value(d).is_some(),
@@ -583,11 +693,23 @@ fn check_form(owner: &str, form: &[ParamDecl]) -> Result<(), String> {
             }
         }
         match p.kind.as_str() {
-            "layer" | "vectorLayer" | "polygonLayer" | "pointLayer" | "rasterLayer" => layer = Some((p.kind.as_str(), p.required)),
-            // `layer` may pick a raster too, which has no fields.
-            "field" | "numericField" if !matches!(layer, Some(("vectorLayer" | "polygonLayer" | "pointLayer", _))) => {
+            "file" if p.mode != FileMode::Save => {
                 return Err(format!(
-                    "plugin.json: {owner}: '{}' lists the fields of a layer, so it needs a vector layer field above it",
+                    "plugin.json: {owner}: '{}' is a file a command dialog can't read; give it \"mode\": \"save\", \
+                     or ask for the file with host calls",
+                    p.name
+                ));
+            }
+            "layer" | "vectorLayer" | "polygonLayer" | "pointLayer" | "lineLayer" | "rasterLayer" | "table" => {
+                layer = Some((p.kind.as_str(), p.required))
+            }
+            // `layer` may pick a raster too, which has no fields.
+            "field" | "numericField"
+                if !matches!(layer, Some(("vectorLayer" | "polygonLayer" | "pointLayer" | "lineLayer" | "table", _))) =>
+            {
+                return Err(format!(
+                    "plugin.json: {owner}: '{}' lists the fields of a layer or table, so it needs a vectorLayer, \
+                     polygonLayer, pointLayer, lineLayer or table field above it",
                     p.name
                 ));
             }
@@ -742,6 +864,10 @@ impl Manifest {
             check_text("tool summary", &t.summary, false)?;
             check_text("toolbox", &t.toolbox, false)?;
             self.check_params(&t.name, &t.params, PARAM_KINDS)?;
+            // The Tools pane runs a tool from its own Run, in the background: no tabs there.
+            if let Some(p) = t.params.iter().find(|p| p.tabs) {
+                return Err(format!("plugin.json: {}: '{}' has tabs, which only a command's dialog field can have", t.name, p.name));
+            }
         }
         // Before the tab, which may name it.
         if let Some(panel) = &self.panel {
@@ -783,22 +909,50 @@ impl Manifest {
             if !kinds.contains(&p.kind.as_str()) {
                 return Err(format!("plugin.json: {owner}: unknown parameter kind '{}'", p.kind));
             }
+            if let Some(crs) = &p.crs {
+                check_text("parameter crs", crs, false)?;
+                // A command reads its layers itself, by name, and `host.features` takes a `crs`.
+                if !is_layer_kind(&p.kind) || kinds != PARAM_KINDS {
+                    return Err(format!("plugin.json: {owner}: '{}' has a crs, which only a tool's layer parameter can have", p.name));
+                }
+                p.asked_crs().map_err(|e| format!("plugin.json: {owner}: '{}': {e}", p.name))?;
+            }
+            if (p.measures || p.vertical_crs) && (!is_layer_kind(&p.kind) || kinds != PARAM_KINDS) {
+                return Err(format!(
+                    "plugin.json: {owner}: '{}' asks for measures or a verticalCrs, which only a tool's layer parameter can",
+                    p.name
+                ));
+            }
             if p.kind == "choice" && (p.choices.is_empty() || p.choices.len() > MAX_CHOICES) {
                 return Err(format!("plugin.json: {owner}: '{}' needs 1 to {MAX_CHOICES} choices", p.name));
             }
             for c in &p.choices {
                 check_text("choice", c, true)?;
             }
-            // A file parameter hands the tool a file's contents: only with `files`.
-            if p.kind == "file" && !self.has(Permission::Files) {
-                return Err(format!("plugin.json: {owner}: '{}' is a file, which needs the 'files' permission", p.name));
+            // A file or folder parameter hands the tool what is on disk: only with `files`.
+            if matches!(p.kind.as_str(), "file" | "folder") && !self.has(Permission::Files) {
+                return Err(format!("plugin.json: {owner}: '{}' is a {}, which needs the 'files' permission", p.name, p.kind));
             }
             // A path is only of use to a program that can open it.
-            if p.mode == FileMode::Path && (p.kind != "file" || self.runtime != Runtime::Process) {
+            if p.mode != FileMode::Contents && (p.kind != "file" || self.runtime != Runtime::Process) {
+                let mode = if p.mode == FileMode::Save { "save" } else { "path" };
                 return Err(format!(
-                    "plugin.json: {owner}: '{}' has mode 'path', which only a process plugin's file parameter can have",
+                    "plugin.json: {owner}: '{}' has mode '{mode}', which only a process plugin's file parameter can have",
                     p.name
                 ));
+            }
+            if p.kind == "folder" && self.runtime != Runtime::Process {
+                return Err(format!(
+                    "plugin.json: {owner}: '{}' is a folder, which only a process plugin's tool or command dialog can take",
+                    p.name
+                ));
+            }
+            // The picker's starting name, not a place: a folder in it would be one nobody picked.
+            if p.mode == FileMode::Save
+                && let Some(d) = &p.default
+                && !d.as_str().is_some_and(|n| !matches!(n, "" | "." | "..") && !n.contains(['/', '\\']))
+            {
+                return Err(format!("plugin.json: {owner}: '{}' has a default that isn't a file name", p.name));
             }
             if p.extensions.len() > MAX_EXTENSIONS
                 || p.extensions.iter().any(|e| e.is_empty() || e.len() > 16 || !e.chars().all(|c| c.is_ascii_alphanumeric()))
@@ -872,7 +1026,7 @@ impl Manifest {
             ItemDecl::Entry(e) => {
                 if self.entry(e).is_none() {
                     return Err(format!(
-                        "plugin.json: the tab names '{e}', which isn't one of the plugin's commands, tools (tool:<id>) or its panel (panel)"
+                        "plugin.json: the tab names '{e}', which isn't one of the plugin's commands, tools (tool: followed by the tool's id) or its panel (panel)"
                     ));
                 }
             }

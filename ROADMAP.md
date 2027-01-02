@@ -1,6 +1,6 @@
 # Roadmap
 
-_Last reviewed: 2026-11-15 (v0.7.0). Reviewed at each release; if this date is old, trust the
+_Last reviewed: 2026-12-29 (v0.14.0). Reviewed at each release; if this date is old, trust the
 linked issues over this page._
 
 This page lists the work planned for RustGIS and where help is most useful; details of each item
@@ -69,34 +69,24 @@ The shared pieces the everyday workflow stands on.
 ### Correct results
 A result is right, or RustGIS says what it lost or assumed
 ([AGENTS.md](AGENTS.md#never-silent)).
-- Known silent losses: DuckDB queries (`ST_Force2D`) drop Z without a notice; the OSM reader leaves out rings that don't close, rings and member ways with
-  nodes or ways the file doesn't hold, and inner rings outside every outer one; and the text
-  readers' losses listed as `Silent` in `crates/engine/tests/never_silent_reading.rs`, among them
-  each vertex's Z in DXF and unreadable coordinates, holes and parts in KML, GeoRSS, MapInfo and
-  DXF, plus geometry-collection members in XLSX/ODS/XLS/XLSB, error-valued attribute cells in XLSX,
-  and attribute fields/values in XLSB short-cell workbooks (the original SheetJS 0.18.5 clean
-  workbook retains its point but no attributes, without a notice). A fix makes
-  its case `Said` _(open)_.
 - Lossy sample files in `never_silent_reading.rs` for the readers it doesn't cover yet:
   remaining distinct loss families and parser paths (see the finite
   [coverage inventory](crates/engine/testdata/reading-losses/README.md#coverage-boundaries)). It covers GeoJSON, TopoJSON, CSV,
   KML, KMZ, GPX, GML, GeoRSS,
-  DXF, LandXML and MapInfo, with height-loss cases for CityJSON, CityGML, GeoPackage,
-  FlatGeobuf, GeoParquet and FileGDB, Z/M-loss cases for Shapefile, and ring-loss cases for
-  OSM PBF, WKT height/member losses for XLSX, ODS, XLS and XLSB, and error-cell losses for XLSX; other loss kinds remain.
+  DXF, LandXML and MapInfo, with retained line-height cases for CityJSON and CityGML and height-loss cases for GeoPackage,
+  FlatGeobuf, GeoParquet and FileGDB, Z/M-loss and non-UTF-8 text cases for Shapefile, and
+  ring-loss cases for OSM PBF, separate Z- and M-loss cases for feature-service PBF, and WKT
+  height and collection retention cases for XLSX, ODS, XLS and XLSB, and
+  error-cell losses for XLSX and invalid-date losses for standalone DBF; other loss kinds remain.
   XLSM shares the XLSX parser; macros are untested.
   Exports are checked by `never_silent_roundtrip.rs` _(open)_.
-- Classify existing loss notices so scheduled jobs can detect them by code. Then add
-  `rustgis-cli run --strict`, which exits non-zero on a disallowed loss, and expose the codes
-  to Python and MCP ([#2371](https://github.com/opengeos/RustGIS/issues/2371)).
-- Grid datum shifts (NTv2 and GeoTIFF grids) for NAD27, NAD83(HARN), GDA94↔GDA2020 and OSGB36
-  without the GDAL program (a layer read without its shift says so today). _Coordinate first_
-  (needs an issue).
+- NTv2 grid shifts named in a file's own definition (a WKT or PROJ string that binds NAD27 to
+  WGS 84 through a `.gsb` grid), which are said but not applied today (the grids PROJ's
+  operations use are applied when present and downloaded on request). _Coordinate first_ (needs
+  an issue).
 - Data without a coordinate system: one written rule per format (assumed with a notice, or
   refused), tested. Custom coordinate systems saved by name
   ([#1702](https://github.com/opengeos/RustGIS/issues/1702)).
-- A Known Limitations page that collects every limit in one place: memory budget, feature
-  counts, sampled drawing, what the browser refuses, missing datum grids _(open)_.
 
 ### Projects, saved files and the data model
 Projects that open whatever their size, saved work that keeps working from release to release
@@ -107,21 +97,23 @@ features build on.
   already are refused, [#1364](https://github.com/opengeos/RustGIS/pull/1364)); packages
   (`.rgispkg`) that hold everything or say what stayed linked; projects written to disk as they
   save, not built in memory first.
-- A snapshot test of command ids and parameters, so a removal is always deliberate (the project
-  file's JSON Schema, its fixtures and the files past releases saved are checked today).
-- A compressed encoding of today's project JSON, read one release before it is written; a
-  reference system: named connections, copies that remember their source, missing and changed
-  states, a place for results ([#1653](https://github.com/opengeos/RustGIS/issues/1653)).
-  _Coordinate first._
+- A compressed encoding of today's project JSON, read one release before it is written.
+  _Coordinate first_: an issue is needed.
+- A system for the data a project refers to: named connections, copies that remember their
+  source, missing and changed states, a place for results
+  ([#1653](https://github.com/opengeos/RustGIS/issues/1653)). _Coordinate first._
 - What a project holds by default, its own data or links to it
   ([poll #1660](https://github.com/opengeos/RustGIS/discussions/1660)), and storage that opens a
   large project without reading it whole. _Decide first._
-- Time zones for dates (the date types, files and database providers are in;
-  [#853](https://github.com/opengeos/RustGIS/issues/853) has the plan): a time without a zone
-  stays as written; where an instant is needed, an assumed zone is saved in the project, never
-  written into the data. Then recovering a project with an invalid date.
-- Z coordinates kept from the data and written back, Phase 1 of
-  [#726](https://github.com/opengeos/RustGIS/issues/726). _Decide first_ (it changes `Coord`).
+- Recovering a project with an invalid date
+  ([#853](https://github.com/opengeos/RustGIS/issues/853) has the plan for dates; the date types,
+  files, database providers and a time zone for a field's date-times without one are in).
+- A way to convert a layer's heights to another vertical system, a follow-up to the finished Phase 1 of
+  [#726](https://github.com/opengeos/RustGIS/issues/726). The formats that can hold heights and
+  measures now keep them, and so do the tools whose results follow their input's own vertices and
+  edges. [Data formats](docs/user-guide/data-formats.md) names the exceptions, such as measures in
+  a GeoParquet 1.1 export, multipatch measures and the curves of SQL Server or GDAL. Heights above
+  the ellipsoid are converted when a layer goes to another datum.
 - Persistent attribute joins and virtual fields. _Decide first_ (they change `Feature`; needs an
   issue).
 
@@ -129,17 +121,13 @@ features build on.
 Big layers work, or say plainly where they stop
 ([#1111](https://github.com/opengeos/RustGIS/issues/1111),
 [#1227](https://github.com/opengeos/RustGIS/issues/1227)).
-- An adjustable memory budget, and the feature cap (2 million on the desktop, 500,000 in the
-  browser) lifted for the sources that still have it: everything but local or uploaded GeoPackage,
+- Lift the feature cap (2 million on the desktop, 500,000 in the browser) for the sources that
+  still have it: everything but local or uploaded GeoPackage,
   FlatGeobuf, GeoParquet and Shapefiles read in place, which are read a chunk at a time
   (`visits_chunks`). Remote FlatGeobuf and GeoParquet still stop at the cap when read whole.
-- Shapefile, KML, KMZ and GPX exported a chunk at a time, as the other formats are.
 - Faster drawing: layers read in place read and projected once per draw, filtered by extent
-  ([#1065](https://github.com/opengeos/RustGIS/issues/1065)); only the changed layer redrawn
-  ([#1057](https://github.com/opengeos/RustGIS/issues/1057)); a heavy layer drawn on several
-  cores ([#1067](https://github.com/opengeos/RustGIS/issues/1067)).
-- Long work off the UI thread: what [#1562](https://github.com/opengeos/RustGIS/issues/1562)
-  leaves open, such as a warning in debug builds when the UI thread is held too long.
+  ([#1065](https://github.com/opengeos/RustGIS/issues/1065)) (only the changed layer redrawn
+  and a heavy layer drawn on several cores are done).
 
 ### Platform, docs and security
 - Signed Windows builds (no SmartScreen warning), then a signature check, by publisher name, in
@@ -153,19 +141,15 @@ Big layers work, or say plainly where they stop
   ([#891](https://github.com/opengeos/RustGIS/issues/891)).
 - Waiting on upstream releases: Control-click menus on macOS
   ([#707](https://github.com/opengeos/RustGIS/issues/707)) and asking to save on ⌘Q
-  ([#966](https://github.com/opengeos/RustGIS/issues/966)), both on winit; FlatGeobuf export in
-  the web app, on a `flatgeobuf` crate release
-  ([#1111](https://github.com/opengeos/RustGIS/issues/1111)).
-- Docs: a pass over the user guide and the comparison pages against the app today, and short task
-  tutorials for newcomers: buffer, select and export a list; edit a layer and save the result; a
-  print layout _(open)_.
+  ([#966](https://github.com/opengeos/RustGIS/issues/966)), both on winit.
+- Docs: a pass over the user guide and the comparison pages against the app today, and a short
+  task tutorial for newcomers: a print layout _(open)_. The buffer, spatial selection and export,
+  and edit and save walkthroughs are in [Getting Started](docs/getting-started.md).
 
 ### Plugins
 What plugin authors have asked for. An addition that plugins declare through
 `minRustgisVersion` needs two maintainers ([docs/maintaining.md](docs/maintaining.md)).
-- Panels: a text box ([#1260](https://github.com/opengeos/RustGIS/issues/1260)); a
-  command that asks for its parameters in a dialog
-  ([#1547](https://github.com/opengeos/RustGIS/issues/1547)).
+- Panels: a text box ([#1260](https://github.com/opengeos/RustGIS/issues/1260)).
 - Host requests: a file or folder chosen by the user in a panel (a process plugin's file
   parameter hands it a path today; [#1438](https://github.com/opengeos/RustGIS/issues/1438)); for
   session plugins,
@@ -182,18 +166,19 @@ What plugin authors have asked for. An addition that plugins declare through
 In the order of the work: add data, style it, edit it, analyse it, lay it out and share it.
 
 ### Add data
-- Georeferencer: side-by-side window, transform picker, more formats
-  ([#609](https://github.com/opengeos/RustGIS/issues/609)).
+- Georeferencer: a side-by-side window and more output formats
+  ([#609](https://github.com/opengeos/RustGIS/issues/609)) (control points picked on the image
+  and the map, a transformation picker, each point's residual, moving and turning the scan into
+  place, and control point files are done).
 - ArcGIS: browsing a signed-in portal's own content (Hub search, sign-in and adding by address
   work today); Esri JSON for layers that offer neither protocol buffers nor GeoJSON (older
   servers; GeoJSON is asked for whenever `supportedQueryFormats` lacks PBF, in
-  `crates/data/src/ogc.rs`); large feature layers read a view at a time
-  ([#829](https://github.com/opengeos/RustGIS/issues/829), to re-scope after the protocol buffer
-  pages).
+  `crates/data/src/ogc.rs`); large feature layers read live, a view at a time, from
+  `service.add` and saved in the project (the source that reads them is in;
+  [#829](https://github.com/opengeos/RustGIS/issues/829)).
 - Coded-value domains and subtypes read from File Geodatabases (their codes show raw today).
 - Layer metadata, exported as STAC items.
-- GeoLibre opening RustGIS `.rgis` projects, once the project format settles; combined colour and
-  size rendering from GeoLibre projects ([#1017](https://github.com/opengeos/RustGIS/issues/1017)).
+- GeoLibre opening RustGIS `.rgis` projects, once the project format settles.
 - Other worlds: higher-resolution planetary basemaps read directly
   ([#1447](https://github.com/opengeos/RustGIS/issues/1447)), the USGS planetary WMS layers drawn
   ([#1446](https://github.com/opengeos/RustGIS/issues/1446)), highlights and landing sites
@@ -205,7 +190,8 @@ In the order of the work: add data, style it, edit it, analyse it, lay it out an
 On top of the expression language:
 - Dates in expressions: date functions and arithmetic, once the date types land
   ([#853](https://github.com/opengeos/RustGIS/issues/853)).
-- Expression labels: case, priority and number formats (text, size, colour and angle are done).
+- Expression labels: case and number formats (text, size, colour, angle and a class's priority
+  are done).
 - Rule-based renderer: ordered rules with an expression, symbol and scale range, edited as such
   (QGIS's rules import as Unique Values by expression).
 - Quick filters in the attribute table; pop-up templates: chosen fields, a title and date formats
@@ -213,25 +199,26 @@ On top of the expression language:
 
 And alongside it:
 - Label placement: candidate positions, conflicts, obstacles and fitting
-  ([#995](https://github.com/opengeos/RustGIS/issues/995)); line labels that try other places
-  along the line (an offset above or below it is done) ([#1187](https://github.com/opengeos/RustGIS/issues/1187)).
-- Kernel density (heat map) as a renderer; point clustering.
-- SVG and PNG markers, image fill patterns and a symbol library.
+  ([#995](https://github.com/opengeos/RustGIS/issues/995)) (a weight and clearance per label
+  class, duplicate labels removed, a polygon's label where its text fits best, line labels that
+  try the other side or stretch along the line, point and polygon labels on two lines or at a
+  smaller size, labels that keep off other layers' points, lines and fills by an obstacle
+  weight, and crowded labels moved apart with callout lines are done).
+- QGIS SVG markers from QGIS's own SVG library, brought in by the style importer (PNG, JPEG and
+  SVG marker images are done, an SVG in its style's colours,
+  [#2266](https://github.com/opengeos/RustGIS/issues/2266)), image fill patterns and a symbol
+  library.
 - A legend and colour bar on the map (layouts have both).
 - Extend QGIS QML style import beyond the supported renderers
-  ([#882](https://github.com/opengeos/RustGIS/issues/882)); add SLD styles.
-- A histogram for raster stretches; editable raster class labels (labels from a colour table or
-  `.aux.xml` attribute table are read; [#889](https://github.com/opengeos/RustGIS/issues/889)).
-- What [#1042](https://github.com/opengeos/RustGIS/issues/1042) leaves open of UTM and MGRS
-  grids: MGRS square labels in layout frames north of 84° N or south of 80° S, where MGRS uses UPS
-  (measured and UTM zone graticules, MGRS labels elsewhere and UPS readouts are done) _(open)_;
-  more than two synced maps side by side _(open)_; auto-refresh for web service layers _(open)_.
+  ([#882](https://github.com/opengeos/RustGIS/issues/882)) (inverted polygons, merged features
+  and arrow lines import, and styles export as QML, today); add SLD styles.
+- A histogram for raster stretches.
+- More than two synced maps side by side _(open)_; auto-refresh kept with the project, and for web feature layers _(open)_.
 - GPU map: vector tiles and labels on the GPU tile layer
   ([#635](https://github.com/opengeos/RustGIS/issues/635),
   [#596](https://github.com/opengeos/RustGIS/issues/596)).
 
 ### Edit
-- Selecting and deleting rows of a standalone table (its cells, rows and fields are editable).
 - Shared edges, so that moving one polygon boundary moves its neighbour's too
   ([#872](https://github.com/opengeos/RustGIS/issues/872)). Coincident vertices already move
   together (`edit.moveSharedVertex`, with Shared Vertices on); boundaries with different vertex
@@ -239,7 +226,6 @@ And alongside it:
 - Traverse closure for `edit.traverse`: a misclosure report, an optional compass-rule adjustment,
   curve legs and a form.
 - Editor tracking fields (created/edited by and at).
-- Attribute table columns: rename (hide and reorder are done) _(open)_.
 - Attribute forms: widgets, constraints and conditional visibility, on top of domains and
   subtypes.
 
@@ -247,32 +233,28 @@ And alongside it:
 Before adding a tool, check whether the GeoLibre suite already has it (`gp.tools`); a built-in
 version must justify itself: no runner download, the selection honoured, geodesic distances and
 attributes kept.
-- Network analysis over a line layer (#2344). Built in today: shortest path, Service Area (lines)
-  and OD Cost Matrix, and online Directions. Still to come: one-way travel and travel time,
-  closest facility, service-area polygons and isochrones (also from a point on the map, through its
-  right-click menu), barriers and turns; location-allocation and vehicle routing as a guided
-  workflow over the GeoLibre suite's network tools, once their results are checked against known
-  answers. Follow the [ribbon guidelines](docs/contributing.md#ribbon-guidelines) for where it
-  goes.
-- Hot-spot statistics (Getis-Ord Gi\*), and emerging hot spots on the time slider.
-- Kriging with a fitted variogram and leave-one-out cross-validation (the variogram is a default
-  estimated from the points and extent today, not fitted; `kriging.rs`).
-- Charts linked to the selection: histogram, scatter, bar and box plots of a layer's fields.
-- H3 grids built in, next to the A5 grids _(open)_.
-- Reverse geocoding; a DEM downloader so
-  viewshed works without a loaded elevation raster _(open)_.
-- Reference results for zonal statistics and the terrain tools, beside the existing analysis
-  reference cases _(open)_.
+- Network analysis over a line layer (#2344). Built in today: shortest path, Service Area (lines
+  or polygons, also from a point) and OD Cost Matrix with one-way travel and travel time, streets
+  from an OpenStreetMap extract, walking and transit travel times, and online Directions. Still to
+  come: closest facility, isochrones through the map's right-click menu, barriers and turns;
+  location-allocation and vehicle routing as a guided workflow over the GeoLibre suite's network
+  tools, once their results are checked against known answers. Follow the [ribbon
+  guidelines](docs/ribbon-guidelines.md) for where it goes.
+- Emerging hot spots on the time slider (Hot Spot Analysis with Getis-Ord Gi\* is done).
+- Charts linked to the selection: histogram, scatter, bar and box plots of a layer's fields
+  (Infographics draws bar charts by group and scatter plots of two fields, over the whole layer
+  or the view, today).
+- ISEA3H (DGGAL) and DGGRID grids, next to Generate Tessellation's H3, S2, A5 and hexagons _(open)_.
+- Reverse geocoding of a layer's points; a viewshed that fetches its own elevation, where today Elevation From Tiles
+  makes the DEM layer first _(open)_.
 
 ### Lay out and share
-- Layout legends: entries reordered and renamed, several values grouped into one unique-value
-  class (a label per layer and a classified raster's classes are done).
-- Map series at a fixed scale, with the current feature highlighted and its attributes in the
-  page's text.
+- Map series at a fixed scale, and the current feature's attributes in the page's text (the
+  page's feature, name and number drive styles through expressions today).
 
 ### 3D scenes
 - A scene with a free camera and each layer's elevation mode (on the ground, relative, absolute),
-  Phase 2 of [#726](https://github.com/opengeos/RustGIS/issues/726), after the Z design above.
+  Phase 2 of [#726](https://github.com/opengeos/RustGIS/issues/726), on the heights that layers now keep.
 - LiDAR point layers (LAS/LAZ/COPC, read today as points) drawn at their heights in the scene.
 - Terrain from several layers ([#1310](https://github.com/opengeos/RustGIS/issues/1310)).
 - 3D objects and 3D Tiles follow.
@@ -281,18 +263,17 @@ attributes kept.
 Open questions rather than plans; discuss before building.
 - Tools on layers bigger than memory: stream them, or cut the memory each feature takes
   ([#1111](https://github.com/opengeos/RustGIS/issues/1111)).
-- Layers kept in their own coordinate system rather than WGS 84.
 - Long work in the browser on Web Workers or WebAssembly threads (the desktop rule of
   [#1562](https://github.com/opengeos/RustGIS/issues/1562) leaves the browser out).
 - Integrating more of [opengeos/terrio](https://github.com/opengeos/terrio), the pure-Rust raster,
-  vector and point cloud I/O library (coordinate transformations and ellipsoids already come from
-  its `terrio-crs`): which of its drivers and GDAL-style
+  vector and point cloud I/O library (coordinate systems, transformations, datum grids and ellipsoids
+  already come from its `terrio-crs`): which of its drivers and GDAL-style
   operations could back or replace RustGIS's own readers, or stand in for the GDAL program, and
   which of them build for the web app ([#663](https://github.com/opengeos/RustGIS/issues/663)).
 - Native NetCDF-4/HDF5 without GDAL ([#396](https://github.com/opengeos/RustGIS/issues/396)),
   kerchunk and Icechunk.
-- Broader QGIS project compatibility and opening ArcGIS Pro projects (supported QGIS projects
-  already open as maps).
+- Broader QGIS compatibility and ArcGIS Pro project files (`.aprx`). RustGIS opens
+  supported QGIS projects and feature layers from ArcGIS Pro `.lyrx` and `.mapx` files.
 - An in-app Python console, and notebooks whose Python cells run beside the map (`.ipynb` files
   open and save today, but their Python cells don't run;
   [#1056](https://github.com/opengeos/RustGIS/issues/1056)); an R package.

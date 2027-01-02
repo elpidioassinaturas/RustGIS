@@ -5,7 +5,8 @@ use rustgis_data::time::{self, Unit};
 use rustgis_map::time::{TimeBinding, TimeSlider, field_span, time_fields};
 use serde_json::{Value, json};
 
-use super::{b, f, need_feature_layer, ps, uint};
+use super::{b, f, field_param, need_feature_layer, ps, uint};
+use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, Session};
 
 /// The window presets: steps before and after the current one, and whether it is cumulative.
@@ -17,6 +18,20 @@ pub(super) const MAX_FRAMES: usize = 2000;
 /// The most pixels an export renders over all its frames (it blocks while it runs): 300 frames
 /// at 1280 × 720, or 2000 at about 500 × 300.
 pub(super) const MAX_PIXELS: f64 = 3.0e8;
+
+/// The number `key` of an animation export named `what`, `default` when it isn't given. One outside
+/// its range, or one that isn't a number, is refused, naming the range, as the raster style commands
+/// refuse theirs (#4284): set to the nearer end, the frames would not be what was asked for (#4600).
+pub(super) fn in_range(p: &Value, what: &str, key: &str, default: f64, (least, most): (f64, f64), unit: &str) -> Result<f64, String> {
+    let given = match p.get(key) {
+        None | Some(Value::Null) => return Ok(default),
+        Some(v) => v,
+    };
+    match f(p, key) {
+        Some(v) if (least..=most).contains(&v) => Ok(v),
+        v => Err(format!("{key} {}: {what} takes {least} to {most} {unit}", v.map_or_else(|| given.to_string(), |v| v.to_string()))),
+    }
+}
 
 /// The map has a time slider.
 fn need_slider(s: &Session) -> Option<&'static str> {
@@ -41,7 +56,19 @@ pub fn commands() -> Vec<C> {
             let id = s.layer_id(p)?;
             let l = s.map().layer(id).ok_or("no such layer")?;
             let fields: Vec<Value> = time_fields(&l.dataset).into_iter().map(|(n, share)| json!({"field": n, "share": share})).collect();
-            Ok(json!({"fields": fields, "bound": l.time.as_ref().map(|t| t.field.clone())}))
+            let mut r = json!({"fields": fields, "bound": l.time.as_ref().map(|t| t.field.clone())});
+            // As `time.bind`: an empty list from part of a layer doesn't say it has no dates (#6323).
+            if let Some((layer, read, _)) = super::select::partly_read(l) {
+                r["readInPlace"] = json!(read);
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedUnreadFeature,
+                    NoticeText::format(
+                        "{layer}: date fields were looked for in the {read} features read for the view only: Load All Features (layer.loadAll) to look at them all",
+                        [("layer", layer.into()), ("read", read.to_string().into())],
+                    ),
+                );
+            }
+            Ok(r)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .when(need_feature_layer)
@@ -81,10 +108,11 @@ pub fn commands() -> Vec<C> {
         .when(need_slider)
         .params(r#"{"by"?: steps (default 1; negative goes back), "wrap"?: bool (past the end starts over)}"#),
         C::new("time.info", "Time Slider", "View › Time", |s, _| Ok(info(s))).roles(&[]).effects(crate::policy::Effects::NONE).view(),
-        C::new("time.export", "Export Time Animation", "View › Time", export).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("time.export", "Export Time Animation", "View › Time", |s, p| super::exports::write_here(s, p, "time.export"))
+            .export("Export Time Animation", export_work).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .when(need_slider)
-            .params(r#"{"path": "*.gif" | "*.zip" (PNG frames), "width"?, "height"?: px, "speed"?: milliseconds a frame shows for (default: the slider's), "from"?, "to"?: dates (default: the whole span)}"#),
+            .params(r#"{"path": "*.gif" | "*.zip" (PNG frames), "width"?: px (64 to 1920, 640 by default), "height"?: px (64 to 1080, 400 by default), "speed"?: milliseconds a GIF's frame shows for (16 to 60000; default: the slider's), "from"?, "to"?: dates (default: the whole span)} (a size or speed outside its range is refused)"#),
     ]
 }
 
@@ -142,19 +170,35 @@ fn unit(p: &Value) -> Result<Option<Unit>, String> {
 fn bind(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
-    let field = match ps(p, "field").map(str::trim).filter(|x| !x.is_empty()) {
+    // A layer read in place holds only what its views have read, so its dates are those alone,
+    // and none before its first view (#6323).
+    let partial = super::select::partly_read(l);
+    let unread = |what: String| {
+        partial.as_ref().map_or_else(
+            || what.clone(),
+            |(name, read, _)| {
+                format!("'{name}' is read in place, a view at a time, and {what} in the {read} features read so far: Load All Features (layer.loadAll), then bind it again")
+            },
+        )
+    };
+    let field = match field_param(p, "field")?.map(str::trim).filter(|x| !x.is_empty()) {
         Some(fname) => {
             l.dataset.field_index(fname).ok_or_else(|| format!("no field '{fname}'"))?;
             fname.to_string()
         }
         // A layer already bound keeps its field (one an import bound, say), while its values read as
         // dates.
-        None => match l.time.as_ref().map(|t| t.field.as_str()).filter(|f| field_span(&l.dataset, f).is_some()) {
+        // With only part of the layer read, no date there doesn't say the field holds none.
+        None => match l.time.as_ref().map(|t| t.field.as_str()).filter(|f| partial.is_some() || field_span(&l.dataset, f).is_some()) {
             Some(bound) => bound.to_string(),
-            None => time_fields(&l.dataset).into_iter().next().map(|(n, _)| n).ok_or("no field of this layer holds dates")?,
+            None => time_fields(&l.dataset)
+                .into_iter()
+                .next()
+                .map(|(n, _)| n)
+                .ok_or_else(|| unread("no field of this layer holds dates".into()))?,
         },
     };
-    let span = field_span(&l.dataset, &field).ok_or_else(|| format!("no value of '{field}' reads as a date"))?;
+    let span = field_span(&l.dataset, &field).ok_or_else(|| unread(format!("no value of '{field}' reads as a date")))?;
     let name = l.name.clone();
     let fresh = s.map().time.is_none();
     if fresh {
@@ -167,7 +211,18 @@ fn bind(s: &mut Session, p: &Value) -> CmdResult {
     // given others.
     let own: serde_json::Map<String, Value> =
         ["start", "end", "unit", "interval", "show"].iter().filter_map(|k| p.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+    // Only a slider made here, without both ends given, takes its span from the features read.
+    let spanned_by_part = fresh && !["start", "end"].iter().all(|k| own.get(*k).is_some_and(|v| !v.is_null()));
     set(s, &Value::Object(own))?;
+    if spanned_by_part && let Some((layer, read, _)) = partial {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedUnreadFeature,
+            NoticeText::format(
+                "{layer}: the time slider's span comes from the {read} features read for the view only: to span the whole layer, turn the slider off (time.set), Load All Features (layer.loadAll) and bind it again, or give the slider's start and end",
+                [("layer", layer.into()), ("read", read.to_string().into())],
+            ),
+        );
+    }
     s.active_layer = Some(id);
     let mut r = info(s);
     r["field"] = json!(field);
@@ -269,13 +324,19 @@ struct ExportFrames {
     steps: Vec<f64>,
     width: f64,
     height: f64,
+    /// The milliseconds a GIF's frame shows for.
+    speed: u32,
 }
 
-/// Selects date-filtered steps and dimensions within the executor's frame and pixel budgets.
+/// Selects date-filtered steps and dimensions within the executor's frame and pixel budgets, and
+/// the speed; a size or speed outside its range is refused ([`in_range`]).
 fn export_frames(map: &rustgis_map::Map, p: &Value) -> Result<ExportFrames, String> {
-    let (w, h) = (f(p, "width").unwrap_or(640.0).clamp(64.0, 1920.0), f(p, "height").unwrap_or(400.0).clamp(64.0, 1080.0));
+    let number = |key, default, range, unit| in_range(p, "Export Time Animation", key, default, range, unit);
+    let w = number("width", 640.0, (64.0, 1920.0), "pixels")?;
+    let h = number("height", 400.0, (64.0, 1080.0), "pixels")?;
     let (from, to) = (date(p, "from")?, date(p, "to")?);
     let saved = map.time.clone().ok_or("the time slider is off")?;
+    let speed = number("speed", f64::from(saved.speed_ms), (16.0, 60_000.0), "milliseconds a frame")? as u32;
     let steps: Vec<f64> = saved.steps().into_iter().filter(|t| from.is_none_or(|a| *t >= a) && to.is_none_or(|z| *t <= z)).collect();
     if steps.is_empty() {
         return Err("no step falls between from and to".into());
@@ -284,7 +345,7 @@ fn export_frames(map: &rustgis_map::Map, p: &Value) -> Result<ExportFrames, Stri
     if steps.len() > MAX_FRAMES || steps.len() as f64 * w * h > MAX_PIXELS {
         return Err(format!("{} frames at {w:.0} × {h:.0} is too many; narrow from and to, or lower the size", steps.len()));
     }
-    Ok(ExportFrames { saved, steps, width: w, height: h })
+    Ok(ExportFrames { saved, steps, width: w, height: h, speed })
 }
 
 /// Resolves only bounded tile/slider copies with the same date owner that each real frame uses.
@@ -332,25 +393,30 @@ pub(crate) fn export_reach(input: &super::InputContext<'_>, p: &Value) -> crate:
     reach
 }
 
-/// Renders every step (or those from `from` to `to`) and writes them as a GIF or a zip of PNGs.
-fn export(s: &mut Session, p: &Value) -> CmdResult {
-    let written = s.notice_mark();
-    // Files are written by the desktop app; the browser's go through its services.
+/// The work that renders every step (or those from `from` to `to`) to a GIF or a zip of PNGs,
+/// written where the export runs.
+fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    // The browser leaves the encoder out ([`frames`]); a phone's file is offered to save.
     if cfg!(target_arch = "wasm32") {
         return Err("exporting time animations needs the desktop app".into());
     }
-    let path = ps(p, "path").ok_or("path is required (a .gif, or a .zip of PNG frames)")?.to_string();
-    let lower = path.to_ascii_lowercase();
+    let lower = ps(p, "path").ok_or("path is required (a .gif, or a .zip of PNG frames)")?.to_ascii_lowercase();
     let gif = lower.ends_with(".gif");
     if !gif && !lower.ends_with(".zip") {
         return Err("path must end in .gif (an animation) or .zip (PNG frames)".into());
     }
-    let ExportFrames { saved, steps, width: w, height: h } = export_frames(s.map(), p)?;
-    let speed = f(p, "speed").map_or(saved.speed_ms, |x| x.clamp(16.0, 60_000.0) as u32);
-    // Each frame shows the view's extent, as Export Map does. The slider comes back however the
-    // frames end (an error, or a panic the session catches).
-    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        frames(s, "The time animation", steps.len(), (w, h, 96.0), gif.then_some(speed), |s, i| {
+    let ExportFrames { steps, width: w, height: h, speed, .. } = export_frames(s.map(), p)?;
+    super::exports::copied_export(s, p, &[s.map().instance_id()], move |s, _, out| {
+        // Its steps keep the view: all frames hold as much of it (#4600).
+        let middle = super::share::middle_only(
+            "The time animation",
+            &format!("{w:.0} × {h:.0} frames"),
+            "they show",
+            super::share::view_held(s.map().camera, s.view_size, Some(w), Some(h)),
+            false,
+        );
+        // Each frame shows the view's extent, as Export Map does.
+        let bytes = frames(s, "The time animation", steps.len(), (w, h, 96.0), gif.then_some(speed), |s, i| {
             if let (Some(sl), Some(t)) = (s.map_mut().time.as_mut(), steps.get(i)) {
                 sl.current = *t;
             }
@@ -358,16 +424,10 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
             // Zarr layers that follow the slider read this step's slice, here: each frame draws
             // its own step.
             super::zarr::follow_time_now(s);
-        })
-    }));
-    s.map_mut().time = Some(saved);
-    s.map_mut().apply_time();
-    // The step it is back at, read here: a command after the export may read the layer.
-    super::zarr::follow_time_now(s);
-    let bytes = made.map_err(|_| "exporting the time steps failed unexpectedly".to_string())??;
-    rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-    s.retain_written_notices(written);
-    Ok(json!({"path": path, "frames": steps.len(), "bytes": bytes.len()}))
+        })?;
+        let answer = json!({"path": out.path, "frames": steps.len(), "bytes": bytes.len()});
+        Ok(super::exports::Made { notes: middle.into_iter().collect(), ..super::exports::Made::new(bytes, answer) })
+    })
 }
 
 /// The browser build doesn't export (files go through the app's services there), so it leaves
@@ -392,7 +452,8 @@ pub(super) fn animate(_: usize, _: Option<u32>, _: impl FnMut(usize) -> Result<V
 
 /// Renders the map `n` times at `(width, height, dpi)`, after `go` set the session up for each
 /// frame (a time step): the animation [`animate`] writes. What the frames said of their cast
-/// shadows is said once, about `what`, not once a frame.
+/// shadows is said once, about `what`, not once a frame. With Lock on and no lock held, the first
+/// frame's labels hold for the rest, and the map is left without one: the user saw none of them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn frames(
     s: &mut Session,
@@ -402,18 +463,20 @@ pub(super) fn frames(
     gif: Option<u32>,
     mut go: impl FnMut(&mut Session, usize),
 ) -> Result<Vec<u8>, String> {
-    super::share::saying_shadows(s, what, |s| {
-        animate(n, gif, |i| {
-            go(s, i);
-            // Natively the frame (through rustgis_render::render_complete) fetches the tiles it
-            // lacks and waits for them before it draws: dated tile layers have this step's
-            // address by now, so each frame shows its own date's imagery.
-            let png = super::share::map_png_unsaid(s, Some(w), Some(h), Some(dpi))?;
-            // What this frame's file left out, said while its header is surely in (a cleared
-            // tile cache could drop it before the export ends): the slider moves on before the
-            // command's own landing check.
-            s.notice_landed_rasters();
-            Ok(png)
+    super::share::keeping_label_lock(s, |s| {
+        super::share::saying_shadows(s, what, |s| {
+            animate(n, gif, |i| {
+                go(s, i);
+                // Natively the frame (through rustgis_render::render_complete) fetches the tiles it
+                // lacks and waits for them before it draws: dated tile layers have this step's
+                // address by now, so each frame shows its own date's imagery.
+                let png = super::share::map_png_unsaid(s, Some(w), Some(h), Some(dpi))?;
+                // What this frame's file left out, said while its header is surely in (a cleared
+                // tile cache could drop it before the export ends): the slider moves on before the
+                // command's own landing check.
+                s.notice_landed_rasters();
+                Ok(png)
+            })
         })
     })
 }

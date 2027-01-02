@@ -4,7 +4,6 @@ use crate::{RightPane, RustGisApp};
 use egui::{Color32, Painter, Pos2, Rect, Stroke};
 use rustgis_engine::box_edit::Frame;
 use rustgis_engine::circle_edit::CircleSpec;
-use rustgis_engine::data::Feature;
 use rustgis_engine::{Tool, geom::Coord};
 use serde_json::json;
 
@@ -21,10 +20,11 @@ struct Gesture {
     layer: u32,
     instance: u64,
     replacement: u64,
-    rows: std::sync::Weak<Vec<Feature>>,
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
     row: Option<usize>,
     feature: Option<u64>,
     original: CircleSpec,
+    attributes: serde_json::Value,
     start: [f64; 2],
     handle: Handle,
 }
@@ -50,6 +50,17 @@ fn selected(app: &RustGisApp) -> Option<(u32, usize, CircleSpec)> {
 pub(crate) fn drawing(app: &RustGisApp) -> bool {
     app.circles.gesture.is_some()
 }
+pub(crate) fn new_drawing(app: &RustGisApp) -> bool {
+    app.circles.gesture.as_ref().is_some_and(|g| g.row.is_none())
+}
+pub(crate) fn error(app: &RustGisApp) -> Option<&str> {
+    app.circles.error.as_deref()
+}
+pub(crate) fn clear_idle_error(app: &mut RustGisApp) {
+    if app.circles.gesture.is_none() {
+        app.circles.error = None;
+    }
+}
 pub(crate) fn cancel(app: &mut RustGisApp) {
     app.circles = State::default();
     app.map.cancel_circle_drag();
@@ -61,15 +72,25 @@ fn valid(app: &RustGisApp, g: &Gesture) -> bool {
         && g.map == app.session.project.active_map
         && g.map_name == app.session.map().name
         && app.session.active_layer == Some(g.layer)
+        && (g.row.is_some() || crate::annotation::drawing_frame(app).is_ok_and(|frame| frame == g.original.frame))
         && app.session.map().layer(g.layer).is_some_and(|l| {
             l.instance_id() == g.instance
                 && l.replacement_revision() == g.replacement
                 && g.rows.ptr_eq(&l.dataset.features.allocation_key())
-                && g.row.is_none_or(|row| l.dataset.features.get(row).map(|f| f.id) == g.feature)
+                && g.row.is_none_or(|row| l.dataset.features.row(row).map(|f| f.id()) == g.feature)
         })
 }
 pub(crate) fn cancel_stale(app: &mut RustGisApp) {
-    if app.circles.gesture.as_ref().is_some_and(|g| !valid(app, g)) {
+    if let Some(grid_changed) = app.circles.gesture.as_ref().filter(|g| !valid(app, g)).map(|g| {
+        g.row.is_none()
+            && (g.project != app.session.opened
+                || g.map != app.session.project.active_map
+                || g.map_name != app.session.map().name
+                || !crate::annotation::drawing_frame(app).is_ok_and(|frame| frame == g.original.frame))
+    }) {
+        if grid_changed {
+            crate::annotation::drawing_cancelled(app);
+        }
         cancel(app);
     }
     if !app.forms.template.is_empty()
@@ -110,7 +131,34 @@ pub(crate) fn drag_start(app: &mut RustGisApp, rect: Rect, origin: Pos2, force_n
     let Some(id) = app.session.active_layer else { return false };
     let (row, original, handle) = match chosen {
         Some((_, row, b, h)) => (Some(row), b, h),
-        None => (None, CircleSpec { frame: Frame::default(), center: [0., 0.], radius: 1., tolerance: 0.25 }, Handle::New),
+        None => {
+            let frame = match crate::annotation::drawing_frame(app) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    if app.circles.error.as_deref() != Some(error.as_str()) {
+                        app.session.notify(error.clone(), true);
+                    }
+                    app.circles.error = Some(error);
+                    return false;
+                }
+            };
+            (None, CircleSpec { frame, center: [0., 0.], radius: 1., tolerance: 0.25 }, Handle::New)
+        }
+    };
+    let attributes = if row.is_none() {
+        match crate::annotation_classes::drawing_attributes(app) {
+            Ok(attributes) => attributes,
+            Err(error) => {
+                crate::annotation_classes::refused(app, &error);
+                if app.circles.error.as_deref() != Some(error.as_str()) {
+                    app.session.notify(error.clone(), true);
+                }
+                app.circles.error = Some(error);
+                return false;
+            }
+        }
+    } else {
+        json!({})
     };
     let Some(start) = original.frame.to_local(c) else { return false };
     if let Some(row) = row {
@@ -128,8 +176,9 @@ pub(crate) fn drag_start(app: &mut RustGisApp, rect: Rect, origin: Pos2, force_n
             replacement: l.replacement_revision(),
             rows: l.dataset.features.allocation_key(),
             row,
-            feature: row.and_then(|r| l.dataset.features.get(r).map(|f| f.id)),
+            feature: row.and_then(|r| l.dataset.features.row(r).map(|f| f.id())),
             original,
+            attributes,
             start,
             handle,
         }),
@@ -182,7 +231,7 @@ pub(crate) fn drag_stop(app: &mut RustGisApp) {
             let _ = app.run("edit.updateCircle", json!({"layer":g.layer,"row":row,"featureId":g.feature,"circle":b}));
         }
     } else {
-        let mut p = json!({"layer":g.layer,"circle":b});
+        let mut p = json!({"layer":g.layer,"circle":b,"attributes":g.attributes});
         if app.session.map().layer(g.layer).is_some_and(|l| l.design.templates.iter().any(|t| t.name == app.forms.template)) {
             p["template"] = json!(app.forms.template);
         }
@@ -233,15 +282,14 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
         return;
     }
     if let Some((layer, row, mut b)) = selected(app) {
-        let feature = app.session.map().layer(layer).and_then(|l| l.dataset.features.get(row)).map(|f| f.id);
+        let feature = app.session.map().layer(layer).and_then(|l| l.dataset.features.row(row)).map(|f| f.id());
         let name = app.session.map().layer(layer).map(|l| l.name.clone()).unwrap_or_default();
         let shown = feature.map(|id| id.to_string()).unwrap_or_default();
         ui.small(crate::i18n::fmt("Layer: {layer} · Feature {feature}", &[("layer", &name), ("feature", &shown)]));
-        ui.label(if b.frame == Frame::default() {
-            tl!("Web Mercator grid metres, not ground metres.")
-        } else {
-            tl!("Original grid pixels. A circle may appear elliptical in the map projection.")
-        });
+        ui.label(
+            crate::annotation::grid_units(&b.frame)
+                .unwrap_or_else(|| tl!("Original grid pixels. A circle may appear elliptical in the map projection.").to_string()),
+        );
         let mut changed = false;
         let [cx, cy] = &mut b.center;
         egui::Grid::new("circle_dimensions").show(ui, |ui| {
@@ -352,7 +400,9 @@ mod tests {
         let center = at(&app, rect(), &b.frame, b.center).unwrap();
         assert!(drag_start(&mut app, rect(), center, false));
         drag_to(&mut app, rect(), center + vec2(50., 20.));
-        app.session.map_mut().layer_mut(id).unwrap().dataset.features[row].id += 1;
+        let features = &mut app.session.map_mut().layer_mut(id).unwrap().dataset.features;
+        let next = features.row(row).unwrap().id() + 1;
+        features.set_id(row, next);
         drag_stop(&mut app);
         assert!(app.session.circle_spec(id, row).is_none());
         let depth = app.session.undo_depth();
@@ -413,9 +463,9 @@ mod tests {
         let (id, _, b) = create(&mut app);
         app.run("edit.addCircle", json!({"circle":b})).unwrap();
         let c = b.frame.to_lonlat(b.center).unwrap();
-        click(&mut app, c, false, false);
+        click(&mut app, c, false, false, false);
         let one = selected(&app).unwrap().1;
-        click(&mut app, c, false, true);
+        click(&mut app, c, false, false, true);
         let two = selected(&app).unwrap().1;
         assert_ne!(one, two);
         let center = at(&app, rect(), &b.frame, b.center).unwrap();
@@ -431,12 +481,12 @@ mod tests {
         app.run("edit.addCircle", json!({"circle":b})).unwrap();
         app.run("edit.addFeature", json!({"geometry":rustgis_engine::data::io::geometry_to_geojson(&b.geometry().unwrap())})).unwrap();
         let c = b.frame.to_lonlat(b.center).unwrap();
-        click(&mut app, c, false, false);
+        click(&mut app, c, false, false, false);
         assert_eq!(app.session.map().layer(id).unwrap().selection, vec![2]);
         assert!(selected(&app).is_none());
-        click(&mut app, c, false, true);
+        click(&mut app, c, false, false, true);
         assert_eq!(selected(&app).unwrap().1, 1);
-        click(&mut app, c, false, true);
+        click(&mut app, c, false, false, true);
         assert_eq!(selected(&app).unwrap().1, first);
         let p = at(&app, rect(), &b.frame, b.center).unwrap();
         assert!(drag_start(&mut app, rect(), p, false));

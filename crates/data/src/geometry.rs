@@ -1,6 +1,6 @@
 //! Geometry: points, polylines and polygons (each possibly multi-part), plus hit testing.
 
-use rustgis_geom::{Coord, Extent, wgs84_length_m, wgs84_ring_perimeter_area_m2};
+use rustgis_geom::{Coord, Extent, wgs84_length_m, wgs84_ring_perimeter_area_m2, wgs84_ring_perimeter_area_sided_m2};
 use serde::{Deserialize, Serialize};
 
 /// Subdivisions of the label fallback grid; both endpoints are sampled.
@@ -18,15 +18,24 @@ pub fn ambiguous_area_message<G: std::borrow::Borrow<Geometry>>(geometries: impl
             rings += count;
         }
     }
-    (rings > 0).then(|| {
-        format!("area is ambiguous for {rings} ring(s) in {features} feature(s): a ring through both poles winds beyond one whole surface")
-    })
+    ambiguous_area_counted(rings, features)
+}
+
+/// Why a ring has no single enclosed area ([`Geometry::ambiguous_area_rings`]).
+pub const AMBIGUOUS_WHY: &str = "a ring through both poles winds beyond one whole surface, or one around a pole has two sides each within 1% of half the Earth or winds around it more than 16 times";
+
+/// [`ambiguous_area_message`] for rings and features already counted.
+pub(crate) fn ambiguous_area_counted(rings: usize, features: usize) -> Option<String> {
+    (rings > 0).then(|| format!("area is ambiguous for {rings} ring(s) in {features} feature(s): {AMBIGUOUS_WHY}"))
 }
 
 /// A counted explanation when features of `layers` have `rings` rings, in `features` features, that loop around
-/// a pole without being cut at ±180° ([`rustgis_geom::ring_pole_turns`]): taken the short way
-/// round in longitude, such a ring goes around the pole, but longitude and latitude read as x and
-/// y, as the analysis plane reads them, give another shape (a ring along one parallel, a line).
+/// a pole without being cut at ±180° ([`rustgis_geom::ring_pole_turns`]) and that the analysis
+/// couldn't read as the areas they enclose (#1354): their two sides are each within 1% of half the
+/// Earth, or they wind around more than [`rustgis_geom::MAX_LOOP_TURNS`] times
+/// ([`rustgis_geom::PoleLoop::Refused`]), so they're left as they are, where longitude and latitude
+/// read as x and y, as the analysis plane reads them, give another shape (a ring along one
+/// parallel, a line).
 pub fn pole_loop_message(layers: &[&str], rings: usize, features: usize) -> Option<String> {
     if rings == 0 {
         return None;
@@ -38,23 +47,24 @@ pub fn pole_loop_message(layers: &[&str], rings: usize, features: usize) -> Opti
         None => String::new(),
     };
     // Subject and object forms: "it goes … cut it", "they go … cut them".
-    let (rings_text, verb, they, them, encloses) = if rings == 1 {
-        ("1 ring".to_string(), "goes", "it", "it", "encloses")
+    let (rings_text, verb, is, them, encloses) = if rings == 1 {
+        ("1 ring".to_string(), "goes", "isn't read as an area", "it", "it encloses")
     } else {
-        (format!("{rings} rings"), "go", "they", "them", "enclose")
+        (format!("{rings} rings"), "go", "aren't read as areas", "them", "they enclose")
     };
     let features_text = if features == 1 { "1 feature".to_string() } else { format!("{features} features") };
+    let most = rustgis_geom::MAX_LOOP_TURNS;
     Some(format!(
-        "{names}: {rings_text} in {features_text} {verb} around a pole without reaching it, each step in longitude taken the short way; the analysis reads longitude and latitude as x and y, so it doesn't see the area {they} {encloses} (along one parallel, none at all); if {they} {verb} around the pole on purpose, cut {them} at ±180° and close {them} along the pole"
+        "{names}: {rings_text} in {features_text} {verb} around a pole without reaching it, and {is}: a ring of its polygon has two sides each within 1% of half the Earth, or winds around more than {most} times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where {encloses} no area (along one parallel, none at all); cut {them} at ±180° and close {them} along the pole on the side meant"
     ))
 }
 
 /// The rings that loop around a pole ([`Geometry::pole_loop_rings`]) in these features, and the
 /// features that have any: what [`pole_loop_message`] says.
-pub fn pole_loop_count<'a>(geometries: impl Iterator<Item = &'a Geometry>) -> (usize, usize) {
+pub fn pole_loop_count<G: std::borrow::Borrow<Geometry>>(geometries: impl Iterator<Item = G>) -> (usize, usize) {
     let (mut rings, mut features) = (0usize, 0usize);
     for geometry in geometries {
-        let count = geometry.pole_loop_rings();
+        let count = geometry.borrow().pole_loop_rings();
         if count > 0 {
             features += 1;
             rings += count;
@@ -140,12 +150,52 @@ impl Measure {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Geometry {
     Point(Coord),
-    MultiPoint(Vec<Coord>),
-    Line(Vec<Vec<Coord>>),
-    Polygon(Vec<Vec<Vec<Coord>>>),
+    MultiPoint(
+        #[serde(serialize_with = "crate::geometry_limit::write_points", deserialize_with = "crate::geometry_limit::points")] Vec<Coord>,
+    ),
+    Line(
+        #[serde(serialize_with = "crate::geometry_limit::write_parts", deserialize_with = "crate::geometry_limit::parts")] Vec<Vec<Coord>>,
+    ),
+    Polygon(
+        #[serde(serialize_with = "crate::geometry_limit::write_polygons", deserialize_with = "crate::geometry_limit::polygons")]
+        Vec<Vec<Vec<Coord>>>,
+    ),
 }
 
 impl Geometry {
+    /// A copy of the geometry, its buffers reserved fallibly, so a large copy (a tool's rows, a
+    /// selection) can give an allocation error where `clone` would end the program. It doesn't
+    /// look at Cancel within one geometry.
+    pub fn try_clone(&self) -> Result<Geometry, std::collections::TryReserveError> {
+        fn coords(source: &[Coord]) -> Result<Vec<Coord>, std::collections::TryReserveError> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(source.len())?;
+            out.extend_from_slice(source);
+            Ok(out)
+        }
+        fn parts(source: &[Vec<Coord>]) -> Result<Vec<Vec<Coord>>, std::collections::TryReserveError> {
+            let mut out = Vec::new();
+            out.try_reserve_exact(source.len())?;
+            for part in source {
+                out.push(coords(part)?);
+            }
+            Ok(out)
+        }
+        Ok(match self {
+            Geometry::Point(c) => Geometry::Point(*c),
+            Geometry::MultiPoint(points) => Geometry::MultiPoint(coords(points)?),
+            Geometry::Line(lines) => Geometry::Line(parts(lines)?),
+            Geometry::Polygon(polygons) => {
+                let mut out = Vec::new();
+                out.try_reserve_exact(polygons.len())?;
+                for polygon in polygons {
+                    out.push(parts(polygon)?);
+                }
+                Geometry::Polygon(out)
+            }
+        })
+    }
+
     pub fn kind(&self) -> GeometryType {
         match self {
             Geometry::Point(_) | Geometry::MultiPoint(_) => GeometryType::Point,
@@ -164,6 +214,16 @@ impl Geometry {
         }
     }
 
+    /// Calls `f` with every coordinate, to change it where it lies.
+    pub fn for_each_coord_mut(&mut self, mut f: impl FnMut(&mut Coord)) {
+        match self {
+            Geometry::Point(c) => f(c),
+            Geometry::MultiPoint(v) => v.iter_mut().for_each(f),
+            Geometry::Line(parts) => parts.iter_mut().flatten().for_each(f),
+            Geometry::Polygon(polys) => polys.iter_mut().flatten().flatten().for_each(f),
+        }
+    }
+
     /// Whether every coordinate is a number: none is NaN (which some writers use for an empty
     /// point) or infinite, which have no place and which a saved project can't hold (#1985).
     pub fn is_finite(&self) -> bool {
@@ -176,10 +236,15 @@ impl Geometry {
         }
     }
 
-    /// Rings whose polar winding encloses no single area, including holes.
+    /// Rings whose polar winding encloses no single area, including holes: a ring through both
+    /// poles that winds beyond one whole surface, and one looping around a pole whose two sides are
+    /// each within 1% of half the Earth ([`rustgis_geom::ring_loop_is_refused`], #1354). Their
+    /// area is NaN ([`AMBIGUOUS_WHY`]).
     pub fn ambiguous_area_rings(&self) -> usize {
         match self {
-            Geometry::Polygon(polys) => polys.iter().flatten().filter(|r| rustgis_geom::ring_area_is_ambiguous(r)).count(),
+            Geometry::Polygon(polys) => {
+                polys.iter().flatten().filter(|r| rustgis_geom::ring_area_is_ambiguous(r) || rustgis_geom::ring_loop_is_refused(r)).count()
+            }
             _ => 0,
         }
     }
@@ -200,6 +265,19 @@ impl Geometry {
     /// an empty one, or one whose coordinates aren't longitudes and latitudes (a shape drawn or
     /// buffered across the antimeridian may run to ±360°).
     pub fn wgs84_measure(&self, m: Measure) -> Option<f64> {
+        self.wgs84_measure_sided(m, false)
+    }
+
+    /// [`Geometry::wgs84_measure`] of a geometry whose source says each polygon lies on the left
+    /// of its rings (`polygon_on_left`, [`crate::Dataset::polygon_on_left`]): a ring that loops
+    /// around a pole then encloses the side on its left, a hole the side on its right, rather than
+    /// the smaller side ([`rustgis_geom::LoopSide`], #1354).
+    pub fn wgs84_measure_sided(&self, m: Measure, polygon_on_left: bool) -> Option<f64> {
+        let (outer, hole) = if polygon_on_left {
+            (rustgis_geom::LoopSide::Left, rustgis_geom::LoopSide::Right)
+        } else {
+            (rustgis_geom::LoopSide::Smaller, rustgis_geom::LoopSide::Smaller)
+        };
         let mut valid = self.coord_count() > 0;
         self.for_each_coord(|c| valid &= c.is_finite() && c.x.abs() <= 360.0 && c.y.abs() <= 90.0);
         if !valid {
@@ -215,7 +293,13 @@ impl Geometry {
                         rings
                             .iter()
                             .enumerate()
-                            .map(|(i, r)| wgs84_ring_perimeter_area_m2(r).1 * if i == 0 { 1.0 } else { -1.0 })
+                            .map(|(i, r)| {
+                                if i == 0 {
+                                    wgs84_ring_perimeter_area_sided_m2(r, outer).1
+                                } else {
+                                    -wgs84_ring_perimeter_area_sided_m2(r, hole).1
+                                }
+                            })
                             .sum::<f64>()
                     })
                     .sum(),
@@ -227,10 +311,96 @@ impl Geometry {
         }
     }
 
+    /// `m` of this geometry on the plane of its own coordinates: a polygon's area (holes subtract)
+    /// or the length of its rings, or a line's length; `None` for another kind of geometry. How a
+    /// projected system's or a local engineering drawing's shapes are measured.
+    pub fn planar_measure(&self, m: Measure) -> Option<f64> {
+        let length = |r: &Vec<Coord>| r.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum::<f64>();
+        // A ring's area by the shoelace formula, closed whether or not its last point repeats its
+        // first; taken from its first point, as grid coordinates in the millions would cancel
+        // digits away.
+        let area = |r: &Vec<Coord>| {
+            let o = r.first().copied().unwrap_or(Coord::new(0.0, 0.0));
+            let cross = |a: &Coord, b: &Coord| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y);
+            (r.iter().zip(r.iter().cycle().skip(1)).map(|(a, b)| cross(a, b)).sum::<f64>() / 2.0).abs()
+        };
+        Some(match (self, m) {
+            (Geometry::Polygon(polys), Measure::Area) => {
+                polys.iter().map(|rings| rings.iter().enumerate().map(|(i, r)| if i == 0 { area(r) } else { -area(r) }).sum::<f64>()).sum()
+            }
+            (Geometry::Polygon(polys), Measure::Perimeter) => {
+                // A ring left open is closed back to its first point, as its area is.
+                polys.iter().flatten().map(|r| length(r) + r.first().zip(r.last()).map_or(0.0, |(a, b)| (a.x - b.x).hypot(a.y - b.y))).sum()
+            }
+            (Geometry::Line(parts), Measure::Length) => parts.iter().map(length).sum(),
+            _ => return None,
+        })
+    }
+
+    /// Upper bound for measuring this shape, including the transformed copy when needed.
+    /// Rings are processed in sequence, so only the largest ring's scratch is needed.
+    /// Uses the stored ring lengths and allows for full turns without scanning coordinates.
+    pub fn wgs84_measure_scratch_bytes(&self, reproject: bool) -> crate::Result<usize> {
+        use crate::{memory::allocation_block, progress};
+        fn buffer<T>(items: &[T]) -> usize {
+            allocation_block(std::mem::size_of_val(items))
+        }
+
+        let mut projection = 0usize;
+        let mut largest_ring = 0;
+        let mut rings_seen = 0usize;
+        let mut parts = |parts: &[Vec<Coord>], polygon: bool| -> crate::Result<()> {
+            if reproject {
+                projection = projection.saturating_add(buffer(parts));
+            }
+            for ring in parts {
+                rings_seen = rings_seen.saturating_add(1);
+                if rings_seen.is_multiple_of(1024) {
+                    progress::check()?;
+                }
+                if polygon {
+                    largest_ring = largest_ring.max(ring.len());
+                }
+                if reproject {
+                    projection = projection.saturating_add(buffer(ring));
+                }
+            }
+            Ok(())
+        };
+        match self {
+            Geometry::Polygon(polys) => {
+                for (i, rings) in polys.iter().enumerate() {
+                    if i > 0 && i.is_multiple_of(1024) {
+                        progress::check()?;
+                    }
+                    parts(rings, true)?;
+                }
+                if reproject {
+                    projection = projection.saturating_add(buffer(polys));
+                }
+            }
+            Geometry::Line(lines) if reproject => parts(lines, false)?,
+            Geometry::MultiPoint(points) if reproject => projection = buffer(points),
+            _ => {}
+        }
+        // Rings around a pole are measured with more points, at most this many in all, each made
+        // beside the ring it replaces ([`crate::Dataset::converted_for_measure`]).
+        if reproject && largest_ring > 0 {
+            largest_ring = largest_ring.saturating_add(crate::MAX_LOOP_POINTS);
+            let larger = largest_ring.saturating_mul(std::mem::size_of::<Coord>());
+            projection = projection.saturating_add(allocation_block(larger).saturating_mul(2));
+        }
+        Ok(projection.saturating_add(rustgis_geom::wgs84_ring_scratch_bytes(largest_ring, allocation_block)))
+    }
+
+    /// The number of vertices, from the lengths of its parts rather than a walk over them.
     pub fn coord_count(&self) -> usize {
-        let mut n = 0;
-        self.for_each_coord(|_| n += 1);
-        n
+        match self {
+            Geometry::Point(_) => 1,
+            Geometry::MultiPoint(v) => v.len(),
+            Geometry::Line(parts) => parts.iter().map(Vec::len).sum(),
+            Geometry::Polygon(polys) => polys.iter().flatten().map(Vec::len).sum(),
+        }
     }
 
     pub fn extent(&self) -> Extent {
@@ -298,6 +468,15 @@ impl Geometry {
             });
         }
         false
+    }
+
+    /// The part of a polygon [`label_point`](Self::label_point) places its point in: the largest
+    /// valid one. `None` for other geometries.
+    pub fn label_part(&self) -> Option<&Vec<Vec<Coord>>> {
+        match self {
+            Geometry::Polygon(polys) => largest_part(polys),
+            _ => None,
+        }
     }
 
     /// A point for a label or a pop-up: the point itself, the middle vertex of the longest line
@@ -420,12 +599,77 @@ impl VertexId {
     }
 }
 
+/// A vertex as a path holds it: a place in x and y alone ([`Coord`]), or with the height and
+/// measure that go with it ([`crate::CoordZ`]). An edit of a path's vertices is written once for
+/// both, so what goes with a vertex moves with it.
+pub(crate) trait Vertex: Copy {
+    /// Where it is in x and y.
+    fn place(&self) -> Coord;
+    /// Moves it to `at`, keeping what goes with it.
+    fn put(&mut self, at: Coord);
+}
+
+impl Vertex for Coord {
+    fn place(&self) -> Coord {
+        *self
+    }
+
+    fn put(&mut self, at: Coord) {
+        *self = at;
+    }
+}
+
 /// How many vertices a path has: a closed ring's repeated last point doesn't count.
-fn open_len(path: &[Coord], ring: bool) -> usize {
+pub(crate) fn open_len<V: Vertex>(path: &[V], ring: bool) -> usize {
     match (path.first(), path.last()) {
-        (Some(a), Some(b)) if ring && path.len() > 1 && same_point(a, b) => path.len() - 1,
+        (Some(a), Some(b)) if ring && path.len() > 1 && same_point(&a.place(), &b.place()) => path.len() - 1,
         _ => path.len(),
     }
+}
+
+/// Moves vertex `index` of a path to `c`: a ring's closing point goes with its first vertex.
+/// `None`, and nothing changes, when the path has no such vertex.
+pub(crate) fn move_on<V: Vertex>(path: &mut [V], ring: bool, index: usize, c: Coord) -> Option<()> {
+    let n = open_len(path, ring);
+    if index >= n {
+        return None;
+    }
+    let closed = ring && n < path.len();
+    path.get_mut(index)?.put(c);
+    if closed && index == 0 {
+        path.last_mut()?.put(c);
+    }
+    Some(())
+}
+
+/// Takes vertex `index` out of a path of a geometry of kind `kind` (`multi` for a multipoint),
+/// refused when a line would keep fewer than two vertices, a polygon ring fewer than three or a
+/// multipoint none. A ring that loses its first vertex closes on its new first, whole: its
+/// closing point takes what goes with that vertex too.
+pub(crate) fn delete_on<V: Vertex>(
+    path: &mut Vec<V>,
+    ring: bool,
+    index: usize,
+    kind: GeometryType,
+    multi: bool,
+) -> Result<(), &'static str> {
+    let n = open_len(path, ring);
+    if index >= n {
+        return Err("no such vertex");
+    }
+    let closed = ring && n < path.len();
+    match kind {
+        GeometryType::Point if multi && n <= 1 => return Err("a multipoint keeps at least one point"),
+        GeometryType::Polyline if n <= 2 => return Err("a line keeps at least two vertices"),
+        GeometryType::Polygon if n <= 3 => return Err("a polygon ring keeps at least three vertices"),
+        _ => {}
+    }
+    path.remove(index);
+    if closed && index == 0 {
+        let first = *path.first().ok_or("no such vertex")?;
+        *path.last_mut().ok_or("no such vertex")? = first;
+    }
+    Ok(())
 }
 
 /// Whether two points are the same place. A NaN coordinate equals nothing as a number, so NaN is
@@ -536,11 +780,7 @@ impl Geometry {
             return Some(g);
         }
         let (path, ring) = g.path_mut(v.part, v.ring)?;
-        let closed = ring && open_len(path, true) < path.len();
-        *path.get_mut(v.index)? = c;
-        if closed && v.index == 0 {
-            *path.last_mut()? = c;
-        }
+        move_on(path, ring, v.index, c)?;
         Some(g)
     }
 
@@ -567,19 +807,7 @@ impl Geometry {
         let Some((path, ring)) = g.path_mut(v.part, v.ring) else {
             return Err("a point has only one vertex");
         };
-        let n = open_len(path, ring);
-        let closed = ring && n < path.len();
-        match kind {
-            GeometryType::Point if multi && n <= 1 => return Err("a multipoint keeps at least one point"),
-            GeometryType::Polyline if n <= 2 => return Err("a line keeps at least two vertices"),
-            GeometryType::Polygon if n <= 3 => return Err("a polygon ring keeps at least three vertices"),
-            _ => {}
-        }
-        path.remove(v.index);
-        if closed && v.index == 0 {
-            let first = *path.first().ok_or("no such vertex")?;
-            *path.last_mut().ok_or("no such vertex")? = first;
-        }
+        delete_on(path, ring, v.index, kind, multi)?;
         Ok(g)
     }
 }

@@ -170,6 +170,9 @@ fn source_choice(layer: Option<&rustgis_map::Layer>) -> Result<Option<String>, (
             &s.file_name,
             &s.table,
             &s.shapefile_crs,
+            &s.lidar_crs,
+            &s.parquet_crs,
+            &s.dbf_encoding,
             s.embedded.as_deref(),
             s.gdal.as_ref().map(|g| (public(&g.path), &g.layer, g.family, &g.crs)),
             s.duckdb.as_ref().map(|d| {
@@ -189,7 +192,9 @@ fn source_choice(layer: Option<&rustgis_map::Layer>) -> Result<Option<String>, (
             &r.subdataset,
             &r.crs,
             r.placement,
+            &r.georef,
             r.time_zarr.as_ref().map(|z| (public(&z.store), &z.variable, &z.index, &z.dim, z.offset, &z.dates, &z.crs)),
+            r.rows.as_ref().map(|g| (public(&g.url), g.bytes, g.bbox)),
         )
     });
     let edit = layer.postgis.as_ref().map(|p| {
@@ -311,7 +316,7 @@ impl Exchange {
 
     /// Checks last exchange, both incoming censuses, unique account and the exact current live
     /// value in one synchronous replacement. Public URL or incoming id alone grants nothing.
-    fn retain(&self, live: &Project, incoming: &mut Project, raw: &HashSet<SlotKey<'static>>) {
+    fn retain(&self, live: &Project, incoming: &mut Project, raw: &HashSet<SlotKey<'static>>) -> Vec<(&'static str, String)> {
         let current = census(live);
         let normalized = census(incoming);
         let mut records: HashMap<SlotKey<'_>, (usize, &Entry)> = HashMap::new();
@@ -345,27 +350,35 @@ impl Exchange {
             })
             .collect();
         drop(normalized);
+        let mut retained_db_keys = Vec::new();
         for (at, full) in edits {
             if let Some(FieldMut::Text(slot)) = incoming.field_mut(&at.owners, &at.leaf) {
                 *slot = full;
             }
-            reopen(incoming, &at);
+            for key in reopen(incoming, &at) {
+                if !retained_db_keys.contains(&key) {
+                    retained_db_keys.push(key);
+                }
+            }
         }
+        retained_db_keys
     }
 }
 
 /// A retained address must reopen its own reader, which normalization previously opened with
 /// the public form. Only the exact retained owner/role is touched; S3 wrappers are excluded.
-fn reopen(p: &mut Project, at: &At) {
-    let Some(owner) = at.owners.first() else { return };
+/// Returns the database key(s) of any retained database source so `Peer::Bridge` can re-resolve
+/// only those unchanged sources.
+fn reopen(p: &mut Project, at: &At) -> Vec<(&'static str, String)> {
+    let Some(owner) = at.owners.first() else { return Vec::new() };
     let map = match owner {
         Owner::Map(i) => p.maps.get_mut(*i),
         Owner::Area(i) => p.offline_areas.get_mut(*i).map(|a| &mut a.data),
         _ => None,
     };
-    let Some(map) = map else { return };
-    let Leaf::Map(rustgis_map::SlotPos::Layer { layer, role }) = &at.leaf else { return };
-    let Some(layer) = map.layers.get_mut(*layer) else { return };
+    let Some(map) = map else { return Vec::new() };
+    let Leaf::Map(rustgis_map::SlotPos::Layer { layer, role }) = &at.leaf else { return Vec::new() };
+    let Some(layer) = map.layers.get_mut(*layer) else { return Vec::new() };
     match role {
         rustgis_map::LayerRole::Streamed
         | rustgis_map::LayerRole::PostgisDatabase
@@ -376,12 +389,17 @@ fn reopen(p: &mut Project, at: &At) {
         | rustgis_map::LayerRole::GdalPath => {
             if let Some(source) = &mut layer.source {
                 source.allow_reconnect();
-                if let Err(e) = source.reopen() {
+                if let Err(e) = source.reopen(&layer.dataset.fields) {
                     source.error = Some(rustgis_data::diagnostics::Redacted::new(&e).into_string());
                 }
+                return crate::cmd::connections::layer_keys(source);
             }
         }
         rustgis_map::LayerRole::Raster => {
+            let anonymous = layer.anonymous;
+            if let Some(raster) = &mut layer.raster {
+                raster.anonymous |= anonymous;
+            }
             if let Some(raster) = &mut layer.raster
                 && let Err(e) = raster.reload()
             {
@@ -390,6 +408,7 @@ fn reopen(p: &mut Project, at: &At) {
         }
         _ => {}
     }
+    Vec::new()
 }
 
 /// Values borrow the project, but identities include all duplicates; no normalization runs here.
@@ -435,16 +454,40 @@ impl Session {
     }
 
     /// Replaces a project synchronously with peer/import semantics. No command runs with User
-    /// authority. Reset advances generation, clears item trust, history, pending work and active
+    /// authority: the text is read and the project reset under [`Scope::peer`](crate::policy::Scope::peer).
+    /// The one exception is `Peer::Bridge`: after the peer scope returns, the saved logins of the
+    /// database sources [`Exchange::retain`] kept are resolved under the caller's authority. Retain
+    /// is the boundary there: it returns only sources whose address and value match the live
+    /// project and the last exchange exactly, so incoming text can't name a new database to log
+    /// in to. Reset advances generation, clears item trust, history, pending work and active
     /// connections; old approvals and continuations must bind to that generation.
     pub fn open_peer_text(&mut self, peer: Peer, text: &str) -> Result<Report, String> {
-        self.with_scope(crate::policy::Scope::peer(), |s| s.open_peer_text_scoped(peer, text))?
+        let (mut report, retained_db_keys) = self.with_scope(crate::policy::Scope::peer(), |s| s.open_peer_text_scoped(peer, text))??;
+        if peer == Peer::Bridge {
+            // Only unchanged database sources explicitly retained by the Bridge exchange may
+            // re-acquire their remembered login; Peer::Embedder and any newly introduced or
+            // modified sources stay under Scope::peer() and never trigger saved login resolution.
+            if !retained_db_keys.is_empty() {
+                crate::cmd::connections::resolve_keys(self, &retained_db_keys);
+            }
+            // Said once, after any retained login, so a layer just logged in isn't listed.
+            crate::cmd::connections::note_waiting(self);
+            let (exchange, omitted) = Exchange::record(&self.project, self.opened);
+            self.exchange = Some(exchange);
+            report.not_retained = omitted;
+        }
+        Ok(report)
     }
     /// The existing raw census/reset path runs synchronously under peer provenance.
-    fn open_peer_text_scoped(&mut self, peer: Peer, text: &str) -> Result<Report, String> {
+    fn open_peer_text_scoped(&mut self, peer: Peer, text: &str) -> Result<(Report, Vec<(&'static str, String)>), String> {
         let mut p = Project::from_peer_raw(text)?;
         let exchange = self.exchange.as_ref().filter(|e| peer == Peer::Bridge && e.generation == self.opened);
         let raw = exchange.map(|e| e.incoming(&p));
+        // As a saved project's opening does, after the census of what came in.
+        if !crate::project::requires(text, "project", crate::project::PARQUET_GEOMETRY_COLUMN)? {
+            let areas = p.offline_areas.iter_mut().flat_map(|a| &mut a.data.layers);
+            crate::project::clear_legacy_parquet_tables(p.maps.iter_mut().flat_map(|m| &mut m.layers).chain(areas));
+        }
         // Normalization may open a database with a typed process-local password. Keep every
         // incoming database source closed until last/live/raw/normalized selection agrees.
         for map in p.maps.iter_mut().chain(p.offline_areas.iter_mut().map(|a| &mut a.data)) {
@@ -455,13 +498,12 @@ impl Session {
             }
         }
         crate::cmd::connections::clear_active();
-        let repair_notices = p.normalize_opened();
+        let repair_notices = p.normalize_opened(crate::cmd::project::defer_point_clouds(self));
         p.read_notices.extend(repair_notices);
         let mut report = Report::default();
 
-        if let (Some(exchange), Some(raw)) = (exchange, raw) {
-            exchange.retain(&self.project, &mut p, &raw);
-        }
+        let retained_db_keys =
+            if let (Some(exchange), Some(raw)) = (exchange, raw) { exchange.retain(&self.project, &mut p, &raw) } else { Vec::new() };
         report.reconnect = p
             .maps
             .iter()
@@ -487,17 +529,15 @@ impl Session {
             .unwrap_or(u32::MAX);
         drop(incoming);
         report.executable_changes = durable::changed_executables(&mut self.project, &mut p)?;
-        crate::cmd::project::reset_to(self, p);
+        crate::cmd::project::reset_to(self, p)?;
         self.path = None;
         crate::cmd::connections::resolve_project(self);
-        crate::cmd::connections::note_waiting(self);
-        self.revision = self.revision.wrapping_add(1);
-        if peer == Peer::Bridge {
-            let (exchange, omitted) = Exchange::record(&self.project, self.opened);
-            self.exchange = Some(exchange);
-            report.not_retained = omitted;
+        if peer != Peer::Bridge {
+            // Bridge says it in `open_peer_text`, after logging retained databases in.
+            crate::cmd::connections::note_waiting(self);
         }
-        Ok(report)
+        self.revision = self.revision.wrapping_add(1);
+        Ok((report, retained_db_keys))
     }
 }
 
@@ -513,6 +553,39 @@ fn text(p: &Project) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local files open during peer normalization. The retained-source helper also has to
+    /// respect the owning layer's current schema when explicitly asked to reopen that reader.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn peer_geojson_replacement_uses_current_layer_fields() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/fixtures/linked_geojson_order.rgis");
+        let mut s = Session::new(Project::load(&fixture).unwrap());
+        let (public, _) = s.peer_text(Peer::Bridge).unwrap();
+        let raw = Project::from_peer_raw(&public).unwrap();
+        assert!(s.exchange.as_ref().unwrap().incoming(&raw).is_empty());
+        s.open_peer_text(Peer::Bridge, &public).unwrap();
+        let check = |p: &Project, order: &[&str], stage: &str| {
+            let ds = p.map().layers[0].load_all().unwrap_or_else(|error| panic!("{stage}: {error}"));
+            assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), order, "{stage}");
+            for (name, value) in [("a", 10), ("b", 20), ("c", 30)] {
+                assert_eq!(ds.value(0, ds.field_index(name).unwrap()), &rustgis_data::Value::Int(value), "{stage}: {name}");
+            }
+        };
+        check(&s.project, &["b", "a", "c"], "peer round trip");
+
+        let at = At {
+            owners: vec![Owner::Map(0)],
+            leaf: Leaf::Map(rustgis_map::SlotPos::Layer { layer: 0, role: rustgis_map::LayerRole::Streamed }),
+        };
+        let mut copy = s.project.clone();
+        reopen(&mut copy, &at);
+        check(&copy, &["b", "a", "c"], "source reopened");
+
+        copy.map_mut().layers[0].dataset.fields.swap(0, 2);
+        reopen(&mut copy, &at);
+        check(&copy, &["c", "a", "b"], "cloned source reopened after schema order changed");
+    }
 
     /// Table/family/CRS are part of a retained reader, even before normalization opens it.
     #[test]

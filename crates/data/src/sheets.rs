@@ -7,11 +7,12 @@ use std::io::Cursor;
 
 use calamine::{Data, ExcelDateTime, ExcelDateTimeType, Reader, Sheets, Xls, open_workbook_auto_from_rs, open_workbook_from_rs};
 
-use crate::io::{Columns, CsvOptions, columns_of, read_rows};
+use crate::io::{Columns, CsvOptions, Workbook, columns_of, read_rows};
 use crate::{DataError, Dataset, Field, FieldType, ReadReport, Result};
 
 mod biff;
 mod ods;
+mod xlsb;
 
 /// Spreadsheet file types.
 pub const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xlsb", "xls", "ods"];
@@ -49,20 +50,67 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// named `<name>` (or `<name> <sheet>` when the workbook has several). The report names the other
 /// sheets.
 pub fn read(bytes: &[u8], name: &str, sheet: Option<&str>, opts: &CsvOptions) -> Result<(Dataset, ReadReport)> {
+    read_with_hint(bytes, name, sheet, opts, "", "add one with \"layer\"")
+}
+
+/// [`read`], its note of the other sheets after `prefix` (a zip member's path) and ending with
+/// `hint`, the way to pick one: a workbook inside a zip can't be picked from with `"layer"`, which
+/// picks among the zip's own layers.
+pub(crate) fn read_with_hint(
+    bytes: &[u8],
+    name: &str,
+    sheet: Option<&str>,
+    opts: &CsvOptions,
+    prefix: &str,
+    hint: &str,
+) -> Result<(Dataset, ReadReport)> {
     let g = grid(bytes, sheet)?;
     let title = if g.names.len() > 1 { format!("{name} {}", g.pick) } else { name.to_string() };
-    let (ds, mut report) = read_rows(&g.headers, &g.rows, 0, &title, opts, Some((&g.dates, &g.phantom_dates)))?;
-    let rounded: usize = g.rounded_dates.iter().sum();
-    if rounded > 0 {
-        let fields: Vec<Field> = g.headers.iter().map(|h| Field::new(h, FieldType::Text)).collect();
-        report.messages.push(format!(
-            "{rounded} serial date values were rounded to the nearest microsecond, in {}",
-            crate::io::named_fields(&fields, &g.rounded_dates)
-        ));
+    // Serial date-times rounded to the microsecond are said with the date-time text rounded there.
+    let workbook = Workbook { types: &g.dates, phantom_dates: &g.phantom_dates, rounded_dates: &g.rounded_dates };
+    let (ds, mut report) = read_rows(&g.headers, &g.rows, 0, &title, opts, Some(workbook))?;
+    let errors: usize = g.error_cells.iter().sum();
+    let headings: usize = g.header_error_cells.iter().sum();
+    let fields: Vec<Field> =
+        if errors > 0 || headings > 0 { g.headers.iter().map(|h| Field::new(h, FieldType::Text)).collect() } else { vec![] };
+    // A heading that is an error is named by its column letter: the column's name, not its data.
+    if headings > 0 {
+        let what = if headings == 1 {
+            "1 erroneous heading was named by its column letter".to_string()
+        } else {
+            format!("{headings} erroneous headings were named by their column letters")
+        };
+        report.messages.push(format!("{what}, {}", crate::io::named_fields(&fields, &g.header_error_cells)));
+    }
+    if errors > 0 {
+        let what = if errors == 1 { "1 spreadsheet error cell was".to_string() } else { format!("{errors} spreadsheet error cells were") };
+        let message = format!("{what} read as empty, in {}", crate::io::named_fields(&fields, &g.error_cells));
+        // Each error cell's value is read as empty: a value lost.
+        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, message));
+        // A row with nothing but error cells is left out whole: a row lost, said on its own.
+        if g.empty_error_rows > 0 {
+            let what = if g.empty_error_rows == 1 {
+                "1 otherwise empty row with error cells was omitted".to_string()
+            } else {
+                format!("{} otherwise empty rows with error cells were omitted", g.empty_error_rows)
+            };
+            report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, what));
+        }
+    }
+    if g.empty_phantom_rows > 0 {
+        let what = if g.empty_phantom_rows == 1 {
+            "1 row was omitted, as its only values were serial-60 dates (a day that never was), read as empty".to_string()
+        } else {
+            format!(
+                "{} rows were omitted, as their only values were serial-60 dates (a day that never was), read as empty",
+                g.empty_phantom_rows
+            )
+        };
+        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, what));
     }
     let others: Vec<&str> = g.names.iter().filter(|n| **n != g.pick).map(String::as_str).take(20).collect();
     if !others.is_empty() {
-        report.messages.push(format!("the workbook has more sheets ({}): add one with \"layer\"", others.join(", ")));
+        report.messages.push(format!("{prefix}the workbook has more sheets ({}): {hint}", others.join(", ")));
     }
     Ok((ds, report))
 }
@@ -71,7 +119,7 @@ pub fn read(bytes: &[u8], name: &str, sheet: Option<&str>, opts: &CsvOptions) ->
 /// is read from when none are given, respecting the supplied coordinate system.
 pub fn columns(bytes: &[u8], sheet: Option<&str>, crs: Option<crate::raster::Crs>) -> Result<Columns> {
     let g = grid(bytes, sheet)?;
-    columns_of(&g.headers, &g.rows, crs)
+    columns_of(&g.headers, &g.rows, crs, &g.dates)
 }
 
 /// A sheet as text: the workbook's sheets, the one picked, its column names and its rows.
@@ -82,8 +130,16 @@ struct Grid {
     rows: Vec<Vec<String>>,
     dates: Vec<Option<FieldType>>,
     rounded_dates: Vec<usize>,
+    /// Source cells whose spreadsheet error value became empty text, per source column.
+    error_cells: Vec<usize>,
+    /// Error-valued headings replaced with column letters, per source column.
+    header_error_cells: Vec<usize>,
+    /// Otherwise empty rows with errors, omitted by the existing blank-row rule.
+    empty_error_rows: usize,
     /// Per column that isn't one of dates, the serial-60 cells read as empty.
     phantom_dates: Vec<usize>,
+    /// Rows left out because their only values were serial-60 dates, read as empty.
+    empty_phantom_rows: usize,
 }
 
 fn grid(bytes: &[u8], sheet: Option<&str>) -> Result<Grid> {
@@ -120,23 +176,13 @@ fn grid_unguarded(mut wb: Sheets<Cursor<&[u8]>>, sheet: Option<&str>) -> Result<
     if h.saturating_mul(w) > MAX_CELLS {
         return Err(DataError::Format(format!("sheet '{pick}' is too large ({h} × {w} cells)")));
     }
-    let header_at = range.rows().position(|r| r.iter().any(|c| !cell(c).trim().is_empty())).unwrap_or(0);
-    let mut rounded_dates = vec![0usize; w];
-    for row in range.rows().skip(header_at + 1) {
+    // The first row with anything in it, looking at Cancel on each row passed.
+    let mut header_at = 0;
+    for (i, r) in range.rows().enumerate() {
         crate::progress::check()?;
-        for (k, d) in row.iter().enumerate() {
-            if let Data::DateTime(dt) = d {
-                let serial = dt.as_f64() + if is_1904(dt) { DAYS_1900_TO_1904 } else { 0.0 };
-                let adjusted = serial + if (1.0..60.0).contains(&serial) { 1.0 } else { 0.0 };
-                if !dt.is_duration()
-                    && serial >= 0.0
-                    && serial.floor() != 60.0
-                    && crate::date::serial_datetime(adjusted, -25_569).is_some_and(|(_, rounded)| rounded)
-                    && let Some(n) = rounded_dates.get_mut(k)
-                {
-                    *n += 1;
-                }
-            }
+        if r.iter().any(|c| !cell(c).trim().is_empty()) {
+            header_at = i;
+            break;
         }
     }
     let dates = (0..w)
@@ -147,7 +193,9 @@ fn grid_unguarded(mut wb: Sheets<Cursor<&[u8]>>, sheet: Option<&str>) -> Result<
                 crate::progress::check()?;
                 let Some(d) = row.get(i) else { continue };
                 let text = cell(d);
-                if text.trim().is_empty() {
+                // `<Null>` is read as empty (and counted), so it types a column no more than an
+                // empty cell does.
+                if text.trim().is_empty() || crate::Value::is_null_marker(&text) {
                     continue;
                 }
                 let temporal = matches!(d, Data::DateTime(t) if !t.is_duration()) || matches!(d, Data::DateTimeIso(_));
@@ -172,36 +220,132 @@ fn grid_unguarded(mut wb: Sheets<Cursor<&[u8]>>, sheet: Option<&str>) -> Result<
     // Serial 60 is the 1900 system's 1900-02-29, a day that never was. A column of dates reads it
     // as one that isn't a date (null, and counted); in a column of other things it is read as
     // empty and counted here, as it would not be text of a day.
+    // Counted for the rows below the heading, each a value read as empty: kept, or left out as
+    // empty when it was all the row held.
     let mut phantom_dates = vec![0usize; w];
-    let mut rows = range.rows().map(|r| {
-        r.iter()
-            .enumerate()
-            .map(|(k, d)| match (d, dates.get(k)) {
-                (Data::DateTime(t), Some(None)) if is_phantom_day(t) => {
-                    if let Some(n) = phantom_dates.get_mut(k) {
-                        *n += 1;
+    let mut error_cells = vec![0usize; w];
+    // Serial date-times that held more than the microsecond, counted as their text is made.
+    let mut rounded_dates = vec![0usize; w];
+    // Error cells and rounded serials too are counted below the heading only: a title row's error
+    // is no cell of the table.
+    // Cancel is looked at once a row: the rows stop, and the read ends with it below.
+    let stopped = std::cell::Cell::new(None);
+    let mut rows = range
+        .rows()
+        .take_while(|_| match crate::progress::check() {
+            Ok(()) => true,
+            Err(e) => {
+                stopped.set(Some(e));
+                false
+            }
+        })
+        .enumerate()
+        .map(|(row, r)| {
+            let mut errors: Vec<usize> = Vec::new();
+            let mut phantom: Vec<usize> = Vec::new();
+            let mut rounded: Vec<usize> = Vec::new();
+            let cells = r
+                .iter()
+                .enumerate()
+                .map(|(k, d)| match (d, dates.get(k)) {
+                    (Data::Error(_), _) => {
+                        errors.push(k);
+                        String::new()
                     }
-                    String::new()
-                }
-                _ => cell(d),
-            })
-            .collect::<Vec<String>>()
-    });
+                    (Data::DateTime(t), Some(None)) if is_phantom_day(t) => {
+                        phantom.push(k);
+                        String::new()
+                    }
+                    (Data::DateTime(t), _) if !t.is_duration() => {
+                        let stored = t.as_f64();
+                        let (text, held_more) = excel_date(stored, is_1904(t), true);
+                        // In a date-only column the rendered time was midnight. Rounding up to
+                        // the next day changes the date; rounding down leaves the date intact.
+                        let date_only = dates.get(k) == Some(&Some(FieldType::Date));
+                        if held_more && (!date_only || stored.rem_euclid(1.0) > 0.5) {
+                            rounded.push(k);
+                        }
+                        text
+                    }
+                    _ => cell(d),
+                })
+                .collect::<Vec<String>>();
+            (row, cells, errors, phantom, rounded)
+        });
+    let (mut empty_error_rows, mut empty_phantom_rows) = (0, 0);
+    let keep = |(_, cells, _, _, _): &(usize, Vec<String>, Vec<usize>, Vec<usize>, Vec<usize>)| cells.iter().any(|c| !c.trim().is_empty());
     // The first row with anything in it names the columns.
-    let headers: Vec<String> = rows.by_ref().find(|r| r.iter().any(|c| !c.trim().is_empty())).unwrap_or_default();
+    let (header_row, headers, _, _, _) = rows.by_ref().find(keep).unwrap_or_default();
+    // Stopped before the header: not an empty sheet.
+    if let Some(e) = stopped.take() {
+        return Err(e);
+    }
     if headers.is_empty() {
         return Err(DataError::Format(format!("sheet '{pick}' is empty")));
     }
     // Columns without a heading are named by their letter, as the spreadsheet shows them (the
     // range starts at its first column with anything in it).
     let first_col = range.start().map(|(_, c)| c as usize).unwrap_or(0);
+    let source_header = range.rows().nth(header_row);
+    let mut header_error_cells = vec![0usize; w];
     let headers: Vec<String> = headers
         .into_iter()
         .enumerate()
-        .map(|(i, h)| if h.trim().is_empty() { column_letter(first_col + i) } else { h.trim().to_string() })
+        .map(|(i, h)| {
+            if matches!(source_header.and_then(|r| r.get(i)), Some(Data::Error(_)))
+                && let Some(n) = header_error_cells.get_mut(i)
+            {
+                *n = 1;
+            }
+            if h.trim().is_empty() { column_letter(first_col + i) } else { h.trim().to_string() }
+        })
         .collect();
-    let rows: Vec<Vec<String>> = rows.filter(|r| r.iter().any(|c| !c.trim().is_empty())).collect();
-    Ok(Grid { names, pick, headers, rows, dates, rounded_dates, phantom_dates })
+    let rows = rows
+        .inspect(|(_, cells, errors, phantom, rounded)| {
+            for k in errors {
+                if let Some(n) = error_cells.get_mut(*k) {
+                    *n += 1;
+                }
+            }
+            for k in rounded {
+                if let Some(n) = rounded_dates.get_mut(*k) {
+                    *n += 1;
+                }
+            }
+            // A data row left out whole, below the heading: one whose only values were error
+            // cells, or serial-60 dates, read as empty (one with both is said with the errors).
+            if cells.iter().all(|c| c.trim().is_empty()) {
+                if !errors.is_empty() {
+                    empty_error_rows += 1;
+                } else if !phantom.is_empty() {
+                    empty_phantom_rows += 1;
+                }
+            }
+            for k in phantom {
+                if let Some(n) = phantom_dates.get_mut(*k) {
+                    *n += 1;
+                }
+            }
+        })
+        .filter(keep)
+        .map(|(_, cells, _, _, _)| cells)
+        .collect();
+    if let Some(e) = stopped.take() {
+        return Err(e);
+    }
+    Ok(Grid {
+        names,
+        pick,
+        headers,
+        rows,
+        dates,
+        rounded_dates,
+        error_cells,
+        header_error_cells,
+        empty_error_rows,
+        empty_phantom_rows,
+        phantom_dates,
+    })
 }
 
 /// Check every ZIP member before calamine opens it, without suffix or case filters. ODS
@@ -224,6 +368,7 @@ fn check_expansion(bytes: &[u8]) -> Result<bool> {
     let is_ods = entries
         .iter()
         .any(|(name, data)| name.eq_ignore_ascii_case("mimetype") && data.starts_with(b"application/vnd.oasis.opendocument.spreadsheet"));
+    xlsb::check(&entries)?;
     for (name, data) in entries {
         crate::progress::check()?;
         if is_ods && name.eq_ignore_ascii_case("content.xml") {
@@ -351,10 +496,12 @@ fn check_compound(bytes: &[u8]) -> Result<()> {
                         crate::io::BYTES_FLOOR >> 20
                     )));
                 }
-                // Read only the chosen stream. In the mini stream a 64-byte sector is a slice
-                // of the root's sector chain, which may itself be fragmented.
-                let workbook: Vec<u8> = if *len < 4096 {
-                    ids.iter()
+                // Read only the chosen stream. Small streams (< 4096 bytes) sit in the mini stream
+                // (at most 4 KiB copied); larger Workbook streams (up to 256 MiB) are checked in
+                // place through a sector-chain view without copying the whole stream.
+                let checked = if *len < 4096 {
+                    let workbook: Vec<u8> = ids
+                        .iter()
                         .flat_map(|id| {
                             let from = (*id as usize).saturating_mul(64);
                             root_sectors.get(from / size).map_or(&[][..], |root| {
@@ -365,12 +512,13 @@ fn check_compound(bytes: &[u8]) -> Result<()> {
                         })
                         .copied()
                         .take(*len)
-                        .collect()
+                        .collect();
+                    biff::check_stream(&biff::Stream::Slice(&workbook), MAX_CELLS)
                 } else {
-                    ids.iter().flat_map(|id| sector(*id)).copied().take(*len).collect()
+                    let stream = biff::Stream::from_sectors(body, &ids, size, *len);
+                    biff::check_stream(&stream, MAX_CELLS)
                 };
-                biff::check(&workbook, MAX_CELLS)
-                    .map_err(|e| DataError::Format(format!("spreadsheet: the .xls file cannot be read safely ({e})")))?;
+                checked.map_err(|e| DataError::Format(format!("spreadsheet: the .xls file cannot be read safely ({e})")))?;
             }
         }
     }
@@ -434,6 +582,24 @@ fn damaged<T>(what: &str) -> Result<T> {
     Err(DataError::Format(format!("spreadsheet: the .xls file is damaged ({what})")))
 }
 
+/// Grows `bounds` (`r0, r1, c0, c1`) to include `(r, c)` and refuses spans past [`MAX_CELLS`].
+fn grow_sheet_bounds(bounds: &mut Option<(u32, u32, u32, u32)>, (r, c): (u32, u32), sheet: &str) -> Result<()> {
+    let (r0, r1, c0, c1) = bounds.map_or((r, r, c, c), |(r0, r1, c0, c1)| (r0.min(r), r1.max(r), c0.min(c), c1.max(c)));
+    *bounds = Some((r0, r1, c0, c1));
+    let rows = u64::from(r1 - r0) + 1;
+    let cols = u64::from(c1 - c0) + 1;
+    if rows.saturating_mul(cols) > MAX_CELLS as u64 {
+        return Err(DataError::Format(format!(
+            "sheet '{sheet}' is too large (cells from row {} to {}, column {} to {})",
+            u64::from(r0) + 1,
+            u64::from(r1) + 1,
+            column_letter(c0 as usize),
+            column_letter(c1 as usize)
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses a sheet whose cells span more than [`MAX_CELLS`] before calamine lays it out as a dense
 /// grid (one cell at `XFD1048576` would ask for 17 billion): an `.xlsx` or `.xlsb` sheet's cells
 /// are read one at a time for their extent first. Every `.xls` sheet's BIFF records and cell
@@ -441,33 +607,18 @@ fn damaged<T>(what: &str) -> Result<T> {
 /// extents are checked by [`check_expansion`] before its eagerly loaded sheets are allocated.
 fn check_size(wb: &mut Sheets<Cursor<&[u8]>>, sheet: &str) -> Result<()> {
     let mut b: Option<(u32, u32, u32, u32)> = None;
-    let mut grow = |(r, c): (u32, u32)| -> Result<()> {
-        let (r0, r1, c0, c1) = b.map_or((r, r, c, c), |(r0, r1, c0, c1)| (r0.min(r), r1.max(r), c0.min(c), c1.max(c)));
-        b = Some((r0, r1, c0, c1));
-        let cells = ((r1 - r0) as usize + 1).saturating_mul((c1 - c0) as usize + 1);
-        if cells > MAX_CELLS {
-            return Err(DataError::Format(format!(
-                "sheet '{sheet}' is too large (cells from row {} to {}, column {} to {})",
-                r0 + 1,
-                r1 + 1,
-                column_letter(c0 as usize),
-                column_letter(c1 as usize)
-            )));
-        }
-        Ok(())
-    };
     let bad = |e: String| DataError::Format(format!("sheet '{sheet}': {e}"));
     match wb {
         Sheets::Xlsx(x) => {
             let mut cells = x.worksheet_cells_reader(sheet).map_err(|e| bad(e.to_string()))?;
             while let Some(c) = cells.next_cell().map_err(|e| bad(e.to_string()))? {
-                grow(c.get_position())?;
+                grow_sheet_bounds(&mut b, c.get_position(), sheet)?;
             }
         }
         Sheets::Xlsb(x) => {
             let mut cells = x.worksheet_cells_reader(sheet).map_err(|e| bad(e.to_string()))?;
             while let Some(c) = cells.next_cell().map_err(|e| bad(e.to_string()))? {
-                grow(c.get_position())?;
+                grow_sheet_bounds(&mut b, c.get_position(), sheet)?;
             }
         }
         Sheets::Xls(_) | Sheets::Ods(_) => {}
@@ -486,14 +637,14 @@ fn cell(d: &Data) -> String {
         Data::Float(f) if f.fract() == 0.0 && f.abs() < 1e15 => format!("{}", *f as i64),
         Data::Float(f) => f.to_string(),
         Data::DateTime(dt) if dt.is_duration() => duration(dt.as_f64()),
-        Data::DateTime(dt) => excel_date(dt.as_f64() + if is_1904(dt) { DAYS_1900_TO_1904 } else { 0.0 }, true),
+        Data::DateTime(dt) => excel_date(dt.as_f64(), is_1904(dt), true).0,
         Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
     }
 }
 
 /// Whether a date cell is serial 60, the 1900 system's 1900-02-29.
 fn is_phantom_day(dt: &ExcelDateTime) -> bool {
-    !dt.is_duration() && (dt.as_f64() + if is_1904(dt) { DAYS_1900_TO_1904 } else { 0.0 }).floor() == 60.0
+    !dt.is_duration() && !is_1904(dt) && dt.as_f64().floor() == 60.0
 }
 
 /// Days from the 1900 date system's day 0 to the 1904 one's (workbooks made on old Macs).
@@ -518,29 +669,38 @@ fn duration(days: f64) -> String {
     format!("{sign}{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
-/// An Excel serial date (days since 1899-12-30) as `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SS` when it
-/// has a time of day; a time alone (a serial below 1) keeps fractional seconds as ISO text.
-fn excel_date(serial: f64, with_time: bool) -> String {
+/// An Excel serial date as stored (days since 1899-12-30, or since 1904-01-01 in a workbook of the
+/// 1904 system) as `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SS` when it has a time of day; a time alone (a
+/// serial below 1) keeps fractional seconds as ISO text. The boolean says the serial held more than
+/// the microsecond ([`crate::date::serial_datetime`]): the date system is applied in whole days,
+/// so the serial is judged as stored.
+fn excel_date(stored: f64, date1904: bool, with_time: bool) -> (String, bool) {
+    let serial = stored + if date1904 { DAYS_1900_TO_1904 } else { 0.0 };
     if !serial.is_finite() || !(0.0..3_000_000.0).contains(&serial) {
-        return serial.to_string();
+        return (stored.to_string(), false);
     }
+    // A time without a day is a serial below 1 in the 1900 system. In the 1904 system serial 0 is
+    // 1904-01-01, a real day (ECMA-376 Part 1, §18.17.4.1), and the cell's type here can't tell a
+    // time format from a date one, so it stays a date.
     if serial < 1.0 && with_time {
-        return crate::date::serial_datetime(serial, 0)
-            .and_then(|(t, _)| t.to_string().split_once('T').map(|(_, clock)| clock.to_string()))
-            .unwrap_or_else(|| serial.to_string());
+        return crate::date::serial_datetime(stored, 0)
+            .and_then(|(t, rounded)| t.to_string().split_once('T').map(|(_, clock)| (clock.to_string(), rounded)))
+            .unwrap_or_else(|| (stored.to_string(), false));
     }
-    // Serial 60 is the workbook's fictitious 1900-02-29. Keep that invalid spelling so
+    // Serial 60 is the 1900 system's fictitious 1900-02-29. Keep that invalid spelling so
     // a typed read reports it instead of silently changing it to a real day.
-    if serial.floor() == 60.0 {
-        return "1900-02-29".into();
+    if !date1904 && serial.floor() == 60.0 {
+        return ("1900-02-29".into(), false);
     }
-    let adjusted = serial + if serial < 60.0 { 1.0 } else { 0.0 };
-    let Some((t, _)) = crate::date::serial_datetime(adjusted, -25_569) else { return serial.to_string() };
-    if !with_time || t.is_date() { t.date().to_string() } else { t.to_string() }
+    // The 1904 system's day 0 is 1462 days after the 1900 one's; the 1900 system counts a day that
+    // never was, so its days before it are one day later than their count.
+    let epoch = -25_569 + if date1904 { DAYS_1900_TO_1904 as i64 } else { i64::from(serial < 60.0) };
+    let Some((t, rounded)) = crate::date::serial_datetime(stored, epoch) else { return (stored.to_string(), false) };
+    (if !with_time || t.is_date() { t.date().to_string() } else { t.to_string() }, rounded)
 }
 
 /// A column's letter name: A, B, …, Z, AA, AB…
-fn column_letter(mut i: usize) -> String {
+pub(crate) fn column_letter(mut i: usize) -> String {
     let mut s = Vec::new();
     loop {
         s.push(b'A' + (i % 26) as u8);
@@ -615,17 +775,37 @@ mod tests {
     use super::*;
     use crate::Value;
 
+    /// The independent short-cell fixture must be refused, never imported without attributes.
+    #[test]
+    fn loss_coverage_xlsb_short_cells() {
+        let clean = include_bytes!("../../engine/testdata/reading-losses/book-clean.xlsb");
+        let short = include_bytes!("../../engine/testdata/reading-losses/book-short.xlsb");
+        let (ds, report) = read(clean, "a", None, &Default::default()).unwrap();
+        assert_eq!(ds.fields.len(), 2);
+        assert_eq!(ds.value(0, 0), &crate::Value::Int(7));
+        assert!(report.messages.is_empty());
+        let error = read(short, "a", None, &Default::default()).unwrap_err().to_string();
+        assert!(error.contains("unsupported XLSB short-cell records"), "{error}");
+        assert!(sheet_names(short).unwrap_err().to_string().contains("short-cell"));
+        assert!(columns(short, None, None).unwrap_err().to_string().contains("short-cell"));
+    }
+
     #[test]
     fn dates_and_letters() {
-        assert_eq!(excel_date(45_000.0, false), "2023-03-15");
-        assert_eq!(excel_date(25_569.5, true), "1970-01-01T12:00:00");
-        assert_eq!(excel_date(1.0, false), "1900-01-01");
-        assert_eq!(excel_date(59.0, false), "1900-02-28");
-        assert_eq!(excel_date(61.0, false), "1900-03-01");
-        assert_eq!(excel_date(45_000.999_999_9, true), "2023-03-15T23:59:59.991360", "fractional seconds are kept");
-        assert_eq!(excel_date(0.5, true), "12:00:00", "a time of day alone");
-        assert_eq!(excel_date(0.500_001, true), "12:00:00.086400", "clock fractions are kept");
-        assert_eq!(excel_date(0.0, true), "00:00:00");
+        assert_eq!(excel_date(45_000.0, false, false).0, "2023-03-15");
+        assert_eq!(excel_date(25_569.5, false, true).0, "1970-01-01T12:00:00");
+        assert_eq!(excel_date(1.0, false, false).0, "1900-01-01");
+        assert_eq!(excel_date(59.0, false, false).0, "1900-02-28");
+        assert_eq!(excel_date(61.0, false, false).0, "1900-03-01");
+        assert_eq!(excel_date(45_000.999_999_9, false, true).0, "2023-03-15T23:59:59.991360", "fractional seconds are kept");
+        assert_eq!(excel_date(0.5, false, true).0, "12:00:00", "a time of day alone");
+        assert_eq!(excel_date(0.500_001, false, true).0, "12:00:00.086400", "clock fractions are kept");
+        assert_eq!(excel_date(0.0, false, true).0, "00:00:00");
+        // Day 0 of the 1904 system is a real day, 1904-01-01, not a time alone.
+        assert_eq!(excel_date(0.0, true, false).0, "1904-01-01");
+        assert_eq!(excel_date(0.5, true, true).0, "1904-01-01T12:00:00");
+        assert_eq!(excel_date(1.5, true, true).0, "1904-01-02T12:00:00");
+        assert_eq!(excel_date(1.5, false, true).0, "1900-01-01T12:00:00");
         assert_eq!(duration(1.5), "36:00:00");
         assert_eq!(duration(-0.25), "-6:00:00");
         // A 1904-system date is the same day as its 1900-system serial plus 1462.
@@ -669,20 +849,266 @@ mod tests {
         assert_eq!(ds.value(0, 3), &Value::Text("2024-02-29".into()));
     }
 
+    /// A workbook's `book` with its cells styled by number format `fmt` (`<c s="0">`), of the 1904
+    /// date system when `date1904`.
+    fn styled_xlsx(book: &[u8], fmt: u32, date1904: bool) -> Vec<u8> {
+        let mut entries = crate::zip::read(book).unwrap();
+        let styles = format!(
+            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="{fmt}"/></cellXfs></styleSheet>"#
+        );
+        entries.push(("xl/styles.xml".into(), styles.into_bytes()));
+        if date1904 {
+            let at = entries.iter().position(|(n, _)| n == "xl/workbook.xml").unwrap();
+            let xml = String::from_utf8(entries[at].1.clone()).unwrap().replace("<sheets>", r#"<workbookPr date1904="1"/><sheets>"#);
+            entries[at].1 = xml.into_bytes();
+        }
+        crate::zip::write(&entries).unwrap()
+    }
+
+    /// Making a sheet's cells text looks at Cancel once a row, as typing its columns does, and a
+    /// Cancel at any look ends the read with it, never with the rows read so far.
+    #[test]
+    fn a_sheet_looks_at_cancel_once_a_row_as_its_cells_become_text() {
+        use crate::progress::tests::Counted;
+        let cells: Vec<String> = (0..20).map(|i| format!(r#"<c t="d"><v>2023-03-{:02}</v></c>"#, i + 1)).collect();
+        let mut rows: Vec<Vec<&str>> = vec![vec!["day"]];
+        rows.extend(cells.iter().map(|c| vec![c.as_str()]));
+        let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+        let book = xlsx(&[("Dates", &rows)]);
+        let counted = std::sync::Arc::new(Counted::default());
+        {
+            let _probe = crate::progress::install(Some(counted.clone()));
+            read(&book, "dates", None, &CsvOptions::default()).unwrap();
+        }
+        let looks = counted.checks.load(std::sync::atomic::Ordering::Relaxed);
+        // 20 rows typed, then 21 made text: the header and each row.
+        assert!(looks >= 41, "{looks}");
+        for n in 0..looks {
+            let _probe = crate::progress::install(Some(std::sync::Arc::new(Counted { after_checks: Some(n), ..Default::default() })));
+            let got = read(&book, "dates", None, &CsvOptions::default());
+            assert!(matches!(got, Err(DataError::Cancelled)), "look {n}: {:?}", got.map(|(d, r)| (d.features.len(), r)));
+        }
+    }
+
+    /// A `<Null>` cell among date cells is read as empty and said, and doesn't make the column
+    /// text (#1894); a column of dates alone says nothing.
+    #[test]
+    fn a_null_cell_does_not_make_a_date_column_text() {
+        let date = |d: &str| format!(r#"<c t="d"><v>{d}</v></c>"#);
+        let (a, b) = (date("2023-03-15"), date("2023-03-16"));
+        let book = xlsx(&[("Dates", &[&["day"], &[&a], &["&lt;Null&gt;"], &[&b]])]);
+        let (ds, report) = read(&book, "dates", None, &CsvOptions::default()).unwrap();
+        assert_eq!(ds.fields[0].ty, FieldType::Date);
+        assert_eq!(ds.value(0, 0).to_string(), "2023-03-15");
+        assert!(ds.value(1, 0).is_null());
+        assert_eq!(ds.value(2, 0).to_string(), "2023-03-16");
+        assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["1 value written as Null was read as empty, in 'day'"]);
+        assert_eq!(report.unread_dates, None);
+        let book = xlsx(&[("Dates", &[&["day"], &[&a], &[&b]])]);
+        let (ds, report) = read(&book, "dates", None, &CsvOptions::default()).unwrap();
+        assert_eq!(ds.fields[0].ty, FieldType::Date);
+        assert!(report.messages.is_empty(), "{report:?}");
+    }
+
+    /// An ISO date-time cell with seven fractional digits is rounded to the microsecond and said,
+    /// as a GPX time is; six are kept as they are.
+    #[test]
+    fn workbook_iso_times_past_the_microsecond_are_rounded_and_said() {
+        let cell = |t: &str| format!(r#"<c t="d"><v>{t}</v></c>"#);
+        let book = xlsx(&[("Times", &[&["moment"], &[&cell("2019-07-04T12:30:15.1234567Z")], &[&cell("2019-07-04T12:30:16Z")]])]);
+        let (ds, report) = read(&book, "times", None, &CsvOptions::default()).unwrap();
+        assert_eq!(ds.fields[0].ty, FieldType::DateTime);
+        assert_eq!(ds.value(0, 0).to_string(), "2019-07-04T12:30:15.123457Z");
+        assert_eq!(
+            report.messages.texts().collect::<Vec<_>>(),
+            ["1 date-time was rounded to the microsecond, as more digits than that aren't kept, in 'moment'"]
+        );
+        // A serial cell that held more than the microsecond, in the same column, is said in the
+        // same notice.
+        let book =
+            xlsx(&[("Times", &[&["moment"], &[&cell("2019-07-04T12:30:15.1234567Z")], &[r#"<c s="0"><v>45000.000001428896</v></c>"#]])]);
+        let book = styled_xlsx(&book, 22, false);
+        let (ds, report) = read(&book, "times", None, &CsvOptions::default()).unwrap();
+        assert_eq!(ds.fields[0].ty, FieldType::DateTime);
+        assert_eq!(
+            report.messages.texts().collect::<Vec<_>>(),
+            ["2 date-times were rounded to the microsecond, as more digits than that aren't kept, in 'moment'"]
+        );
+        let book = xlsx(&[("Times", &[&["moment"], &[&cell("2019-07-04T12:30:15.123456Z")]])]);
+        let (ds, report) = read(&book, "times", None, &CsvOptions::default()).unwrap();
+        assert_eq!(ds.value(0, 0).to_string(), "2019-07-04T12:30:15.123456Z");
+        assert!(report.messages.is_empty() && report.rounded_dates.is_none(), "{report:?}");
+    }
+
+    /// Whole minutes are never said to be rounded, in either date system: the system and the 1900
+    /// system's leap day are applied in whole days, not by adding to the serial, which would
+    /// round it again where the sum crosses a power of two (#1894).
+    #[test]
+    fn whole_minutes_are_not_rounded_in_either_date_system() {
+        // Stored days whose shifted sums cross a power of two: 1 and 3 in the 1900 system (one day
+        // is added before 1900-03-01), 16383 and 32767 in the 1904 system (1462 days are added).
+        for (day, date1904) in [(1i64, false), (3, false), (16_383, true), (32_767, true)] {
+            // The minute's serial as decimal text to 30 places, which the reader rounds once.
+            let serial = |minute: i64| format!(r#"<c s="0"><v>{}</v></c>"#, crate::date::serial_text(day, minute, 1440));
+            let cells: Vec<String> = (0..1440).map(serial).collect();
+            let mut rows: Vec<Vec<&str>> = vec![vec!["moment"]];
+            rows.extend(cells.iter().map(|c| vec![c.as_str()]));
+            let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+            let book = xlsx(&[("Dates", &rows)]);
+            let book = styled_xlsx(&book, 22, date1904);
+            let (ds, report) = read(&book, "dates", None, &CsvOptions::default()).unwrap();
+            assert_eq!(ds.fields[0].ty, FieldType::DateTime, "day {day}");
+            assert!(report.messages.is_empty() && report.rounded_dates.is_none(), "day {day}: {report:?}");
+            let micros = |row: usize| match ds.value(row, 0) {
+                crate::ValueRef::DateTime(t) => t.micros(),
+                v => panic!("day {day}, row {row}: {v:?}"),
+            };
+            for minute in 0..1440 {
+                assert_eq!(micros(minute) - micros(0), minute as i64 * 60_000_000, "day {day}, minute {minute}");
+            }
+        }
+    }
+
+    /// In a 1904 workbook, cells on day 0 (1904-01-01) are dates like any other, so a date column
+    /// stays one; in a 1900 workbook a serial below 1 is a time alone and stays text.
+    #[test]
+    fn day_0_of_a_1904_workbook_is_a_date() {
+        let book = |serials: &[&str], fmt: u32, date1904: bool| {
+            let cells: Vec<String> = serials.iter().map(|s| format!(r#"<c s="0"><v>{s}</v></c>"#)).collect();
+            let mut rows: Vec<Vec<&str>> = vec![vec!["day"]];
+            rows.extend(cells.iter().map(|c| vec![c.as_str()]));
+            let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+            let book = styled_xlsx(&xlsx(&[("Dates", &rows)]), fmt, date1904);
+            read(&book, "dates", None, &CsvOptions::default()).unwrap()
+        };
+        let (ds, report) = book(&["0", "1"], 14, true);
+        assert_eq!(ds.fields[0].ty, FieldType::Date, "{report:?}");
+        assert_eq!(ds.value(0, 0).to_string(), "1904-01-01");
+        let (ds, report) = book(&["0.5", "1.25"], 22, true);
+        assert_eq!(ds.fields[0].ty, FieldType::DateTime, "{report:?}");
+        assert_eq!(ds.value(0, 0).to_string(), "1904-01-01T12:00:00");
+        assert!(report.messages.is_empty(), "{report:?}");
+        let (ds, _) = book(&["0.5"], 22, false);
+        assert_eq!(ds.fields[0].ty, FieldType::Text);
+        assert_eq!(ds.value(0, 0).to_string(), "12:00:00");
+    }
+
+    /// A workbook of the 1904 date system has no 1900-02-29: its serial 60 is a real day, and its
+    /// serials read as they did before serials were judged as stored. A negative serial isn't
+    /// taken for the 1904 system (`is_1904` looks at serials from 0), so it reads as the number it
+    /// is, then as no date, as it always has.
+    #[test]
+    fn a_1904_workbook_has_no_phantom_leap_day() {
+        let book = |serials: &[&str]| {
+            let cells: Vec<String> = serials.iter().map(|s| format!(r#"<c s="0"><v>{s}</v></c>"#)).collect();
+            let mut rows: Vec<Vec<&str>> = vec![vec!["day"]];
+            rows.extend(cells.iter().map(|c| vec![c.as_str()]));
+            let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+            let book = styled_xlsx(&xlsx(&[("Dates", &rows)]), 14, true);
+            read(&book, "dates", None, &CsvOptions::default()).unwrap()
+        };
+        let (ds, report) = book(&["59", "60", "61"]);
+        assert_eq!(ds.fields[0].ty, FieldType::Date);
+        let days: Vec<String> = (0..3).map(|r| ds.value(r, 0).to_string()).collect();
+        assert_eq!(days, ["1904-02-29", "1904-03-01", "1904-03-02"]);
+        assert!(report.messages.is_empty(), "{report:?}");
+        // A negative serial: no date, and counted, as before.
+        let (ds, report) = book(&["-1000", "61"]);
+        assert_eq!(ds.fields[0].ty, FieldType::Date);
+        assert!(ds.value(0, 0).is_null(), "{:?}", ds.value(0, 0));
+        assert_eq!(ds.value(1, 0).to_string(), "1904-03-02");
+        assert_eq!(
+            report.unread_dates.as_ref().map(crate::loss::Note::as_str),
+            Some("1 value isn't a date and was read as empty, in 'day'")
+        );
+        assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["1 value isn't a date and was read as empty, in 'day'"]);
+    }
+
+    #[test]
+    fn wkt_curves_in_a_workbook_are_read_as_segments_and_said() {
+        let rows: &[&[&str]] = &[&["name", "wkt"], &["a", "CIRCULARSTRING(1 0,2 1,3 0)"], &["b", "LINESTRING(0 0,1 1)"]];
+        let (ds, report) = read(&xlsx(&[("Lines", rows)]), "lines", None, &CsvOptions::default()).unwrap();
+        assert_eq!(ds.geometry_type, crate::GeometryType::Polyline);
+        assert!(matches!(ds.features.geometry(0).as_deref(), Some(crate::Geometry::Line(parts)) if parts[0].len() == 65));
+        let lost: Vec<_> = report.messages.iter().filter_map(|n| n.loss).collect();
+        assert_eq!(lost, [crate::loss::LossCode::ApproximatedCurve]);
+    }
+
+    /// A rounded serial in the WKT column isn't WKT, so its row has no geometry, and the bad-WKT
+    /// notice counts it.
+    #[test]
+    fn a_serial_in_the_wkt_column_is_counted_as_bad_wkt() {
+        let book = xlsx(&[("Dates", &[&["geom", "name"], &[r#"<c s="0"><v>45000.000001428896</v></c>"#, "a"]])]);
+        let book = styled_xlsx(&book, 22, false);
+        let opts = CsvOptions { wkt: Some("geom".into()), ..CsvOptions::default() };
+        let (ds, report) = read(&book, "dates", None, &opts).unwrap();
+        assert!(ds.features[0].geometry.is_none());
+        assert!(report.messages.iter().any(|m| m.as_str() == "1 rows had geometry that isn't readable WKT"), "{report:?}");
+    }
+
+    #[test]
+    fn a_workbook_date_rounding_past_midnight_reports_the_change() {
+        let midnight = 20_001.0_f64;
+        for (serial, rounded) in [(midnight, false), (midnight.next_down(), true), (midnight.next_up(), false)] {
+            let cell = format!(r#"<c s="0"><v>{serial}</v></c>"#);
+            let book = styled_xlsx(&xlsx(&[("Dates", &[&["day"], &[&cell]])]), 22, false);
+            let (ds, report) = read(&book, "dates", None, &CsvOptions::default()).unwrap();
+            assert_eq!(ds.fields[0].ty, FieldType::Date, "{serial}");
+            assert_eq!(ds.value(0, 0).to_string(), "1954-10-04", "{serial}");
+            assert_eq!(report.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::ChangedRounded)), rounded, "{serial}");
+            // The day changed, which is more than rounding to the microsecond.
+            if rounded {
+                let said: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::ChangedRounded)).collect();
+                assert_eq!(
+                    said[0].as_str(),
+                    "1 date moved to the next day, as the time stored with it was a fraction of a microsecond before midnight and rounds up to it, in 'day'",
+                    "{serial}"
+                );
+            }
+        }
+    }
+
     /// Native numeric date styles reach the public reader's rounding notice, including
-    /// time-only text. Exact half days stay silent; non-dyadic serials report the field/count.
+    /// time-only text. A serial is said to be rounded only when it holds more than the
+    /// microsecond: 45000.1 isn't 45000.1 in binary, but it is the f64 02:24:00 makes, so nothing
+    /// finer was lost (#1894). 45000.123456789 is 15 significant digits, which hold the time here
+    /// only to 8.64 µs, so it is what a program writing 15 digits writes for its microsecond.
+    /// 0.123456789 days is 02:57:46.6665696, and 45000.000001428896 is 0.12345663 s past
+    /// midnight, which were rounded.
     #[test]
     fn workbook_serial_dates_report_rounding_and_keep_clock_fractions() {
-        for (serial, rounded) in [("45000.5", false), ("45000.1", true), ("0.5", false), ("0.500001", false), ("0.123456789", true)] {
+        let cases = [
+            ("45000.5", false),
+            ("45000.1", false),
+            ("0.5", false),
+            ("0.500001", false),
+            ("0.123456789", true),
+            ("45000.123456789", false),
+            ("45000.000001428896", true),
+        ];
+        for (serial, rounded) in cases {
             let cell = format!(r#"<c s="0"><v>{serial}</v></c>"#);
             let book = xlsx(&[("Dates", &[&["moment"], &[&cell]])]);
-            let mut entries = crate::zip::read(&book).unwrap();
-            entries.push(("xl/styles.xml".into(), br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="22"/></cellXfs></styleSheet>"#.to_vec()));
-            let (ds, report) = read(&crate::zip::write(&entries).unwrap(), "dates", None, &CsvOptions::default()).unwrap();
-            let notices: Vec<_> = report.messages.iter().filter(|n| n.contains("rounded to the nearest microsecond")).collect();
+            let book = styled_xlsx(&book, 22, false);
+            let (ds, report) = read(&book, "dates", None, &CsvOptions::default()).unwrap();
+            let notices: Vec<_> = report.messages.iter().filter(|n| n.contains("rounded to the microsecond")).collect();
             assert_eq!(notices.len(), usize::from(rounded), "{serial}: {report:?}");
+            assert_eq!(report.rounded_dates.is_some(), rounded, "{serial}");
             if rounded {
-                assert!(notices[0].contains("1 serial date") && notices[0].contains("moment"));
+                // A time without a day stays text, so it is said as a time.
+                let what = if ds.fields[0].ty == FieldType::DateTime { "1 date-time was" } else { "1 date or time value was" };
+                assert_eq!(
+                    notices[0].as_str(),
+                    format!("{what} rounded to the microsecond, as more digits than that aren't kept, in 'moment'")
+                );
+                assert_eq!(notices[0].loss, Some(crate::loss::LossCode::ChangedRounded));
+                assert_eq!(ds.fields[0].ty == FieldType::DateTime, serial != "0.123456789");
+            }
+            if serial == "45000.123456789" {
+                assert_eq!(ds.value(0, 0).to_string(), "2023-03-15T02:57:46.666569");
+            }
+            if serial == "45000.000001428896" {
+                assert_eq!(ds.value(0, 0).to_string(), "2023-03-15T00:00:00.123457");
             }
             if serial == "0.500001" {
                 assert_eq!(ds.fields[0].ty, FieldType::Text);
@@ -690,6 +1116,9 @@ mod tests {
             }
             if serial == "0.123456789" {
                 assert_eq!(ds.value(0, 0).to_string(), "02:57:46.666570");
+            }
+            if serial == "45000.1" {
+                assert_eq!(ds.value(0, 0).to_string(), "2023-03-15T02:24:00");
             }
         }
     }
@@ -703,22 +1132,21 @@ mod tests {
             let rows: Vec<String> =
                 cells.iter().map(|c| if *c == "x" { (*c).to_string() } else { format!(r#"<c s="0"><v>{c}</v></c>"#) }).collect();
             let book = xlsx(&[("Dates", &[&["a"], &[&rows[0]], &[&rows[1]], &[&rows[2]]])]);
-            let mut entries = crate::zip::read(&book).unwrap();
-            entries.push(("xl/styles.xml".into(), br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#.to_vec()));
-            read(&crate::zip::write(&entries).unwrap(), "dates", None, &CsvOptions::default()).unwrap()
+            let book = styled_xlsx(&book, 14, false);
+            read(&book, "dates", None, &CsvOptions::default()).unwrap()
         };
         // A column of dates: the cell is null and counted.
         let (ds, report) = book(["45000", "60", "45002"]);
         assert_eq!(ds.fields[0].ty, FieldType::Date);
         assert!(ds.value(1, 0).is_null());
-        assert_eq!(report.unread_dates.as_deref(), Some("1 value isn't a date and was read as empty, in 'a'"));
+        assert_eq!(report.unread_dates.as_ref().map(crate::loss::Note::as_str), Some("1 value isn't a date and was read as empty, in 'a'"));
         // A mixed column (text among the dates) says the same, and keeps the rest as text.
         let (ds, report) = book(["45000", "60", "x"]);
         assert_eq!(ds.fields[0].ty, FieldType::Text);
         // (A row left with nothing in it is skipped, as any empty row is.)
         let seen: Vec<String> = (0..ds.features.len()).map(|r| ds.value(r, 0).to_string()).collect();
         assert_eq!(seen, ["2023-03-15", "x"], "{seen:?}");
-        assert_eq!(report.unread_dates.as_deref(), Some("1 value isn't a date and was read as empty, in 'a'"));
+        assert_eq!(report.unread_dates.as_ref().map(crate::loss::Note::as_str), Some("1 value isn't a date and was read as empty, in 'a'"));
         // Without it, nothing is said.
         let (_, report) = book(["45000", "61", "x"]);
         assert_eq!(report.unread_dates, None);
@@ -730,21 +1158,103 @@ mod tests {
     fn the_phantom_leap_day_in_a_wkt_column_is_said() {
         let book = |second: &str| {
             let book = xlsx(&[("Places", &[&["name", "wkt"], &["a", "POINT (1 2)"], &["b", second]])]);
-            let mut entries = crate::zip::read(&book).unwrap();
-            entries.push(("xl/styles.xml".into(), br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#.to_vec()));
+            let book = styled_xlsx(&book, 14, false);
             let opts = CsvOptions { wkt: Some("wkt".into()), ..CsvOptions::default() };
-            read(&crate::zip::write(&entries).unwrap(), "places", None, &opts).unwrap()
+            read(&book, "places", None, &opts).unwrap()
         };
         let (ds, report) = book(r#"<c s="0"><v>60</v></c>"#);
         assert_eq!(ds.features.len(), 2);
         assert_eq!(ds.features.iter().filter(|f| f.geometry.is_none()).count(), 1);
         assert!(
-            report.messages.contains(&"1 value in 'wkt' isn't a date and was read as empty, so its row has no geometry".to_string()),
+            report.messages.says(
+                "1 value in 'wkt' isn't a date and was read as empty, so its row has no geometry, or is left out if it held nothing else"
+            ),
             "{:?}",
             report.messages
         );
+        let said = report.messages.iter().find(|m| m.contains("isn't a date")).unwrap();
+        assert_eq!(said.loss, Some(crate::loss::LossCode::DroppedValue));
         let (_, report) = book("POINT (3 4)");
         assert!(!report.messages.iter().any(|m| m.contains("isn't a date")), "{:?}", report.messages);
+        // A row whose only value is serial 60 in the WKT column is left out as empty, and its value
+        // read as empty is said.
+        let phantom = r#"<c s="0"><v>60</v></c>"#;
+        let empty = xlsx(&[("Places", &[&["name", "wkt"], &["a", "POINT (1 2)"], &["", phantom]])]);
+        let mut entries = crate::zip::read(&empty).unwrap();
+        entries.push(("xl/styles.xml".into(), br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#.to_vec()));
+        let opts = CsvOptions { wkt: Some("wkt".into()), ..CsvOptions::default() };
+        let (ds, report) = read(&crate::zip::write(&entries).unwrap(), "places", None, &opts).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(report.messages.iter().any(|m| m.contains("1 value in 'wkt' isn't a date")), "{:?}", report.messages);
+        let row = report.messages.iter().find(|m| m.contains("row was omitted")).unwrap();
+        assert_eq!(row.loss, Some(crate::loss::LossCode::DroppedFeature));
+        // One above the heading is no data row: nothing of it is said.
+        let above = xlsx(&[("Places", &[&["", phantom], &["name", "wkt"], &["a", "POINT (1 2)"]])]);
+        let mut entries = crate::zip::read(&above).unwrap();
+        entries.push(("xl/styles.xml".into(), br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#.to_vec()));
+        let (ds, report) = read(&crate::zip::write(&entries).unwrap(), "places", None, &opts).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(!report.messages.iter().any(|m| m.contains("omitted") || m.contains("isn't a date")), "{:?}", report.messages);
+        // Nor is one there with an error cell besides: no row of the data is left out.
+        let error = r#"<c t="e"><v>#DIV/0!</v></c>"#;
+        let mixed = xlsx(&[("Places", &[&[error, phantom], &["name", "wkt"], &["a", "POINT (1 2)"]])]);
+        let mut entries = crate::zip::read(&mixed).unwrap();
+        entries.push(("xl/styles.xml".into(), br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>"#.to_vec()));
+        let (ds, report) = read(&crate::zip::write(&entries).unwrap(), "places", None, &opts).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(!report.messages.iter().any(|m| m.contains("omitted") || m.contains("error cell")), "{:?}", report.messages);
+    }
+
+    /// Multiple errors in one column and another column count once each; blank cells don't.
+    #[test]
+    fn error_cells_are_counted_without_changing_other_values() {
+        let error = r#"<c t="e"><v>#DIV/0!</v></c>"#;
+        let book = xlsx(&[("S", &[&["id", "note", "other"], &["7", error, "kept"], &["8", error, error], &["9", "", ""]])]);
+        let (ds, report) = read(&book, "book", None, &CsvOptions::default()).unwrap();
+        assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["3 spreadsheet error cells were read as empty, in 'note', 'other'"]);
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedValue));
+        assert_eq!(report.skipped, 0);
+        let attrs: Vec<_> = ds.features.iter().map(|f| f.attrs.clone()).collect();
+        use crate::Value::{Int, Null, Text};
+        assert_eq!(attrs, [vec![Int(7), Null, Text("kept".into())], vec![Int(8), Null, Null], vec![Int(9), Null, Null]]);
+    }
+
+    /// Error headings still use column letters, with the lost heading counted separately.
+    #[test]
+    fn spreadsheet_error_headings_are_reported() {
+        let error = r#"<c t="e"><v>#REF!</v></c>"#;
+        for heading in ["", error] {
+            let book = xlsx(&[("S", &[&["id", heading], &["7", "kept"]])]);
+            let (ds, report) = read(&book, "book", None, &CsvOptions::default()).unwrap();
+            assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["id", "B"]);
+            assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Text("kept".into())]);
+            let expected = if heading.is_empty() { vec![] } else { vec!["1 erroneous heading was named by its column letter, 'B'"] };
+            assert_eq!(report.messages.texts().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    /// Error-only rows and genuinely blank rows keep their omission behavior, but only the
+    /// former lose source content and need a counted notice.
+    #[test]
+    fn spreadsheet_error_only_rows_are_counted_when_omitted() {
+        let error = r#"<c t="e"><v>#N/A</v></c>"#;
+        for cell in ["", error] {
+            let book = xlsx(&[("S", &[&["id", "note"], &["7", "kept"], &[cell, cell], &["", ""], &["8", ""]])]);
+            let (ds, report) = read(&book, "book", None, &CsvOptions::default()).unwrap();
+            let attrs: Vec<_> = ds.features.iter().map(|f| f.attrs.clone()).collect();
+            use crate::Value::{Int, Null, Text};
+            assert_eq!(attrs, [vec![Int(7), Text("kept".into())], vec![Int(8), Null]]);
+            let expected = if cell.is_empty() {
+                vec![]
+            } else {
+                vec!["2 spreadsheet error cells were read as empty, in 'id', 'note'", "1 otherwise empty row with error cells was omitted"]
+            };
+            assert_eq!(report.messages.texts().collect::<Vec<_>>(), expected);
+            if !expected.is_empty() {
+                use crate::loss::LossCode::{DroppedFeature, DroppedValue};
+                assert_eq!(report.messages.iter().map(|m| m.loss).collect::<Vec<_>>(), [Some(DroppedValue), Some(DroppedFeature)]);
+            }
+        }
     }
 
     #[test]
@@ -772,7 +1282,7 @@ mod tests {
         // The header row comes after a blank one; the coordinates are UTM 33N.
         let opts = CsvOptions { crs: crate::raster::Crs::from_epsg(32633), ..CsvOptions::default() };
         let (ds, _) = read(&book, "book", Some("utm"), &opts).unwrap();
-        let e = ds.features[0].geometry.as_ref().unwrap().extent();
+        let e = ds.in_lonlat().unwrap().features[0].geometry.as_ref().unwrap().extent();
         assert!((e.min_x - 15.0).abs() < 0.01 && (e.min_y - 42.0).abs() < 0.05, "{e:?}");
         let (ds, _) = read(&book, "book", Some("Notes"), &CsvOptions::default()).unwrap();
         assert_eq!(ds.geometry_type, crate::GeometryType::None);
@@ -789,6 +1299,17 @@ mod tests {
             let _ = read(&book[..cut], "t", None, &CsvOptions::default());
             let _ = columns(&book[..cut], None, None);
         }
+    }
+
+    #[test]
+    fn csv_point_fields_skip_typed_dates_in_a_competing_sheet_pair() {
+        // Even a malformed date that looks numeric is never a numeric attribute.
+        let dated = r#"<c t="d"><v>1,25</v></c>"#;
+        let book = xlsx(&[("Dates", &[&["X", "Y", "Longitude", "Latitude"], &["2", "3", dated, "4"]])]);
+        let c = columns(&book, None, None).unwrap();
+        assert_eq!((c.x.as_deref(), c.y.as_deref()), (Some("X"), Some("Y")));
+        let (ds, _) = read(&book, "t", None, &CsvOptions::default()).unwrap();
+        assert_eq!(ds.features[0].geometry, Some(crate::Geometry::Point(crate::Coord::new(2.0, 3.0))));
     }
 
     /// Spreadsheet defaults respect a projected CRS just as the delimited reader does.
@@ -931,9 +1452,26 @@ mod tests {
     fn ods_error_cell_text_counts_against_the_expansion_limit() {
         let xml = r#"<table:table table:name="S"><table:table-row><table:table-cell office:string-value="message"/></table:table-row><table:table-row><table:table-cell office:string-value="" calcext:value-type="error"><text:p>bad<text:s text:c="2"/>value</text:p></table:table-cell></table:table-row></table:table>"#;
         assert!(ods::check(xml.as_bytes(), 2, 12).unwrap_err().to_string().contains("too large"));
+        // Excel marks an error cell with its value type; calamine reads that text too.
+        let excel = xml.replace(r#"calcext:value-type="error""#, r#"office:value-type="error""#);
+        assert!(ods::check(excel.as_bytes(), 2, 12).unwrap_err().to_string().contains("too large"));
+        // A lone error cell without a value reads as empty, so it doesn't widen the grid.
+        let far = r#"<table:table><table:table-row><table:table-cell office:value="1"/></table:table-row><table:table-row table:number-rows-repeated="1000"><table:table-cell/></table:table-row><table:table-row><table:table-cell table:number-columns-repeated="1000"/><table:table-cell calcext:value-type="error" office:value-type="error"/></table:table-row></table:table>"#;
+        assert!(ods::check(far.as_bytes(), 10_000, 1000).is_ok());
+        let filled = far.replace(r#"office:value-type="error"/>"#, r#"office:value="1"/>"#);
+        assert!(ods::check(filled.as_bytes(), 10_000, 1000).unwrap_err().to_string().contains("too large"));
+        // The cell reads as an error value, as in an Excel file: empty, and its row of nothing
+        // else left out, each said with its loss code.
         let (ds, report) = read(&ods(xml), "book", None, &CsvOptions::default()).unwrap();
-        assert_eq!(ds.value(0, 0), &Value::Text("bad  value".into()));
-        assert!(report.messages.is_empty());
+        assert_eq!(ds.features.len(), 0);
+        let notes: Vec<_> = report.messages.iter().map(|n| (n.text.as_str(), n.loss)).collect();
+        assert_eq!(
+            notes,
+            [
+                ("1 spreadsheet error cell was read as empty, in 'message'", Some(crate::loss::LossCode::DroppedValue)),
+                ("1 otherwise empty row with error cells was omitted", Some(crate::loss::LossCode::DroppedFeature)),
+            ]
+        );
     }
 
     #[test]
@@ -1054,6 +1592,11 @@ mod tests {
             e[..utf16.len()].copy_from_slice(&utf16);
             e[64..66].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
             e[66] = kind;
+            // No siblings; the root's one child is the workbook stream.
+            let child = if kind == 5 { 1 } else { u32::MAX };
+            e[68..72].copy_from_slice(&u32::MAX.to_le_bytes());
+            e[72..76].copy_from_slice(&u32::MAX.to_le_bytes());
+            e[76..80].copy_from_slice(&child.to_le_bytes());
             e[116..120].copy_from_slice(&start.to_le_bytes());
             e[120..124].copy_from_slice(&len.to_le_bytes());
             e
@@ -1156,7 +1699,10 @@ mod tests {
         reversed[4..6].copy_from_slice(&1u16.to_le_bytes());
         refuses(&biff_book(&[], &[vec![(0x00bd, reversed)]]), "reversed MulRk columns");
         refuses(&biff_book(&[], &[vec![(0x00e5, vec![0xff, 0xff])]]), "merge count past its record");
-        for token in [0x3a, 0x3b, 0x3c, 0x3d, 0x18, 0x19, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x2a, 0x2b, 0x39] {
+        for token in [
+            0x3a, 0x3b, 0x3c, 0x3d, 0x18, 0x19, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x29, 0x2a, 0x2b, 0x2c,
+            0x2d, 0x39,
+        ] {
             let mut formula = vec![0; 22];
             formula[20..22].copy_from_slice(&1u16.to_le_bytes());
             formula.push(token);
@@ -1214,6 +1760,27 @@ mod tests {
         let (ds, report) = read(&book, "clean.xls", None, &CsvOptions::default()).unwrap();
         assert_eq!(ds.features.len(), 1);
         assert!(report.messages.is_empty());
+    }
+
+    /// A formula with a reference to the last row, alone or in a union (`PtgMemFunc`), is read.
+    #[test]
+    fn xls_formulas_may_refer_to_the_last_row() {
+        let mut header = vec![0; 6];
+        header.extend(7.0f64.to_le_bytes());
+        // PtgRef A65536; PtgRef3d A65536 on the first sheet; PtgMemFunc over (A65536,A1).
+        for tokens in
+            [&[0x44, 0xff, 0xff, 0, 0][..], &[0x3a, 0, 0, 0xff, 0xff, 0, 0], &[0x29, 11, 0, 0x24, 0xff, 0xff, 0, 0, 0x24, 0, 0, 0, 0, 0x10]]
+        {
+            let mut formula = vec![0; 22];
+            formula[..2].copy_from_slice(&1u16.to_le_bytes());
+            formula[6..14].copy_from_slice(&8.0f64.to_le_bytes());
+            formula[20..22].copy_from_slice(&(tokens.len() as u16).to_le_bytes());
+            formula.extend(tokens);
+            let book = biff_book(&[], &[vec![(0x0203, header.clone()), (0x0006, formula)]]);
+            let (ds, report) = read(&book, "last.xls", None, &CsvOptions::default()).unwrap();
+            assert_eq!(ds.features[0].attrs, [crate::Value::Int(8)], "{tokens:x?}");
+            assert!(report.messages.is_empty());
+        }
     }
 
     #[test]
@@ -1477,5 +2044,17 @@ mod tests {
         let (ds, _) = read(&book, "t", None, &CsvOptions::default()).unwrap();
         let names: Vec<&str> = ds.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["name", "D"]);
+    }
+
+    #[test]
+    fn sheet_bounds_never_overflow_u32_max() {
+        let mut bounds = None;
+        grow_sheet_bounds(&mut bounds, (0, 0), "S").unwrap();
+        let err = grow_sheet_bounds(&mut bounds, (u32::MAX, 0), "S").unwrap_err().to_string();
+        assert!(err.contains("row 1 to 4294967296"), "{err}");
+
+        let mut col_bounds = None;
+        grow_sheet_bounds(&mut col_bounds, (0, 0), "S").unwrap();
+        assert!(grow_sheet_bounds(&mut col_bounds, (0, u32::MAX), "S").is_err());
     }
 }

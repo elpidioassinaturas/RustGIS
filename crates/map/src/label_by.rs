@@ -40,11 +40,17 @@ impl LabelBy {
 }
 
 /// Reads one expression leniently: text up to [`query::MAX_LEN`], blank or anything else none.
-fn de_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn de_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match serde_json::Value::deserialize(d)? {
-        serde_json::Value::String(s) if !s.trim().is_empty() && s.len() <= query::MAX_LEN => Some(s),
+        serde_json::Value::String(s) if !s.trim().is_empty() && !over_bound(&s) => Some(s),
         _ => None,
     })
+}
+
+/// Whether an expression is longer than a label class reads ([`query::MAX_LEN`] characters), so
+/// it is read as none: the reader and the audit that says what it dropped share this rule.
+pub fn over_bound(expression: &str) -> bool {
+    expression.chars().count() > query::MAX_LEN
 }
 
 /// Reads a class's expressions leniently: a crafted file's that aren't are none, and the rest of
@@ -130,6 +136,54 @@ impl LabelExprs {
     }
 }
 
+/// A class's priority ([`crate::LabelClass::priority`], #4826) compiled against a layer's fields for
+/// one drawing.
+#[derive(Clone, Debug)]
+pub struct LabelRank {
+    by: Expr,
+    reversed: bool,
+    env: Env,
+}
+
+impl LabelRank {
+    /// None for a class with no priority, or one that doesn't read on the dataset (a field since
+    /// removed): its labels are ordered as without it.
+    pub fn with_env(class: &crate::LabelClass, ds: &Dataset, env: Env) -> Option<Self> {
+        let by = query::parse_fields(class.priority.as_deref()?, ds).ok()?;
+        Some(LabelRank { by, reversed: class.priority_reversed, env })
+    }
+
+    /// The row's rank: the greater is placed first. [`Rank::NONE`] where the priority gives no
+    /// number, reversed or not.
+    pub fn of(&self, ds: &Dataset, row: usize) -> Rank {
+        let v = query::value(&self.by, ds, row, &self.env);
+        let Some(number) = v.as_f64().filter(|v| v.is_finite()) else { return Rank::NONE };
+        let Rank(number, whole) = if let Value::Int(whole) = v { Rank(number, whole) } else { number.into() };
+        // (`+ 0.0`: 0 and -0 are one rank.)
+        if self.reversed { Rank(-number + 0.0, !whole) } else { Rank(number, whole) }
+    }
+}
+
+/// A label's rank in its class: the number its priority gives, and that number whole, which tells
+/// apart integers past 2^53 that are one `f64`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rank(f64, i64);
+
+impl Rank {
+    /// The rank of a label without one: below any number's.
+    pub const NONE: Rank = Rank(f64::NEG_INFINITY, 0);
+
+    pub fn total_cmp(&self, other: &Rank) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0).then(self.1.cmp(&other.1))
+    }
+}
+
+impl From<f64> for Rank {
+    fn from(v: f64) -> Rank {
+        Rank(v + 0.0, v as i64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +255,63 @@ mod tests {
         }
         let h: Holder = serde_json::from_value(serde_json::json!({"by": {"text": "", "color": "'red'", "angle": 4}})).unwrap();
         assert_eq!(h.by, LabelBy { color: Some("'red'".into()), ..Default::default() });
+    }
+
+    /// A priority (#4826) ranks the higher number first, or the lower reversed; a null, text that is
+    /// no number and an infinite value rank after every number either way, and 0 and -0 alike.
+    #[test]
+    fn a_priority_ranks_rows_and_those_without_a_number_last() {
+        let mut ds = Dataset::new("p", GeometryType::Point, vec![Field::new("rank", FieldType::Text)]);
+        for v in [
+            Value::Int(3),
+            Value::Float(-1e300),
+            Value::Null,
+            Value::Text("big".into()),
+            Value::Text(" 12 ".into()),
+            Value::Float(f64::INFINITY),
+        ] {
+            ds.push(None, vec![v]);
+        }
+        let mut class = crate::LabelClass::default_for(&ds);
+        let rank = |class: &crate::LabelClass| LabelRank::with_env(class, &ds, Env::default());
+        assert!(rank(&class).is_none(), "no priority");
+        class.priority = Some("\"gone\"".into());
+        assert!(rank(&class).is_none(), "a field the layer hasn't");
+        let order = |class: &crate::LabelClass| {
+            let r = rank(class).unwrap();
+            let mut rows: Vec<usize> = (0..ds.features.len()).collect();
+            rows.sort_by(|a, b| r.of(&ds, *b).total_cmp(&r.of(&ds, *a)));
+            rows
+        };
+        class.priority = Some("\"rank\"".into());
+        assert_eq!(order(&class), [4, 0, 1, 2, 3, 5]);
+        class.priority_reversed = true;
+        assert_eq!(order(&class), [1, 0, 4, 2, 3, 5]);
+        // 0 and -0 are one rank; whole numbers past 2^53 are two.
+        for reversed in [true, false] {
+            class.priority_reversed = reversed;
+            let mut of = |priority: &str| {
+                class.priority = Some(priority.into());
+                rank(&class).unwrap().of(&ds, 0)
+            };
+            assert!(of("0").total_cmp(&of("0 * -1.5")).is_eq());
+            // True and false rank as 1 and 0, so a clause can be a priority.
+            assert!(of("1 = 1").total_cmp(&of("1")).is_eq() && of("1 = 2").total_cmp(&of("0")).is_eq());
+            let (more, less) = (of("9007199254740993"), of("9007199254740992"));
+            assert_eq!(more.total_cmp(&less).is_lt(), reversed, "{more:?} {less:?}");
+        }
+    }
+
+    /// The bound counts characters, as the parser's does: 4,000 CJK characters (12,000 bytes)
+    /// read back; one past the bound in characters is still none.
+    #[test]
+    fn the_length_bound_counts_characters_not_bytes() {
+        let cjk = format!("'{}'", "地".repeat(4000));
+        assert!(cjk.len() > query::MAX_LEN);
+        let by = LabelBy { text: Some(cjk), ..Default::default() };
+        let back: LabelBy = serde_json::from_value(serde_json::to_value(&by).unwrap()).unwrap();
+        assert_eq!(back, by);
+        let over: LabelBy = serde_json::from_value(serde_json::json!({"text": "地".repeat(query::MAX_LEN + 1), "angle": "45"})).unwrap();
+        assert_eq!(over, LabelBy { angle: Some("45".into()), ..Default::default() });
     }
 }

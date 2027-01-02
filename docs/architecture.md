@@ -8,14 +8,15 @@ engine scriptable and the front end swappable.
 | L0 | `rustgis-geom` | Coordinates, extents, Web Mercator, geodesic distance/area, scale |
 | L1 | `rustgis-data` | Features, typed attributes, vector and spreadsheet I/O, SQL where clauses, LiDAR, rasters and EPSG reprojection; indexed file and remote data providers; live PostGIS, MySQL/MariaDB and SQL Server providers on the desktop; optional GDAL and DuckDB programs (see [Data formats](user-guide/data-formats.md)) |
 | L2 | `rustgis-map`, `rustgis-analysis` | Layers, symbology, labeling, camera, basemaps and web tile layers; geoprocessing tools |
-| L2 | `rustgis-tiles` | Web map tiles: XYZ/TMS/WMS raster tiles, Mapbox Vector Tiles, PMTiles and MBTiles archives and a subset of MapLibre styles; a cache that fetches in the background (worker threads natively, the browser's `fetch` on the web) |
+| L2 | `rustgis-tiles`, `rustgis-keychain` | Web map tiles: XYZ/TMS/WMS raster tiles, Mapbox Vector Tiles, PMTiles and MBTiles archives and a subset of MapLibre styles; a cache that fetches in the background (worker threads natively, the browser's `fetch` on the web); the system's secret store |
 | L3 | `rustgis-render` | tiny-skia renderer, label placement, font discovery, map and layout export, and UI-independent GPU scene preparation |
 | L3 | `rustgis-geolibre` | The [GeoLibre tools](user-guide/analysis.md#geolibre-tools) as geoprocessing tools: run by the optional `geolibre` program natively, by geolibre-rust's WASI runner in the browser |
 | L3 | `rustgis-plugins` | [Plugins](plugins.md): sandboxed WebAssembly modules, desktop process plugins and assistant skills packages; `.rgplugin` packages and the plugin registry |
 | L4 | `rustgis-engine` | Session, undo, command registry, projects, sample project |
 | L5 | `rustgis-assistant` | The [AI Assistant](user-guide/assistant.md): provider request/response formats, conversation loop, command tools, skills and agent integration; native HTTP transport and local agent/MCP connections, with browser I/O supplied by the web app |
 | L6 | `rustgis-ui-egui` | Ribbon, panes, map view, dialogs and the optional wgpu map backend |
-| apps | `rustgis`, `rustgis-cli`, `rustgis-web`, `rustgis-python` | Desktop app, command line, browser (WebAssembly), and the PyO3-backed `rustgis` Python package |
+| L7 | `rustgis-ui-touch` | The phone interface around `rustgis-ui-egui`'s map view |
+| apps | `rustgis`, `rustgis-cli`, `rustgis-web`, `rustgis-python`, `rustgis-mobile` | Desktop app, command line, browser (WebAssembly), the PyO3-backed `rustgis` Python package, and Android and iOS |
 | tooling | `xtask` | Workspace checks, third-party licence notices and web service-worker generation |
 
 ## Everything is a command
@@ -23,7 +24,8 @@ engine scriptable and the front end swappable.
 Engine actions are `CommandSpec`s with an id, label, ribbon location, shortcut, parameter
 description, an `enabled` check and a `run` function. The ribbon, keyboard shortcuts, command
 search, CLI and Python dispatch engine commands through `Session::run`. UI-only commands
-(`ui.*`) live in `crates/ui-egui/src/lib.rs`; engine commands never open dialogs.
+(`ui.*`) are declared in `crates/ui-egui/src/uicmds.rs` and handled in `run_ui` in
+`crates/ui-egui/src/lib.rs`; engine commands never open dialogs.
 
 The UI exports `big_split_menu` for a large ribbon control with independent, accessible primary
 and alternatives buttons. Pass the primary command id and parameters separately from the menu
@@ -32,7 +34,7 @@ enabled state comes from its command, while `menu_enabled` controls the arrow in
 `ui.push_id` when placing repeated controls whose order can change. Keep whole-button dropdowns
 for choices without a clear everyday default.
 
-For tab purposes, pane shortcuts and choosing controls, follow the [ribbon guidelines](contributing.md#ribbon-guidelines).
+For tab purposes, pane shortcuts and choosing controls, follow the [ribbon guidelines](ribbon-guidelines.md).
 
 Mutating commands snapshot the project for undo and restore it on an error or escaped panic.
 View-only commands do not take undo snapshots. Undo and rollback cover project state, not
@@ -74,11 +76,13 @@ commands are skipped.
 ## Never silent
 
 When a reader, writer, tool or command can't represent something, approximates it or drops it, it
-says so in a notice: what was lost, how much and where. Notices go through `Session::notify`,
-which the app shows, the CLI prints and Python returns from `take_notices`. Commands pass on the
-notes readers return, and geoprocessing tools report theirs in `ToolResult::messages`. A result
-that would be unusable is an error instead. Older code doesn't yet report every loss; each one
-found is treated as a bug.
+says so in a notice: what was lost, how much and where, with a
+[loss code](user-guide/loss-codes.md). The app, the CLI and Python (`take_notices`) show the
+notice; `--strict`, Python's `DataLossWarning` and MCP's `losses` act on the code. Readers and
+writers return coded notes (`Note::loss`), commands pass them on with `Session::notify_loss`, and
+tools report theirs in `ToolResult::losses`; plain `Session::notify` carries the rest. A result
+that would be unusable is an error instead. Older code doesn't yet report every
+loss, or reports some without a code; each one found is treated as a bug.
 
 ## Pure Rust
 
@@ -168,14 +172,21 @@ model listing.
   it.
 - **macOS.** The system asks again for access when the app's code signature changes, which
   happens with unsigned or re-signed builds.
-- **Tests.** Use `MemorySecrets`, and `MemorySecrets::failing(..)` for error paths. The shared
-  backend's smoke test is `#[ignore]`d:
-  `cargo test -p rustgis-keychain keychain_round_trip -- --ignored`.
+- **Tests.** Use `MemorySecrets`, and `MemorySecrets::failing(..)` for error paths. Two opt-in
+  tests use the real desktop keychain and may prompt. Run them with an unlocked test keychain.
+  `cargo test -p rustgis-keychain keychain_round_trip -- --ignored` checks replacement and
+  deletion, plus Local persistence and the store library's UTF-16 size check on Windows.
+  `cargo test -p rustgis --bin rustgis desktop_keychain -- --ignored` runs the desktop UI
+  headlessly in separate processes with temporary settings and unique test accounts. It
+  migrates synthetic Assistant and ChatGPT credentials, saves and reopens database and S3
+  logins, and checks forgetting them. The renewal reply is local test data, not a live
+  sign-in. Neither test checks cancelling a system prompt or a locked keychain. Let the
+  tests finish: killing them can leave synthetic items in the test keychain.
 
 ## Quality gates
 
 ```sh
-cargo xtask ci        # fmt, clippy -D warnings, tests, layering check
+cargo xtask ci        # fmt, clippy -D warnings, tests, layers, test-hygiene, attribution, rows, schema --check
 ```
 
 `cargo xtask layers` checks that workspace dependencies point to lower layers and that crates

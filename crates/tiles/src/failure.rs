@@ -41,6 +41,20 @@ pub enum Reason {
     Other,
 }
 
+impl Reason {
+    /// The network cause of a failure the native transport classified itself: a time limit or a
+    /// failed connection (#4972). A status, or anything else, has none; so has every failure an
+    /// installed fetcher (the browser's) gives, which is read back from its text.
+    pub fn transport(self) -> Option<rustgis_data::source::remote::Transport> {
+        use rustgis_data::source::remote::Transport;
+        match self {
+            Reason::Timeout => Some(Transport::Timeout),
+            Reason::Unreachable => Some(Transport::Unreachable),
+            Reason::Status(_) | Reason::Other => None,
+        }
+    }
+}
+
 /// A failed fetch, with what is known about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failure {
@@ -49,6 +63,9 @@ pub struct Failure {
     /// The error as text, as fetches have always given it (`http status: 403`, …).
     pub message: String,
     pub reason: Reason,
+    /// The refusal came from another origin a redirect led to, which never gets the login sent to
+    /// the first. (Native only: the browser doesn't follow a request with a login elsewhere.)
+    pub elsewhere: bool,
     /// What the server said, when it answered and it is known (not from the browser). Boxed: most
     /// failures have none, and the failure travels in a `Result`.
     pub answer: Option<Box<Answer>>,
@@ -80,7 +97,7 @@ impl Failure {
         };
         let message = crate::logins::scrub_error(&message);
         let url = if url.contains(rustgis_data::login_address::PREFIX) { crate::logins::scrub_error(url) } else { url.to_string() };
-        Failure { url, message, reason, answer: None }
+        Failure { url, message, reason, elsewhere: false, answer: None }
     }
 
     /// A failure that never reached an answer.
@@ -103,6 +120,7 @@ impl Failure {
             // As ureq has always said it, so text that reads the status back still finds it.
             message: with_retry_after(format!("http status: {status}"), status, wait),
             reason: Reason::Status(status),
+            elsewhere: false,
             answer: Some(Box::new(Answer { headers: kept, excerpt: excerpt(body, html), user_agent: None })),
         }
     }
@@ -136,6 +154,51 @@ impl Failure {
     /// The `User-Agent` the request went with, when it was this app's (not the browser's).
     pub fn user_agent(&self) -> Option<&str> {
         self.answer.as_ref()?.user_agent.as_deref()
+    }
+
+    /// The failure as a command's error text: `http status: 400: <excerpt>` when the server's answer
+    /// is known (#3892), else the message. The excerpt has no `{ } [ ] < >`, so the redaction every
+    /// error goes through keeps a JSON answer's words instead of omitting it as structured content;
+    /// no `( )` either, so the only `(retry after N s)` is the wait the server's header asked for, last,
+    /// where [`crate::cache::retry_after`] reads it.
+    pub fn text(&self) -> String {
+        let flat = self
+            .excerpt()
+            .map(|e| plain(&e.replace(['{', '}', '[', ']', '<', '>'], " ").replace(['(', ')'], "")))
+            .filter(|e| !e.is_empty());
+        let (Some(excerpt), true) = (flat, matches!(self.reason, Reason::Status(_)) && self.message.starts_with("http status: ")) else {
+            return self.message.clone();
+        };
+        let text = match self.message.split_once(" (retry after ") {
+            Some((status, wait)) => format!("{status}: {excerpt} (retry after {wait}"),
+            None => format!("{}: {excerpt}", self.message),
+        };
+        crate::logins::scrub_error(&text)
+    }
+
+    /// [`Failure::text`] as a whole download's error ends, for a caller that keeps only text: led by
+    /// the network code ([`Reason::transport`]) when the transport knows the cause (#4972), so a
+    /// caller adding its context with [`rustgis_data::error::ErrorCode::with_context`] keeps it
+    /// first. The rest of the text is unchanged.
+    pub fn coded_text(&self) -> String {
+        self.with_code(self.text())
+    }
+
+    /// [`Failure::message`] led by the network code as [`Failure::coded_text`] leads its text, for a
+    /// caller that keeps the bare message (no answer's excerpt): a project or document download, a
+    /// POST's error.
+    pub fn coded_message(&self) -> String {
+        self.with_code(self.message.clone())
+    }
+
+    /// `text`, this failure's words as its caller keeps them, led by the network code when the
+    /// transport knows the cause ([`Reason::transport`]) and the text has no code yet; unchanged
+    /// otherwise.
+    pub fn with_code(&self, text: String) -> String {
+        match self.reason.transport() {
+            Some(cause) if rustgis_data::error::ErrorCode::from_message(&text).is_none() => cause.code().message(text),
+            _ => text,
+        }
     }
 
     /// The firewall in front of the server, when its headers say so beyond doubt. It adds them to
@@ -229,6 +292,14 @@ fn retry_after_secs(value: &str, now: u64) -> Option<u64> {
         Err(_) => u64::try_from(http_date(value)?).ok()?.saturating_sub(now),
     };
     Some(secs.clamp(1, MAX_RETRY_AFTER))
+}
+
+/// A failure's text (`io: Peer disconnected`) with how many times its range was asked for, the
+/// connection dropped before its bytes were in each time (#2886). Read back by
+/// [`crate::cache::connection_dropped`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_drops(text: &str, tries: usize) -> String {
+    format!("{text} (the connection dropped, tries: {tries})")
 }
 
 /// A status's usual name (`403` → `Forbidden`), for the common ones.
@@ -336,6 +407,24 @@ fn entities(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A failure's bare message, led by the network code only when the transport knows the cause
+    /// (#4972): a status keeps its message without the answer's excerpt, and a coded message isn't
+    /// coded twice.
+    #[test]
+    fn a_coded_message_leads_with_the_transport_code_only() {
+        // Other tests' logins redact words such as these process-wide: their turn is waited for.
+        let _turn = crate::cache::turn();
+        let unreachable = Failure::without_answer("", "io: Connection refused (os error 111)", Reason::Unreachable);
+        assert_eq!(unreachable.coded_message(), "[error.network-unreachable] io: Connection refused (os error 111)");
+        let timeout = Failure::without_answer("", "timeout: global", Reason::Timeout);
+        assert_eq!(timeout.coded_message(), "[error.network-timeout] timeout: global");
+        let refused = Failure::answered("", 400, &[], b"bad subset");
+        assert_eq!(refused.coded_message(), refused.message);
+        assert_eq!(Failure::new("", "Failed to fetch").coded_message(), "Failed to fetch");
+        let coded = Failure::without_answer("", "[error.network-timeout] timeout: global", Reason::Timeout);
+        assert_eq!(coded.coded_message(), "[error.network-timeout] timeout: global");
+    }
+
     #[test]
     fn inactive_runtime_bindings_are_removed_from_failure_fields() {
         let bound = rustgis_data::login_address::bind("0123456789abcdef", "https://failure.test", "https://failure.test/tile").unwrap();
@@ -422,6 +511,44 @@ mod tests {
         // A title or tag never closed doesn't hang or panic.
         assert_eq!(Failure::answered("u", 404, &[], b"<html><title>Half").excerpt(), Some("Half"));
         assert_eq!(Failure::answered("u", 404, &[], b"<html><title").excerpt(), None);
+    }
+
+    /// A command's error text is the status, the answer's start flattened and the wait last; a failure
+    /// with nothing to add is its message.
+    #[test]
+    fn text_adds_the_answer_after_the_status() {
+        let _turn = crate::cache::turn();
+        let json = br#"{"code":"x.Error","list":[1,2],"description":"why <b>not</b>"}"#;
+        assert_eq!(
+            Failure::answered("u", 400, &[], json).text(),
+            r#"http status: 400: "code":"x.Error","list": 1,2 ,"description":"why b not /b ""#
+        );
+        let headers = h(&[("retry-after", "30")]);
+        assert_eq!(Failure::answered("u", 503, &headers, b"busy").text(), "http status: 503: busy (retry after 30 s)");
+        // A body that says `(retry after` itself is not trusted with the wait: its words stay, without parentheses.
+        assert_eq!(
+            Failure::answered("u", 503, &headers, b"x (retry after 99 s)").text(),
+            "http status: 503: x retry after 99 s (retry after 30 s)"
+        );
+        assert_eq!(Failure::answered("u", 500, &[], b"x (retry after 99 s)").text(), "http status: 500: x retry after 99 s");
+
+        assert_eq!(Failure::answered("u", 404, &[], b" \n ").text(), "http status: 404");
+        assert_eq!(Failure::without_answer("u", "http status: 404", Reason::Status(404)).text(), "http status: 404");
+        assert_eq!(Failure::new("u", "too many redirects").text(), "too many redirects");
+        // Control characters and markup are gone, the length bounded.
+        let text = Failure::answered("u", 500, &[], format!("a\u{7}b {}", "z".repeat(5000)).as_bytes()).text();
+        assert!(text.starts_with("http status: 500: a b zzz") && text.chars().count() == "http status: 500: ".len() + 200, "{text}");
+        assert_eq!(crate::cache::http_status(&text), Some(500));
+    }
+
+    /// However a body spells it, it can't ask for a wait the server's `Retry-After` header didn't.
+    #[test]
+    fn a_body_cannot_ask_for_a_wait() {
+        let _turn = crate::cache::turn();
+        for body in ["((retry after 9 s)", "(((retry after 9 s))", "(retry (retry after 9 s) after 9 s)", "( retry after 9 s)"] {
+            let text = Failure::answered("u", 429, &[], body.as_bytes()).text();
+            assert_eq!(crate::cache::retry_after(&text), None, "{body}: {text}");
+        }
     }
 
     #[test]

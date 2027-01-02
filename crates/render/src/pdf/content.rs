@@ -20,7 +20,7 @@ use crate::vector::{Brush, Clip, GlyphRun, Group, Image, Item, Pixels, Stroke};
 /// Writes the content of a page `size` (drawing pixels) shown at `page` (points); its content
 /// stream's and resource dictionary's object numbers.
 pub(super) fn page(
-    doc: &mut Doc,
+    doc: &mut Doc<'_>,
     fonts: &mut Fonts,
     layers: &mut Layers,
     size: (f32, f32),
@@ -120,8 +120,8 @@ struct State {
     miter: Option<f32>,
 }
 
-struct Writer<'a> {
-    doc: &'a mut Doc,
+struct Writer<'a, 'out> {
+    doc: &'a mut Doc<'out>,
     fonts: &'a mut Fonts,
     layers: &'a mut Layers,
     res: Resources,
@@ -132,11 +132,15 @@ struct Writer<'a> {
     siblings: HashMap<(Option<usize>, String), usize>,
 }
 
-impl Writer<'_> {
+impl Writer<'_, '_> {
     /// Writes `items` in order.
     fn items(&mut self, out: &mut Vec<u8>, st: &mut State, items: &[Item]) {
         let mut rest = items.iter().peekable();
         while let Some(item) = rest.next() {
+            // Nothing more is written once a write was refused (a picture that passed the limit).
+            if self.doc.refused() {
+                return;
+            }
             // An opaque fill then an opaque stroke of the same path (a polygon and its outline): the
             // path written once, filled and stroked together. (A see-through pair stays apart: a
             // shape filled and stroked together composites as one, unlike two drawn in turn.)
@@ -259,6 +263,12 @@ impl Writer<'_> {
 
     /// Sets a run of glyphs in the document's fonts, each at its pen position.
     fn glyphs(&mut self, out: &mut Vec<u8>, st: &mut State, run: &GlyphRun) {
+        self.glyphs_as(out, st, run, false);
+    }
+
+    /// [`Writer::glyphs`]; with `clip`, the run set as a clip for what follows (rendering mode 7),
+    /// painting nothing.
+    fn glyphs_as(&mut self, out: &mut Vec<u8>, st: &mut State, run: &GlyphRun, clip: bool) {
         // A halo (#1815): in an embedded face, the same text filled and stroked (rendering mode
         // 2), so an editor sees it as text too, marked as an artifact; in outlines (a Type 3
         // glyph is filled only), its glyphs' outlines filled and stroked, as before.
@@ -271,6 +281,66 @@ impl Writer<'_> {
             }
             return;
         }
+        // A hatch (#3459): the letters set as text and made the clip (rendering mode 7), so they
+        // stay text that can be searched and copied, and the lines stroked inside them in the
+        // text's colour; in outlines (a Type 3 glyph clips nothing), their outlines the clip and
+        // the letters not set. An outline is stroked over the lines.
+        if !clip && let Some(h) = run.drawn_hatch() {
+            let path = run.outline();
+            let real = self.fonts.is_real(run.font);
+            let lines = path.as_ref().and_then(|p| GlyphRun::hatch_lines(p, h));
+            // In outlines, the clip is the letters' outlines where the page has them.
+            let outlines_clip = if real { None } else { path.clone().and_then(|p| p.transform(run.transform)) };
+            let letters = GlyphRun { outline: None, hatch: None, glyphs: run.glyphs.clone(), ..*run };
+            let Some(lines) = lines.filter(|_| real || outlines_clip.is_some()) else {
+                // No lines (a run of spaces, or too many to draw), or nothing to clip them to: set
+                // filled, under its outline too, so it never vanishes.
+                let outline = run.outline.map(|o| crate::vector::GlyphOutline { fill: true, ..o });
+                self.glyphs_as(out, st, &GlyphRun { hatch: None, outline, glyphs: run.glyphs.clone(), ..*run }, false);
+                return;
+            };
+            let saved = st.clone();
+            out.extend_from_slice(b"q\n");
+            if real {
+                self.glyphs_as(out, st, &letters, true);
+            } else if let Some(at) = &outlines_clip {
+                path_ops(out, at);
+                out.extend_from_slice(b"W n\n");
+            }
+            // Written a hundred times larger and scaled back, so the coordinates' one decimal is
+            // a thousandth of a pixel: a close hatch's lines stay evenly spaced.
+            if let Some(lines) = lines.transform(Transform::from_scale(100.0, 100.0)) {
+                let stroke = Stroke { width: h.stroke_width() * 100.0, ..Stroke::default() };
+                self.stroke(out, st, &lines, run.color, &stroke, run.transform.pre_scale(0.01, 0.01));
+            }
+            out.extend_from_slice(b"Q\n");
+            *st = saved;
+            if let (Some(o), Some(path)) = (run.drawn_outline(), &path) {
+                self.stroke(out, st, path, o.color, &GlyphRun::halo_stroke(o.width), run.transform);
+            }
+            return;
+        }
+        // An outline (#3459): over filled letters, their glyphs' outlines stroked as a path over the
+        // text, which stays text, as a PNG strokes the whole line after filling it. (Mode 2 would
+        // fill and stroke each glyph in turn, so a letter's fill could cover the outline of the one
+        // before, and paints the two as a knockout group, so a translucent outline's inner half
+        // would show the page, not the fill.) Without a fill, in an embedded face, the text's own
+        // stroke (mode 1), so it stays text; in outlines, the path alone.
+        let outline = run.drawn_outline();
+        if let Some(o) = outline
+            && (!self.fonts.is_real(run.font) || o.fill)
+        {
+            if o.fill {
+                let filled = GlyphRun { outline: None, glyphs: run.glyphs.clone(), ..*run };
+                self.glyphs(out, st, &filled);
+            }
+            // A run of spaces has no outline to stroke, but is still set as text above, so copied
+            // text keeps it.
+            if let Some(path) = run.outline() {
+                self.stroke(out, st, &path, o.color, &GlyphRun::halo_stroke(o.width), run.transform);
+            }
+            return;
+        }
         let mut placed = Vec::with_capacity(run.glyphs.len());
         for g in &run.glyphs {
             if let Some(p) = self.fonts.place(self.doc, run.font, g.id, g.ch) {
@@ -280,7 +350,17 @@ impl Writer<'_> {
         if placed.is_empty() {
             return;
         }
-        self.alpha(out, st, run.color.alpha());
+        match outline {
+            Some(o) => {
+                // Letters without a fill: only the outline's alpha.
+                self.alphas(out, st, 1.0, o.color.alpha());
+                let t = run.transform;
+                let scale = (t.sx * t.sy - t.kx * t.ky).abs().sqrt();
+                set_color(out, &mut st.stroke, o.color, "RG");
+                stroke_state(out, st, &GlyphRun::halo_stroke(o.width * scale));
+            }
+            None => self.alpha(out, st, run.color.alpha()),
+        }
         set_color(out, &mut st.fill, run.color, "rg");
         if let Some(w) = halo {
             // A text's stroke is in user space, not the text matrix's: the run's scale applied.
@@ -297,8 +377,15 @@ impl Writer<'_> {
             out.extend_from_slice(b"/Artifact BMC\n");
         }
         out.extend_from_slice(b"BT\n");
-        if halo.is_some() {
-            out.extend_from_slice(b"2 Tr\n");
+        // (A halo's copy is never outlined: it is drawn apart, under the text.)
+        let mode: Option<&[u8]> = match (halo, outline) {
+            _ if clip => Some(b"7 Tr\n"),
+            (Some(_), _) => Some(b"2 Tr\n"),
+            (None, Some(_)) => Some(b"1 Tr\n"),
+            (None, None) => None,
+        };
+        if let Some(mode) = mode {
+            out.extend_from_slice(mode);
         }
         // Glyph space is y up: flipped into the run's y-down space.
         write_matrix(out, run.transform.pre_scale(1.0, -1.0));
@@ -326,12 +413,12 @@ impl Writer<'_> {
             let _ = if p.wide { write!(out, "<{:04X}>", p.code) } else { write!(out, "<{:02X}>", p.code) };
             pen = x + p.advance * size;
         }
-        // (The rendering mode is text state, kept past ET: set back for the text that follows.)
-        out.extend_from_slice(b"] TJ\n");
-        if halo.is_some() {
+        // (The rendering mode is text state, kept past ET: set back for the text that follows,
+        // after ET, as a reader such as PDFium takes the mode at ET for a clip's.)
+        out.extend_from_slice(b"] TJ\nET\n");
+        if mode.is_some() {
             out.extend_from_slice(b"0 Tr\n");
         }
-        out.extend_from_slice(b"ET\n");
         if decorative {
             out.extend_from_slice(b"EMC\n");
         }
@@ -396,14 +483,14 @@ impl Writer<'_> {
     }
 
     /// Writes a group inside its clip, moved by its transform: as a transparency group when it has
-    /// an opacity or a blend mode, else straight into the content. A layer's items are marked as
+    /// an opacity or a blend mode, or its items blend with each other, else straight into the content. A layer's items are marked as
     /// its optional content group's (#1815). The layers inside a group that only clips and moves
     /// (a map frame's map layers and labels) are marked outside its clip, each run of its items
     /// clipped and moved on its own, which draws the same: a vector editor can't put a layer
     /// inside a clipping group, so it would flatten them.
     fn group(&mut self, out: &mut Vec<u8>, st: &mut State, g: &Group) {
         let outer = self.open_layer(out, g);
-        let composite = g.opacity < 0.999 || g.blend != Blend::Normal;
+        let composite = g.opacity < 0.999 || g.blend != Blend::Normal || g.isolated;
         let is_layer = |i: &Item| matches!(i, Item::Group(c) if c.layer.is_some());
         if self.layers.on && !composite && g.items.iter().any(is_layer) {
             for run in g.items.chunk_by(|a, b| !is_layer(a) && !is_layer(b)) {
@@ -431,6 +518,10 @@ impl Writer<'_> {
     /// Writes what `f` writes inside `g`'s clip, moved by its transform; nothing when the
     /// transform folds it flat.
     fn clipped(&mut self, out: &mut Vec<u8>, st: &mut State, g: &Group, f: impl FnOnce(&mut Self, &mut Vec<u8>, &mut State)) {
+        // Nothing more is written once a write was refused, the clip (one for each layer) included.
+        if self.doc.refused() {
+            return;
+        }
         let saved = st.clone();
         out.extend_from_slice(b"q\n");
         if let Some(clip) = &g.clip {
@@ -454,10 +545,13 @@ impl Writer<'_> {
         let form = self.doc.reserve();
         let mut inner = Vec::new();
         self.items(&mut inner, &mut State::default(), &g.items);
-        // Room for anything the group's items can draw, in their own space: the page seen
-        // through every transform above the group is not known here.
+        // As far as the group's items reach, in their own space (a reader may keep a picture that
+        // large for each of many thousands of features), else room for anything they can draw: the
+        // page seen through every transform above the group is not known here.
+        let bbox = crate::vector::reach(&g.items, Transform::identity())
+            .map_or("-1000000 -1000000 1000000 1000000".to_string(), |r| [r.left(), r.top(), r.right(), r.bottom()].map(fnum).join(" "));
         let dict = format!(
-            "/Type /XObject /Subtype /Form /BBox [-1000000 -1000000 1000000 1000000] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources {} 0 R",
+            "/Type /XObject /Subtype /Form /BBox [{bbox}] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources {} 0 R",
             self.resources
         );
         self.doc.stream(form, &dict, &inner, false);
@@ -505,9 +599,13 @@ impl Writer<'_> {
 
     /// Sets the fill and stroke alpha to `a` where it isn't already.
     fn alpha(&mut self, out: &mut Vec<u8>, st: &mut State, a: f32) {
-        let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 };
-        let v = fnum(a);
-        let gs = self.res.state(format!("/ca {v} /CA {v}"));
+        self.alphas(out, st, a, a);
+    }
+
+    /// Sets the fill's alpha to `fill` and the stroke's to `stroke`, as [`Self::alpha`] sets both.
+    fn alphas(&mut self, out: &mut Vec<u8>, st: &mut State, fill: f32, stroke: f32) {
+        let held = |a: f32| fnum(if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 });
+        let gs = self.res.state(format!("/ca {} /CA {}", held(fill), held(stroke)));
         if st.gs != Some(gs) {
             let _ = writeln!(out, "/G{gs} gs");
             st.gs = Some(gs);
@@ -705,13 +803,18 @@ fn function(stops: &[(f32, Color)], alpha: bool) -> String {
     format!("<< /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{}] /Encode [{encode}] >>", pieces.join(" "), bounds.join(" "))
 }
 
-/// The PDF name of a blend mode.
+/// The PDF name of a blend mode. PDF has none that sums colours: Screen is the nearest, and
+/// can be darker ([`super::say_additive`] says so).
 fn blend_name(b: Blend) -> &'static str {
     match b {
         Blend::Normal => "Normal",
         Blend::Multiply => "Multiply",
-        Blend::Screen => "Screen",
+        Blend::Screen | Blend::Add => "Screen",
         Blend::Overlay => "Overlay",
+        Blend::SoftLight => "SoftLight",
+        Blend::HardLight => "HardLight",
+        Blend::Color => "Color",
+        Blend::Luminosity => "Luminosity",
         Blend::Darken => "Darken",
         Blend::Lighten => "Lighten",
         Blend::Difference => "Difference",
@@ -784,6 +887,8 @@ mod tests {
             glyphs,
             halo: None,
             decorative: false,
+            outline: None,
+            hatch: None,
         });
         let mut pic = Pixmap::new(4, 4).unwrap();
         pic.fill(Color::from_rgba8(0, 160, 0, 200));
@@ -807,6 +912,41 @@ mod tests {
         d.fill(rect(0.0, 170.0, 190.0, 120.0), Brush::Solid(Color::from_rgba8(250, 220, 0, 255)), FillRule::Winding, Transform::identity());
         d.end_group();
         d
+    }
+
+    /// Cancel stops a document at the next of its items it looks at, and it is no file then (#2008).
+    #[test]
+    fn a_cancelled_document_is_an_error() {
+        /// Cancelled at look number `.1`, from 0.
+        struct After(std::sync::atomic::AtomicU32, u32);
+        impl rustgis_data::progress::Probe for After {
+            fn cancelled(&self) -> bool {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.1
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let mut d = Drawing::new(100.0, 100.0);
+        for i in 0..1000 {
+            d.fill(rect(i as f32 / 10.0, 0.0, 1.0, 9.0), Brush::Solid(Color::BLACK), FillRule::Winding, Transform::identity());
+        }
+        let pages = [Page::drawing(d, 100.0, 100.0)];
+        let limit = rustgis_data::capped::Limit::none();
+        let whole = crate::pdf::write_within(&pages, "Lines", &limit).unwrap();
+        let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(After(0.into(), 2))));
+        let e = crate::pdf::write_within(&pages, "Lines", &limit).unwrap_err().to_string();
+        assert!(!whole.is_empty() && e.contains("cancelled"), "{e}");
+        assert!(crate::pdf::write(&pages, "Lines").is_empty(), "nor part of one");
+
+        // A stream looks for itself, however few items were asked about since the last look.
+        let _guard = rustgis_data::progress::install(Some(std::sync::Arc::new(After(0.into(), 1))));
+        let mut out = Vec::new();
+        let mut doc = crate::pdf::Doc::new(&mut out);
+        let id = doc.reserve();
+        assert!(!doc.refused() && !doc.refused());
+        doc.stream(id, "", &[b' '; 1000], false);
+        drop(doc);
+        assert!(!String::from_utf8_lossy(&out).contains("stream"));
     }
 
     #[test]
@@ -877,6 +1017,8 @@ mod tests {
             glyphs,
             halo: None,
             decorative: false,
+            outline: None,
+            hatch: None,
         });
         let objs = objects(&write(&[Page::drawing(d, 10.0, 10.0)], ""));
         let content = objs.iter().map(|o| String::from_utf8_lossy(&o.1).into_owned()).find(|c| c.contains("TJ")).unwrap();

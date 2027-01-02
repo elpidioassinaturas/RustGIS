@@ -41,7 +41,7 @@ pub struct Forms {
     pub contingent_name: String,
     pub contingent_combos: String,
     pub rel_name: String,
-    pub expression: String,
+    pub rule_expression: String,
     pub calc: bool,
     pub fields: String,
     pub rel_origin: String,
@@ -86,7 +86,11 @@ fn run(app: &mut RustGisApp, id: &str, p: Value) -> Option<Value> {
 fn message(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if let Some((m, err)) = &app.forms.message {
         let color = if *err { egui::Color32::from_rgb(0xC0, 0x30, 0x30) } else { t.text_dim };
-        ui.label(egui::RichText::new(m.as_str()).color(color).small());
+        if *err {
+            crate::diagnosticlog::error_line(ui, m, |text| text.color(color).small());
+        } else {
+            ui.label(egui::RichText::new(m.as_str()).color(color).small());
+        }
     }
 }
 
@@ -94,21 +98,25 @@ fn layer_names(app: &RustGisApp, pred: impl Fn(&rustgis_engine::map::Layer) -> b
     app.session.map().layers.iter().filter(|l| pred(l)).map(|l| l.name.clone()).collect()
 }
 
-fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) {
+/// A box choosing `value` from `options`, named `name` for its tooltip and screen readers.
+fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) -> egui::Response {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(value.as_str())
-        .width(170.0)
+        .selected_text(crate::i18n::shaped(value))
+        .width(crate::widgets::fit(ui, 170.0))
         .show_ui(ui, |ui| {
             for o in options {
-                ui.selectable_value(value, o.clone(), o.as_str());
+                ui.selectable_value(value, o.clone(), crate::i18n::shaped(o));
             }
         })
         .response
-        .on_hover_text(tl!(name));
+        .on_hover_text(tl!(name))
 }
 
 pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     crate::shapeconvert::panel(app, ui);
+    if matches!(app.session.tool, rustgis_engine::Tool::Circle | rustgis_engine::Tool::RotatedBox) {
+        ui.collapsing(tl!("New shape grid"), |ui| crate::annotation::grid_controls(app, ui));
+    }
     crate::boxedit::panel(app, ui);
     crate::circleedit::panel(app, ui);
     message(app, ui, t);
@@ -241,13 +249,14 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let defaults: serde_json::Map<String, Value> = l
                     .selection
                     .first()
-                    .and_then(|r| l.dataset.features.get(*r))
+                    .and_then(|r| l.dataset.features.row(*r))
                     .map(|f| {
                         l.dataset
                             .fields
                             .iter()
-                            .zip(&f.attrs)
-                            .filter(|(_, v)| !v.is_null())
+                            .zip(f.values())
+                            // A template can't use a joined field (#4161).
+                            .filter(|(fd, v)| !v.is_null() && l.joined_by(&fd.name).is_none())
                             .map(|(fd, v)| (fd.name.clone(), v.to_json()))
                             .collect()
                     })
@@ -267,7 +276,16 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if ui.checkbox(&mut on, tl!("On")).changed() {
             run(app, "edit.snapping", json!({"on": on}));
         }
-        for (label, key, v) in [("Vertex", "vertex", sn.vertex), ("Edge", "edge", sn.edge), ("End", "end", sn.end)] {
+        for (label, key, v) in [
+            ("Vertex", "vertex", sn.vertex),
+            ("Edge", "edge", sn.edge),
+            ("End", "end", sn.end),
+            ("Midpoint", "midpoint", sn.midpoint),
+            ("Intersection", "intersection", sn.intersection),
+            ("Circle Center", "center", sn.center),
+            ("Quadrant", "quadrant", sn.quadrant),
+            ("Centroid", "geometricCenter", sn.geometric_center),
+        ] {
             let mut x = v;
             if ui.checkbox(&mut x, tl!(label)).changed() {
                 run(app, "edit.snapping", json!({"on": sn.enabled, key: x}));
@@ -332,7 +350,7 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let rules = app.session.map().editing.topology.clone();
     for (i, r) in rules.iter().enumerate() {
         ui.horizontal(|ui| {
-            ui.label(format!("{} · {}", tl!(r.label()), r.layer()));
+            ui.label(crate::i18n::shaped(&format!("{} · {}", tl_raw!(r.label()), r.layer())));
             if ui.small_button("×").clicked() {
                 run(app, "topology.rules", json!({"remove": i}));
             }
@@ -368,12 +386,16 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let rows: Vec<String> = e.rows.iter().map(|r| r.to_string()).collect();
                 let text = format!(
                     "{} · {} {}",
-                    tl!(&e.rule),
+                    tl_raw!(&e.rule),
                     e.layer,
                     if rows.is_empty() { String::new() } else { format!("#{}", rows.join(", #")) }
                 );
-                if ui.link(text).on_hover_text(tl!("Zoom to the error")).clicked() {
-                    let _ = app.run("map.goToXY", json!({"lon": e.lon, "lat": e.lat}));
+                if ui.link(crate::i18n::shaped(&text)).on_hover_text(tl!("Zoom to the error")).clicked() {
+                    // An issue at a place that can't be given in longitude/latitude has none
+                    // (NaN): its features are selected, with no zoom.
+                    if e.lon.is_finite() && e.lat.is_finite() {
+                        let _ = app.run("map.goToXY", json!({"lon": e.lon, "lat": e.lat}));
+                    }
                     if let Some(l) = app.session.map().layer_by_name(&e.layer).map(|l| l.id)
                         && !e.rows.is_empty()
                     {
@@ -405,13 +427,70 @@ pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
+/// Set Domain: a bound that is typed but isn't a number is named, not sent as missing (#5841).
+fn set_domain(app: &mut RustGisApp) {
+    let field = app.forms.field.clone();
+    // Read the bounds first: one that can't be read is named even beside coded values.
+    let (lo, hi) = (app.forms.min.clone(), app.forms.max.clone());
+    let mut bounds = [None, None];
+    for (bound, (text, what)) in bounds.iter_mut().zip([(lo, "min"), (hi, "max")]) {
+        if !text.trim().is_empty() {
+            let Some(v) = number(app, &text, what) else { return };
+            *bound = Some(v);
+        }
+    }
+    let p = if app.forms.coded.trim().is_empty() {
+        let [min, max] = bounds;
+        json!({"field": field, "min": min, "max": max})
+    } else {
+        // The command takes one or the other, and would leave the range out without a word.
+        if bounds.iter().any(Option::is_some) {
+            app.forms.message = Some((tl!("give coded values, or min and max, not both").to_string(), true));
+            return;
+        }
+        let coded: Vec<Value> = app
+            .forms
+            .coded
+            .lines()
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| {
+                let (c, d) = x.split_once('=').unwrap_or((x, x));
+                json!([c.trim(), d.trim()])
+            })
+            .collect();
+        json!({"field": field, "coded": coded})
+    };
+    run(app, "data.domain", p);
+}
+
+/// Set Subtypes: a line that can't be read is named and nothing is set, rather than left out (#5841).
+fn set_subtypes(app: &mut RustGisApp) {
+    let mut subs = Vec::new();
+    for line in app.forms.subtype_list.lines().filter(|x| !x.trim().is_empty()) {
+        let read = line.split_once('=').and_then(|(c, n)| Some((c.trim().parse::<i64>().ok()?, n.trim())));
+        let Some((code, name)) = read else {
+            // A pasted line can be any length; its start is enough to find it.
+            let mut chars = line.trim().chars();
+            let mut shown: String = chars.by_ref().take(60).collect();
+            if chars.next().is_some() {
+                shown.push('…');
+            }
+            let said = crate::i18n::fmt("'{line}' isn't code=name with a whole number as the code", &[("line", &shown)]);
+            app.forms.message = Some((said, true));
+            return;
+        };
+        subs.push(json!({"code": code, "name": name}));
+    }
+    run(app, "data.subtypes", json!({"field": app.forms.subtype_field, "subtypes": subs}));
+}
+
 pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     message(app, ui, t);
     let Some(l) = app.session.active_layer.and_then(|id| app.session.map().layer(id)).filter(|l| !l.is_raster()).cloned() else {
         ui.label(egui::RichText::new(tl!("Select a feature layer in the Layers pane")).weak());
         return;
     };
-    ui.label(egui::RichText::new(&l.name).font(semibold(13.0)));
+    ui.label(egui::RichText::new(crate::i18n::shaped(&l.name)).font(semibold(13.0)));
     let fields: Vec<String> = l.dataset.fields.iter().map(|f| f.name.clone()).collect();
 
     heading(ui, "Domains");
@@ -439,23 +518,7 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .desired_width(f32::INFINITY),
     );
     if ui.button(tl!("Set Domain")).clicked() {
-        let field = app.forms.field.clone();
-        let p = if app.forms.coded.trim().is_empty() {
-            json!({"field": field, "min": app.forms.min.trim().parse::<f64>().ok(), "max": app.forms.max.trim().parse::<f64>().ok()})
-        } else {
-            let coded: Vec<Value> = app
-                .forms
-                .coded
-                .lines()
-                .filter(|x| !x.trim().is_empty())
-                .map(|x| {
-                    let (c, d) = x.split_once('=').unwrap_or((x, x));
-                    json!([c.trim(), d.trim()])
-                })
-                .collect();
-            json!({"field": field, "coded": coded})
-        };
-        run(app, "data.domain", p);
+        set_domain(app);
     }
 
     heading(ui, "Subtypes");
@@ -473,16 +536,7 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.horizontal(|ui| {
         combo(ui, "sub_field", "Field", &mut app.forms.subtype_field, &ints);
         if ui.button(tl!("Set Subtypes")).on_hover_text(tl!("One per line: code=name")).clicked() {
-            let subs: Vec<Value> = app
-                .forms
-                .subtype_list
-                .lines()
-                .filter_map(|x| {
-                    let (c, n) = x.split_once('=')?;
-                    Some(json!({"code": c.trim().parse::<i64>().ok()?, "name": n.trim()}))
-                })
-                .collect();
-            run(app, "data.subtypes", json!({"field": app.forms.subtype_field, "subtypes": subs}));
+            set_subtypes(app);
         }
     });
     ui.add(
@@ -512,13 +566,20 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     });
     ui.horizontal(|ui| {
         let hint = if app.forms.calc { tl!("field * 2, 'text', a + b") } else { tl!("SQL that must be true, e.g. pop > 0") };
-        ui.add(egui::TextEdit::singleline(&mut app.forms.expression).hint_text(hint).desired_width(190.0));
+        // Suggestions from the layer's fields (#1240).
+        let _ = crate::exprcomplete::expr_edit(
+            ui,
+            egui::Id::unique("rule_expression"),
+            &mut app.forms.rule_expression,
+            Some(&l.dataset),
+            |e| e.hint_text(hint).desired_width(190.0),
+        );
         if ui.button(tl!("Add")).clicked() {
             let kind = if app.forms.calc { "calculation" } else { "constraint" };
             run(
                 app,
                 "data.attributeRule",
-                json!({"name": app.forms.rule_name, "kind": kind, "field": app.forms.calc_field, "expression": app.forms.expression}),
+                json!({"name": app.forms.rule_name, "kind": kind, "field": app.forms.calc_field, "expression": app.forms.rule_expression}),
             );
         }
     });
@@ -585,7 +646,11 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     for r in &rels {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("{}: {}.{} → {}.{}", r.name, r.origin, r.origin_key, r.destination, r.destination_key)).small(),
+                egui::RichText::new(crate::i18n::shaped(&format!(
+                    "{}: {}.{} → {}.{}",
+                    r.name, r.origin, r.origin_key, r.destination, r.destination_key
+                )))
+                .small(),
             );
             if ui.small_button(tl!("Select Related")).clicked() {
                 run(app, "data.related", json!({"name": r.name}));
@@ -600,13 +665,18 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         app.session.map().layer_by_name(n).map(|l| l.dataset.fields.iter().map(|f| f.name.clone()).collect()).unwrap_or_default()
     };
     let (of, df) = (fields_of(app, &app.forms.rel_origin), fields_of(app, &app.forms.rel_dest));
+    // A row each: two boxes side by side don't fit a narrow pane.
     egui::Grid::new("rel").num_columns(2).spacing(vec2(6.0, 4.0)).show(ui, |ui| {
-        combo(ui, "rel_o", "Origin", &mut app.forms.rel_origin, &layers);
-        combo(ui, "rel_ok", "Origin key", &mut app.forms.rel_origin_key, &of);
-        ui.end_row();
-        combo(ui, "rel_d", "Destination", &mut app.forms.rel_dest, &layers);
-        combo(ui, "rel_dk", "Destination key", &mut app.forms.rel_dest_key, &df);
-        ui.end_row();
+        for (id, name, value, options) in [
+            ("rel_o", "Origin", &mut app.forms.rel_origin, &layers),
+            ("rel_ok", "Origin key", &mut app.forms.rel_origin_key, &of),
+            ("rel_d", "Destination", &mut app.forms.rel_dest, &layers),
+            ("rel_dk", "Destination key", &mut app.forms.rel_dest_key, &df),
+        ] {
+            let label = ui.label(tl!(name));
+            combo(ui, id, name, value, options).labelled_by(label.id);
+            ui.end_row();
+        }
     });
     ui.add(egui::TextEdit::singleline(&mut app.forms.rel_name).hint_text(tl!("Relationship name")).desired_width(180.0));
     if ui.button(tl!("Relate")).clicked() {
@@ -620,5 +690,96 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             "data.relate",
             json!({"name": name, "origin": app.forms.rel_origin, "originKey": app.forms.rel_origin_key, "destination": app.forms.rel_dest, "destinationKey": app.forms.rel_dest_key}),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable as _;
+
+    /// Clicks `button` of the Data Design pane for the Cities layer, with the boxes as `fill` leaves them.
+    fn click(button: &str, fill: impl FnOnce(&mut RustGisApp)) -> RustGisApp {
+        let mut app = RustGisApp::with_sample();
+        app.session.active_layer = app.session.map().layer_by_name("Cities").map(|l| l.id);
+        fill(&mut app);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 900.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                design(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label(button).click();
+        h.run();
+        h.into_state()
+    }
+
+    fn design_of(app: &RustGisApp) -> &rustgis_engine::map::design::Design {
+        &app.session.map().layer_by_name("Cities").unwrap().design
+    }
+
+    /// #5841: a box Set Domain can't read is named, not sent as missing.
+    #[test]
+    fn set_domain_names_the_bound_it_cant_read() {
+        for (min, max, what) in [("0", "40,000,000", "max"), ("1,000", "5", "min"), ("0", "inf", "max")] {
+            let app = click("Set Domain", |app| {
+                (app.forms.field, app.forms.min, app.forms.max) = ("pop_max".into(), min.into(), max.into());
+            });
+            assert_eq!(app.forms.message, Some((format!("{what} must be a number"), true)), "{min} to {max}");
+            assert!(design_of(&app).domains.is_empty());
+        }
+        let app = click("Set Domain", |app| {
+            (app.forms.field, app.forms.min, app.forms.max) = ("pop_max".into(), " 0 ".into(), "40000000".into());
+        });
+        assert_eq!(app.forms.message, None);
+        assert_eq!(design_of(&app).domains.len(), 1);
+        // Coded values don't hide a bound that can't be read.
+        let app = click("Set Domain", |app| {
+            (app.forms.field, app.forms.max) = ("name".into(), "40,000,000".into());
+            app.forms.coded = "a=A".into();
+        });
+        assert_eq!(app.forms.message, Some(("max must be a number".into(), true)));
+        assert!(design_of(&app).domains.is_empty());
+        // Nor is one that can be read left unused: a domain is coded values or a range.
+        for (min, max) in [("0", ""), ("", "5"), ("0", "5")] {
+            let app = click("Set Domain", |app| {
+                (app.forms.field, app.forms.min, app.forms.max) = ("name".into(), min.into(), max.into());
+                app.forms.coded = "a=A".into();
+            });
+            let said = "give coded values, or min and max, not both";
+            assert_eq!(app.forms.message, Some((said.into(), true)), "{min:?} to {max:?}");
+            assert!(design_of(&app).domains.is_empty());
+        }
+    }
+
+    /// #5841: a line Set Subtypes can't read is named, and none of the lines is set.
+    #[test]
+    fn set_subtypes_names_the_line_it_cant_read() {
+        for bad in ["abc=Small", "2 Small", "1.5=Small"] {
+            let app = click("Set Subtypes", |app| {
+                (app.forms.subtype_field, app.forms.subtype_list) = ("pop_max".into(), format!("1=Big\n{bad}"));
+            });
+            let said = format!("'{bad}' isn't code=name with a whole number as the code");
+            assert_eq!(app.forms.message, Some((said, true)));
+            assert!(design_of(&app).subtypes.is_none());
+        }
+        // A long line is shown cut, and says that it is.
+        let app = click("Set Subtypes", |app| {
+            (app.forms.subtype_field, app.forms.subtype_list) = ("pop_max".into(), "x".repeat(61));
+        });
+        let said = format!("'{}…' isn't code=name with a whole number as the code", "x".repeat(60));
+        assert_eq!(app.forms.message, Some((said, true)));
+        let app = click("Set Subtypes", |app| {
+            (app.forms.subtype_field, app.forms.subtype_list) = ("pop_max".into(), "1=Big\n\n 2 = Small \n".into());
+        });
+        assert_eq!(app.forms.message, None);
+        assert_eq!(design_of(&app).subtypes.as_ref().map(|s| s.subtypes.len()), Some(2));
     }
 }

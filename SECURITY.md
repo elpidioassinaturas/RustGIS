@@ -48,6 +48,15 @@ imported-item scopes. The authority of `ui.*` RUN messages from embedding pages 
 separate, unresolved boundary; engine approval checks do not establish authorization for those
 UI messages.
 
+A self-hosting page can supply the web app's file Open and Save through `window.rustgisHost`
+([how](docs/installation.md#let-the-hosting-page-open-and-save-files)). Only script in the
+app's own origin can define it, so it grants an embedding page of another origin nothing. Its
+command handle (and the web addresses a host `pick` returns) is limited to adding a web
+address as data and opening a project by its address. Under `?embed` the object is ignored
+altogether (`pick`, `save` and `onReady`), so nothing a page defines there can add a web address
+or open a project: the embedding page's messages stay the only way in, and a notice says when
+the page's `rustgisHost` has any of them as a function.
+
 ## What counts as a security problem
 
 RustGIS makes promises about what untrusted plugins, files, agents and web pages can do. A way
@@ -57,8 +66,8 @@ around one of them is a security problem:
   permissions it was granted, or escaping its sandbox; a plugin installing or running despite the
   registry blocklist or a hash mismatch. See [Plugins › Safety](docs/plugins.md#safety).
 - **Agents**: anything reaching the MCP relay or MCP over HTTP without its token, or from another
-  host or a web page; the AI Assistant running a file, network or plugin command without the
-  user's approval. See [MCP](docs/mcp.md) and the [AI Assistant](docs/user-guide/assistant.md).
+  host or a web page; an assistant or agent running a RustGIS command outside its
+  [access level](docs/user-guide/assistant.md#access) without approval, or widening that level itself. See [MCP](docs/mcp.md) and the [AI Assistant](docs/user-guide/assistant.md).
 - **Credentials**: passwords, keys or tokens written to the audit log, other logs, project files
   or exports, or stored outside the OS keychain where the docs say they're kept there.
 - **Files and links**: opening a data file, project, style, package or URL that runs code,
@@ -75,8 +84,7 @@ Report these as ordinary [issues](https://github.com/opengeos/RustGIS/issues):
   than that. These are bugs we fix, and the regression tests keep them fixed.
 - Anything a plugin marked *Not sandboxed* (a process plugin: a Python script or a native
   program) does: it runs with your rights, and the install prompt says so.
-- Anything a holder of the MCP token does, after the user approves it, or with approval turned off
-  (**Approve agents' actions without asking**, or the MCP server's `--yes`): whoever holds the
-  token or approves the action can do what an agent can.
+- Actions you approved for an agent, or actions its configured access level permits. An outside
+  agent's own shell, files and web access follow that agent's permissions.
 - Data sent to a service you configured (an AI provider, a geocoder, a tile or database server),
   as described in [Privacy](docs/privacy.md).

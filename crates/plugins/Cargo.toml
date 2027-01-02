@@ -9,6 +9,7 @@ description = "RustGIS L3: plugins as sandboxed WebAssembly modules (commands an
 workspace = true
 
 [dependencies]
+rustgis-geom = { workspace = true }
 rustgis-data = { workspace = true }
 rustgis-analysis = { workspace = true }
 serde = { workspace = true }
@@ -40,4 +41,6 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 testing = ["dep:wat"]
 
 [dev-dependencies]
+# A layer's rows as a slice, for tests written before they became columns (#2431).
+rustgis-data = { workspace = true, features = ["row-slice"] }
 wat = "1"

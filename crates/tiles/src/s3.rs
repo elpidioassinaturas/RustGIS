@@ -91,6 +91,14 @@ impl Registry {
         self.connections.iter().filter(|c| !self.is_saved(&c.name))
     }
 
+    /// Whether putting `next` (none to disconnect) under `name` starts, replaces or ends a login
+    /// that signs, or an endpoint: what was read before is then to be forgotten
+    /// ([`login_changed`]).
+    fn changes_login(&self, name: &str, next: Option<&Connection>) -> bool {
+        let old = self.connections.iter().find(|c| c.name == name);
+        old != next && [old, next].into_iter().flatten().any(|c| c.credentials.is_some() || c.endpoint.is_some())
+    }
+
     fn drop_name(&mut self, name: &str) {
         self.connections.retain(|c| c.name != name);
         self.saved.retain(|s| s.name != name);
@@ -157,6 +165,7 @@ pub fn connect(c: Connection) -> Result<(), String> {
     if reg.connections.len() - replaced >= MAX_CONNECTIONS {
         return Err(format!("up to {MAX_CONNECTIONS} connections"));
     }
+    let changed = reg.changes_login(&c.name, Some(&c));
     // A saved connection's login replaced by an ordinary one of its name is no longer a saved
     // login: addresses bound to it find no connection until it logs in again.
     reg.drop_name(&c.name);
@@ -164,7 +173,18 @@ pub fn connect(c: Connection) -> Result<(), String> {
     // through another endpoint or with other keys) aren't the new one's.
     granted().retain(|(n, _)| n != &c.name);
     reg.connections.push(c);
+    drop(reg);
+    login_changed(changed);
     Ok(())
+}
+
+/// Forgets what was read before a signing login or an endpoint started, changed or ended: the
+/// cache is keyed by address, so it would answer the same addresses (a refusal too) without
+/// asking with the keys, or at the endpoint, there are now. Reads under way aren't kept either. Called without the registry's lock.
+fn login_changed(changed: bool) {
+    if changed {
+        crate::cache::sign_out();
+    }
 }
 
 /// A runtime token for a saved connection's login in one session: 16 lower-case hexadecimal
@@ -212,16 +232,20 @@ pub fn connect_saved(c: Connection, binding: &str, id: &str) -> Result<(), Strin
         .filter(|s| reg.connections.iter().any(|o| o.name == s.name && o.endpoint == c.endpoint))
         .map(|s| s.grants.clone())
         .unwrap_or_default();
+    let mut changed = reg.changes_login(&c.name, Some(&c));
     reg.drop_name(&c.name);
     // This binding's earlier live connection, under another name (a renamed saved connection).
     let moved: Vec<String> = reg.saved.iter().filter(|s| s.binding == binding).map(|s| s.name.clone()).collect();
     for name in moved {
+        changed |= reg.changes_login(&name, None);
         reg.drop_name(&name);
         granted().retain(|(n, _)| *n != name);
     }
     granted().retain(|(n, _)| n != &c.name);
     reg.saved.push(Saved { binding: binding.to_string(), id: id.to_string(), name: c.name.clone(), grants: kept });
     reg.connections.push(c);
+    drop(reg);
+    login_changed(changed);
     Ok(())
 }
 
@@ -251,9 +275,13 @@ pub fn grant_saved(binding: &str, bucket: &str) -> Result<(), String> {
 pub fn disconnect(name: &str) -> bool {
     let mut reg = lock();
     let before = reg.connections.len();
+    let changed = reg.changes_login(name, None);
     reg.drop_name(name);
     granted().retain(|(n, _)| n != name);
-    reg.connections.len() != before
+    let dropped = reg.connections.len() != before;
+    drop(reg);
+    login_changed(changed);
+    dropped
 }
 
 /// Shares the existing bucket grants between requests and pure identity snapshots.
@@ -417,6 +445,20 @@ pub fn anonymous(url: &str) -> String {
     format!("{ANONYMOUS}{url}")
 }
 
+/// `url` read anonymously, wrapped in [`ANONYMOUS`] once: an address already wrapped is kept as
+/// it is, and so is a file on this computer, which no login reaches and whose readers don't see
+/// through the wrapper.
+pub fn anonymous_once(url: &str) -> String {
+    if split_anonymous(url).1 || is_local_path(url) { url.to_string() } else { anonymous(url) }
+}
+
+/// Whether `url` names a file on this computer: no scheme (`https://`, `s3://`, or a wrapper
+/// holding one), or `file://`.
+pub fn is_local_path(url: &str) -> bool {
+    let u = url.trim_start();
+    !u.contains("://") || u.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("file://"))
+}
+
 /// Splits off [`ANONYMOUS`]: the address, and whether it is read anonymously.
 pub fn split_anonymous(url: &str) -> (&str, bool) {
     match url.strip_prefix(ANONYMOUS) {
@@ -461,6 +503,20 @@ pub fn public_url(url: &str, region: Option<&str>) -> Result<String, String> {
     Ok(object_url(&bucket, &key, at.as_ref()))
 }
 
+/// Whether `r` has the form of an AWS region code (a two- to four-letter area such as `eusc`, lowercase words, and a
+/// 1-2 digit number, such as `us-east-1`, `ap-southeast-2`, or `us-gov-west-1`).
+pub fn valid_aws_region(r: &str) -> bool {
+    let parts: Vec<&str> = r.split('-').collect();
+    let Some((number, words)) = parts.split_last() else { return false };
+    let word = |w: &&str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase());
+    r.len() <= 30
+        && words.len() >= 2
+        && words.first().is_some_and(|a| (2..=4).contains(&a.len()))
+        && words.iter().all(word)
+        && (1..=2).contains(&number.len())
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The region an S3 refusal says a bucket is in, when it was asked at the wrong endpoint: a bucket
 /// in a region AWS opts in (af-south-1, Digital Earth Africa's) asked at the global endpoint
 /// ("The af-south-1 location constraint is incompatible…"), or an endpoint named in a redirect
@@ -470,16 +526,7 @@ pub fn public_url(url: &str, region: Option<&str>) -> Result<String, String> {
 pub fn region_in(text: &str) -> Option<String> {
     let region = |r: &str| {
         let r = r.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        let parts: Vec<&str> = r.split('-').collect();
-        let (number, words) = parts.split_last()?;
-        let word = |w: &&str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase());
-        (r.len() <= 30
-            && words.len() >= 2
-            && words.first().is_some_and(|a| a.len() == 2)
-            && words.iter().all(word)
-            && (1..=2).contains(&number.len())
-            && number.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| r.to_string())
+        valid_aws_region(r).then(|| r.to_string())
     };
     let constraint = text.split_once(" location constraint").and_then(|(before, _)| before.rsplit(' ').next()).and_then(region);
     constraint.or_else(|| text.split(".s3.").skip(1).find_map(|after| after.split_once(".amazonaws.com").and_then(|(r, _)| region(r))))
@@ -490,21 +537,35 @@ pub fn region_in(text: &str) -> Option<String> {
 /// global endpoint, else the bucket's region, when AWS
 /// answers that the bucket is in a region the global endpoint doesn't reach. A bucket that refuses
 /// anonymous reads (a private or requester-pays one, such as Landsat's) is refused, naming it.
-pub fn public_region(url: &str, probe: impl Fn(&str) -> Result<(), crate::failure::Failure>) -> Result<Option<String>, String> {
+/// `cancelled` is asked before each probe, the retry and the region's included: once it answers
+/// `true`, no other probe starts and the answer is the error "cancelled" (#3883). A probe under
+/// way ends first.
+pub fn public_region(
+    url: &str,
+    probe: impl Fn(&str) -> Result<(), crate::failure::Failure>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<String>, String> {
+    const CANCELLED: &str = "cancelled";
     let (bucket, _) = parse(url)?;
     let refused = |f: &crate::failure::Failure| match f.status() {
         Some(401 | 403) => format!(
             "s3://{bucket} doesn't let its files be read anonymously (a private or requester-pays bucket), so RustGIS can't read them"
         ),
-        _ => format!("s3://{bucket}: {}", f.message),
+        // The transport's cause, if it knows one, leads (#4972).
+        _ => f.with_code(format!("s3://{bucket}: {}", f.message)),
     };
+    // Each probe is `Ok(Err(..))` when it fails and `Err("cancelled")` when it isn't started.
+    let once = |u: &str| if cancelled() { Err(CANCELLED.to_string()) } else { Ok(probe(u)) };
     // One timeout doesn't fail the cube's thousands of files.
-    let probe = |u: &str| probe(u).or_else(|f| if f.status().is_none() && f.excerpt().is_none() { probe(u) } else { Err(f) });
-    match probe(&public_url(url, None)?) {
+    let probe = |u: &str| match once(u)? {
+        Err(f) if f.status().is_none() && f.excerpt().is_none() => once(u),
+        r => Ok(r),
+    };
+    match probe(&public_url(url, None)?)? {
         Ok(()) => Ok(None),
         Err(f) => {
             let Some(region) = f.excerpt().and_then(region_in) else { return Err(refused(&f)) };
-            probe(&public_url(url, Some(&region))?).map_err(|f| refused(&f))?;
+            probe(&public_url(url, Some(&region))?)?.map_err(|f| refused(&f))?;
             Ok(Some(region))
         }
     }
@@ -584,7 +645,7 @@ fn bound_target(address: &str) -> Result<(String, Connection), String> {
     } else {
         rest.split_once('/').map(|(_, p)| p).unwrap_or("").split(['?', '#']).next().unwrap_or("").is_empty()
     };
-    let root_region = host.strip_prefix("s3.").and_then(|r| r.strip_suffix(".amazonaws.com"));
+    let root_region = parse_aws_host(host).filter(|p| p.bucket.is_none()).and_then(|p| p.region);
     let (c, granted) = snapshot(bucket.as_deref())?;
     let allowed = match bucket.as_deref() {
         Some(bucket) => c.buckets.iter().any(|b| b == bucket) || granted,
@@ -640,8 +701,11 @@ pub fn account_identity() -> Result<AccountIdentity, String> {
 /// Captures the account selected by `prepare`, including absence and explicit anonymous reads.
 /// Pass the same address as `prepare`; service-login wrappers are removed by its caller.
 /// No I/O or signing occurs; unavailable relevant state is an error, never an absent account.
+/// It names the account the address selects whatever scope asked: a request made without implicit
+/// signing ([`crate::cache::without_implicit_signing`]) still holds this identity, which is
+/// checked later outside that context (a download's continuation).
 pub fn account_identity_for(url: &str) -> Result<AccountIdentity, String> {
-    Ok(AccountIdentity(Identity::Address { url: url.to_string(), choice: choice(url)? }))
+    Ok(AccountIdentity(Identity::Address { url: url.to_string(), choice: choice_in(url, false)? }))
 }
 
 impl AccountIdentity {
@@ -662,8 +726,16 @@ struct Choice {
     signer: Option<(Connection, String)>,
 }
 
-/// Resolves the destination and signer once, without clock-dependent signing or I/O.
+/// Resolves the destination and signer once, without clock-dependent signing or I/O, for a
+/// request made in the current request context ([`prepare`]).
 fn choice(url: &str) -> Result<Choice, String> {
+    choice_in(url, rustgis_data::source::remote::requests_unsigned())
+}
+
+/// [`choice`] for a request made with implicit signing stopped (`unsigned`), or not. The account
+/// identity ([`account_identity_for`]) passes false: it is checked outside the context the
+/// request ran in, so what it selects can't depend on that context.
+fn choice_in(url: &str, unsigned: bool) -> Result<Choice, String> {
     if rustgis_data::s3_address::is_wrapper(url) {
         let (target, c) = bound_target(url)?;
         let region = match c.endpoint {
@@ -672,10 +744,13 @@ fn choice(url: &str) -> Result<Choice, String> {
         };
         return Ok(Choice { url: target, signer: Some((c, region)) });
     }
-    let (url, anonymous) = split_anonymous(url);
-    if anonymous && rustgis_data::s3_address::is_wrapper(url) {
+    let (url, marked) = split_anonymous(url);
+    if marked && rustgis_data::s3_address::is_wrapper(url) {
         return Err("not a saved S3 address".into());
     }
+    // A request made for a scope without reserved authority never signs with an implicit
+    // connection ([`cache::without_implicit_signing`]), whatever its address says.
+    let anonymous = marked || unsigned;
     let (url, signer) = if is_s3(url) {
         let (bucket, key) = parse(url)?;
         let conn = if anonymous {
@@ -700,6 +775,10 @@ fn choice(url: &str) -> Result<Choice, String> {
 pub fn prepare(url: &str) -> Result<Prepared, String> {
     // An anonymous address is never signed (`choice`), and carries nothing else either.
     let anonymous = split_anonymous(url).1;
+    // `anonymous` is only an address's own mark, not a context stopping implicit signing
+    // ([`crate::cache::without_implicit_signing`]): that stops S3 signing alone. Reporting it as
+    // anonymous would also strip service-login tokens (Earthdata, Copernicus, ArcGIS) from every
+    // address a scope without reserved authority reads, beyond what #3299 is about.
     let Choice { url, signer } = choice(url)?;
     let Some((c, region)) = signer else {
         return Ok(Prepared { url, headers: Vec::new(), signed: false, anonymous });
@@ -709,7 +788,7 @@ pub fn prepare(url: &str) -> Result<Prepared, String> {
     };
     // Sent in the form it is signed in: the path's parts encoded as S3 encodes them.
     let url = canonical_url(&url)?;
-    let headers = sign_get(&url, &region, cr, &amz_date(now_secs()))?;
+    let headers = sign_get(&url, &region, cr, &signing_date())?;
     Ok(Prepared { url, headers, signed: true, anonymous: false })
 }
 
@@ -739,12 +818,49 @@ fn canonical_path(path: &str) -> String {
     path.split('/').map(|part| encode(&rustgis_data::address::percent_decode(part), true)).collect::<Vec<_>>().join("/")
 }
 
+/// A parsed AWS S3 hostname (`*.amazonaws.com`), split from the right.
+struct AwsHost<'a> {
+    bucket: Option<&'a str>,
+    region: Option<&'a str>,
+}
+
+/// Parses a lower-case AWS S3 hostname from the right after stripping `.amazonaws.com`.
+/// Accepts only S3 endpoint forms: `s3`, `s3.<region>`, `s3-<region>`, `s3.dualstack.<region>`,
+/// `s3-fips.<region>`, `s3-fips.dualstack.<region>`, `s3-accelerate`, `s3-accelerate.dualstack`
+/// and the legacy `s3-external-1` (us-east-1), each optionally preceded by `<bucket>.` passing
+/// [`valid_bucket`]. Any other `*.amazonaws.com` host is not S3.
+fn parse_aws_host(host: &str) -> Option<AwsHost<'_>> {
+    let prefix = host.strip_suffix(".amazonaws.com")?;
+    let labels: Vec<&str> = prefix.split('.').collect();
+    // The label `back` places from the right (1 is the last).
+    let at = |back: usize| labels.len().checked_sub(back).and_then(|i| labels.get(i)).copied();
+    let last = at(1)?;
+    // How many labels the endpoint takes, and the region it names.
+    let (taken, region) = match last {
+        "s3" | "s3-accelerate" => (1, None),
+        "s3-external-1" => (1, Some("us-east-1")),
+        "dualstack" if at(2) == Some("s3-accelerate") => (2, None),
+        _ => match last.strip_prefix("s3-") {
+            Some(region) if valid_aws_region(region) => (1, Some(region)),
+            Some(_) => return None,
+            None if !valid_aws_region(last) => return None,
+            None => match (at(3), at(2)) {
+                (_, Some("s3" | "s3-fips")) => (2, Some(last)),
+                (Some("s3" | "s3-fips"), Some("dualstack")) => (3, Some(last)),
+                _ => return None,
+            },
+        },
+    };
+    if taken == labels.len() {
+        return Some(AwsHost { bucket: None, region });
+    }
+    let bucket = prefix.rsplitn(taken + 1, '.').nth(taken)?;
+    valid_bucket(bucket).then_some(AwsHost { bucket: Some(bucket), region })
+}
+
 /// Whether an address (its scheme, its origin and its host, all lower-case) is at AWS S3.
 fn aws_host(scheme: &str, here: &str, host: &str) -> bool {
-    scheme == "https"
-        && here == format!("https://{host}")
-        && host.ends_with(".amazonaws.com")
-        && (host.starts_with("s3.") || host.contains(".s3.") || host.starts_with("s3-") || host.contains(".s3-"))
+    scheme == "https" && here == format!("https://{host}") && parse_aws_host(host).is_some()
 }
 
 /// The region an address at AWS S3 names (`s3.<region>.amazonaws.com`), else `default`. The
@@ -753,17 +869,7 @@ fn aws_region(url: &str, default: &str) -> String {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.split(':').next().unwrap_or(authority);
-    let after = host
-        .rsplit_once(".s3.")
-        .map(|(_, a)| a)
-        .or_else(|| host.strip_prefix("s3."))
-        .or_else(|| host.rsplit_once(".s3-").map(|(_, a)| a))
-        .or_else(|| host.strip_prefix("s3-"));
-    after
-        .and_then(|a| a.split('.').next())
-        .filter(|r| !r.is_empty() && *r != "amazonaws" && *r != "dualstack")
-        .map(str::to_string)
-        .unwrap_or_else(|| default.to_string())
+    parse_aws_host(host).and_then(|p| p.region).unwrap_or(default).to_string()
 }
 
 /// The connection whose credentials sign a request to `url`, and the region it is signed for:
@@ -781,7 +887,7 @@ fn signer_for(url: &str) -> Result<Option<(Connection, String)>, String> {
     let host = authority.split(':').next().unwrap_or(authority);
     let aws = aws_host(scheme, &here, host);
     let bucket = aws_bucket(host, rest);
-    let list_region = host.strip_prefix("s3.").and_then(|r| r.strip_suffix(".amazonaws.com"));
+    let list_region = parse_aws_host(host).filter(|p| p.bucket.is_none()).and_then(|p| p.region);
     let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
     let list_root = path.split(['?', '#']).next().unwrap_or("").is_empty();
     // Parse before locking; only selected connections are cloned while the registry is held.
@@ -811,18 +917,12 @@ fn signer_for(url: &str) -> Result<Option<(Connection, String)>, String> {
     }))
 }
 
-/// The bucket an AWS S3 address names: its host's first label (virtual-hosted) or its path's
-/// first part (path-style at `s3.<region>.amazonaws.com`).
+/// The bucket an AWS S3 address names: its virtual-hosted prefix or its path's first segment
+/// (path-style at an AWS S3 endpoint).
 fn aws_bucket(host: &str, rest: &str) -> Option<String> {
-    // Virtual-hosted: bucket.s3.amazonaws.com, bucket.s3.<region>.amazonaws.com, or the legacy
-    // bucket.s3-<region>.amazonaws.com.
-    if let Some(b) = host
-        .split_once(".s3.")
-        .map(|(b, _)| b)
-        .or_else(|| host.strip_suffix(".s3.amazonaws.com"))
-        .or_else(|| host.split_once(".s3-").map(|(b, _)| b))
-    {
-        return Some(b.to_string());
+    let parsed = parse_aws_host(host)?;
+    if let Some(bucket) = parsed.bucket {
+        return Some(bucket.to_string());
     }
     let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
     path.split(['/', '?', '#']).next().filter(|b| valid_bucket(b)).map(str::to_string)
@@ -902,6 +1002,11 @@ pub struct Request<'a> {
     pub payload_hash: &'a str,
 }
 
+/// Signature Version 4 hashes the exact bytes sent, including an empty GET body.
+pub fn payload_hash(body: &[u8]) -> String {
+    hex(&Sha256::digest(body))
+}
+
 /// The Authorization header of a request (Signature Version 4).
 pub fn authorization(r: &Request<'_>, region: &str, service: &str, date: &str, cr: &Credentials) -> String {
     let day = date.get(..8).unwrap_or(date);
@@ -913,7 +1018,7 @@ pub fn authorization(r: &Request<'_>, region: &str, service: &str, date: &str, c
     let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
     let canonical = format!("{}\n{}\n{}\n{canonical_headers}\n{signed}\n{}", r.method, r.path, canonical_query(r.query), r.payload_hash);
     let scope = format!("{day}/{region}/{service}/aws4_request");
-    let to_sign = format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{}", hex(&Sha256::digest(canonical.as_bytes())));
+    let to_sign = format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{}", payload_hash(canonical.as_bytes()));
     let key = [day, region, service, "aws4_request"]
         .iter()
         .fold(format!("AWS4{}", cr.secret_access_key).into_bytes(), |k, part| hmac(&k, part.as_bytes()).to_vec());
@@ -967,6 +1072,11 @@ fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 fn now_secs() -> i64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// The current timestamp for a Signature Version 4 request.
+pub fn signing_date() -> String {
+    amz_date(now_secs())
 }
 
 /// `YYYYMMDDTHHMMSSZ` of a Unix time.
@@ -1096,6 +1206,21 @@ pub struct Profile {
     pub endpoint: Option<String>,
 }
 
+/// Reads the local AWS files for an explicitly requested profile (S3 or Bedrock).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_profile(name: &str) -> Profile {
+    let home = ["HOME", "USERPROFILE"].into_iter().filter_map(std::env::var_os).find(|h| !h.is_empty()).map(std::path::PathBuf::from);
+    let read = |var: &str, file: &str| {
+        std::env::var_os(var)
+            .map(std::path::PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".aws").join(file)))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 1 << 20))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default()
+    };
+    profile(&read("AWS_SHARED_CREDENTIALS_FILE", "credentials"), &read("AWS_CONFIG_FILE", "config"), name)
+}
+
 /// Reads a profile from the shared credentials and config files' text: `[name]` in the
 /// credentials file, `[profile name]` (or `[default]`) in the config file.
 pub fn profile(credentials_ini: &str, config_ini: &str, name: &str) -> Profile {
@@ -1134,6 +1259,21 @@ pub fn profile(credentials_ini: &str, config_ini: &str, name: &str) -> Profile {
 mod tests {
     use super::*;
 
+    /// An address is wrapped for an anonymous read once, however often it is asked.
+    #[test]
+    fn anonymous_once_wraps_once() {
+        let url = "https://bucket.example/a.tif";
+        let once = anonymous_once(url);
+        assert_eq!(once, anonymous(url));
+        assert_eq!(anonymous_once(&once), once);
+        assert_eq!(split_anonymous(&anonymous_once(&once)), (url, true));
+        // A file on this computer is read as it is.
+        for local in ["/data/big.tif", "C:\\data\\big.tif", "relative/big.tif", "file:///data/big.tif"] {
+            assert_eq!(anonymous_once(local), local);
+        }
+        assert_eq!(anonymous_once("s3://b/k.tif"), anonymous("s3://b/k.tif"));
+    }
+
     /// A public `s3://` address from a catalog: read anonymously at AWS's global endpoint, or at
     /// the region its refusal names (Digital Earth Africa's af-south-1); a bucket refusing anonymous
     /// reads is refused by name.
@@ -1162,28 +1302,90 @@ mod tests {
         }
         let refusal = |status: u16, text: &str| Failure::answered("", status, &[], text.as_bytes());
         // Read at the global endpoint: no region.
-        assert_eq!(public_region(url, |_| Ok(())).unwrap(), None);
+        assert_eq!(public_region(url, |_| Ok(()), || false).unwrap(), None);
         // Refused there with the region named: read again there, once.
         let asked = std::sync::Mutex::new(Vec::new());
-        let r = public_region(url, |u| {
-            asked.lock().unwrap().push(u.to_string());
-            if u.contains(".s3.amazonaws.com") { Err(refusal(400, &format!("<Error>{constraint}</Error>"))) } else { Ok(()) }
-        });
+        let r = public_region(
+            url,
+            |u| {
+                asked.lock().unwrap().push(u.to_string());
+                if u.contains(".s3.amazonaws.com") { Err(refusal(400, &format!("<Error>{constraint}</Error>"))) } else { Ok(()) }
+            },
+            || false,
+        );
         assert_eq!(r.unwrap().as_deref(), Some("af-south-1"));
         assert_eq!(asked.lock().unwrap().len(), 2);
         // A read that got no answer (a timeout) is tried once more.
         let tries = std::sync::atomic::AtomicUsize::new(0);
-        let r = public_region(url, |u| match tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
-            0 => Err(Failure::new(u, "timed out")),
-            _ => Ok(()),
-        });
+        let r = public_region(
+            url,
+            |u| match tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                0 => Err(Failure::new(u, "timed out")),
+                _ => Ok(()),
+            },
+            || false,
+        );
         assert_eq!((r.unwrap(), tries.into_inner()), (None, 2));
         // Requester pays (Landsat's) or private: refused, naming the bucket.
-        let e = public_region("s3://usgs-landsat/a.tif", |_| Err(refusal(403, "AccessDenied Access Denied"))).unwrap_err();
+        let e = public_region("s3://usgs-landsat/a.tif", |_| Err(refusal(403, "AccessDenied Access Denied")), || false).unwrap_err();
         assert!(e.contains("s3://usgs-landsat") && e.contains("anonymously"), "{e}");
         // The region named, but refused there too.
-        let e = public_region(url, |u| Err(refusal(if u.contains("af-south-1") { 403 } else { 400 }, constraint))).unwrap_err();
+        let e = public_region(url, |u| Err(refusal(if u.contains("af-south-1") { 403 } else { 400 }, constraint)), || false).unwrap_err();
         assert!(e.contains("anonymously"), "{e}");
+        // A bucket that can't be reached leads with the transport's code, before the bucket; an
+        // unknown failure stays uncoded (#4972).
+        let unreachable = || Failure::without_answer("", "io: Connection refused (os error 111)", crate::failure::Reason::Unreachable);
+        let e = public_region("s3://some-bucket/a.tif", |_| Err(unreachable()), || false).unwrap_err();
+        assert_eq!(e, "[error.network-unreachable] s3://some-bucket: io: Connection refused (os error 111)");
+        let e = public_region("s3://some-bucket/a.tif", |u| Err(Failure::new(u, "Failed to fetch")), || false).unwrap_err();
+        assert_eq!(e, "s3://some-bucket: Failed to fetch");
+    }
+
+    /// Cancel is asked before each probe (#3883): one given while the first probe times out
+    /// starts no retry, one given while it answers with the bucket's region starts no probe
+    /// there, and one given before any starts none. Each ends as "cancelled".
+    #[test]
+    fn a_cancelled_region_search_starts_no_other_probe() {
+        use crate::failure::Failure;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let url = "s3://deafrica-sentinel-2/a.tif";
+        let constraint = "IllegalLocationConstraintException The af-south-1 location constraint is incompatible for the region specific endpoint this request was sent to.";
+        let failures: [&dyn Fn(&str) -> Failure; 2] =
+            [&|u| Failure::new(u, "timed out"), &|u| Failure::answered(u, 400, &[], constraint.as_bytes())];
+        for failure in failures {
+            let (probes, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+            let r = public_region(
+                url,
+                |u| {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    stop.store(true, Ordering::SeqCst);
+                    Err(failure(u))
+                },
+                || stop.load(Ordering::SeqCst),
+            );
+            assert_eq!((r, probes.load(Ordering::SeqCst)), (Err("cancelled".to_string()), 1));
+            // Not cancelled, the same failure is followed by a second probe.
+            let probes = AtomicUsize::new(0);
+            let _ = public_region(
+                url,
+                |u| {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    Err(failure(u))
+                },
+                || false,
+            );
+            assert_eq!(probes.load(Ordering::SeqCst), 2);
+        }
+        let probes = AtomicUsize::new(0);
+        let r = public_region(
+            url,
+            |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || true,
+        );
+        assert_eq!((r, probes.into_inner()), (Err("cancelled".to_string()), 0));
     }
 
     #[test]
@@ -1203,6 +1405,80 @@ mod tests {
         // Path style: the first path segment.
         assert_eq!(b("s3-us-west-2.amazonaws.com", "s3-us-west-2.amazonaws.com/data/a.tif").as_deref(), Some("data"));
         assert_eq!(b("s3.amazonaws.com", "s3.amazonaws.com/data/a.tif").as_deref(), Some("data"));
+        // Dualstack virtual-hosted and path-style endpoints.
+        assert_eq!(
+            b("data.s3.dualstack.eu-west-1.amazonaws.com", "data.s3.dualstack.eu-west-1.amazonaws.com/a.tif").as_deref(),
+            Some("data")
+        );
+        assert_eq!(b("s3.dualstack.eu-west-1.amazonaws.com", "s3.dualstack.eu-west-1.amazonaws.com/data/a.tif").as_deref(), Some("data"));
+    }
+
+    #[test]
+    fn aws_host_and_bucket_parsing_rejects_non_s3_and_ambiguous_hosts() {
+        // Non-S3 *.amazonaws.com hosts must be rejected by both aws_host and aws_bucket.
+        for bad in [
+            "s3-foo.us-east-1.elb.amazonaws.com",
+            "bucket.s3.us-east-1.elb.amazonaws.com",
+            "bucket.s3.notaregion.amazonaws.com",
+            "bucket.s3-notaregion.amazonaws.com",
+            "s3.notaregion.amazonaws.com",
+            "s3-foo.amazonaws.com",
+            "ab.s3.amazonaws.com",
+            "s3.s3.amazonaws.com",
+            "my.s3.amazonaws.com.evil.example",
+            "ec2-1-2-3-4.compute-1.amazonaws.com",
+        ] {
+            let origin = format!("https://{bad}");
+            assert!(!aws_host("https", &origin, bad), "{bad}");
+            assert_eq!(aws_bucket(bad, &format!("{bad}/data/a.tif")), None, "{bad}");
+            assert_eq!(bucket_of("", &format!("https://{bad}/data/a.tif")), None, "{bad}");
+        }
+        // Valid S3 endpoints parse from the right: a bucket containing `.s3.` is not truncated
+        // at the leftmost `.s3.`, so a connection for `mine` will not match `mine.s3.other`.
+        assert!(aws_host("https", "https://mine.s3.other.s3.us-west-2.amazonaws.com", "mine.s3.other.s3.us-west-2.amazonaws.com"));
+        assert_eq!(
+            aws_bucket("mine.s3.other.s3.us-west-2.amazonaws.com", "mine.s3.other.s3.us-west-2.amazonaws.com/k").as_deref(),
+            Some("mine.s3.other")
+        );
+        assert_eq!(aws_region("https://mine.s3.other.s3.us-west-2.amazonaws.com/k", "us-east-1"), "us-west-2");
+        assert_eq!(
+            aws_bucket("mine.s3.us-east-1.s3.amazonaws.com", "mine.s3.us-east-1.s3.amazonaws.com/k").as_deref(),
+            Some("mine.s3.us-east-1")
+        );
+        assert_eq!(aws_region("https://mine.s3.us-east-1.s3.amazonaws.com/k", "eu-west-1"), "eu-west-1");
+        assert_eq!(
+            aws_bucket("mine.s3.dualstack.ap-southeast-2.amazonaws.com", "mine.s3.dualstack.ap-southeast-2.amazonaws.com/k").as_deref(),
+            Some("mine")
+        );
+        assert_eq!(aws_region("https://mine.s3.dualstack.ap-southeast-2.amazonaws.com/k", "us-east-1"), "ap-southeast-2");
+        assert_eq!(aws_region("https://s3.dualstack.ap-southeast-2.amazonaws.com/mine/k", "us-east-1"), "ap-southeast-2");
+        assert_eq!(aws_region("https://mine.s3-eu-west-1.amazonaws.com/k", "us-east-1"), "eu-west-1");
+        // FIPS, Transfer Acceleration and the legacy us-east-1 endpoint are S3 too.
+        for (host, bucket, region) in [
+            ("mine.s3-fips.us-gov-west-1.amazonaws.com", Some("mine"), "us-gov-west-1"),
+            ("mine.s3-fips.dualstack.us-east-1.amazonaws.com", Some("mine"), "us-east-1"),
+            ("mine.s3-accelerate.amazonaws.com", Some("mine"), "eu-west-1"),
+            ("mine.s3-accelerate.dualstack.amazonaws.com", Some("mine"), "eu-west-1"),
+            ("s3-external-1.amazonaws.com", None, "us-east-1"),
+            ("mine.s3-external-1.amazonaws.com", Some("mine"), "us-east-1"),
+        ] {
+            assert!(aws_host("https", &format!("https://{host}"), host), "{host}");
+            let rest = format!("{host}/mine/k");
+            assert_eq!(aws_bucket(host, &rest).as_deref(), Some("mine"), "{host}");
+            assert_eq!(parse_aws_host(host).and_then(|p| p.bucket), bucket, "{host}");
+            assert_eq!(aws_region(&format!("https://{host}/k"), "eu-west-1"), region, "{host}");
+        }
+        assert!(parse_aws_host("dualstack.amazonaws.com").is_none());
+        // A region code whose first word has up to four letters, such as `eusc-de-east-1`, has a
+        // region's form. (That region is served at amazonaws.eu, which isn't AWS S3 here, as before.)
+        assert!(valid_aws_region("eusc-de-east-1") && !valid_aws_region("abcde-de-east-1"));
+        assert!(parse_aws_host("mine.s3.eusc-de-east-1.amazonaws.eu").is_none());
+        // Website endpoints serve public objects only and take no signed request: never AWS S3.
+        for website in ["mine.s3-website-us-east-1.amazonaws.com", "mine.s3-website.eu-west-1.amazonaws.com"] {
+            assert!(!aws_host("https", &format!("https://{website}"), website), "{website}");
+            assert_eq!(aws_bucket(website, &format!("{website}/k")), None, "{website}");
+        }
+        assert!(parse_aws_host("mine.s3-fips.amazonaws.com").is_none());
     }
 
     fn example() -> Credentials {
@@ -1295,6 +1571,7 @@ mod tests {
 
     #[test]
     fn connections_sign_only_their_own_endpoint() {
+        let _turn = crate::cache::turn();
         let cr = Some(Credentials { access_key_id: "AKID".into(), secret_access_key: "secret".into(), session_token: Some("tok".into()) });
         connect(Connection {
             name: "test-sign".into(),
@@ -1364,6 +1641,7 @@ mod tests {
 
     #[test]
     fn connections_sign_only_buckets_they_serve() {
+        let _turn = crate::cache::turn();
         let cr = || Some(Credentials { access_key_id: "AKID2".into(), secret_access_key: "s2".into(), session_token: None });
         // A connection given no buckets claims none: another bucket is read anonymously from AWS.
         connect(Connection {
@@ -1431,6 +1709,68 @@ mod tests {
         assert!(!prepare("s3://rule-granted/k").unwrap().signed, "grants go with the connection");
     }
 
+    /// #3299: a request made for a scope without reserved authority never signs with an implicit
+    /// connection, in either address form, on a worker thread too, and inside a context that may.
+    #[test]
+    fn implicit_signing_stops_in_a_request_context_marked_unsigned() {
+        let _turn = crate::cache::turn();
+        use crate::cache::without_implicit_signing as without;
+        use rustgis_data::source::remote::{current_still, requests_unsigned, with_optional_still};
+        let cr =
+            Some(Credentials { access_key_id: "UNSIGNEDKEY".into(), secret_access_key: "unsigned-secret".into(), session_token: None });
+        connect(Connection {
+            name: "unsigned-aws".into(),
+            endpoint: None,
+            region: "eu-west-1".into(),
+            buckets: vec!["unsigned-mine".into()],
+            credentials: cr.clone(),
+        })
+        .unwrap();
+        connect(Connection {
+            name: "unsigned-endpoint".into(),
+            endpoint: Some("https://minio.unsigned.example".into()),
+            region: String::new(),
+            buckets: vec![],
+            credentials: cr,
+        })
+        .unwrap();
+        let addresses = ["https://unsigned-mine.s3.amazonaws.com/k", "s3://unsigned-mine/k", "https://minio.unsigned.example/b/k"];
+        for a in addresses {
+            assert!(prepare(a).unwrap().signed, "{a} is signed outside");
+        }
+        let was = account_identity_for(addresses[0]).unwrap();
+        without(true, || {
+            assert!(requests_unsigned());
+            for a in addresses {
+                let p = prepare(a).unwrap();
+                assert!(!p.signed && p.headers.is_empty(), "{a}");
+            }
+            // The unwrapped address still reads at AWS, as an anonymous read does.
+            assert_eq!(prepare(addresses[1]).unwrap().url, "https://unsigned-mine.s3.amazonaws.com/k");
+            // The live-account check runs outside the context a command ran in: what it selects
+            // never depends on it.
+            assert!(account_identity_for(addresses[0]).unwrap() == was && was.is_current());
+            // A context of its own, nested, keeps the mark; one that may sign doesn't remove it.
+            with_optional_still(Some(std::sync::Arc::new(|| true)), || assert!(requests_unsigned()));
+            without(false, || assert!(!prepare(addresses[0]).unwrap().signed));
+            // A worker that re-enters the context is held to it.
+            let still = current_still();
+            let worker = std::thread::Builder::new()
+                .spawn(move || {
+                    with_optional_still(still, || {
+                        (requests_unsigned(), prepare("https://unsigned-mine.s3.amazonaws.com/k").map(|p| p.signed))
+                    })
+                })
+                .unwrap();
+            assert_eq!(worker.join().unwrap(), (true, Ok(false)));
+        });
+        // Outside it signs again, and the mark isn't left on the thread.
+        assert!(!requests_unsigned() && prepare(addresses[0]).unwrap().signed);
+        assert!(was.is_current());
+        disconnect("unsigned-aws");
+        disconnect("unsigned-endpoint");
+    }
+
     fn saved_login(name: &str, key: &str, endpoint: Option<&str>, buckets: &[&str]) -> Connection {
         Connection {
             name: name.into(),
@@ -1448,6 +1788,7 @@ mod tests {
 
     #[test]
     fn saved_logins_sign_only_through_their_own_binding() {
+        let _turn = crate::cache::turn();
         let ep = "http://127.0.0.1:9701";
         let (a, b) = (new_binding().unwrap(), new_binding().unwrap());
         assert_ne!(a, b);
@@ -1529,6 +1870,7 @@ mod tests {
 
     #[test]
     fn saved_logins_keep_grants_only_for_the_same_login_and_endpoint() {
+        let _turn = crate::cache::turn();
         let ep = "http://127.0.0.1:9711";
         let a = new_binding().unwrap();
         connect_saved(saved_login("sv-grant", "GRANTKEY1", Some(ep), &[]), &a, "c7").unwrap();

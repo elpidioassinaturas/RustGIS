@@ -1,9 +1,6 @@
 //! Publish › Presentation (New and Import Presentation), Publish › Page (Map, Blank, Image, Video), and
 //! Publish › Save As (Presentation File) and Output (Export Presentation): presentations.
 
-use std::path::Path;
-
-use base64::Engine;
 use rustgis_geom::Coord;
 use rustgis_map::Rgba;
 use rustgis_map::layout::{ElementKind, FrameShape, Layout};
@@ -29,7 +26,8 @@ pub fn commands() -> Vec<C> {
             let given = super::within("name", "a presentation's name", ps(p, "name").unwrap_or("Presentation").trim(), 200)?;
             let title = page_title(ps(p, "title").unwrap_or(&s.project.name))?;
             let (name, cut) = unique_name(s, "New Presentation", "the name given", &given);
-            let mut pres = Presentation { name: name.clone(), ..Presentation::default() };
+            let mut pres = Presentation::default();
+            pres.name = name.clone();
             // A title page to start from.
             pres.pages.push(Page {
                 title,
@@ -51,6 +49,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"name"?, "title"?: the title page's text}"#),
         C::new("presentation.import", "Import Presentation", "Publish › Presentation", |s, p| {
             let text = super::items::read_text(p)?;
+            crate::project::check_format(&text, "presentation")?;
             let mut pres: Presentation = serde_json::from_str(&text).map_err(|e| format!("not a RustGIS presentation: {e}"))?;
             let repairs = pres.clamp();
             let (name, cut) = unique_name(s, "Import Presentation", "the name from the file", &pres.name);
@@ -67,6 +66,20 @@ pub fn commands() -> Vec<C> {
             }
             if let Some(cut) = cut {
                 s.notify(cut, false);
+            }
+            say_pages_without_their_map(s, PagesOf::Presentation(i));
+            // Pages often share a title's figure: each warning once, with its count of pages.
+            let mut said: Vec<(String, usize)> = Vec::new();
+            for k in 0..s.project.presentations[i].pages.len() {
+                for w in title_statistic_notices(s, i, k) {
+                    match said.iter_mut().find(|(text, _)| *text == w) {
+                        Some((_, pages)) => *pages += 1,
+                        None => said.push((w, 1)),
+                    }
+                }
+            }
+            for (w, pages) in said {
+                s.warn(if pages > 1 { format!("{w} (in {pages} map pages)") } else { w });
             }
             Ok(json!({"presentation": i, "name": name}))
         }).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Presentation) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
@@ -95,10 +108,14 @@ pub fn commands() -> Vec<C> {
             let center = Coord::new(f(p, "lon").unwrap_or(c.x).clamp(-180.0, 180.0), f(p, "lat").unwrap_or(c.y).clamp(-85.0, 85.0));
             let width_m = f(p, "widthM").unwrap_or(s.view_size.0 * map.ground_res()).clamp(10.0, 4e7);
             let title = page_title(ps(p, "title").unwrap_or(&name))?;
-            add_page(s, p, title, PageKind::Map { map: name, center, width_m })
+            let added = add_page(s, p, title, PageKind::Map { map: name, center, width_m })?;
+            if let (Some(i), Some(k)) = (added["presentation"].as_u64(), added["page"].as_u64()) {
+                say_title_statistics(s, i as usize, k as usize);
+            }
+            Ok(added)
         }).inputs(map_page_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_presentation)
-        .params(r#"{"presentation"?, "map"?: name (default: the active map, at its current view), "lon"?, "lat"?, "widthM"?: ground width shown (m), "title"?, "at"?: page index}"#),
+        .params(r#"{"presentation"?, "map"?: name (default: the active map, at its current view), "lon"?, "lat"?, "widthM"?: ground width shown (m), "title"? (a layer's figure may be written in it: {count:Layer}, {sum:Layer:field}, {mean:…}, {min:…}, {max:…}, filled in when the page is drawn; one with no figure is drawn as written, with a warning), "at"?: page index}"#),
         C::new("presentation.blankPage", "Blank Page", "Publish › Page", |s, p| {
             let background = super::layout::color(p, "background", Rgba::rgb(0xFF, 0xFF, 0xFF))?;
             let text = super::within("text", "a page's text", ps(p, "text").unwrap_or(""), MAX_TEXT)?;
@@ -138,7 +155,7 @@ pub fn commands() -> Vec<C> {
         .when(need_presentation)
         .params(r#"{"presentation"?, "source": video file or URL, "poster"?: PNG/JPEG file, "posterImage"?: base64, "title"?, "caption"?, "at"?}"#),
         C::new("presentation.updatePage", "Page Properties", "Presentation", update_page).inputs(page_inputs).roles(&[]).effects(crate::policy::Effects::NONE).when(need_presentation).params(
-            r##"{"presentation"?, "page": index, "title"?, "text"?, "caption"?, "notes"?, "seconds"?, "background"?: "#RRGGBB"|"#RRGGBBAA", "moveTo"?: index}"##,
+            r##"{"presentation"?, "page": index, "title"? (a map page's title may hold a layer's figure, as mapPage's), "text"?, "caption"?, "notes"?, "seconds"?, "background"?: "#RRGGBB"|"#RRGGBBAA", "moveTo"?: index}"##,
         ),
         C::new("presentation.removePage", "Delete Page", "Presentation", |s, p| {
             let (i, k) = page_of(s, p)?;
@@ -149,41 +166,44 @@ pub fn commands() -> Vec<C> {
         .when(need_presentation)
         .params(r#"{"presentation"?, "page": index}"#),
         C::new("presentation.save", "Presentation File", "Publish › Save As", |s, p| {
-            let written = s.notice_mark();
-            let path = ps(p, "path").ok_or("path is required")?;
-            let i = index(s, p)?;
-            let bytes = presentation_file(s, i)?;
-            rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-            s.retain_written_notices(written);
-            Ok(json!({"path": path}))
+            super::exports::file_command(s, "presentation.save", p, |s, out| {
+                let i = index(s, p)?;
+                Ok(super::exports::Made::new(presentation_within(s, i, out)?, json!({"path": out.path})))
+            })
         }).inputs(object_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .when(need_presentation)
         .params(r#"{"presentation"?, "path": "*.rgispres"}"#),
-        C::new("presentation.export", "Export Presentation", "Publish › Output", |s, p| {
-            let written = s.notice_mark();
-            let path = ps(p, "path").ok_or("path is required")?.to_string();
-            let i = index(s, p)?;
-            let dpi = f(p, "dpi").unwrap_or(120.0).clamp(48.0, 300.0);
-            let lower = path.to_ascii_lowercase();
-            let format = if lower.ends_with(".html") || lower.ends_with(".htm") {
-                "html"
-            } else if lower.ends_with(".png") {
-                "png"
-            } else if lower.ends_with(".pdf") {
-                "pdf"
-            } else {
-                return Err("export to a .pdf, .html or .png file".into());
-            };
-            let (bytes, pages) = export_bytes(s, i, format, dpi)?;
-            rustgis_data::io::write_atomic(Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-            s.retain_written_notices(written);
-            Ok(json!({"path": path, "pages": pages, "bytes": bytes.len()}))
-        }).inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("presentation.export", "Export Presentation", "Publish › Output", |s, p| super::exports::write_here(s, p, "presentation.export"))
+        .export("Export Presentation", export_work)
+        .inputs(export_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .when(need_presentation)
         .params(r#"{"presentation"?, "path": "*.pdf|*.html (a self-contained slideshow, videos playable)|*.png (the first page)", "dpi"?: 48..300}"#),
     ]
+}
+
+/// `presentation.export`: a presentation's pages to a PDF, an HTML slideshow or the first page's
+/// PNG, drawn from a copy of the session.
+fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
+    let i = index(s, p)?;
+    let dpi = f(p, "dpi").unwrap_or(120.0).clamp(48.0, 300.0);
+    let lower = ps(p, "path").ok_or("path is required")?.to_ascii_lowercase();
+    let format = if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "html"
+    } else if lower.ends_with(".png") {
+        "png"
+    } else if lower.ends_with(".pdf") {
+        "pdf"
+    } else {
+        return Err("export to a .pdf, .html or .png file".into());
+    };
+    let draws: Vec<u64> = drawn_maps(s, i, format).map(|m| m.instance_id()).collect();
+    super::exports::copied_export(s, p, &draws, move |s, _, out| {
+        let (bytes, pages) = export_within(s, i, format, dpi, out)?;
+        let answer = json!({"path": out.path, "pages": pages, "bytes": bytes.len()});
+        Ok(super::exports::Made::new(bytes, answer))
+    })
 }
 
 /// Derives generated labels from the public address before extracting a path or host. User
@@ -280,6 +300,7 @@ fn update_page(s: &mut Session, p: &Value) -> CmdResult {
     let new_notes = checked("notes", "a page's notes", MAX_TEXT)?;
     let new_text = checked("text", "a page's text", MAX_TEXT)?;
     let new_caption = checked("caption", "a page's caption", MAX_CAPTION)?;
+    let titled = new_title.is_some();
     let pres = s.project.presentations.get_mut(i).ok_or("no presentation")?;
     let n = pres.pages.len();
     let page = pres.pages.get_mut(k).ok_or("no page")?;
@@ -314,13 +335,38 @@ fn update_page(s: &mut Session, p: &Value) -> CmdResult {
         let page = pres.pages.remove(k);
         pres.pages.insert(at, page);
     }
+    if titled {
+        say_title_statistics(s, i, at);
+    }
     Ok(json!({"page": at}))
+}
+
+/// Which layer statistics (#2853) in the title of the page `k` of the presentation `i` are drawn
+/// as written, and what each misses: only a map page fills them in, from the map [`page_layout`]
+/// draws it over. One pass over each layer the title names, as a layout text's notices make, so an
+/// import makes one per map page that holds a figure.
+fn title_statistic_notices(s: &Session, i: usize, k: usize) -> Vec<String> {
+    let Some(page) = s.project.presentations.get(i).and_then(|p| p.pages.get(k)) else { return Vec::new() };
+    let PageKind::Map { map, .. } = &page.kind else { return Vec::new() };
+    rustgis_render::layout::map_statistic_notices(page_map(s, map), "the page's map", &page.title)
+}
+
+/// Warns with each of [`title_statistic_notices`] for one page.
+fn say_title_statistics(s: &mut Session, i: usize, k: usize) {
+    for w in title_statistic_notices(s, i, k) {
+        s.warn(w);
+    }
 }
 
 /// A presentation file.
 pub fn presentation_file(s: &mut Session, i: usize) -> Result<Vec<u8>, String> {
+    presentation_within(s, i, super::exports::Output::UNLIMITED)
+}
+
+/// [`presentation_file`] for the file `out` describes.
+pub(super) fn presentation_within(s: &mut Session, i: usize, out: super::exports::Output<'_>) -> Result<Vec<u8>, String> {
     let pres = s.project.presentations.get_mut(i).ok_or("no presentation")?;
-    let (bytes, report) = crate::durable::output(pres, None, |p| serde_json::to_vec_pretty(p).map_err(|e| e.to_string()))?;
+    let (bytes, report) = crate::durable::output(pres, None, |p| crate::project::capabilities::presentation_json(p, out))?;
     crate::durable::notify(s, &report);
     Ok(bytes)
 }
@@ -370,9 +416,18 @@ pub fn page_layout(s: &Session, pres: &Presentation, page: &Page) -> Layout {
                     scale,
                     shape: FrameShape::Rectangle,
                     grid: None,
+                    grids: Vec::new(),
+                    sections: Vec::new(),
                     extent_of: None,
                     extent_color: rustgis_map::layout::INDICATOR_COLOR,
                     extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+                    extent_fill: None,
+                    more_extents: Vec::new(),
+                    extent_numbers: false,
+                    hide_graticule: false,
+                    theme: None,
+                    border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
+                    border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                     bearing: 0.0,
                     pitch: 0.0,
                 },
@@ -388,7 +443,7 @@ pub fn page_layout(s: &Session, pres: &Presentation, page: &Page) -> Layout {
                 let k = (bw / iw.max(1) as f64).min(bh / ih.max(1) as f64);
                 (iw as f64 * k, ih as f64 * k)
             });
-            l.add("Picture", (m + (bw - pw) / 2.0, top + (bh - ph) / 2.0, pw, ph), ElementKind::Picture { image: image.clone() });
+            l.add("Picture", (m + (bw - pw) / 2.0, top + (bh - ph) / 2.0, pw, ph), ElementKind::picture(image.clone(), None));
             if let PageKind::Video { source, .. } = &page.kind {
                 l.add(
                     "Play",
@@ -430,6 +485,23 @@ pub fn draw_page(s: &mut Session, i: usize, k: usize, dpi: f64) -> Result<rustgi
     rustgis_render::layout::render(&layout, &mut s.project.maps, dpi, &info)
 }
 
+/// What the page budget does to page `k` of presentation `i` drawn at `dpi` for an export of
+/// `format` ([`rustgis_render::layout::page_scale_notice`]): `None` when it is drawn at the
+/// resolution asked.
+pub(crate) fn page_scale(s: &Session, i: usize, k: usize, dpi: f64, format: &str) -> Option<String> {
+    let pres = s.project.presentations.get(i)?;
+    let layout = page_layout(s, pres, pres.pages.get(k)?);
+    rustgis_render::layout::page_scale_notice(&rustgis_render::layout::anchored_page(&layout, &s.project.maps), dpi, format)
+}
+
+/// Says that pages past the renderer's budget are drawn at a lower dpi than asked (#3463), as the
+/// approximation it is: one notice, each different page note in it once, whatever the pages.
+fn say_page_scale(s: &mut Session, notes: Vec<String>) {
+    if !notes.is_empty() {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedResolution, format!("The presentation: {}", notes.join("; ")).into());
+    }
+}
+
 /// Page `k` of presentation `i` as a vector PDF page at `dpi` (see
 /// [`rustgis_render::layout::render_drawing`]), and the frames on it drawn as pictures.
 fn pdf_page(
@@ -467,20 +539,71 @@ pub(crate) fn playable(source: &str) -> &str {
 /// The presentation as a PDF, a self-contained HTML slideshow or a PNG of its first page, and
 /// the number of pages written.
 pub fn export_bytes(s: &mut Session, i: usize, format: &str, dpi: f64) -> Result<(Vec<u8>, usize), String> {
-    let revision = |s: &Session| {
-        rustgis_render::archive_revisions(s.project.presentations.get(i).into_iter().flat_map(|p| {
-            p.pages
-                .iter()
-                .take(if format == "png" { 1 } else { usize::MAX })
-                .filter_map(|page| if let PageKind::Map { map, .. } = &page.kind { Some(page_map(s, map)) } else { None })
-        }))
-    };
-    let before = revision(s);
-    let result = super::share::saying_shadows(s, "The presentation", |s| export_bytes_inner(s, i, format, dpi));
-    before.finish_revision(revision(s), Some(result), "could not draw the presentation")?
+    export_within(s, i, format, dpi, super::exports::Output::UNLIMITED)
 }
 
-fn export_bytes_inner(s: &mut Session, i: usize, format: &str, dpi: f64) -> Result<(Vec<u8>, usize), String> {
+/// The maps the pages of presentation `i` show, in a file of `format` (a PNG holds the first page).
+fn drawn_maps<'a>(s: &'a Session, i: usize, format: &str) -> impl Iterator<Item = &'a rustgis_map::Map> {
+    let pages = if format == "png" { 1 } else { usize::MAX };
+    s.project
+        .presentations
+        .get(i)
+        .into_iter()
+        .flat_map(move |p| p.pages.iter().take(pages))
+        .filter_map(|page| if let PageKind::Map { map, .. } = &page.kind { Some(page_map(s, map)) } else { None })
+}
+
+/// [`export_bytes`] for the file `out` describes: a downloaded file, and the pages of a PDF or
+/// slideshow as they are drawn, are stopped as they pass its room.
+fn export_within(s: &mut Session, i: usize, format: &str, dpi: f64, out: super::exports::Output<'_>) -> Result<(Vec<u8>, usize), String> {
+    let revision = |s: &Session| rustgis_render::archive_revisions(drawn_maps(s, i, format));
+    let before = revision(s);
+    // The frames whose credits the pages cut off, each named by its page ([`page_credited`]).
+    let mut credits = Vec::new();
+    // The pages' frames draw the live maps: none takes a label lock from a picture of a page (#6002).
+    let result = super::share::keeping_label_lock(s, |s| {
+        super::share::saying_shadows(s, "The presentation", |s| export_bytes_inner(s, i, format, dpi, out, &mut credits))
+    });
+    let (bytes, pages) = before.finish_revision(revision(s), Some(result), "could not draw the presentation")??;
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits, true) {
+        s.warn(format!("The presentation: {note}"));
+    }
+    // With what a PDF or a slideshow holds around its pages.
+    out.check(bytes.len())?;
+    Ok((bytes, pages))
+}
+
+/// `f`, drawing page `k` of presentation `i`, and the map frames of it whose credits were cut
+/// off, added to `kept` named by their page: each page is a layout of its own, its elements
+/// numbered from 1 and its name its title, which two pages can share, so only the page's number
+/// tells the frames apart. A page drawn twice (a vector page too large, redrawn as a picture) is
+/// kept once.
+fn page_credited<T>(
+    s: &mut Session,
+    i: usize,
+    k: usize,
+    kept: &mut Vec<rustgis_render::layout::CutCredit>,
+    f: impl FnOnce(&mut Session) -> T,
+) -> T {
+    let title = s.project.presentations.get(i).and_then(|p| p.pages.get(k)).map(|p| p.title.clone()).unwrap_or_default();
+    let (out, found) = rustgis_render::layout::cut_credits(|| f(s));
+    for mut c in found {
+        c.layout = Some(format!("{title} (page {})", k + 1));
+        if !kept.contains(&c) {
+            kept.push(c);
+        }
+    }
+    out
+}
+
+fn export_bytes_inner(
+    s: &mut Session,
+    i: usize,
+    format: &str,
+    dpi: f64,
+    out: super::exports::Output<'_>,
+    credits: &mut Vec<rustgis_render::layout::CutCredit>,
+) -> Result<(Vec<u8>, usize), String> {
     // Only the size and name are copied: the pages can hold many megabytes of pictures, so each
     // is read in place after it's drawn.
     let (name, width, height, n) =
@@ -489,30 +612,44 @@ fn export_bytes_inner(s: &mut Session, i: usize, format: &str, dpi: f64) -> Resu
         return Err("the presentation has no pages".into());
     }
     if format == "png" {
-        let img = draw_page(s, i, 0, dpi)?;
-        return Ok((img.encode_png().map_err(|e| e.to_string())?, 1));
+        let img = page_credited(s, i, 0, credits, |s| draw_page(s, i, 0, dpi))?;
+        say_page_scale(s, page_scale(s, i, 0, dpi, "PNG").into_iter().collect());
+        return Ok((out.held_to(|limit| rustgis_render::png::within(&img, limit))?, 1));
     }
     let mut pdf_pages = Vec::new();
     let mut slides = String::new();
     let mut output_report = crate::durable::Report::default();
     let mut held = 0usize;
     let (mut frames_pictured, mut pages_pictured) = (Vec::new(), Vec::new());
+    // What the page budget does to its pages' resolution, each said once (#3463).
+    let mut scale_notes = Vec::<String>::new();
+    rustgis_data::progress::begin(n);
     for k in 0..n {
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+        if let Some(note) = page_scale(s, i, k, dpi, if format == "pdf" { "PDF" } else { "PNG" })
+            && !scale_notes.contains(&note)
+        {
+            scale_notes.push(note);
+        }
         if format == "pdf" {
-            let (page, pictured) = pdf_page(s, i, k, dpi, (width, height))?;
+            let (page, pictured) = page_credited(s, i, k, credits, |s| pdf_page(s, i, k, dpi, (width, height)))?;
             if page.overflowed() {
                 // Too large for vectors all the same: the page as one picture.
                 pages_pictured.push(k + 1);
-                pdf_pages.push(rustgis_render::pdf::Page::new(&draw_page(s, i, k, dpi)?, width, height));
+                pdf_pages.push(rustgis_render::pdf::Page::new(
+                    &page_credited(s, i, k, credits, |s| draw_page(s, i, k, dpi))?,
+                    width,
+                    height,
+                ));
             } else {
                 frames_pictured.extend(pictured);
                 pdf_pages.push(page);
             }
             held += pdf_pages.last().map_or(0, rustgis_render::pdf::Page::len);
         } else {
-            let img = draw_page(s, i, k, dpi)?;
+            let img = page_credited(s, i, k, credits, |s| draw_page(s, i, k, dpi))?;
             let page = s.project.presentations.get(i).and_then(|p| p.pages.get(k)).ok_or("no page")?;
-            let png = base64::engine::general_purpose::STANDARD.encode(img.encode_png().map_err(|e| e.to_string())?);
+            let png = out.held_to(|limit| rustgis_render::png::base64_within(&img, limit, slides.len()))?;
             held += png.len();
             let body = match &page.kind {
                 // The poster is the drawn page, which already shows the title and caption. The
@@ -541,14 +678,17 @@ fn export_bytes_inner(s: &mut Session, i: usize, format: &str, dpi: f64) -> Resu
             let notes = if page.notes.is_empty() { String::new() } else { format!("<aside>{}</aside>", html_escape(&page.notes)) };
             slides.push_str(&format!("<section data-seconds=\"{}\">{body}{notes}</section>\n", page.seconds));
         }
+        // Where the file is downloaded, what it holds so far is held to the room it has too.
+        out.check(if format == "pdf" { held } else { slides.len() })?;
         if held > BUDGET {
             return Err(format!("the export passed {} MB at page {}; export at a lower dpi", BUDGET >> 20, k + 1));
         }
     }
     crate::durable::notify(s, &output_report);
+    say_page_scale(s, scale_notes);
     if format == "pdf" {
         super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
-        return Ok((rustgis_render::pdf::write(&pdf_pages, &name), n));
+        return Ok((out.held_to(|limit| rustgis_render::pdf::write_within(&pdf_pages, &name, limit))?, n));
     }
     let html = format!(
         r#"<!doctype html>
@@ -590,6 +730,110 @@ fn page_map<'a>(input: &'a impl super::InputSource, name: &str) -> &'a rustgis_m
     let s = &context;
     s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(name)).unwrap_or_else(|| s.map())
 }
+
+/// Most map names, presentations and page numbers [`pages_without_their_map`] lists: an
+/// imported file may hold hundreds of pages, each naming another map.
+const MISSING_MAPS_NAMED: usize = 3;
+const PRESENTATIONS_LISTED: usize = 3;
+const PAGES_LISTED: usize = 5;
+
+/// The map pages [`pages_without_their_map`] looks at.
+pub(crate) enum PagesOf<'a> {
+    /// Every one: the project has just been opened.
+    All,
+    /// Those naming this map, in every presentation: it has just gone.
+    Map(&'a str),
+    /// Those of the presentation at this index, whatever they name: it has just come in.
+    Presentation(usize),
+}
+
+/// Says [`pages_without_their_map`], if there is anything to say.
+pub(crate) fn say_pages_without_their_map(s: &mut Session, which: PagesOf<'_>) {
+    if let Some(notice) = pages_without_their_map(&s.project, which) {
+        s.notify_text(notice, false);
+    }
+}
+
+/// One notice of which of the map pages `which` name a map the project doesn't have, which
+/// [`page_map`] draws over the active map (#3047). Pages are numbered from 1, as the Presentation
+/// pane shows them. The pages keep the name.
+pub(crate) fn pages_without_their_map(project: &crate::Project, which: PagesOf<'_>) -> Option<crate::notice_text::NoticeText> {
+    use crate::notice_text::NoticeText;
+
+    /// A presentation listed: where it is, its name, its first pages and how many it has.
+    struct Place<'a> {
+        at: usize,
+        name: &'a str,
+        numbers: Vec<String>,
+        pages: usize,
+    }
+
+    let (mut pages, mut places) = (0usize, Vec::<Place<'_>>::new());
+    let (mut named, mut more_maps, mut more_places) = (Vec::<&str>::new(), false, false);
+    for (i, pres) in project.presentations.iter().enumerate() {
+        for (k, page) in pres.pages.iter().enumerate() {
+            let PageKind::Map { map, .. } = &page.kind else { continue };
+            let looked_at = match which {
+                PagesOf::All => true,
+                PagesOf::Map(gone) => map.eq_ignore_ascii_case(gone),
+                PagesOf::Presentation(own) => i == own,
+            };
+            if !looked_at || project.maps.iter().any(|m| m.name.eq_ignore_ascii_case(map)) {
+                continue;
+            }
+            pages += 1;
+            if !named.iter().any(|n| n.eq_ignore_ascii_case(map)) {
+                if named.len() < MISSING_MAPS_NAMED {
+                    named.push(map);
+                } else {
+                    more_maps = true;
+                }
+            }
+            if places.last().is_none_or(|place| place.at != i) {
+                if places.len() == PRESENTATIONS_LISTED {
+                    more_places = true;
+                    continue;
+                }
+                places.push(Place { at: i, name: &pres.name, numbers: Vec::new(), pages: 0 });
+            }
+            if let Some(place) = places.last_mut() {
+                place.pages += 1;
+                if place.numbers.len() < PAGES_LISTED {
+                    place.numbers.push((k + 1).to_string());
+                }
+            }
+        }
+    }
+    let listed = places.into_iter().map(|place| {
+        let key = if place.pages == 1 { "presentation '{name}', page {numbers}" } else { "presentation '{name}', pages {numbers}" };
+        let mut numbers = place.numbers.join(", ");
+        if place.pages > PAGES_LISTED {
+            numbers.push_str(", …");
+        }
+        NoticeText::format(key, [("name", place.name.to_string().into()), ("numbers", numbers.into())])
+    });
+    let mut places = listed.reduce(|first, next| NoticeText::format("{first}; {next}", [("first", first), ("next", next)]))?;
+    if more_places {
+        places = NoticeText::format("{first}; {next}", [("first", places), ("next", "…".to_string().into())]);
+    }
+    let key = match (pages, named.len()) {
+        (1, _) => {
+            "{count} map page shows {names}, which the project doesn't have, so it is drawn over the active map until a map of that name comes back: {places}"
+        }
+        (_, 1) => {
+            "{count} map pages show {names}, which the project doesn't have, so they are drawn over the active map until a map of that name comes back: {places}"
+        }
+        _ => {
+            "{count} map pages show {names}, which the project doesn't have, so they are drawn over the active map until maps of those names come back: {places}"
+        }
+    };
+    let mut names = named.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ");
+    if more_maps {
+        names.push_str(", …");
+    }
+    Some(NoticeText::format(key, [("count", pages.to_string().into()), ("names", names.into()), ("places", places)]))
+}
+
 /// Binds the map whose current view initializes the page.
 fn map_page_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let map = map_page_source(input, p)?;

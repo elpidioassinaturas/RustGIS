@@ -22,6 +22,7 @@ tools and their parameters. See [Installation](installation.md) for the CLI pack
 
 `render <data|project> <out.png>` opens a data file or saved project and exports its map.
 It defaults to 1600 × 900 pixels at 96 DPI; `--width`, `--height` and `--dpi` change those.
+A `--width` or `--height` outside 16 to 8000 points (pixels at 96 DPI; a higher `--dpi` draws more pixels) is moved to the nearest limit, and it says so.
 A data file is zoomed to its full extent; a project keeps its saved view.
 `--tiles` accepts an XYZ template, vector tiles or a MapLibre-style address.
 
@@ -43,6 +44,20 @@ cores), as [`gp.threads`](user-guide/analysis.md#analysis-workflows) sets it. Wi
 open app's own setting holds, so `--threads` is refused there. Without it, a run takes
 the computer's cores, up to 16.
 
+`--read-budget-mib N` caps the memory for complete chunked feature reads. The cap is given up to
+three-quarters of the computer's memory less what RustGIS holds, and no more than is free; a
+larger cap is lowered to that, with a note on standard error. Without the option, it chooses the
+budget automatically.
+`mcp --attach` uses the open app's setting and refuses this option.
+See [Large files](user-guide/data.md#large-files).
+
+An option that takes a value (`--save`, `--data`, `--cmd`, `--width` and the rest) and gets none, or
+gets another option in its place, is refused with status 2 before anything runs, and so is a
+`--width`, `--height` or `--dpi` of `render` that isn't a number above 0. A value that starts with
+`--` is read as an option: put `./` in front of a file with such a name.
+Give the value after a space: one joined with `=` (`--save=out.rgis`) is refused the same way,
+except for `--threads=N`, `--read-budget-mib=N` and `--allow=KIND|CODE`, which work.
+
 ## Chaining commands
 
 `run` starts with an empty project. `--sample` loads the World Atlas sample, `--project <path>`
@@ -57,6 +72,19 @@ rustgis-cli run --sample \
   --cmd 'share.exportMap={"path":"europe.png","dpi":192}' \
   --save atlas.rgis
 ```
+
+The `--save` path is checked before anything runs: a folder (`out/`, and `out` too when that
+folder is there, rather than `out.rgis` beside it), a file that isn't `.rgis` or a
+folder that doesn't exist is refused before the first command, so no command's file is written for
+a project that can't be saved. An existing `.rgis` file is saved over, so a script can run again
+with the same `--save`.
+
+A relative `path` in a command is read from the saved project's folder (`--project`); with no
+saved project, from the folder you run `rustgis-cli` in, as `--project`, `--data` and `--save` are.
+A `path` of `~`, `~/…` (or `~\…` on Windows) is in your home folder; `~alice/map.png` is used as
+given. On Windows, `C:out.png` stays relative to drive C's working folder: give a full path.
+Not paths to resolve, and used as given: `sourcecoop.list`'s `path` (a prefix in the bucket),
+`gp.setGeolibre`'s `path` (a program) and a plugin command's parameters.
 
 Each non-null command result goes to standard output as JSON. `--cmd 'id'` runs a command with
 no parameters; otherwise use `--cmd 'id={json params}'`. What a command reports beside its result,
@@ -88,6 +116,30 @@ If saving fails, the session login still works and a warning says it was not rem
 `connection.logout` retains the saved login but blocks automatic reuse for the rest of the
 session until an explicit `connection.login`. See [Web-service logins](user-guide/data.md#web-service-logins)
 for exact-origin matching and HTTP confirmation.
+
+A GeoLens publish uses a saved connection with its remembered API key, and saves the project
+that keeps the dataset's key ([Publishing to GeoLens](user-guide/sharing.md#publishing-to-geolens)).
+The save after Analyze keeps the key even when Publish then fails and the run stops, so the next
+run publishes to the same dataset:
+
+```sh
+rustgis-cli run --use-saved-secrets --project parcels.rgis \
+  --cmd 'share.analyzeGeoLens={"layer":"parcels","connection":"GeoLens"}' \
+  --cmd 'project.save' \
+  --cmd 'share.publishGeoLens={"layer":"parcels","connection":"GeoLens"}' \
+  --save parcels.rgis
+```
+
+With `"target":"webMap"` both commands take the whole map instead of a layer
+([Publishing a whole map](user-guide/sharing.md#publishing-a-whole-map)):
+
+```sh
+rustgis-cli run --use-saved-secrets --project atlas.rgis \
+  --cmd 'share.analyzeGeoLens={"target":"webMap","connection":"GeoLens"}' \
+  --cmd 'project.save' \
+  --cmd 'share.publishGeoLens={"target":"webMap","connection":"GeoLens"}' \
+  --save atlas.rgis
+```
 
 An ArcGIS token is pasted with `connection.login {"id":"c1","token":"…"}`. A token made from a user
 name and password (`connection.generateToken`) lands only when `connection.tokenStatus` asks, so it
@@ -130,23 +182,100 @@ rustgis-cli run --data dem.tif \
   <figcaption>A map exported by <code>rustgis-cli</code>, with no window open.</figcaption>
 </figure>
 
+### Strict runs
+
+Some notices that say a command lost data carry a loss code, such as `dropped.ring`, that stays
+the same however their wording changes. `run --strict` stops after the first command that reports a
+loss with a code that no `--allow` accepts, and exits with status 3, before the commands after it
+and before `--save`. That command, including a failed one, has already run: a file it wrote, or the
+project `--save` wrote when the save itself reported the loss, is already there. Standard error
+lists each loss by code, with how many notices reported it (each notice says how much it lost)
+and what to do about it. Other failures
+still exit with status 1. The check runs after each top-level `--cmd`, and after each `--data` or
+`--project` load and `--save`, so the steps inside one `script.run` or `model.run` aren't stopped
+one by one: a script runs to its end, and the stop comes after it.
+
+Repeat `--allow` to accept the losses a job expects, by kind (`dropped`, `changed`, `approximated`
+or `assumed`) or by code:
+
+```sh
+rustgis-cli run --strict --allow dropped.ring --data storms.rss \
+  --cmd 'share.exportMap={"path":"storms.png"}'
+```
+
+An `--allow` that names no kind or code is refused with status 2, as is `--allow` without
+`--strict`. A code is never renamed or reused, so a job can match on it.
+
+### Loss codes
+
+Each code has an entry in [Data loss codes](user-guide/loss-codes.md): what it means, where it is
+said and what to do about it. A strict run's message gives the address of each code's entry.
+
+`rustgis-cli explain CODE` says what a code means and what to do, from the text built into
+RustGIS, so it works offline; `rustgis-cli explain` lists every code:
+
+```sh
+rustgis-cli explain changed.rounded
+```
+
+Not every loss has a code yet: losses still reported without one don't stop a strict run.
+
+### Ordinary error codes
+
+Common command failures also have [error codes](user-guide/error-codes.md). The returned
+message starts with `[CODE]` and retains the details, such as the missing layer's name.
+The Messages pane explains coded errors and links to their guide entries. The same `explain`
+command works offline:
+
+```sh
+rustgis-cli explain error.layer-not-found
+```
+
+Error codes describe failures, rather than losses in a successful result. `--allow` accepts
+only loss codes; it cannot allow an ordinary error. Errors without codes keep their existing
+messages. The first set covers unknown commands, missing layers and absent layer selections;
+file, network and tool-specific failures are not yet coded.
+
 ## Asking the AI assistant
 
 `ask` gives the [AI Assistant](user-guide/assistant.md) one request. It loads data like `run`,
-then the model answers and acts on the project through commands; `--save` keeps the result:
+then the model answers and acts on the project through commands; `--save` keeps the result. Its path
+is checked before the model is asked, as `mcp` checks it: a new `.rgis` file, or
+a project `--project` or `--data` opened:
 
 ```sh
 export ANTHROPIC_API_KEY=…            # or OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, …
 rustgis-cli ask --sample "Which 5 countries have the largest GDP?"
 rustgis-cli ask --sample "Buffer the cities by 200 km and label them" --save buffered.rgis
 rustgis-cli ask --data parcels.geojson --provider ollama --model qwen3:8b "Summarise the fields"
+rustgis-cli ask --sample --image reference.png "Style the countries like this map"
 rustgis-cli ask --models --provider openai          # the provider's models
 rustgis-cli ask --login                             # sign in with ChatGPT to use your ChatGPT plan
 rustgis-cli ask --sample --provider chatgpt "Zoom to Tokyo"
 ```
 
-The provider is `--provider` (`anthropic`, `openai`, `chatgpt`, `gemini`, `openrouter`, `ollama`, `custom`, `requesty`, `trustedrouter`, `opper`),
-else `RUSTGIS_ASSISTANT_PROVIDER`, else the first with a key in the environment, else the app's
+Choose [Amazon Bedrock](user-guide/assistant.md#amazon-bedrock) explicitly.
+Set `AWS_BEARER_TOKEN_BEDROCK` for a Bedrock key. Without a key, set
+`RUSTGIS_BEDROCK_USE_AWS_CREDENTIALS=1` for environment or static profile
+credentials, or `cli` for an AWS CLI profile such as SSO. Set `AWS_PROFILE`
+to select a profile. These examples send billable requests in `us-east-1`.
+
+```sh
+AWS_REGION=us-east-1 rustgis-cli ask --sample --provider bedrock --model us.amazon.nova-lite-v1:0 "List the layers"
+AWS_REGION=us-east-1 rustgis-cli ask --sample --provider bedrock-mantle --model openai.gpt-oss-20b "List the layers"
+```
+
+Use `rustgis-cli ask --provider bedrock --models` to list active text models
+available on demand and their regional or global inference profile choices.
+Pass the entire listed ID to `--model`. If profile listing fails or reaches
+its limit, the CLI prints the available IDs to standard output and a warning
+to standard error. You can still enter a known profile ID or ARN directly. See the
+[Bedrock guide](user-guide/assistant.md#amazon-bedrock) for permissions,
+map pictures and signed conversation history.
+
+The provider is `--provider` (`anthropic`, `openai`, `chatgpt`, `gemini`, `openrouter`, `ollama`, `custom`, `requesty`, `trustedrouter`, `opper`, `mistral`, `ollama-cloud`, `bedrock`, `bedrock-mantle`),
+else `RUSTGIS_ASSISTANT_PROVIDER`, else the first with a key in the environment (not Ollama Cloud,
+which `OLLAMA_API_KEY` alone never selects), else the app's
 saved provider when `--use-saved-secrets` is set, else Ollama. ChatGPT sign-in is used only when
 that provider is selected. Account management and `--models` do not read saved API keys:
 model listing uses environment API keys (or the selected ChatGPT sign-in), whereas a prompt
@@ -155,8 +284,10 @@ can use a remembered API key.
 standard output and each command the assistant ran to standard error. Commands that read or write
 files or use the network are declined unless you pass `--yes`; plugin commands, scripts, tasks,
 models and replacing the project are always declined here. `--trace log.txt` appends each request
-and response body (never the headers, which carry the key) to a file; the bodies can contain your
-data and prompts. `--login` prints a browser sign-in URL so `--provider chatgpt` uses your ChatGPT
+and response body to a file. Headers and Bedrock's private reasoning fields are omitted or
+redacted. The trace omits the whole content of a replayed assistant message
+that carries Bedrock reasoning. The bodies can contain your data and prompts.
+`--login` prints a browser sign-in URL so `--provider chatgpt` uses your ChatGPT
 plan. `--another-account` starts a new registration, `--accounts` lists saved registrations,
 `--account <client-id>` selects one, `--remove-account <client-id>` signs it out and forgets it,
 and `--logout` signs out. Without `--use-saved-secrets`, the command line has no system keychain:
@@ -178,9 +309,20 @@ VS Code, which then run commands, look at the map and search the documentation t
 claude mcp add rustgis -- rustgis-cli mcp --sample
 ```
 
+The private server starts at Ask. Use `--access project` to use the saved project's folder,
+`--folder DIR` for the same access in `DIR` without a saved project
+([details](mcp.md#project-folder-without-a-project)), or `--access full` for Full access. The older `--yes` still works, with the file checks of
+`--access full`. The server refuses actions that need interactive approval, and the error says
+what held the call back and what lets it run.
+See [What the agent may do](mcp.md#what-the-agent-may-do). It can start a new project or load the
+sample in its own session at any level. Use `--save <path>` to save the project when the client
+disconnects or stops the server (SIGTERM or SIGINT on Unix, Ctrl+C on Windows). A session started empty without input options saves only after a project change.
+The path must be a new `.rgis` file, or a project `--project` or `--data` opened.
+
 To use the already-open desktop project instead, enable its MCP Relay and register
-`rustgis-cli mcp --attach`. Do not combine `--attach` with `--sample`, `--project` or `--data`.
-File and network commands require `--yes` unless the app's agent-control setting grants access.
+`rustgis-cli mcp --attach`. Do not combine `--attach` with `--sample`, `--project`, `--data`, `--folder` or `--save`.
+Attached commands follow the desktop app's **Connected agent access** setting. With
+`--attach`, `--yes` applies only to legacy relays.
 
 `mcp-register --client claude` registers the open desktop app's MCP over HTTP with Claude Code,
 for when agents are turned on in the app. Without `--client`, it prints the configuration;

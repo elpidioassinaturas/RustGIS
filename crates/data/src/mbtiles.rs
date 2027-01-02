@@ -173,6 +173,7 @@ fn key(v: Option<&Val>) -> Option<Key> {
     match v? {
         Val::Int(i) => Some(Key::Int(*i)),
         Val::Text(t) => Some(Key::Text(t.clone())),
+        Val::BadText(b) => Some(Key::Text(String::from_utf8_lossy(b).into_owned())),
         Val::Blob(b) => Some(Key::Blob(b.clone())),
         _ => None,
     }
@@ -192,8 +193,9 @@ pub fn read_bytes(bytes: &[u8]) -> Result<Archive, String> {
         && let (Some(n), Some(v)) = (col(m, "name"), col(m, "value"))
     {
         db.rows(m, |_, r| {
-            if let (Some(Val::Text(n)), Some(Val::Text(v))) = (r.get(n), r.get(v)) {
-                meta.push((n.clone(), v.clone()));
+            // Text that isn't UTF-8 reads with U+FFFD, as it always did.
+            if let (Some(n), Some(v)) = (r.get(n).and_then(Val::text), r.get(v).and_then(Val::text)) {
+                meta.push((n.into_owned(), v.into_owned()));
             }
             if meta.len() >= 1000 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         })?;
@@ -307,7 +309,14 @@ mod file {
         &P
     }
 
+    /// The file and the files SQLite keeps beside it, checked under the run's guard before a
+    /// connection to it, new or pooled, is used (#4005).
+    fn checked(path: &Path) -> Result<(), String> {
+        crate::open_guard::check_sqlite(path).map_err(|e| crate::io_text(&e))
+    }
+
     fn open(path: &Path) -> Result<Connection, String> {
+        checked(path)?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         crate::provenance::sqlite(path);
@@ -320,6 +329,7 @@ mod file {
 
     /// Runs `f` with a connection to `path`, from the pool or newly opened, and puts it back.
     fn with<T>(path: &Path, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        checked(path)?;
         crate::provenance::sqlite(path);
         let (generation, epoch, pooled) = {
             let mut all = pool().lock().unwrap_or_else(|e| e.into_inner());
@@ -527,6 +537,7 @@ mod file {
         })
     }
 
+    #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
     #[cfg(test)]
     mod reload_tests {
         use super::*;

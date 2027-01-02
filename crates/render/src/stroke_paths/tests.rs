@@ -18,6 +18,7 @@ fn cached_pixels_equal_sequential_strokes_including_overlap_and_alpha() {
             ppp,
             wireframe: false,
             cull: Extent::EMPTY,
+            past: 0.0,
             globe: None,
             sprites: Default::default(),
             bursts: Default::default(),
@@ -39,6 +40,8 @@ fn cached_pixels_equal_sequential_strokes_including_overlap_and_alpha() {
                         level: None,
                         dash: None,
                         markers: None,
+                        arrow: None,
+                        gradient: None,
                     },
                     LineStroke {
                         offset: -2.0,
@@ -49,6 +52,8 @@ fn cached_pixels_equal_sequential_strokes_including_overlap_and_alpha() {
                         level: None,
                         dash: None,
                         markers: None,
+                        arrow: None,
+                        gradient: None,
                     },
                     LineStroke {
                         offset: 2.0,
@@ -59,6 +64,8 @@ fn cached_pixels_equal_sequential_strokes_including_overlap_and_alpha() {
                         level: None,
                         dash: None,
                         markers: None,
+                        arrow: None,
+                        gradient: None,
                     },
                 ];
                 let mut batch = Paths::default();
@@ -99,6 +106,7 @@ fn path_storage_is_reused_and_large_paths_are_not_retained() {
         ppp: 1.0,
         wireframe: false,
         cull: Extent::EMPTY,
+        past: 0.0,
         globe: None,
         sprites: Default::default(),
         bursts: Default::default(),

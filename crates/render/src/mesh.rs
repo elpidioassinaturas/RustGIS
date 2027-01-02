@@ -5,6 +5,8 @@
 //! the camera fast path shows it at (strokes are tessellated at the widest of those, see
 //! [`tessellation_width`]).
 
+use std::sync::Arc;
+
 use lyon::path::Path;
 use lyon::tessellation::{
     BuffersBuilder, FillGeometryBuilder, FillOptions, FillRule, FillTessellator, FillVertex, GeometryBuilder, LineCap, LineJoin,
@@ -15,6 +17,7 @@ use rustgis_geom::{Coord, Extent};
 use rustgis_map::{Layer, Marker, Rgba, Symbol};
 
 use crate::gpu_scene::{DrawCmd, MeshVertex, PointInstance, f32_holds};
+use crate::mesh_tiles::Tiling;
 use crate::{GPU_CULL_MARGIN, SELECTION};
 
 /// Why a mesh wasn't made; the caller falls the layer (or the outline) back to the CPU path.
@@ -208,7 +211,7 @@ pub(crate) fn fill_polygon(
 /// far past both edges (#1295). Tessellated wider than drawn only folds a few sharp joins
 /// lyon would not have. 1.0 when the product isn't a usable width (the tests' `map_per_px` of
 /// 0).
-fn tessellation_width(width_px: f32, map_per_px: f64) -> f32 {
+pub(crate) fn tessellation_width(width_px: f32, map_per_px: f64) -> f32 {
     let w = (f64::from(width_px) * map_per_px * (1.0 + 2.0 * GPU_CULL_MARGIN)) as f32;
     // The round joins' tolerance is a fraction of it: that must be a positive normal float too.
     if w > 0.0 && (w * STROKE_TOLERANCE).is_normal() { w } else { 1.0 }
@@ -224,7 +227,7 @@ const STROKE_TOLERANCE: f32 = 0.005;
 /// vertex shader applies the real width. Ring outlines take no width floor (`Ctx::polygon`),
 /// line parts floor at half a physical pixel (`Ctx::line`). `Err(TooDense)` once the vertices
 /// would pass `limit`, as soon as one doesn't fit.
-fn stroke(
+pub(crate) fn stroke(
     rings: &[Vec<Coord>],
     origin: [f64; 2],
     color: [f32; 4],
@@ -325,7 +328,7 @@ pub(crate) fn marker_instances(c: Coord, origin: [f64; 2], s: &Symbol, ppp: f32,
 
 /// Appends a tessellated part with its indices rebased onto the shared vertex list. `Err` when
 /// lyon failed the part or the result would overflow the u32 index space.
-fn extend_mesh(
+pub(crate) fn extend_mesh(
     v: &mut Vec<MeshVertex>,
     i: &mut Vec<u32>,
     part: Result<Option<(Vec<MeshVertex>, Vec<u32>)>, TessError>,
@@ -346,7 +349,7 @@ fn extend_mesh(
 /// no-ops, and not emitting them is identical output for less work. `Err` when lyon refuses
 /// the geometry, or once the mesh passes `limit` vertices — the layer then falls back to the
 /// CPU path entirely.
-fn append_geometry(
+pub(crate) fn append_geometry(
     v: &mut Vec<MeshVertex>,
     i: &mut Vec<u32>,
     pts: &mut Vec<PointInstance>,
@@ -392,8 +395,42 @@ fn append_geometry(
 /// The most vertices one layer's mesh may take (40 bytes each: 80 MB, well inside the 256 MiB
 /// `max_buffer_size` devices and WebGL offer). A layer of a million tiny polygons (3D buildings
 /// as faces) would tessellate to tens of millions — seconds per frame, for a mesh the device
-/// then refuses — while the CPU path splats its sub-pixel features in milliseconds.
+/// then refuses — while the CPU path splats its sub-pixel features in milliseconds. A layer cut
+/// into tiles may take more, from what the scene has left ([`layer_room`]), when each of its
+/// tiles keeps to [`MAX_TILE_VERTICES`].
 pub(crate) const MAX_LAYER_VERTICES: usize = 2_000_000;
+
+/// The most vertices a tile's mesh may take for its layer to take more than
+/// [`MAX_LAYER_VERTICES`]: 2^20, from two to eight a pixel of the tile (a power of two map units,
+/// 362 to 724 pixels on a side). Denser, its features are mostly smaller than a pixel, which the
+/// CPU splats quicker than lyon tessellates them: such a layer draws on the CPU. Within its own
+/// limit, a layer's tiles may be as dense as one mesh of it.
+pub(crate) const MAX_TILE_VERTICES: usize = 1 << 20;
+
+/// The vertices a GPU scene's layer meshes may take together past what each layer may always take
+/// ([`MAX_LAYER_VERTICES`]): a sixteenth of the computer's memory at 40 bytes a vertex, from 6
+/// million (240 MB: the browser, a phone, a computer whose memory isn't known) to 16 million
+/// (640 MB). Highlights, extrusions, the basemap and the graticule aren't counted: they are
+/// bounded by their own data. A share of the memory (`memory::scaled`), not of what is free now
+/// (`memory::planned`): it is asked once a scene, too often to ask the system what is free.
+/// [`rustgis_data::memory::thread_scratch`], asked while drawing too, makes the same choice, and a
+/// phone takes the floor, as it does there.
+pub(crate) fn scene_vertices() -> usize {
+    const FLOOR: usize = 6_000_000;
+    const CEILING: usize = 16_000_000;
+    if rustgis_data::memory::on_phone() {
+        return FLOOR;
+    }
+    rustgis_data::memory::scaled(rustgis_data::memory::physical().map(|m| m / 4), FLOOR, CEILING, 40)
+}
+
+/// The vertices the next layer's meshes may take when the scene's meshes hold `meshed` of a
+/// budget of `scene` ([`scene_vertices`]): [`MAX_LAYER_VERTICES`], as every layer may, or what
+/// the budget has left when that is more. So a layer that meshes on its own meshes in any
+/// scene, and the scene passes its budget by no more than those layers do.
+pub(crate) fn layer_room(scene: usize, meshed: usize) -> usize {
+    MAX_LAYER_VERTICES.max(scene.saturating_sub(meshed))
+}
 
 /// The vertex limit of meshes that aren't a layer's (highlights, the basemap, the graticule,
 /// extrusion roofs): small or bounded by their own data.
@@ -405,7 +442,7 @@ pub(crate) const NO_LIMIT: usize = usize::MAX;
 /// draw as instances and count nothing. It is an early out, not a bound: lyon adds vertices
 /// where an EvenOdd ring crosses itself, and decimation drops some, so the tessellation itself
 /// stops at the limit ([`Capped`]).
-fn estimate_vertices(g: &Geometry, s: &Symbol, wireframe: bool) -> usize {
+pub(crate) fn estimate_vertices(g: &Geometry, s: &Symbol, wireframe: bool) -> usize {
     fn stroked<'a>(rings: impl Iterator<Item = &'a Vec<Coord>>, closed: bool) -> usize {
         rings.map(|r| 2 * r.len() + joins(r, closed) + if closed { 0 } else { 32 }).sum()
     }
@@ -438,69 +475,273 @@ fn estimate_vertices(g: &Geometry, s: &Symbol, wireframe: bool) -> usize {
     }
 }
 
+/// How far a feature's stroke reaches past its geometry as tessellated, map units: half the
+/// widest it is drawn at before the scene is made again ([`tessellation_width`]), and a pixel
+/// at that scale beside it. 0 for a feature with no stroke (a fill, a point: markers aren't
+/// tiled).
+pub(crate) fn stroke_reach(g: &Geometry, s: &Symbol, wireframe: bool, ppp: f32, map_per_px: f64) -> f64 {
+    let width_px = match g {
+        Geometry::Point(_) | Geometry::MultiPoint(_) => return 0.0,
+        Geometry::Line(_) if s.stroke.a() > 0 => (s.stroke_width * ppp).max(crate::MIN_STROKE_PX),
+        Geometry::Line(_) => return 0.0,
+        Geometry::Polygon(_) if wireframe => s.stroke_width.max(1.0) * ppp,
+        Geometry::Polygon(_) if s.stroke_width > 0.0 && s.stroke.a() > 0 => s.stroke_width * ppp,
+        Geometry::Polygon(_) => return 0.0,
+    };
+    if !width_px.is_finite() {
+        return 0.0;
+    }
+    let widest = map_per_px * (1.0 + 2.0 * GPU_CULL_MARGIN);
+    f64::from(tessellation_width(width_px, map_per_px)) / 2.0 + widest
+}
+
+/// How many tiles past a band's tiles a stroke is looked for whose widening by depth brings it
+/// back over the band's ground ([`collect_layer`]): farther ones aren't looked at, so a tilted
+/// frame's cost follows the features near its view, not the whole layer. A stroke farther than
+/// this whose widened reach would still come back over the ground is not drawn on that band.
+const BAND_REACH_TILES: f64 = 8.0;
+
+/// How far any line or polygon of `layer` reaches on a tilted view's band (`tiling`), its widest
+/// stroke ([`rustgis_map::Renderer::widest_stroke`]) widened by depth as [`Tiling::widened`]
+/// widens each: a feature farther than that from the band's ground draws nothing on it. `None`
+/// off a band, for a graphics layer (each graphic its own symbol), and where it reaches a tile
+/// (`side`) or more: such a stroke makes the layer one mesh, which a feature left out here mustn't
+/// change.
+fn ground_reach(layer: &Layer, tiling: &Tiling<'_>, side: f64, wireframe: bool, ppp: f32, map_per_px: f64) -> Option<f64> {
+    // What draws a feature otherwise than `widest_stroke` says (stacked strokes, stacked fills
+    // with their outlines, symbols by feature: `symbol_by`, `size_by`, a class expression) keeps
+    // a layer off the GPU (`render_frame`'s `gpu_layer`, which also leaves out what draws no
+    // stroke here), and leaves it unfiltered here too, should it ever be meshed.
+    let by_feature = layer.has_strokes()
+        || layer.has_fills()
+        || !layer.symbol_by.is_empty()
+        || (layer.size_by.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(layer))
+        || layer.renderer.expression().is_some();
+    if tiling.band.is_none() || layer.graphics || by_feature {
+        return None;
+    }
+    // A line's stroke at that width reaches as far as any line's or polygon's (`stroke_reach`).
+    let width = layer.renderer.widest_stroke(layer.geometry_type()).max(if wireframe { 1.0 } else { 0.0 });
+    // An infinite width (an unused class, say) bounds nothing: `stroke_reach` gives it no reach,
+    // which would leave out what a finite stroke reaches.
+    if !(width * ppp).is_finite() {
+        return None;
+    }
+    let widest = Symbol { stroke_width: width, stroke: Rgba::rgb(0, 0, 0), ..Symbol::default_for(rustgis_data::GeometryType::Polyline, 0) };
+    let reach = tiling.widened(stroke_reach(&Geometry::Line(Vec::new()), &widest, false, ppp, map_per_px));
+    (reach.is_finite() && reach < side).then_some(reach)
+}
+
 /// Collects one GPU-eligible layer, or one streamed batch of it, into Mesh/Points commands.
 /// `geoms`, `extents`, `rows` and `visible` are the render loop's own (geometries as the CPU
 /// draws them, their cached extents, row filter, extent cull), so the GPU draws exactly the
-/// features the CPU would. `limit` is what is left of the layer's [`MAX_LAYER_VERTICES`] (its
-/// earlier batches took the rest). `Ok` with the mesh vertices pushed; `Err(Refused)` when
-/// lyon refused a feature, `Err(TooDense)` when the mesh would pass `limit`, `Err(Imprecise)` when
-/// the features reach too far for f32 at this zoom — the caller then draws the layer
-/// (or batch) with tiny-skia instead (nothing is pushed part-way).
+/// features the CPU would. Its lines and polygons are cut into the tiles of the scene's cull
+/// ([`Tiling`], [`crate::mesh_tiles`]), those kept from an earlier scene taken as they are and
+/// the rest meshed on several threads, or made one mesh when `tiling` is `None` (a view drawn
+/// tilted whole); its markers follow them as one command. A tilted view's band
+/// ([`Tiling::band`]) makes only the tiles on its ground, its strokes reaching as far as the
+/// shader widens them, and is one mesh when one reaches a tile side or more; a line or polygon
+/// whose widest stroke can't reach that ground, grown by the band's margin, is left out before
+/// it is styled ([`ground_reach`]).
+/// Tiled, its lines and polygons are those within a tile of the cull's tiles
+/// ([`crate::mesh_tiles::feature_area`]), which may be more than `visible` keeps, out of view.
+/// `limit` is what is left of the layer's room ([`layer_room`]; its earlier batches took the
+/// rest). One mesh, and each tile, keeps to [`MAX_LAYER_VERTICES`] of it; for the tiles to take
+/// more than that together, each keeps to [`MAX_TILE_VERTICES`]. `Ok` with the mesh vertices pushed; `Err(Refused)`
+/// when lyon refused a feature, `Err(TooDense)` when the meshes would pass those limits,
+/// `Err(Imprecise)` when the features reach too far for f32 at this zoom — the caller then
+/// draws the layer (or batch) with tiny-skia instead (nothing is pushed part-way).
 pub(crate) fn collect_layer(
     cmds: &mut Vec<DrawCmd>,
     layer: &Layer,
-    geoms: &[Option<&Geometry>],
+    geoms: rustgis_map::Shapes<'_>,
     extents: &[Extent],
     rows: &[bool],
     visible: &dyn Fn(&Extent) -> bool,
+    tiling: Option<Tiling<'_>>,
     wireframe: bool,
     ppp: f32,
     map_per_px: f64,
     limit: usize,
 ) -> Result<usize, TessError> {
-    // Stable origin: the centre of the drawn features' extent, so the features are listed
-    // first — with their symbols and estimates, each worked out once. The same pass gives up on
-    // a layer too dense to mesh before any of it is tessellated.
+    // The features are listed first, with their symbols and estimates, each worked out once.
+    // The same pass gives up on a layer too dense to mesh before any of it is tessellated.
+    // Markers are kept apart: they draw as instances, after the layer's meshes.
     let mut ext = Extent::EMPTY;
+    let mut marked = Extent::EMPTY;
     let mut estimate = 0usize;
     let mut features = Vec::new();
-    for (row, g) in geoms.iter().enumerate() {
-        let Some(g) = g else { continue };
-        // Culled on the extent the CPU path culls on (the full geometry's, cached), so both
-        // backends keep the same features; the globe has none cached.
-        let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
-        if rows.get(row) != Some(&true) || !visible(&e) {
+    let mut markers = Vec::new();
+    // One mesh is one buffer: it keeps to a layer's own limit, whatever room the scene leaves.
+    let one = limit.min(MAX_LAYER_VERTICES);
+    // Tiled, a tile's mesh takes every feature reaching it, wherever the cull's edge lies, so a
+    // kept tile is the one meshing it again makes: lines and polygons are kept by the tiles' area
+    // (a tile past them all round), markers by the cull.
+    let side = crate::mesh_tiles::tile_side(map_per_px);
+    let near = tiling.as_ref().and_then(|t| crate::mesh_tiles::feature_area(t.area, map_per_px));
+    let mut farthest = 0f64;
+    // In a band: `near`, and the farthest past it a stroke is looked for ([`BAND_REACH_TILES`]).
+    let band_reach =
+        near.filter(|_| tiling.as_ref().is_some_and(|t| t.band.is_some())).zip(side).map(|(n, side)| (n, side * BAND_REACH_TILES));
+    // A tilted view's band leaves out, before styling them, the lines and polygons whose widest
+    // stroke can't reach its ground grown by its margin, as its tiles do ([`ground_reach`]): a far
+    // band's tiles are many times the layer's size, so most of a layer on its tiles can be off
+    // its ground.
+    let off_ground = tiling.as_ref().and_then(|t| Some((t.band?, ground_reach(layer, t, side?, wireframe, ppp, map_per_px)? + t.margin)));
+    // A row's geometry is built only once it is kept: its kind and box are read without it.
+    for row in 0..geoms.len() {
+        if rows.get(row) != Some(&true) {
             continue;
         }
-        ext = ext.union(&e);
-        let s = layer.symbol(row);
-        let n = estimate_vertices(g, &s, wireframe);
-        estimate = estimate.saturating_add(n);
-        if estimate > limit {
-            return Err(TessError::TooDense);
+        let Some(kind) = geoms.kind(row) else { continue };
+        // Culled on the extent the CPU path culls on (the full geometry's, cached), so both
+        // backends keep the same features; the globe has none cached.
+        let e = extents.get(row).copied().unwrap_or_else(|| geoms.extent(row));
+        let marker = kind == rustgis_data::GeometryType::Point;
+        let seen = match &near {
+            Some(near) if !marker => e.intersects(near),
+            _ => visible(&e),
+        };
+        // In a tilted view's band, a stroke past `near` that the shader widens back over the
+        // band's ground is taken too, its reach counted (the band is then one mesh, below): left
+        // out, the ground near the far edge would lose its widened part.
+        // Only those within `BAND_REACH_TILES` tiles of `near` are looked at, so a tilted frame
+        // doesn't work out the symbol of every row of a large layer; a reach past that (or
+        // unbounded) counts as that far. A stroke farther out than that whose widening would
+        // still reach the band's ground isn't drawn on it: a known limit, for a stroke widened
+        // past 8 tiles, which only a very wide stroke at a steep pitch is.
+        let mut symbol = None;
+        let mut built = None;
+        if !seen {
+            let reaches_in = !marker
+                && tiling.as_ref().is_some_and(|t| {
+                    t.band.is_some() && band_reach.is_some_and(|(near, most)| e.padded(0.0, most).intersects(&near)) && {
+                        let s = layer.symbol(row);
+                        let Some(g) = built.insert(geoms.get(row)) else { return false };
+                        let reach = t.widened(stroke_reach(g, &s, wireframe, ppp, map_per_px));
+                        symbol = Some(s);
+                        reach > 0.0 && e.padded(0.0, band_reach.map_or(0.0, |(_, most)| reach.min(most))).intersects(t.area)
+                    }
+                });
+            if !reaches_in {
+                continue;
+            }
         }
-        features.push((*g, s, n));
+        if !marker
+            && let Some((band, r)) = off_ground
+            && !band.ground_across(e.min_y - r, e.max_y + r).is_some_and(|(lo, hi)| lo <= e.max_x + r && hi >= e.min_x - r)
+        {
+            continue;
+        }
+        let Some(g) = built.unwrap_or_else(|| geoms.get(row)) else { continue };
+        ext = ext.union(&e);
+        let s = symbol.unwrap_or_else(|| layer.symbol(row));
+        if marker {
+            // A character or an image has no shape template: its layer draws on the CPU.
+            if matches!(s.marker, Marker::Char(_) | Marker::Picture(_)) {
+                return Err(TessError::Refused);
+            }
+            marked = marked.union(&e);
+            markers.push((crate::mesh_tiles::Shape::of(&g, geoms, row), s));
+            continue;
+        }
+        let n = estimate_vertices(&g, &s, wireframe);
+        // One mesh takes every feature whole, so a layer estimated past the limit isn't started;
+        // tiles take only each feature's part in them, and keep to the limit as they're made.
+        if tiling.is_none() {
+            estimate = estimate.saturating_add(n);
+            if estimate > one {
+                return Err(TessError::TooDense);
+            }
+        }
+        // In a tilted view's band the shader widens a stroke by its depth, past `grow` times from
+        // past the far edge.
+        let reach = stroke_reach(&g, &s, wireframe, ppp, map_per_px);
+        let reach = tiling.as_ref().map_or(reach, |t| t.widened(reach));
+        farthest = farthest.max(reach);
+        // Kept by its row where it was built for this pass: built again as it is meshed.
+        let geometry = crate::mesh_tiles::Shape::of(&g, geoms, row);
+        features.push(crate::mesh_tiles::Feature { geometry, symbol: s, estimate: n, extent: e, reach });
     }
     if ext.is_empty() {
         return Ok(0);
     }
-    let origin = origin_for(&ext, map_per_px)?;
-    let (mut v, mut i, mut pts) = (Vec::new(), Vec::new(), Vec::new());
-    for (g, s, n) in &features {
-        // The estimate is rough: a feature estimated not to fit isn't started, and
-        // `append_geometry` stops one that overflows at the first vertex past the limit.
-        if v.len().saturating_add(*n) > limit {
-            return Err(TessError::TooDense);
+    // In a band, the one mesh takes those whose stroke the shader widens over it too.
+    let banded = tiling.as_ref().is_some_and(|t| t.band.is_some());
+    let tiled = match tiling {
+        _ if features.is_empty() => Some(Ok((Vec::new(), 0))),
+        // A tilted view's band with a stroke reaching a tile or more past its feature is one mesh,
+        // as a tilted view was: widened by depth, it could reach in from one left out (past
+        // `near`), over ground the band shows.
+        Some(t) if t.band.is_some() && side.is_none_or(|side| farthest >= side) => None,
+        Some(t) => {
+            // A stroke reaching a tile or more past its feature could reach in from one left out
+            // (past `near`): its tiles aren't taken again, nor kept.
+            let keeps = side.is_some_and(|side| farthest < side);
+            let kept = if keeps { t.kept } else { &[] };
+            let made =
+                crate::mesh_tiles::tile_meshes(&features, t.area, t.band.map(|b| (b, t.margin)), kept, wireframe, ppp, map_per_px, limit);
+            made.map(|made| {
+                made.map(|(tiles, used)| {
+                    let cmds = tiles.iter().filter_map(|t| t.cmd.as_ref().and_then(DrawCmd::share)).collect();
+                    if keeps {
+                        *t.made = tiles;
+                    }
+                    (cmds, used)
+                })
+            })
         }
-        append_geometry(&mut v, &mut i, &mut pts, g, s, origin, wireframe, ppp, map_per_px, limit)?;
-    }
-    let used = v.len();
-    if !i.is_empty() {
-        cmds.push(DrawCmd::Mesh { origin, vertices: v, indices: i });
-    }
-    if !pts.is_empty() {
-        cmds.push(DrawCmd::Points { origin, instances: pts });
-    }
+        None => None,
+    };
+    let (meshes, used) = match tiled {
+        Some(made) => made?,
+        // No tiles at this scale, or too many: one mesh, its origin the centre of the drawn
+        // features' extent.
+        None => {
+            // Those `visible` keeps (in a band, also those whose stroke reaches into view): the
+            // ones past them were taken for the tiles.
+            let shown: Vec<&crate::mesh_tiles::Feature<'_>> = features
+                .iter()
+                .filter(|f| {
+                    visible(&f.extent)
+                        || (banded && f.reach > 0.0 && visible(&f.extent.padded(0.0, f.reach.min(side.unwrap_or(0.0) * BAND_REACH_TILES))))
+                })
+                .collect();
+            let at = shown.iter().fold(marked, |e, f| e.union(&f.extent));
+            let origin = if at.is_empty() { [0.0, 0.0] } else { origin_for(&at, map_per_px)? };
+            let (mut v, mut i) = (Vec::new(), Vec::new());
+            for f in shown {
+                // The estimate is rough: a feature estimated not to fit isn't started, and
+                // `append_geometry` stops one that overflows at the first vertex past the limit.
+                if v.len().saturating_add(f.estimate) > one {
+                    return Err(TessError::TooDense);
+                }
+                let Some(g) = f.geometry.get() else { continue };
+                append_geometry(&mut v, &mut i, &mut Vec::new(), &g, &f.symbol, origin, wireframe, ppp, map_per_px, one)?;
+            }
+            let used = v.len();
+            let mesh = (!i.is_empty()).then(|| DrawCmd::Mesh { origin, vertices: Arc::new(v), indices: Arc::new(i), square: None });
+            (mesh.into_iter().collect(), used)
+        }
+    };
+    // The markers' origin: the centre of their extent.
+    let points = if markers.is_empty() {
+        None
+    } else {
+        let origin = origin_for(&marked, map_per_px)?;
+        let mut pts = Vec::new();
+        for (shape, s) in &markers {
+            let Some(g) = shape.get() else { continue };
+            match &*g {
+                Geometry::Point(c) => pts.extend(marker_instances(*c, origin, s, ppp, None)),
+                Geometry::MultiPoint(cs) => cs.iter().for_each(|c| pts.extend(marker_instances(*c, origin, s, ppp, None))),
+                _ => {}
+            }
+        }
+        (!pts.is_empty()).then(|| DrawCmd::Points { origin, instances: Arc::new(pts) })
+    };
+    cmds.extend(meshes);
+    cmds.extend(points);
     Ok(used)
 }
 
@@ -509,10 +750,12 @@ pub(crate) fn collect_layer(
 pub(crate) fn collect_highlight(cmds: &mut Vec<DrawCmd>, g: &Geometry, s: &Symbol, ppp: f32, map_per_px: f64) -> Result<(), TessError> {
     let origin = origin_for(&g.extent(), map_per_px)?;
     match g {
-        Geometry::Point(c) => cmds.push(DrawCmd::Points { origin, instances: marker_instances(*c, origin, s, ppp, Some(SELECTION)) }),
+        Geometry::Point(c) => {
+            cmds.push(DrawCmd::Points { origin, instances: Arc::new(marker_instances(*c, origin, s, ppp, Some(SELECTION))) })
+        }
         Geometry::MultiPoint(cs) => {
             let instances: Vec<PointInstance> = cs.iter().flat_map(|c| marker_instances(*c, origin, s, ppp, Some(SELECTION))).collect();
-            cmds.push(DrawCmd::Points { origin, instances });
+            cmds.push(DrawCmd::Points { origin, instances: Arc::new(instances) });
         }
         Geometry::Line(parts) => {
             let (mut v, mut i) = (Vec::new(), Vec::new());
@@ -523,7 +766,7 @@ pub(crate) fn collect_highlight(cmds: &mut Vec<DrawCmd>, g: &Geometry, s: &Symbo
             )?;
             extend_mesh(&mut v, &mut i, stroke_lines(parts, origin, premul(s.stroke), s.stroke_width * ppp, map_per_px, NO_LIMIT))?;
             if !i.is_empty() {
-                cmds.push(DrawCmd::Mesh { origin, vertices: v, indices: i });
+                cmds.push(DrawCmd::Mesh { origin, vertices: Arc::new(v), indices: Arc::new(i), square: None });
             }
         }
         Geometry::Polygon(polys) => {
@@ -531,7 +774,7 @@ pub(crate) fn collect_highlight(cmds: &mut Vec<DrawCmd>, g: &Geometry, s: &Symbo
             extend_mesh(&mut v, &mut i, fill_polygon(polys, origin, premul(SELECTION.with_alpha(40)), map_per_px, NO_LIMIT))?;
             extend_mesh(&mut v, &mut i, stroke_rings(polys, origin, premul(SELECTION), 2.0 * ppp, map_per_px, NO_LIMIT))?;
             if !i.is_empty() {
-                cmds.push(DrawCmd::Mesh { origin, vertices: v, indices: i });
+                cmds.push(DrawCmd::Mesh { origin, vertices: Arc::new(v), indices: Arc::new(i), square: None });
             }
         }
     }
@@ -555,25 +798,26 @@ pub(crate) fn collect_basemap(
         extend_mesh(&mut v, &mut i, stroke_rings(polys, origin, premul(outline), 0.6 * ppp, map_per_px, NO_LIMIT))?;
     }
     if !i.is_empty() {
-        cmds.push(DrawCmd::Mesh { origin, vertices: v, indices: i });
+        cmds.push(DrawCmd::Mesh { origin, vertices: Arc::new(v), indices: Arc::new(i), square: None });
     }
     Ok(())
 }
 
-/// The graticule lines (already in map units).
+/// The graticule lines (already in map units), `width` points wide.
 pub(crate) fn collect_graticule(
     cmds: &mut Vec<DrawCmd>,
     lines: &[Vec<Coord>],
     ext: &Extent,
     grat: Rgba,
+    width: f32,
     ppp: f32,
     map_per_px: f64,
 ) -> Result<(), TessError> {
     let origin = origin_for(ext, map_per_px)?;
     let (mut v, mut i) = (Vec::new(), Vec::new());
-    extend_mesh(&mut v, &mut i, stroke_lines(lines, origin, premul(grat), 0.6 * ppp, map_per_px, NO_LIMIT))?;
+    extend_mesh(&mut v, &mut i, stroke_lines(lines, origin, premul(grat), width * ppp, map_per_px, NO_LIMIT))?;
     if !i.is_empty() {
-        cmds.push(DrawCmd::Mesh { origin, vertices: v, indices: i });
+        cmds.push(DrawCmd::Mesh { origin, vertices: Arc::new(v), indices: Arc::new(i), square: None });
     }
     Ok(())
 }
@@ -583,6 +827,16 @@ mod tests {
     use super::*;
     use rustgis_data::GeometryType;
     use rustgis_map::Marker;
+
+    #[test]
+    fn a_layer_may_take_its_own_limit_or_what_the_scene_has_left() {
+        assert_eq!(layer_room(6_000_000, 0), 6_000_000);
+        assert_eq!(layer_room(6_000_000, 3_500_000), 2_500_000);
+        assert_eq!(layer_room(6_000_000, 5_000_000), MAX_LAYER_VERTICES, "its own, however full the scene");
+        assert_eq!(layer_room(6_000_000, 9_000_000), MAX_LAYER_VERTICES);
+        let budget = scene_vertices();
+        assert!((6_000_000..=16_000_000).contains(&budget), "{budget}");
+    }
 
     fn square(x: f64, y: f64, s: f64) -> Vec<Coord> {
         vec![Coord::new(x, y), Coord::new(x + s, y), Coord::new(x + s, y + s), Coord::new(x, y + s)]

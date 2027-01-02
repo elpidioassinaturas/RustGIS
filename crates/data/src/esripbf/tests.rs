@@ -22,6 +22,15 @@ fn err(bytes: &[u8]) -> String {
     }
 }
 
+/// The heights of an answer opened by itself are in a vertical system it doesn't say (#726).
+#[test]
+fn heights_are_recorded_as_in_an_unknown_vertical_system() {
+    let (tall, _) = read(&page_with_z(&[1], false, "OBJECTID"), "t").unwrap();
+    assert_eq!(tall.crs_block, Some(crate::crs_block::CrsBlock::unknown()));
+    let (flat, _) = read(&page(&[1], false, "OBJECTID"), "t").unwrap();
+    assert_eq!(flat.crs_block, None);
+}
+
 /// Two points with every kind of field, as the services of the date test answered (2026-11-02):
 /// dates as `sint64` milliseconds, object ids as `uint` or `uint64`, date-only values as text.
 fn points() -> Vec<u8> {
@@ -147,23 +156,101 @@ fn a_ring_without_area_is_left_out_and_said() {
     let (ds, report) = read(&bytes, "t").unwrap();
     let Some(Geometry::Polygon(polygons)) = &ds.features[0].geometry else { panic!("not a polygon") };
     assert_eq!(polygons.len(), 1);
-    assert_eq!(report.messages, ["1 polygon rings have no area and are left out"]);
+    assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["1 polygon rings have no area and are left out"]);
+    assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedRing));
+}
+
+/// A transform as services send it for a layer with heights and measures: a scale and an origin for
+/// X, Y, M and Z, in the proto's order.
+fn zm_transform(m: [f64; 2], z: [f64; 2]) -> Vec<u8> {
+    let four = |at: usize| {
+        message(2 + at as u64, &[double(1, [1.0, 0.0][at]), double(2, [1.0, 0.0][at]), double(3, m[at]), double(4, z[at])].concat())
+    };
+    message(12, &[number(1, 1), four(0), four(1)].concat())
+}
+
+/// The heights and measures of a row.
+fn zm_of(ds: &Dataset, row: usize) -> (Option<Vec<f64>>, Option<Vec<f64>>) {
+    let row = ds.features.row(row).unwrap();
+    let zm = row.zm();
+    (zm.as_deref().and_then(crate::Zm::z).map(<[f64]>::to_vec), zm.as_deref().and_then(crate::Zm::m).map(<[f64]>::to_vec))
 }
 
 #[test]
-fn z_and_m_are_dropped_and_said_even_when_they_are_all_alike() {
+fn heights_and_measures_are_each_vertex_s_own_and_kept() {
     let bytes = answer(&[
+        number(7, POLYLINE),
+        number(10, 1),
+        number(11, 1),
+        lonlat(),
+        zm_transform([0.5, -10.0], [0.25, -100.0]),
+        // X and Y are differences, Z and M aren't: 0, 1 in; heights 0, 1; measures 0, -9.5.
+        feature(&[geometry(&[2, 1], &[4, 6, 400, 20, 1, 1, 404, 1, 9, 9, 408, 22])]),
+        // A vertex without a height or a measure is sent as 0; one of two missing is still missing.
+        feature(&[geometry(&[2], &[4, 6, 0, 0, 1, 1, 404, 0])]),
+        // Neither anywhere: no heights or measures at all.
+        feature(&[geometry(&[1], &[4, 6, 0, 0])]),
+    ]);
+    let (ds, report) = read(&bytes, "t").unwrap();
+    assert!(report.messages.is_empty() && !ds.zm_dropped, "{:?}", report.messages);
+    assert_eq!(ds.features[0].geometry, Some(Geometry::Line(vec![vec![c(4.0, 6.0), c(5.0, 7.0)], vec![c(9.0, 9.0)]])));
+    assert_eq!(zm_of(&ds, 0), (Some(vec![0.0, 1.0, 2.0]), Some(vec![0.0, -9.5, 1.0])));
+    let (z, m) = zm_of(&ds, 1);
+    let z = z.unwrap();
+    assert!(z[0].is_nan() && z[1] == 1.0 && m.is_none(), "{z:?} {m:?}");
+    assert!(ds.features.row(2).unwrap().zm().is_none());
+}
+
+#[test]
+fn a_zero_height_is_a_height_where_the_lowest_value_is_zero() {
+    let bytes = answer(&[
+        number(7, POINT),
         number(10, 1),
         number(11, 1),
         lonlat(),
         transform(false, 1.0, 0.0, 0.0),
-        feature(&[geometry(&[], &[4, 6, 100, 3])]),
-        feature(&[geometry(&[], &[1, 1, 100, 3])]),
+        feature(&[geometry(&[], &[4, 6, 0, 0])]),
+        feature(&[geometry(&[], &[4, 6, 100, 25])]),
     ]);
+    let (ds, _) = read(&bytes, "t").unwrap();
+    assert_eq!(zm_of(&ds, 0), (Some(vec![0.0]), Some(vec![0.0])));
+    assert_eq!(zm_of(&ds, 1), (Some(vec![100.0]), Some(vec![25.0])));
+}
+
+#[test]
+fn a_ring_left_out_takes_its_heights_with_it() {
+    // Three points on a line, a clockwise square and a second one.
+    let flat = [0, 0, 1, 5, 0, 1, 5, 0, 1];
+    let square = [0, 0, 2, 0, 10, 3, 10, 0, 4, 0, -10, 5, -10, 0, 6];
+    let other = [20, 0, 7, 0, 10, 8, 10, 0, 9, 0, -10, 10, -10, 0, 11];
+    let coords = [&flat[..], &square, &other].concat();
+    let bytes =
+        answer(&[number(7, POLYGON), number(10, 1), lonlat(), transform(false, 1.0, 0.0, 0.0), feature(&[geometry(&[3, 5, 5], &coords)])]);
     let (ds, report) = read(&bytes, "t").unwrap();
-    assert_eq!(ds.features[0].geometry, Some(Geometry::Point(c(4.0, 6.0))));
-    assert!(ds.zm_dropped);
-    assert_eq!(report.messages, [crate::zm_note(Some(2))]);
+    // The flat ring's heights (1) are gone, and the others stay with their vertices.
+    assert_eq!(zm_of(&ds, 0).0, Some((2..=11).map(f64::from).collect()));
+    assert_eq!(report.messages.len(), 1);
+}
+
+#[test]
+fn heights_take_their_memory_from_the_room_and_must_be_numbers() {
+    let transform = Transform { given: true, ..Transform::default() };
+    let bytes = [message(2, &packed([1, 1])), message(3, &packed([1, 1, 5, 1, 1, 6].map(zz)))].concat();
+    let reading = Reading { kind: POLYLINE, transform: &transform, has_z: true, has_m: false };
+    // Two parts of a vertex of three numbers, then the two heights joined.
+    let need = 2 * (PART_BYTES + BLOCK_BYTES + 24) + 16;
+    assert!(read_geometry(&bytes, &reading, &mut Tally { geometry_room: need, ..Tally::default() }).is_ok());
+    assert!(read_geometry(&bytes, &reading, &mut Tally { geometry_room: need - 1, ..Tally::default() }).is_err());
+    // One XYZM part of two vertices: coordinates, heights, measures, plus peak buffer when Zm::new joins them.
+    let zm_bytes = [message(2, &packed([2])), message(3, &packed([1, 1, 5, 7, 1, 1, 6, 8].map(zz)))].concat();
+    let zm_reading = Reading { kind: POLYLINE, transform: &transform, has_z: true, has_m: true };
+    let zm_need = PART_BYTES + 2 * BLOCK_BYTES + 2 * 32 + 4 * 8;
+    assert!(read_geometry(&zm_bytes, &zm_reading, &mut Tally { geometry_room: zm_need, ..Tally::default() }).is_ok());
+    assert!(read_geometry(&zm_bytes, &zm_reading, &mut Tally { geometry_room: zm_need - 1, ..Tally::default() }).is_err());
+    let transform = Transform { given: true, scale: [1.0, 1.0, 1.0, f64::MAX], ..Transform::default() };
+    let reading = Reading { kind: POLYLINE, transform: &transform, has_z: true, has_m: false };
+    let e = read_geometry(&bytes, &reading, &mut Tally::default()).unwrap_err().to_string();
+    assert!(e.contains("not a finite number"), "{e}");
 }
 
 #[test]
@@ -194,20 +281,21 @@ fn field_aliases_are_kept_unless_empty_or_the_name() {
 #[test]
 fn a_page_read_within_a_limit_counts_what_the_features_kept_lost() {
     let bytes = answer(&[
-        number(10, 1),
+        number(7, POLYGON),
         lonlat(),
         transform(false, 1.0, 0.0, 0.0),
-        feature(&[geometry(&[], &[4, 6, 100])]),
-        feature(&[geometry(&[], &[1, 1, 100])]),
-        feature(&[geometry(&[], &[2, 2, 100])]),
+        feature(&[geometry(&[3], &[0, 0, 5, 0, 5, 0])]),
+        feature(&[geometry(&[3], &[0, 0, 5, 0, 5, 0])]),
+        feature(&[geometry(&[3], &[0, 0, 5, 0, 5, 0])]),
     ]);
     let page = read_page_within(&bytes, "t", 1).unwrap();
-    assert_eq!((page.dataset.features.len(), page.left_out, page.losses.with_zm), (1, 2, 1));
-    assert_eq!(page.losses.messages(), [crate::zm_note(Some(1))]);
+    assert_eq!((page.dataset.features.len(), page.left_out, page.losses.flat_rings), (1, 2, 1));
+    let said = page.losses.messages();
+    assert!(said.len() == 1 && said[0].starts_with("1 polygon rings"), "{said:?}");
     assert!(page.report.messages.is_empty(), "the losses are said apart: {:?}", page.report.messages);
     // Within a limit it doesn't reach, the whole page.
     let page = read_page_within(&bytes, "t", 3).unwrap();
-    assert_eq!((page.dataset.features.len(), page.left_out, page.losses.with_zm), (3, 0, 3));
+    assert_eq!((page.dataset.features.len(), page.left_out, page.losses.flat_rings), (3, 0, 3));
     let all = read_page(&bytes, "t").unwrap();
     assert_eq!((all.left_out, all.memory), (0, page.memory));
     assert!(read_page_within(&bytes, "t", 1).unwrap().memory < all.memory);
@@ -221,7 +309,8 @@ fn web_mercator_answers_are_turned_to_longitude_latitude() {
         feature(&[geometry(&[], &[1_113_195, 0])]),
     ]);
     let (ds, report) = read(&bytes, "t").unwrap();
-    let Some(Geometry::Point(p)) = ds.features[0].geometry else { panic!("not a point") };
+    assert_eq!(ds.held_in, Crs::WebMercator, "held as the answer gives it");
+    let Some(Geometry::Point(p)) = ds.in_lonlat().unwrap().features[0].geometry else { panic!("not a point") };
     assert!((p.x - 10.0).abs() < 1e-4 && p.y.abs() < 1e-9, "{p:?}");
     assert_eq!(ds.crs, Some(Crs::WebMercator));
     assert!(report.messages.is_empty());
@@ -232,7 +321,15 @@ fn an_unknown_coordinate_system_is_said() {
     let bytes = answer(&[message(8, &number(1, 999_999)), transform(false, 1.0, 0.0, 0.0), feature(&[geometry(&[], &[1, 2])])]);
     let (ds, report) = read(&bytes, "t").unwrap();
     assert!(ds.crs.is_none());
-    assert_eq!(report.messages, ["coordinate system 999999 can't be used; coordinates are read as longitude/latitude"]);
+    assert_eq!(
+        report.messages.texts().collect::<Vec<_>>(),
+        ["coordinate system 999999 can't be used; coordinates are read as longitude/latitude"]
+    );
+    assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::AssumedCrs));
+    // An answer with no geometry places nothing in it: nothing assumed, nothing said.
+    let rows = answer(&[message(8, &number(1, 999_999)), transform(false, 1.0, 0.0, 0.0), feature(&[])]);
+    let (_, report) = read(&rows, "t").unwrap();
+    assert!(!report.messages.iter().any(|m| m.contains("can't be used")), "{:?}", report.messages);
 }
 
 #[test]
@@ -240,11 +337,15 @@ fn an_answer_without_a_coordinate_system_is_said_to_be_read_as_longitude_latitud
     let bytes = answer(&[transform(false, 1.0, 0.0, 0.0), feature(&[geometry(&[], &[1, 2])])]);
     let (ds, report) = read(&bytes, "t").unwrap();
     assert_eq!(ds.features[0].geometry, Some(Geometry::Point(c(1.0, 2.0))));
-    assert_eq!(report.messages, ["the answer names no coordinate system; coordinates are read as longitude/latitude"]);
+    assert_eq!(
+        report.messages.texts().collect::<Vec<_>>(),
+        ["the answer names no coordinate system; coordinates are read as longitude/latitude"]
+    );
+    assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::AssumedCrs));
 }
 
 #[test]
-fn coordinates_past_longitude_latitude_lose_their_geometry_and_the_layer_says_so() {
+fn coordinates_past_longitude_latitude_are_kept_and_the_layer_says_so() {
     // Web Mercator: 1,113,195 m is 10°; 1,000,000,000 m comes out near 8,983°, beyond the world.
     let bytes = answer(&[
         message(8, &number(1, 3857)),
@@ -254,10 +355,39 @@ fn coordinates_past_longitude_latitude_lose_their_geometry_and_the_layer_says_so
     ]);
     let (ds, report) = read(&bytes, "t").unwrap();
     assert!(ds.features[0].geometry.is_some());
-    assert_eq!(ds.features[1].geometry, None);
-    // Defining the projection again can't bring it back.
-    assert!(ds.crs_incomplete);
-    assert_eq!(report.messages, ["1 features have coordinates outside their coordinate system: they are kept without geometry"]);
+    // Kept as the answer gives it (#2032 C2f-4b), and said: it converts beyond
+    // longitude/latitude, so it draws out of place. The data is unchanged, so a projection can still
+    // be defined; this note is plain, unlike one for a place that doesn't draw (`dropped.geometry`).
+    assert_eq!(ds.features[1].geometry, Some(Geometry::Point(c(1e9, 0.0))));
+    assert!(!ds.crs_incomplete);
+    assert_eq!(
+        report.messages,
+        [
+            "one feature has coordinates that come out beyond longitude/latitude once converted from the answer's coordinate system: it may not be their coordinate system, and it may draw out of place"
+        ]
+    );
+}
+
+/// A place its coordinate system can't give in longitude/latitude (UTM a trillion metres east) is
+/// kept as the answer gives it and said as a `dropped.geometry` loss; an answer whose places all
+/// convert says nothing of it (#4200).
+#[test]
+fn places_the_system_cant_give_are_kept_and_a_coded_loss() {
+    let answer_of = |x: i64| {
+        answer(&[
+            message(8, &number(1, 32631)),
+            transform(false, 1.0, 0.0, 0.0),
+            feature(&[geometry(&[], &[500_000, 4_649_776])]),
+            feature(&[geometry(&[], &[x, 0])]),
+        ])
+    };
+    let (ds, report) = read(&answer_of(1_000_000_000_000), "t").unwrap();
+    assert_eq!(ds.features[1].geometry, Some(Geometry::Point(c(1e12, 0.0))), "kept as the answer gives it");
+    let coded: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).collect();
+    assert_eq!(coded.len(), 1, "{:?}", report.messages);
+    assert!(coded[0].contains("1 features have a place that can't be given in longitude/latitude"), "{:?}", coded[0]);
+    let (_, report) = read(&answer_of(500_100), "t").unwrap();
+    assert!(report.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedGeometry)), "{:?}", report.messages);
 }
 
 #[test]
@@ -271,8 +401,9 @@ fn text_that_isnt_utf8_is_read_with_replacements_and_said() {
     assert_eq!(ds.fields[0].name, "N\u{FFFD}AME");
     assert_eq!(ds.features[0].attrs, [Value::Text("a\u{FFFD}b".into())]);
     assert_eq!(ds.features[1].attrs, [Value::Text("ok".into())]);
+    assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::ChangedEncoding));
     assert_eq!(
-        report.messages,
+        report.messages.texts().collect::<Vec<_>>(),
         ["2 values, field names or aliases aren't valid UTF-8; the bytes that can't be read are replaced with U+FFFD"]
     );
 }
@@ -302,12 +433,15 @@ fn repeated_names_and_unread_field_types_are_left_out_and_said() {
     assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["NAME", "COUNT"]);
     assert_eq!(ds.features[0].attrs, [Value::Text("a".into()), Value::Null]);
     assert_eq!(
-        report.messages,
+        report.messages.texts().collect::<Vec<_>>(),
         [
-            "1 fields repeat an earlier field's name and are left out",
-            "1 fields hold geometries, blobs or rasters, which aren't read, and are left out",
+            "1 fields repeat an earlier field's name and are left out; 1 fields hold geometries, blobs or rasters, which aren't read, and are left out",
             "1 values don't fit their field's type and are left empty",
         ]
+    );
+    assert_eq!(
+        report.messages.iter().map(|m| m.loss).collect::<Vec<_>>(),
+        [Some(crate::loss::LossCode::DroppedColumn), Some(crate::loss::LossCode::DroppedValue)]
     );
     // A table: no geometry type, no geometry.
     assert_eq!(ds.geometry_type, GeometryType::None);
@@ -318,7 +452,10 @@ fn a_page_cut_at_the_record_limit_says_so() {
     let bytes = answer(&[number(9, 1), field("OBJECTID", OID), feature(&[uint(1)])]);
     assert!(read_page(&bytes, "t").unwrap().exceeded_transfer_limit);
     let (_, report) = read(&bytes, "t").unwrap();
-    assert_eq!(report.messages, ["the service sent 1 features only (its record limit); the rest aren't in this answer"]);
+    assert_eq!(
+        report.messages.texts().collect::<Vec<_>>(),
+        ["the service sent 1 features only (its record limit); the rest aren't in this answer"]
+    );
 }
 
 #[test]
@@ -379,12 +516,13 @@ fn line_parts(lengths: &[u64], coords: &[i64]) -> Vec<u8> {
 #[test]
 fn geometries_take_their_memory_from_one_room_for_the_whole_answer() {
     let transform = Transform { given: true, ..Transform::default() };
-    let shape = Shape { kind: POLYLINE, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: POLYLINE, transform: &transform, has_z: false, has_m: false };
     // Room for ten one-vertex parts, the answer's geometries together.
     let each = PART_BYTES + std::mem::size_of::<Coord>();
     let mut tally = Tally { geometry_room: 10 * each, ..Tally::default() };
     let six = line_parts(&[1; 6], &[1, 1].repeat(6));
-    let Some(Geometry::Line(parts)) = read_geometry(&six, &shape, &mut tally).unwrap() else { panic!("not a line") };
+    let read = read_geometry(&six, &shape, &mut tally).unwrap().unwrap();
+    let Geometry::Line(parts) = read.geometry() else { panic!("not a line") };
     assert_eq!(parts.len(), 6);
     let e = read_geometry(&six, &shape, &mut tally).unwrap_err().to_string();
     assert!(e.contains("the geometries would take more than 1024 MB"), "{e}");
@@ -393,7 +531,7 @@ fn geometries_take_their_memory_from_one_room_for_the_whole_answer() {
 #[test]
 fn a_point_with_a_second_part_is_refused_before_the_rest_is_read() {
     let transform = Transform { given: true, ..Transform::default() };
-    let shape = Shape { kind: POINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: POINT, transform: &transform, has_z: false, has_m: false };
     // The second part's coordinates aren't even there: the refusal comes first.
     let e = read_geometry(&line_parts(&[1, 1], &[1, 1]), &shape, &mut Tally::default()).unwrap_err().to_string();
     assert!(e.contains("a point has more than one vertex"), "{e}");
@@ -402,7 +540,7 @@ fn a_point_with_a_second_part_is_refused_before_the_rest_is_read() {
 #[test]
 fn text_values_take_their_memory_from_one_room_for_the_whole_answer() {
     let transform = Transform::default();
-    let shape = Shape { kind: POINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: POINT, transform: &transform, has_z: false, has_m: false };
     let columns = [Some((0, Kind::Text))];
     // 1e300 is 11 bytes of the answer and 301 digits as text.
     let huge = real(1e300);
@@ -427,22 +565,60 @@ fn lengths_in_several_fields_keep_their_order() {
     assert!(report.messages.is_empty(), "{:?}", report.messages);
 }
 
+/// A WKT RustGIS can't read is assumed to be longitude/latitude only for an answer with a
+/// geometry read in it: one without places nothing there.
+#[test]
+fn an_unreadable_wkt_is_assumed_only_with_a_geometry() {
+    let wkt: &[u8] = b"PROJCS[\"nonsense\"]";
+    let assumed = |features: &[u8]| {
+        let bytes = answer(&[message(8, &message(5, wkt)), transform(false, 1.0, 0.0, 0.0), features.to_vec()]);
+        let (_, report) = read(&bytes, "t").unwrap();
+        report.messages.iter().filter(|m| m.contains("read as longitude/latitude")).map(|m| m.loss).collect::<Vec<_>>()
+    };
+    assert_eq!(assumed(&feature(&[geometry(&[], &[1, 2])])), [Some(crate::loss::LossCode::AssumedCrs)]);
+    assert_eq!(assumed(&feature(&[])), [None]);
+}
+
 #[test]
 fn a_wkt_that_isnt_utf8_is_said() {
     let wkt = b"GEOGCS[\"GCS_WGS_1984\xff\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]";
     let bytes = answer(&[message(8, &message(5, wkt)), transform(false, 1.0, 0.0, 0.0), feature(&[geometry(&[], &[1, 2])])]);
     let (_, report) = read(&bytes, "t").unwrap();
     assert_eq!(
-        report.messages.first().map(String::as_str),
-        Some("the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD")
+        report.messages.first().map(|m| m.as_str()),
+        Some("the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD")
     );
-    // Unused when a code RustGIS knows names the system: nothing to say.
-    let with_code = answer(&[
-        message(8, &[number(1, 4326), message(5, wkt)].concat()),
-        transform(false, 1.0, 0.0, 0.0),
-        feature(&[geometry(&[], &[1, 2])]),
-    ]);
-    let (_, report) = read(&with_code, "t").unwrap();
+    assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::ChangedEncoding));
+    // Two runs of bytes that can't be read: counted.
+    let two = b"GEOGCS[\"GCS_WGS_1984\xff\",DATUM[\"D_WGS_1984\xfe\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]]";
+    let bytes = answer(&[message(8, &message(5, two)), transform(false, 1.0, 0.0, 0.0), feature(&[geometry(&[], &[1, 2])])]);
+    let (_, report) = read(&bytes, "t").unwrap();
+    assert_eq!(
+        report.messages.first().map(|m| m.as_str()),
+        Some("the coordinate system's WKT isn't valid UTF-8: 2 characters replaced with U+FFFD")
+    );
+    // On a page with no geometry, nothing is placed in the system: said, without a code.
+    let rows = answer(&[message(8, &message(5, wkt)), transform(false, 1.0, 0.0, 0.0), feature(&[])]);
+    let (_, report) = read(&rows, "t").unwrap();
+    assert_eq!(report.messages.first().map(|m| m.loss), Some(None), "{:?}", report.messages);
+    // A code RustGIS knows names the system: the WKT is still read for what the code doesn't
+    // apply, so it's said with the code that placed it.
+    let with_code = |wkt: &[u8]| {
+        answer(&[
+            message(8, &[number(1, 4326), message(5, wkt)].concat()),
+            transform(false, 1.0, 0.0, 0.0),
+            feature(&[geometry(&[], &[1, 2])]),
+        ])
+    };
+    let (_, report) = read(&with_code(wkt), "t").unwrap();
+    assert_eq!(
+        report.messages.texts().collect::<Vec<_>>(),
+        ["the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD; \
+             the layer is placed by its code, and the WKT read only for what the code doesn't apply"]
+    );
+    // The same WKT in UTF-8: nothing to say.
+    let clean = String::from_utf8_lossy(wkt).replace('\u{FFFD}', "");
+    let (_, report) = read(&with_code(clean.as_bytes()), "t").unwrap();
     assert!(report.messages.is_empty(), "{:?}", report.messages);
 }
 
@@ -458,7 +634,7 @@ fn a_wkts_own_shift_wins_over_its_wkid() {
         |reference: Vec<u8>| answer(&[message(8, &reference), transform(false, 1.0, xy.x, xy.y), feature(&[geometry(&[], &[0, 0])])]);
     let at = |bytes: &[u8]| {
         let (ds, report) = read(bytes, "t").unwrap();
-        match &ds.features[0].geometry {
+        match &ds.in_lonlat().unwrap().features[0].geometry {
             Some(Geometry::Point(p)) => (*p, report.messages),
             g => panic!("{g:?}"),
         }
@@ -476,31 +652,45 @@ fn a_wkts_own_shift_wins_over_its_wkid() {
     let not_utf8 = [b"PROJCS[\"\xff", other.strip_prefix("PROJCS[\"").unwrap().as_bytes()].concat();
     let (_, messages) = at(&page([number(1, 27700), message(5, &not_utf8)].concat()));
     assert!(messages.iter().any(|m| m.contains("isn't valid UTF-8")), "{messages:?}");
-    // The same byte in the code's own WKT gives no other shift: the code is read, nothing to say.
+    // The same byte in the code's own WKT gives no other shift: the code is read, and what the WKT
+    // lost is said with that, as the WKT is still read for what the code doesn't apply.
+    let by_code_note = "the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD; \
+                        the layer is placed by its code, and the WKT read only for what the code doesn't apply";
     let not_utf8 = [b"PROJCS[\"\xff", bng.strip_prefix("PROJCS[\"").unwrap().as_bytes()].concat();
     let (p, messages) = at(&page([number(1, 27700), message(5, &not_utf8)].concat()));
     assert!((p.x - by_code.x).abs() < 1e-9 && (p.y - by_code.y).abs() < 1e-9, "{p:?} {by_code:?}");
+    assert_eq!(messages.texts().collect::<Vec<_>>(), [by_code_note]);
+    assert_eq!(messages.clone().into_vec()[0].loss, Some(crate::loss::LossCode::ChangedEncoding));
+    // Clean WKT with the code: nothing said.
+    let (_, messages) = at(&page([number(1, 27700), message(5, bng.as_bytes())].concat()));
     assert!(messages.is_empty(), "{messages:?}");
-    // A byte that breaks the WKT: the code is read, and it's said, as the WKT might have won.
+    // A byte that breaks the WKT: the code is read, and it's said that the WKT, unread, might have
+    // placed it otherwise.
+    let broken_note = "the coordinate system's WKT isn't valid UTF-8: 1 character replaced with U+FFFD; \
+                       with them the WKT can't be read, so the layer is placed by its code, and the WKT might have placed it otherwise";
     let broken = [b"PROJCS\xff\"", other.strip_prefix("PROJCS[\"").unwrap().as_bytes()].concat();
     assert!(!crate::raster::wkt::parses(&String::from_utf8_lossy(&broken)));
     let (p, messages) = at(&page([number(1, 27700), message(5, &broken)].concat()));
     assert!((p.x - by_code.x).abs() < 1e-9 && (p.y - by_code.y).abs() < 1e-9, "{p:?} {by_code:?}");
-    assert_eq!(messages, ["the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD"]);
-    // A non-EPSG Esri code: its WKT is read only for another body's system, so a byte that
-    // breaks the WKT is said, and a byte in a name is not. The WKT's shift (OSGB 1936's) is set
-    // aside for the code's, which is said.
+    assert_eq!(messages.texts().collect::<Vec<_>>(), [broken_note]);
+    // A non-EPSG Esri code: its WKT is read for another body's system and for the shift it sets
+    // aside, so a byte that breaks the WKT is said, and a byte in a name is said with the code that
+    // placed it. The WKT's shift (OSGB 1936's) is set aside for the code's, which is said.
     assert!(Crs::from_epsg(102033).is_none() && crate::filegdb::crs_of_code(102033).is_some());
     let albers = crate::filegdb::crs_of_code(102033).unwrap().transformer().unwrap().to_lonlat(xy).unwrap();
     let (p, messages) = at(&page([number(1, 102033), message(5, &broken)].concat()));
     assert!((p.x - albers.x).abs() < 1e-9 && (p.y - albers.y).abs() < 1e-9, "{p:?} {albers:?}");
-    assert_eq!(messages, ["the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD"]);
+    assert_eq!(messages.texts().collect::<Vec<_>>(), [broken_note]);
     let (p, messages) = at(&page([number(1, 102033), message(5, &not_utf8)].concat()));
     assert!((p.x - albers.x).abs() < 1e-9 && (p.y - albers.y).abs() < 1e-9, "{p:?} {albers:?}");
     assert_eq!(
         messages,
         [
-            "coordinate system: the file's own shift to WGS 84 is set aside for ESRI:102033's, because ArcGIS keeps transformations apart from the system"
+            crate::loss::Note::loss(crate::loss::LossCode::ChangedEncoding, by_code_note),
+            crate::loss::Note::loss(
+                crate::loss::LossCode::ApproximatedTransformation,
+                "coordinate system: the file's own shift to WGS 84 is set aside for ESRI:102033's, because ArcGIS keeps transformations apart from the system"
+            )
         ]
     );
     // Without a shift, as ArcGIS writes it, nothing is said.
@@ -517,9 +707,10 @@ fn a_wkts_own_shift_wins_over_its_wkid() {
     assert!((p.x - ed50.x).abs() < 1e-9 && (p.y - ed50.y).abs() < 1e-9, "{p:?} {ed50:?}");
     assert_eq!(
         messages,
-        [
+        [crate::loss::Note::loss(
+            crate::loss::LossCode::ApproximatedTransformation,
             "coordinate system: the definition's NTv2 transformation to WGS 84 (SPED2ETV2.gsb) isn't applied; EPSG:23031's own shift to WGS 84 is used in its place, so positions may be off by the difference between the two"
-        ]
+        )]
     );
 }
 
@@ -680,7 +871,7 @@ fn a_repeated_field_of_an_unknown_type_is_only_said_left_out() {
     let bytes = answer(&[field("NAME", 4), field("name", 17), feature(&[text("a"), uint(5)])]);
     let (ds, report) = read(&bytes, "t").unwrap();
     assert_eq!(ds.fields.len(), 1);
-    assert_eq!(report.messages, ["1 fields repeat an earlier field's name and are left out"]);
+    assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["1 fields repeat an earlier field's name and are left out"]);
 }
 
 #[test]
@@ -689,10 +880,13 @@ fn a_left_out_field_whose_name_isnt_utf8_is_only_said_left_out() {
     let repeat = message(13, &[message(1, b"N\xffame"), number(2, 4)].concat());
     let bytes = answer(&[field("N\u{FFFD}AME", 4), repeat, feature(&[text("a"), text("b")])]);
     let (_, report) = read(&bytes, "t").unwrap();
-    assert_eq!(report.messages, ["1 fields repeat an earlier field's name and are left out"]);
+    assert_eq!(report.messages.texts().collect::<Vec<_>>(), ["1 fields repeat an earlier field's name and are left out"]);
     let geometry = message(13, &[message(1, b"G\xff"), number(2, 7)].concat());
     let (_, report) = read(&answer(&[field("NAME", 4), geometry, feature(&[text("a")])]), "t").unwrap();
-    assert_eq!(report.messages, ["1 fields hold geometries, blobs or rasters, which aren't read, and are left out"]);
+    assert_eq!(
+        report.messages.texts().collect::<Vec<_>>(),
+        ["1 fields hold geometries, blobs or rasters, which aren't read, and are left out"]
+    );
 }
 
 #[test]
@@ -702,7 +896,7 @@ fn text_is_taken_from_the_room_at_its_size_once_read_before_it_is_made() {
         assert_eq!(lossy_len(bytes), String::from_utf8_lossy(bytes).len(), "{bytes:?}");
     }
     let transform = Transform::default();
-    let shape = Shape { kind: POINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: POINT, transform: &transform, has_z: false, has_m: false };
     let columns = [Some((0, Kind::Text))];
     // Ten bytes sent, thirty once read: room for the bytes sent isn't enough.
     let cell = message(1, &message(1, &[0xff; 10]));
@@ -718,10 +912,10 @@ fn text_is_taken_from_the_room_at_its_size_once_read_before_it_is_made() {
 #[test]
 fn a_multipoint_of_one_part_keeps_its_points() {
     let transform = Transform { given: true, upper_left: false, ..Transform::default() };
-    let shape = Shape { kind: MULTIPOINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: MULTIPOINT, transform: &transform, has_z: false, has_m: false };
     let one = line_parts(&[2], &[1, 1, 1, 1]);
     let two = line_parts(&[1, 1], &[1, 1, 2, 2]);
-    let points = |bytes: &[u8]| read_geometry(bytes, &shape, &mut Tally::default()).unwrap();
+    let points = |bytes: &[u8]| read_geometry(bytes, &shape, &mut Tally::default()).unwrap().map(|s| s.into_parts().0);
     assert_eq!(points(&one), Some(Geometry::MultiPoint(vec![c(1.0, 1.0), c(2.0, 2.0)])));
     assert_eq!(points(&two), Some(Geometry::MultiPoint(vec![c(1.0, 1.0), c(2.0, 2.0)])));
 }
@@ -729,7 +923,7 @@ fn a_multipoint_of_one_part_keeps_its_points() {
 #[test]
 fn a_multipoint_of_several_parts_takes_its_joined_points_from_the_room() {
     let transform = Transform { given: true, upper_left: false, ..Transform::default() };
-    let shape = Shape { kind: MULTIPOINT, transform: &transform, has_z: false, has_m: false };
+    let shape = Reading { kind: MULTIPOINT, transform: &transform, has_z: false, has_m: false };
     let two = line_parts(&[1, 1], &[1, 1, 2, 2]);
     let vertex = std::mem::size_of::<Coord>();
     // The two parts fit; the joined list of their two points doesn't.
@@ -744,4 +938,24 @@ fn a_wkt_is_taken_from_the_text_room_at_its_size_once_read() {
     let reference = message(5, b"GEOGCS\xff\xfe[]");
     assert!(spatial_reference(&reference, &mut Tally { text_room: 13, ..Tally::default() }).is_err());
     assert!(spatial_reference(&reference, &mut Tally { text_room: 14, ..Tally::default() }).is_ok());
+}
+
+/// Pages joined that name different codes RustGIS can't use say the first and how many others,
+/// so every page's assumption is said; the same code again adds nothing.
+#[test]
+fn joined_pages_say_every_unusable_code() {
+    let page = |code| Losses { unusable_code: Some(code), ..Losses::default() };
+    let mut all = page(999_999);
+    all.add(&page(999_999));
+    all.add(&page(888_888));
+    all.add(&page(777_777));
+    let said: Vec<_> = all.messages().iter().map(|m| (m.as_str().to_string(), m.loss)).collect();
+    assert_eq!(
+        said,
+        [(
+            "coordinate system 999999 can't be used (and 2 other pages name codes it can't use either); coordinates are read as longitude/latitude"
+                .to_string(),
+            Some(crate::loss::LossCode::AssumedCrs)
+        )]
+    );
 }

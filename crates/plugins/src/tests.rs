@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 use serde_json::{Value, json};
 
 use crate::manifest::{Manifest, version_cmp};
@@ -116,11 +117,17 @@ fn plugins_ship_skills_and_skills_packages_have_no_code() {
 fn hostile_modules_are_stopped_not_crashes() {
     load("unit-hostile", &[]);
     let mut host = Recorder::default();
-    for (id, want) in [("s", "too long"), ("g", "out of bounds"), ("o", "error")] {
+    for (id, want) in [("s", "used its 500 million instructions and was stopped"), ("g", "out of bounds"), ("o", "error")] {
         let cmd = crate::command(&format!("plugin:unit-hostile/{id}")).unwrap();
         let e = crate::run_command(&cmd, &mut host, &json!({})).unwrap_err();
         assert!(e.contains(want), "{id}: {e}");
     }
+    // Running out of fuel says what to do instead, and isn't the clock's stop (the app adds
+    // its two minutes to that one only).
+    let cmd = crate::command("plugin:unit-hostile/s").unwrap();
+    let e = crate::run_command(&cmd, &mut host, &json!({})).unwrap_err();
+    assert!(e.contains("layer.addUrl") && e.contains("plugin tool"), "{e}");
+    assert!(!e.ends_with(crate::RAN_TOO_LONG), "{e}");
     crate::unload("unit-hostile");
 }
 
@@ -188,7 +195,7 @@ fn plugins_accept_up_to_256_commands() {
         }
     }
     let e = Manifest::parse(&with_commands(257).to_string()).unwrap_err();
-    assert!(e.contains("at most 256 commands and 64 tools"), "{e}");
+    assert!(e.contains("at most 256 commands and 1024 tools"), "{e}");
 
     // Even a large catalog still needs unique command ids.
     let mut repeated = with_commands(256);
@@ -197,7 +204,29 @@ fn plugins_accept_up_to_256_commands() {
     assert!(e.contains("command id 'h0' is invalid or repeated"), "{e}");
 }
 
-/// More commands do not raise the limits on tools or their parameters.
+/// Plugin packages load with up to 1,024 tools, including catalogs past the old limit.
+#[test]
+fn plugins_accept_up_to_1024_tools() {
+    let wasm = testing::wasm();
+    let with_tools = |count: usize| {
+        json!({"id": "unit-tool-limit", "name": "Catalog", "version": "1.0.0",
+            "tools": (0..count).map(|i| json!({"id": format!("t{i}"), "name": format!("Tool {i}")})).collect::<Vec<_>>()})
+    };
+    for count in [65, 1_024] {
+        let text = with_tools(count).to_string();
+        let zip = testing::zip_of(&[("plugin.json", text.as_bytes()), ("plugin.wasm", &wasm)]);
+        let plugin = crate::load(Package::from_zip(&zip).unwrap(), "test").unwrap();
+        assert_eq!(plugin.manifest.tools.len(), count);
+        assert!(crate::unload("unit-tool-limit"));
+    }
+
+    let text = with_tools(1_025).to_string();
+    let zip = testing::zip_of(&[("plugin.json", text.as_bytes()), ("plugin.wasm", &wasm)]);
+    let e = Package::from_zip(&zip).unwrap_err();
+    assert_eq!(e, "plugin.json: at most 256 commands and 1024 tools");
+}
+
+/// A large tool catalog does not raise the limits on each tool's parameters.
 #[test]
 fn plugin_tool_and_parameter_limits_stay_bounded() {
     let mut m = json!({"id": "bounded", "name": "Bounded", "version": "1.0.0",
@@ -210,10 +239,6 @@ fn plugin_tool_and_parameter_limits_stay_bounded() {
         m["tools"][0]["params"] = params(n);
         assert!(Manifest::parse(&m.to_string()).is_ok(), "{n} parameters");
     }
-    let mut too_many_tools = m.clone();
-    too_many_tools["tools"].as_array_mut().unwrap().push(json!({"id": "t64", "name": "Tool"}));
-    let e = Manifest::parse(&too_many_tools.to_string()).unwrap_err();
-    assert!(e.contains("at most 256 commands and 64 tools"), "{e}");
     // A command's dialog fields are held to the same limit.
     let mut wide_dialog = m.clone();
     wide_dialog["commands"][0]["form"] = params(64);
@@ -226,8 +251,8 @@ fn plugin_tool_and_parameter_limits_stay_bounded() {
     assert!(e.contains("more than 64 parameters"), "{e}");
 }
 
-/// A command's dialog fields are checked like a tool's parameters, take raster layers, and
-/// refuse files; a command without one still parses.
+/// A command's dialog fields are checked like a tool's parameters, take raster layers and
+/// tables, and refuse files; a command without one still parses.
 #[test]
 fn command_dialog_fields_are_checked() {
     let mut m = json!({"id": "dialogs", "name": "Dialogs", "version": "1.0.0", "permissions": ["files"],
@@ -243,7 +268,7 @@ fn command_dialog_fields_are_checked() {
     assert!(parsed.commands[1].form.is_empty());
     m["commands"][0]["form"][1]["kind"] = json!("file");
     let e = Manifest::parse(&m.to_string()).unwrap_err();
-    assert!(e.contains("unknown parameter kind 'file'"), "{e}");
+    assert!(e.contains("'samples' is a file a command dialog can't read"), "{e}");
     m["commands"][0]["form"][1] = json!({"name": "image", "label": "Again", "kind": "text"});
     let e = Manifest::parse(&m.to_string()).unwrap_err();
     assert!(e.contains("parameter 'image' is invalid or repeated"), "{e}");
@@ -293,7 +318,34 @@ fn command_dialog_fields_are_checked() {
         c["commands"][0]["form"] = form;
         let e = Manifest::parse(&c.to_string()).unwrap_err();
         assert!(e.contains("'col' lists the fields of a layer"), "{e}");
+        // It names the kinds that fit, `table` among them (#2334).
+        assert!(e.contains("needs a vectorLayer, polygonLayer, pointLayer, lineLayer or table field above it"), "{e}");
     }
+    // A `lineLayer` is accepted in both command forms (with a field below it) and tool params (#2643).
+    let mut line_form = m.clone();
+    line_form["commands"][0]["form"] = json!([
+        {"kind": "lineLayer", "name": "roads", "label": "Roads", "required": true},
+        {"kind": "field", "name": "name", "label": "Name field", "required": true}
+    ]);
+    assert!(Manifest::parse(&line_form.to_string()).is_ok());
+    let mut line_tool = tool.clone();
+    line_tool["tools"][0]["params"][0]["kind"] = json!("lineLayer");
+    let parsed_line = Manifest::parse(&line_tool.to_string()).unwrap();
+    assert!(crate::manifest::is_layer_kind(&parsed_line.tools[0].params[0].kind));
+    assert_eq!(crate::tools::kind(&parsed_line.tools[0].params[0]), rustgis_analysis::ParamKind::LineLayer);
+    // A `table` picks a standalone table or a layer that isn't a raster, so a field below it
+    // lists a table's columns (#2334): the issue's event table and its route field.
+    let mut c = m.clone();
+    c["commands"][0]["form"] = json!([
+        {"kind": "table", "name": "events", "label": "Event table (layer, CSV, Excel)", "required": true},
+        {"kind": "field", "name": "ev_route", "label": "Events: route ID field"}
+    ]);
+    assert!(Manifest::parse(&c.to_string()).is_ok());
+    // A tool's parameters are features handed over, which a table has none of.
+    let mut t = tool.clone();
+    t["tools"][0]["params"][0]["kind"] = json!("table");
+    let e = Manifest::parse(&t.to_string()).unwrap_err();
+    assert!(e.contains("unknown parameter kind 'table'"), "{e}");
     // A required field lists those of a layer that must be picked too.
     let mut c = m.clone();
     c["commands"][0]["form"] = json!([
@@ -304,6 +356,29 @@ fn command_dialog_fields_are_checked() {
     assert!(e.contains("'col' is required, so the layer field above it must be too"), "{e}");
     c["commands"][0]["form"][0]["required"] = json!(true);
     assert!(Manifest::parse(&c.to_string()).is_ok());
+}
+
+/// A dialog's `choice` field may be drawn as tabs; `tabs` on another kind, on a second field of
+/// the form or on a tool parameter is refused, naming the field.
+#[test]
+fn dialog_tabs_are_one_choice_field() {
+    let tabs = json!({"name": "part", "label": "Part", "kind": "choice", "tabs": true, "choices": ["Authors", "Sources"]});
+    let mut m = json!({"id": "about", "name": "About", "version": "1.0.0",
+        "commands": [{"id": "about", "label": "About", "form": [tabs.clone(), {"name": "lang", "label": "Language", "kind": "text"}]}]});
+    let parsed = Manifest::parse(&m.to_string()).unwrap();
+    assert!(parsed.commands[0].form[0].tabs && !parsed.commands[0].form[1].tabs);
+    // Written back only where it is set, so a manifest without it reads as before.
+    assert_eq!(serde_json::to_value(&parsed.commands[0].form[1]).unwrap().get("tabs"), None);
+    let mut other = m.clone();
+    other["commands"][0]["form"][1]["tabs"] = json!(true);
+    let e = Manifest::parse(&other.to_string()).unwrap_err();
+    assert!(e.contains("About: 'lang' has tabs, which only a choice field can have"), "{e}");
+    other["commands"][0]["form"][1] = json!({"name": "more", "label": "More", "kind": "choice", "tabs": true, "choices": ["A"]});
+    let e = Manifest::parse(&other.to_string()).unwrap_err();
+    assert!(e.contains("'more' has tabs, but 'part' already has"), "{e}");
+    m["tools"] = json!([{"id": "t", "name": "Tool", "params": [tabs]}]);
+    let e = Manifest::parse(&m.to_string()).unwrap_err();
+    assert!(e.contains("Tool: 'part' has tabs, which only a command's dialog field can have"), "{e}");
 }
 
 /// A command may ask for more time than the two minutes a command normally gets.
@@ -322,6 +397,31 @@ fn command_timeouts_are_bounded() {
     assert!(e.contains("timeout of 86401 seconds"), "{e}");
 }
 
+/// A command names the sign-in its data needs (#2378): one RustGIS keeps, or none.
+#[test]
+fn command_login_is_one_rustgis_keeps() {
+    use crate::Login;
+    let manifest = |login: Option<Value>| {
+        let mut c = json!({"id": "c", "label": "C"});
+        if let Some(l) = login {
+            c["login"] = l;
+        }
+        json!({"id": "signed", "name": "Signed", "version": "1.0.0", "commands": [c]})
+    };
+    for (text, login) in [("earthdata", Login::Earthdata), ("copernicus", Login::Copernicus), ("arcgis", Login::Arcgis)] {
+        let m = Manifest::parse(&manifest(Some(json!(text))).to_string()).unwrap();
+        assert_eq!(m.commands[0].login, Some(login));
+        // Written back as given.
+        assert_eq!(serde_json::to_value(&m.commands[0]).unwrap()["login"], json!(text));
+    }
+    // Left out: none, and not written back.
+    let m = Manifest::parse(&manifest(None).to_string()).unwrap();
+    assert_eq!(m.commands[0].login, None);
+    assert!(serde_json::to_value(&m.commands[0]).unwrap().get("login").is_none());
+    let e = Manifest::parse(&manifest(Some(json!("dropbox"))).to_string()).unwrap_err();
+    assert!(e.contains("dropbox") && e.contains("earthdata"), "{e}");
+}
+
 /// A WebAssembly command's host requests are refused once its time limit has passed.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -338,12 +438,76 @@ fn wasm_host_requests_stop_at_the_time_limit() {
     // The limit is far off for the first request, so no scheduling delay can end it early; the
     // deadline then passes before the second.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut timed = crate::Timed { host: &mut host, deadline };
+    let mut timed = crate::Timed { host: &mut host, deadline, limit: std::time::Duration::from_secs(600) };
     assert!(timed.call("a", &json!({})).is_ok());
     timed.deadline = std::time::Instant::now();
     let e = timed.call("b", &json!({})).unwrap_err();
-    assert!(e.contains("too long"), "{e}");
+    assert!(e.contains("ran for its 600 s and was stopped") && e.contains("plugin tool"), "{e}");
     assert_eq!(host.0, 1, "the request after the limit never reached the host");
+}
+
+/// A call that used all its fuel names the budget; a command is told where heavy work belongs, a
+/// tool (which has the larger budget) is not.
+#[test]
+fn a_fuel_stop_names_its_budget() {
+    let command = crate::runtime::fuel_stop(crate::runtime::COMMAND_FUEL);
+    assert!(command.starts_with("it used its 500 million instructions and was stopped: "), "{command}");
+    assert!(command.contains("layer.addUrl, layer.addDataText, host.addLayer") && command.ends_with("plugin tool"), "{command}");
+    assert_eq!(crate::runtime::fuel_stop(crate::runtime::TOOL_FUEL), "it used its 30 billion instructions and was stopped");
+}
+
+/// A command that answers after its declared `timeout` says how long it was given, and what to
+/// do instead of waiting on it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_wasm_command_past_its_timeout_says_its_limit() {
+    struct Slow;
+    impl Host for Slow {
+        fn call(&mut self, _: &str, _: &Value) -> Result<Value, String> {
+            std::thread::sleep(std::time::Duration::from_millis(1_100)); // test-wait: pass the command's one-second limit
+            Ok(json!(1))
+        }
+    }
+    let mut manifest: Value = serde_json::from_str(&testing::manifest("unit-timeout", &[])).unwrap();
+    manifest["commands"][1]["timeout"] = json!(1);
+    let wasm = testing::wasm();
+    let pkg = Package::from_zip(&testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &wasm)])).unwrap();
+    crate::load(pkg, "test").unwrap();
+    let cmd = crate::command("plugin:unit-timeout/f").unwrap();
+    let e = crate::run_command(&cmd, &mut Slow, &json!({"op": "x"})).unwrap_err();
+    assert!(e.starts_with("Forward: it ran for its 1 s and was stopped: "), "{e}");
+    assert!(e.contains("layer.addUrl") && e.contains("plugin tool"), "{e}");
+    crate::unload("unit-timeout");
+}
+
+/// A command that fails after its `timeout` has passed gets the time-limit error too, not only one
+/// that answers: the slow request is why it failed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_wasm_command_that_fails_past_its_timeout_says_its_limit() {
+    struct SlowAndFailing;
+    impl Host for SlowAndFailing {
+        fn call(&mut self, _: &str, _: &Value) -> Result<Value, String> {
+            std::thread::sleep(std::time::Duration::from_millis(1_100)); // test-wait: pass the command's one-second limit
+            Err("the server didn't answer".into())
+        }
+    }
+    let mut manifest: Value = serde_json::from_str(&testing::manifest("unit-timeout-fail", &[])).unwrap();
+    manifest["commands"][1]["timeout"] = json!(1);
+    let wasm = testing::wasm();
+    let pkg = Package::from_zip(&testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &wasm)])).unwrap();
+    crate::load(pkg, "test").unwrap();
+    let cmd = crate::command("plugin:unit-timeout-fail/f").unwrap();
+    let e = crate::run_command(&cmd, &mut SlowAndFailing, &json!({"op": "x"})).unwrap_err();
+    assert!(e.starts_with("Forward: it ran for its 1 s and was stopped: "), "{e}");
+    // Inside its limit, the plugin's own error stands.
+    manifest["commands"][1]["timeout"] = json!(60);
+    let pkg = Package::from_zip(&testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &wasm)])).unwrap();
+    crate::load(pkg, "test").unwrap();
+    let cmd = crate::command("plugin:unit-timeout-fail/f").unwrap();
+    let e = crate::run_command(&cmd, &mut SlowAndFailing, &json!({"op": "x"})).unwrap_err();
+    assert_eq!(e, "Forward: the server didn't answer");
+    crate::unload("unit-timeout-fail");
 }
 
 /// Enabled plugin tools register with geoprocessing and return layers or selections.
@@ -381,6 +545,111 @@ fn tools_join_the_geoprocessing_tools() {
     crate::set_enabled("unit-tools", false).unwrap();
     assert!(rustgis_analysis::tool("plugin:unit-tools/m").is_none());
     crate::unload("unit-tools");
+}
+
+/// #6349: `properties` come sorted by name, so a tool's layer lists its fields in their order, in
+/// longitude/latitude and in an asked system, and a collection returned with the list reads cleanly.
+#[test]
+fn a_tools_layer_lists_its_fields_in_the_layers_order() {
+    use rustgis_data::Dataset;
+    struct One(Dataset);
+    impl rustgis_analysis::Inputs for One {
+        fn dataset(&self, _: &str) -> Option<&Dataset> {
+            Some(&self.0)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+    }
+    let text = r#"{"type":"Feature","properties":{"b":1,"a":"x"},"geometry":{"type":"Point","coordinates":[3,4]}}"#;
+    let (ds, _) = rustgis_data::io::read_geojson(text, "pts").unwrap();
+    let inputs = One(ds);
+    for (id, crs) in [("unit-fields", None), ("unit-fields-crs", Some("3857"))] {
+        let mut manifest: Value = serde_json::from_str(&testing::manifest(id, &[])).unwrap();
+        if let Some(crs) = crs {
+            manifest["tools"][0]["params"][0]["crs"] = json!(crs);
+        }
+        let bytes = testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &testing::wasm())]);
+        let plugin = crate::load(Package::from_zip(&bytes).unwrap(), "test").unwrap();
+        let job = crate::tools::prepare_pinned(&plugin, "m", &inputs, &json!({"input": "pts"})).unwrap();
+        let sent = &job.request["layers"]["pts"];
+        assert_eq!(sent["fields"], json!([{"name": "b", "type": "Integer"}, {"name": "a", "type": "Text"}]), "{id}");
+        let (back, notes) = rustgis_data::io::read_geojson(&sent.to_string(), "back").unwrap();
+        assert_eq!(back.features.len(), 1, "{id}");
+        assert!(notes.messages.is_empty(), "{id}: {notes:?}");
+        crate::unload(id);
+    }
+}
+
+/// A tool receives both values and reports changes once for full layers and selections.
+#[test]
+fn geojson_input_renames_reach_the_plugin_tool_result() {
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+    struct Points(Dataset, Vec<usize>);
+    impl rustgis_analysis::Inputs for Points {
+        fn dataset(&self, _: &str) -> Option<&Dataset> {
+            Some(&self.0)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &self.1
+        }
+    }
+    let mut manifest: Value = serde_json::from_str(&testing::manifest("unit-rename-tool", &[])).unwrap();
+    manifest["tools"][0]["params"][1] = json!({"name":"other","label":"Other","kind":"vectorLayer"});
+    let bytes = testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &testing::wasm())]);
+    let plugin = crate::load(Package::from_zip(&bytes).unwrap(), "test").unwrap();
+    for second in ["v_1", "v"] {
+        let fields = ["v", second].map(|n| Field::new(n, FieldType::Integer)).to_vec();
+        let mut points = Points(Dataset::new("pts", GeometryType::Point, fields), vec![]);
+        points.0.push(None, (3..=4).map(rustgis_data::Value::Int).collect());
+        for selection in [vec![], vec![0], vec![1]] {
+            points.1 = selection;
+            let job = crate::tools::prepare_pinned(&plugin, "m", &points, &json!({"input":"pts","other":"PTS"})).unwrap();
+            let sent = points.1 != [1];
+            if sent {
+                assert_eq!(job.request["layers"]["pts"]["features"][0]["properties"], json!({"v":3,"v_1":4}));
+                assert_eq!(job.request["layers"]["PTS"], job.request["layers"]["pts"]);
+                // The list names them as the properties do (#6349).
+                assert_eq!(job.request["layers"]["pts"]["fields"][1], json!({"name":"v_1","type":"Integer"}));
+            }
+            let result = job.run(&crate::tools::Control::default()).unwrap();
+            let changed: Vec<_> = result.losses.iter().filter(|m| m.code == rustgis_data::loss::LossCode::ChangedFieldName).collect();
+            assert_eq!(changed.len(), usize::from(sent && second == "v"));
+            if sent && second == "v" {
+                assert!(changed[0].text.contains("1 field name was") && changed[0].text.contains("'v' → 'v_1'"));
+            }
+        }
+    }
+    crate::unload("unit-rename-tool");
+}
+
+/// A layer given under two spellings has its rings around a pole counted once (#5280).
+#[test]
+fn a_layer_given_twice_counts_its_left_rings_once() {
+    use rustgis_data::{Dataset, Geometry, GeometryType};
+    struct Caps(Dataset);
+    impl rustgis_analysis::Inputs for Caps {
+        fn dataset(&self, _: &str) -> Option<&Dataset> {
+            Some(&self.0)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+    }
+    let mut manifest: Value = serde_json::from_str(&testing::manifest("unit-side-tool", &[])).unwrap();
+    manifest["tools"][0]["params"][1] = json!({"name":"other","label":"Other","kind":"vectorLayer"});
+    let bytes = testing::zip_of(&[("plugin.json", manifest.to_string().as_bytes()), ("plugin.wasm", &testing::wasm())]);
+    let plugin = crate::load(Package::from_zip(&bytes).unwrap(), "test").unwrap();
+    let ring = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| rustgis_data::Coord::new(*x, 80.0)).collect();
+    // Westward: the side on its left isn't the smaller one.
+    let mut caps = Caps(Dataset::new("caps", GeometryType::Polygon, vec![]));
+    caps.0.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+    caps.0.polygon_on_left = true;
+    let job = crate::tools::prepare_pinned(&plugin, "m", &caps, &json!({"input":"caps","other":"CAPS"})).unwrap();
+    let result = job.run(&crate::tools::Control::default()).unwrap();
+    let sides: Vec<_> = result.losses.iter().filter(|m| m.code == rustgis_data::loss::LossCode::DroppedRingSide).collect();
+    assert!(sides.len() == 1 && sides[0].text.contains("of caps says") && sides[0].text.contains("1 ring(s)"), "{sides:?}");
+    crate::unload("unit-side-tool");
 }
 
 /// Old prepared tool jobs cannot run after their plugin is toggled, replaced or removed.
@@ -712,6 +981,15 @@ fn plugin_tabs_are_checked() {
     }
 }
 
+/// The redactor reads `<id>` as a body's start and cuts the refusal there (#4220): it says how a
+/// tool is named without brackets.
+#[test]
+fn a_tab_entry_that_is_nothing_declared_says_how_tools_are_named_whole() {
+    let e = parse_tab(json!({"label": "T", "groups": [{"label": "G", "items": ["nope"]}]})).unwrap_err();
+    assert!(e.ends_with("tools (tool: followed by the tool's id) or its panel (panel)"), "{e}");
+    assert_eq!(rustgis_data::diagnostics::redact(&e), e);
+}
+
 #[test]
 fn plugin_tab_layout_defaults_and_overrides() {
     use crate::{ItemDecl, Layout};
@@ -868,7 +1146,7 @@ fn plugin_panels_are_checked() {
             "1 to 32 items",
         ),
         (json!({"title": "P", "state": "nope", "items": [{"kind": "button", "command": "h"}]}), "state command"),
-        (item(json!({"kind": "dial", "id": "d"})), "isn't text, checkbox, slider, button, tree, form, choice, date, range or pick"),
+        (item(json!({"kind": "dial", "id": "d"})), "isn't text, checkbox, slider, button, tree, form, choice, tabs, date, range or pick"),
         (item(json!({"kind": "pick", "id": "p"})), "needs a label or a command"),
         (item(json!({"kind": "pick", "label": "P"})), "invalid or repeated"),
         (item(json!({"kind": "pick", "id": "p", "command": "zz"})), "isn't one of the plugin's commands"),
@@ -1356,6 +1634,15 @@ fn a_tree_search_reads_the_label_folded_once() {
     let folded: Vec<&str> = st.items["catalogue"].nodes.iter().map(|n| n.folded.as_str()).collect();
     assert_eq!(folded, ["arvore", "ica", "agua rios"]);
     assert_eq!(TreeNode::fold("Ñandú Çà Åland İzmir"), "nandu ca aland izmir");
+    assert_eq!(TreeNode::fold("ASCII 123"), "ascii 123");
+    // Hangul syllables stay recomposed so "가" does not match inside "각", and kana voiced marks
+    // stay distinct so "か" does not match "が".
+    assert_eq!(TreeNode::fold("가"), "가");
+    assert!(!TreeNode::fold("각").contains(&TreeNode::fold("가")));
+    assert_eq!(TreeNode::fold("が"), "が");
+    assert_eq!(TreeNode::fold("ぱ"), "ぱ");
+    assert!(!TreeNode::fold("が").contains(&TreeNode::fold("か")));
+    assert!(!TreeNode::fold("ぱ").contains(&TreeNode::fold("は")));
 }
 
 #[test]
@@ -1511,6 +1798,167 @@ fn path_mode_file_parameters_hand_process_tools_the_path_unread() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The file `" new.gpkg "` names. Windows drops the spaces that end a path's last part
+/// (`GetFullPathNameW`, which `std::path::absolute` calls), so the file written there is
+/// `" new.gpkg"`, and the full path handed to the program says so; elsewhere both spaces stay.
+const SPACED_AS_WRITTEN: &str = if cfg!(windows) { " new.gpkg" } else { " new.gpkg " };
+
+#[test]
+fn folder_and_save_parameters_hand_process_tools_a_path() {
+    let params = |m: &mut Value, folder: Value, save: Value| m["tools"][2]["params"] = json!([folder, save]);
+    let folder = json!({"name": "models", "label": "Models", "kind": "folder"});
+    let save = json!({"name": "out", "label": "Out", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg"});
+    // Only a process plugin with `files` declares them.
+    for (one, said) in [(&folder, "is a folder, which only"), (&save, "mode 'save'")] {
+        let mut wasm: Value = serde_json::from_str(&testing::manifest("save-param", &["files"])).unwrap();
+        wasm["tools"][2]["params"] = json!([one]);
+        assert!(Manifest::parse(&wasm.to_string()).unwrap_err().contains(said), "{one}");
+    }
+    let mut m: Value = serde_json::from_str(&testing::process_manifest("save-param", &["files"], &["prog".into()])).unwrap();
+    params(&mut m, folder.clone(), save.clone());
+    let parsed = Manifest::parse(&m.to_string()).unwrap();
+    let mut bad = m.clone();
+    bad["permissions"] = json!([]);
+    assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("'files' permission"));
+    // A save default is a file name, not a place.
+    for default in [json!("out/result.gpkg"), json!("..\\result.gpkg"), json!(".."), json!(""), json!(7)] {
+        let mut bad = m.clone();
+        bad["tools"][2]["params"][1]["default"] = default.clone();
+        assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("file name"), "{default}");
+    }
+    let decl = parsed.tools.iter().find(|t| t.id == "r").unwrap();
+    let dir = std::env::temp_dir().join(format!("rustgis-test-save-param-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let there = dir.join("there.gpkg");
+    std::fs::write(&there, b"x").unwrap();
+    let text = |p: &std::path::Path| p.display().to_string();
+    let run = |models: Value, out: Value| crate::tools::request(decl, &json!({"models": models, "out": out}), Default::default());
+    // A new file and an existing one pass as full paths, with nothing read or created.
+    let new = dir.join("new.gpkg");
+    for out in [&new, &there] {
+        let r = run(json!(text(&dir)), json!(text(out))).unwrap();
+        assert_eq!((r["params"]["models"].as_str(), r["params"]["out"].as_str()), (Some(text(&dir).as_str()), Some(text(out).as_str())));
+        assert!(r.get("files").is_none());
+    }
+    assert!(!new.exists());
+    let r = run(json!("src"), json!("new.gpkg")).unwrap();
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(r["params"]["models"], text(&here.join("src")));
+    assert_eq!(r["params"]["out"], text(&here.join("new.gpkg")));
+    // A path is taken as given (spaces may start or end a file's name, and the checks on files
+    // to write saw it so), and a path of only spaces names nothing, as a command's.
+    let r = run(Value::Null, json!(" new.gpkg ")).unwrap();
+    assert_eq!(r["params"]["out"], text(&here.join(SPACED_AS_WRITTEN)));
+    let r = run(json!(""), json!(" \t ")).unwrap();
+    assert!(r["params"].get("models").is_none() && r["params"].get("out").is_none(), "{r}");
+    // A folder that isn't one: missing, a file, not text.
+    for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7), json!("a\0b")] {
+        assert!(run(models.clone(), Value::Null).unwrap_err().starts_with("Models: "), "{models}");
+    }
+    // A destination that can't be written: a folder, a missing folder, a trailing separator.
+    for out in [json!(text(&dir)), json!(text(&dir.join("missing/new.gpkg"))), json!(format!("{}/", text(&new))), json!(7), json!("a\0b")] {
+        assert!(run(Value::Null, out.clone()).unwrap_err().starts_with("Out: "), "{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A process plugin's command dialog takes a folder and a file to write, as a tool does (#3382);
+/// a file it would read isn't one, for a command asks for those with host calls.
+#[test]
+fn command_dialogs_take_folder_and_save_fields() {
+    let folder = json!({"name": "models", "label": "Models", "kind": "folder", "required": true});
+    let save = json!({"name": "out", "label": "Out", "kind": "file", "mode": "save", "extensions": ["gpkg"], "default": "result.gpkg"});
+    let form = |m: &mut Value, fields: Vec<Value>| m["commands"][0]["form"] = json!(fields);
+    let mut m: Value = serde_json::from_str(&testing::process_manifest("save-form", &["files"], &["prog".into()])).unwrap();
+    form(&mut m, vec![folder.clone(), save.clone()]);
+    let parsed = Manifest::parse(&m.to_string()).unwrap();
+    assert_eq!(parsed.commands[0].form.len(), 2);
+    // Only a process plugin with `files` declares them.
+    let mut wasm: Value = serde_json::from_str(&testing::manifest("save-form", &["files"])).unwrap();
+    for (one, said) in [(&folder, "is a folder, which only"), (&save, "mode 'save'")] {
+        form(&mut wasm, vec![one.clone()]);
+        assert!(Manifest::parse(&wasm.to_string()).unwrap_err().contains(said), "{one}");
+    }
+    let mut bad = m.clone();
+    bad["permissions"] = json!([]);
+    assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("'files' permission"));
+    // A save default is a file name, not a place.
+    let mut bad = m.clone();
+    bad["commands"][0]["form"][1]["default"] = json!("out/result.gpkg");
+    assert!(Manifest::parse(&bad.to_string()).unwrap_err().contains("file name"));
+    // A file the dialog would read, whatever its mode, is for host calls.
+    for mode in [json!("contents"), json!("path")] {
+        let mut bad = m.clone();
+        bad["commands"][0]["form"][1] = json!({"name": "src", "label": "Source", "kind": "file", "mode": mode});
+        let e = Manifest::parse(&bad.to_string()).unwrap_err();
+        assert!(e.contains("'src' is a file a command dialog can't read"), "{e}");
+    }
+    // Tools are as they were.
+    assert!(Manifest::parse(&m.to_string()).is_ok());
+}
+
+/// A command's folder and save fields come to the program as full paths, checked as a tool's are.
+#[test]
+fn command_paths_are_full_and_checked() {
+    let field = |name: &str, kind: &str, mode: Value| {
+        serde_json::from_value::<crate::manifest::ParamDecl>(json!({"name": name, "label": name, "kind": kind, "mode": mode})).unwrap()
+    };
+    let form =
+        [field("models", "folder", json!("contents")), field("out", "file", json!("save")), field("note", "text", json!("contents"))];
+    let dir = std::env::temp_dir().join(format!("rustgis-test-command-paths-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let there = dir.join("there.gpkg");
+    std::fs::write(&there, b"x").unwrap();
+    let text = |p: &std::path::Path| p.display().to_string();
+    let m = Manifest::parse(&testing::process_manifest("command-paths", &["files"], &["prog".into()])).unwrap();
+    let run = |params: Value| crate::tools::command_paths(&m, &form, &params);
+    // A new file and an existing one pass as full paths, other fields as they were, nothing made.
+    let new = dir.join("new.gpkg");
+    for out in [&new, &there] {
+        let r = run(json!({"models": text(&dir), "out": text(out), "note": "a/b"})).unwrap();
+        assert_eq!(r, json!({"models": text(&dir), "out": text(out), "note": "a/b"}));
+    }
+    assert!(!new.exists());
+    let here = std::env::current_dir().unwrap();
+    let r = run(json!({"models": "src", "out": "new.gpkg"})).unwrap();
+    assert_eq!((r["models"].clone(), r["out"].clone()), (json!(text(&here.join("src"))), json!(text(&here.join("new.gpkg")))));
+    // Left out or null: as it was, so a command without them still runs.
+    for params in [json!({}), json!({"models": null}), json!(null), json!([1])] {
+        assert_eq!(run(params.clone()).unwrap(), params);
+    }
+    // Empty or only spaces names nothing: taken out, as the dialog sends it.
+    assert_eq!(run(json!({"models": "", "out": " \t ", "note": " "})).unwrap(), json!({"note": " "}));
+    // Any other path is taken as given: spaces may start or end a file's name.
+    let r = run(json!({"out": " new.gpkg "})).unwrap();
+    assert_eq!(r, json!({"out": text(&here.join(SPACED_AS_WRITTEN))}));
+    // A folder named with a space after it is another, missing folder, except on Windows, where
+    // the space is dropped (as for `SPACED_AS_WRITTEN`) and the path names the folder itself.
+    let spaced = run(json!({"models": format!("{} ", text(&dir))}));
+    if cfg!(windows) {
+        assert_eq!(spaced.unwrap(), json!({"models": text(&dir)}));
+    } else {
+        assert!(spaced.unwrap_err().starts_with("models: "));
+    }
+    // A link to a file that isn't there would write it under another name: refused.
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.gpkg");
+        std::os::unix::fs::symlink(dir.join("absent.gpkg"), &link).unwrap();
+        let e = run(json!({"out": text(&link)})).unwrap_err();
+        assert!(e.starts_with("out: ") && e.contains("a link to a file that isn't there"), "{e}");
+        assert!(!dir.join("absent.gpkg").exists());
+    }
+    // A folder that isn't one: missing, a file, not text.
+    for models in [json!(text(&dir.join("missing"))), json!(text(&there)), json!(7), json!([])] {
+        assert!(run(json!({"models": models})).unwrap_err().starts_with("models: "), "{models}");
+    }
+    // A destination that can't be written: a folder, a missing folder, a trailing separator, not text, a NUL.
+    for out in [json!(text(&dir)), json!(text(&dir.join("missing/new.gpkg"))), json!(format!("{}/", text(&new))), json!(7), json!("a\0b")] {
+        assert!(run(json!({"out": out})).unwrap_err().starts_with("out: "), "{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------------------------
 // process plugins
 
@@ -1601,6 +2049,7 @@ fn process_tools_show_progress_and_can_be_cancelled() {
     let p = crate::load(Package::from_dir(&dir).unwrap(), "test").unwrap();
     let job = crate::tools::Job {
         plugin: p.clone(),
+        input_losses: Vec::new(),
         name: "Work Forever".into(),
         request: json!({"abi": 1, "kind": "tool", "id": "w", "params": {}, "layers": {}, "lang": "en"}),
     };
@@ -1624,6 +2073,7 @@ fn process_tools_show_progress_and_can_be_cancelled() {
     // Progress shows while a tool runs, but isn't kept in its messages as log lines are.
     let job = crate::tools::Job {
         plugin: p,
+        input_losses: Vec::new(),
         name: "Make Points".into(),
         request: json!({"abi": 1, "kind": "tool", "id": "m", "params": {}, "layers": {}, "lang": "en"}),
     };
@@ -1675,7 +2125,7 @@ fn poll_until(plugin: &str, host: &mut Recorder, done: impl Fn(&crate::session::
 #[test]
 fn error_output_past_what_is_kept_is_counted() {
     let text: String = (0..25).map(|i| format!("line {i}\n")).collect();
-    let kept = crate::process::errors(std::io::Cursor::new(text.into_bytes()), None);
+    let kept = crate::process::errors(std::io::Cursor::new(text.into_bytes()), None).unwrap();
     let t0 = std::time::Instant::now();
     while kept.lock().unwrap().dropped < 5 && t0.elapsed() < std::time::Duration::from_secs(10) {
         std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: legacy polling for the stderr reader
@@ -1810,7 +2260,7 @@ fn an_exited_session_whose_output_keeps_flowing_is_ended() {
     let left = crate::call(&p, &mut host, &command("r"), false).unwrap();
     let pid = rustix::process::Pid::from_raw(left.as_i64().unwrap() as i32).unwrap();
     // Polled as frames would be, for a while at most: until it has exited there's nothing to
-    // count, and a poll with nothing new returns at once.
+    // count, and once it has exited each poll drains a batch directly from the channel.
     let mut ended = None;
     let t0 = std::time::Instant::now();
     while t0.elapsed() < std::time::Duration::from_secs(30) {
@@ -1818,7 +2268,9 @@ fn an_exited_session_whose_output_keeps_flowing_is_ended() {
             ended = Some(e);
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: legacy polling for the flowing session to end
+        if !crate::session::has_exited("sess-flow") {
+            std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: wait for the session leader to finish exiting
+        }
     }
     let ended = ended.expect("the session didn't end");
     assert!(ended.unread, "{ended:?}");
@@ -2183,6 +2635,14 @@ fn python_environment_preparations_wait_for_the_lock() {
     let waiting = said.lock().unwrap().clone();
     assert_eq!(waiting, ["Waiting for another preparation of this environment to finish"]);
 
+    // Cancel ends the wait of one, and leaves the other's (#2008).
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancelled = std::thread::spawn(move || {
+        let _probe = rustgis_data::progress::also_stop_when(stop);
+        crate::pyenv::prepare("pyenv-wait", &mut |_| {})
+    });
+    assert_eq!(cancelled.join().unwrap().unwrap_err(), rustgis_data::DataError::Cancelled.to_string());
+
     // Meanwhile, "the other preparation" makes the environment, then lets go.
     let python = crate::pyenv::python_in(&env);
     std::fs::create_dir_all(python.parent().unwrap()).unwrap();
@@ -2249,6 +2709,38 @@ fn choice_date_range_panel() -> crate::PanelDecl {
     items.push(json!({"kind": "range", "id": "months", "label": "Months", "min": 0, "max": 11, "default": [2, 5], "steps": true}));
     items.push(json!({"kind": "range", "id": "all", "label": "All", "min": 1, "max": 4}));
     Manifest::parse(&m.to_string()).unwrap().panel.unwrap()
+}
+
+#[test]
+fn panel_tabs_hold_their_options_and_value_like_a_dropdown() {
+    // A tab row is a dropdown drawn as a row of labels: same options, same default, same value,
+    // and the plugin may replace the options at runtime. Only the drawing differs.
+    let mut m: Value = serde_json::from_str(&testing::panel_manifest("tabs-panel")).unwrap();
+    m["panel"]["items"].as_array_mut().unwrap().push(json!({"kind": "tabs", "id": "step", "command": "q",
+        "options": [{"id": "data", "label": "Data"}, {"id": "layer", "label": "Layer"}], "default": "data"}));
+    let decl = Manifest::parse(&m.to_string()).unwrap().panel.unwrap();
+    let tabs = decl.items.iter().find(|d| d.id == "step").unwrap();
+    assert!(tabs.has_value());
+    assert_eq!(tabs.options.len(), 2);
+
+    let mut state = crate::PanelState::new(&decl);
+    assert_eq!(state.chosen("step"), Some("data"));
+    // A tab the panel holds is taken; one it does not is refused, as for a dropdown.
+    state.set_values(&decl, &json!({"step": "layer"}));
+    assert_eq!(state.chosen("step"), Some("layer"));
+    state.set_values(&decl, &json!({"step": "nowhere"}));
+    assert_eq!(state.chosen("step"), Some("layer"));
+    // And the plugin can replace the row's options, dropping a value they no longer hold.
+    state.apply(&decl, &json!({"items": {"step": {"options": [{"id": "only"}]}}}));
+    assert_eq!(state.chosen("step"), None);
+}
+
+#[test]
+fn panel_tabs_take_only_an_option_id_as_their_default() {
+    let mut m: Value = serde_json::from_str(&testing::panel_manifest("tabs-bad")).unwrap();
+    m["panel"]["items"].as_array_mut().unwrap().push(json!({"kind": "tabs", "id": "step", "options": [{"id": "a"}], "default": "b"}));
+    let e = Manifest::parse(&m.to_string()).unwrap_err();
+    assert!(e.contains("one of its options"), "{e}");
 }
 
 #[test]
@@ -2472,8 +2964,10 @@ fn panel_diagnostic_field_samples_are_bounded_and_counts_are_complete() {
     let report = state.apply(&decl, &json!({"items":fields}));
     assert!(report.fields.len() <= 10);
     assert!(report.fields.iter().all(|name| name.chars().count() <= 200));
+    // A name cut to fit says so.
+    assert!(report.fields.iter().all(|name| name.ends_with('…')), "{:?}", report.fields);
     let notice = report.notice().unwrap();
-    assert!(notice.contains("1000 item field(s)"), "{notice}");
+    assert!(notice.contains("1000 field(s)"), "{notice}");
     assert!(notice.len() < 7000);
 }
 
@@ -2484,6 +2978,32 @@ fn panel_unknown_answer_fields_are_reported_but_echoed_changes_are_quiet() {
     let report = state.apply(&decl, &json!({"itmes":{"selected":{"text":"lost"}}}));
     assert_eq!(report.fields, ["panel.itmes"]);
     assert!(state.apply(&decl, &json!({"changed":["product"]})).notice().is_none());
+}
+
+/// `open` asks for the panel to be shown: `true` and `false` are taken quietly (`null` is no
+/// answer), any other value is reported, and only `true` asks.
+#[test]
+fn panel_open_is_taken_and_a_wrong_value_reported() {
+    let decl = choice_date_range_panel();
+    let mut state = crate::PanelState::new(&decl);
+    for open in [json!(true), json!(false), Value::Null] {
+        let update = json!({"open": open});
+        assert!(state.apply(&decl, &update).notice().is_none(), "{update}");
+        assert_eq!(crate::panel::asks_to_open(&update), open == json!(true), "{update}");
+    }
+    for open in [json!("true"), json!(1), json!({"now": true})] {
+        let update = json!({"open": open});
+        let report = state.apply(&decl, &update);
+        assert_eq!(report.fields, ["panel.open"], "{update}");
+        assert_eq!(
+            report.notice().as_deref(),
+            Some("1 field(s) not taken (unknown, inapplicable, wrong type or invalid bounds): panel.open"),
+            "{update}"
+        );
+        assert!(!crate::panel::asks_to_open(&update), "{update}");
+    }
+    assert!(!crate::panel::asks_to_open(&json!({"values": {}})), "left out");
+    assert!(!crate::panel::asks_to_open(&json!(true)), "not an object");
 }
 
 #[test]
@@ -2853,6 +3373,7 @@ fn plugin_settings_are_for_commands_not_tools() {
     // The tool `t` sends its params to the host as a request (see `testing`).
     let job = |params: Value| crate::tools::Job {
         plugin: plugin.clone(),
+        input_losses: Vec::new(),
         name: "Remember".into(),
         request: json!({"abi": 1, "kind": "tool", "id": "t", "params": params, "layers": {}, "lang": "en"}),
     };
@@ -3022,4 +3543,237 @@ fn installing_is_refused_with_the_reason_where_plugins_cant_be_installed() {
     crate::refuse_installs_on_this_thread(false);
     assert_eq!(bytes.as_deref(), Some(crate::NOT_INSTALLED_HERE));
     assert_eq!(path.as_deref(), Some(crate::NOT_INSTALLED_HERE));
+}
+
+/// A tool's manifest with its `input` parameter's `crs` set to `crs` (left out for `None`), and a
+/// second layer parameter `other` with `other_crs`.
+fn crs_manifest(id: &str, crs: Option<Value>, other_crs: Option<Value>) -> Value {
+    let mut m: Value = serde_json::from_str(&testing::manifest(id, &[])).unwrap();
+    if let Some(c) = crs {
+        m["tools"][0]["params"][0]["crs"] = c;
+    }
+    let mut other = json!({"name": "other", "label": "Other", "kind": "vectorLayer"});
+    if let Some(c) = other_crs {
+        other["crs"] = c;
+    }
+    m["tools"][0]["params"].as_array_mut().unwrap().push(other);
+    m
+}
+
+fn load_manifest(m: &Value) -> std::sync::Arc<crate::Plugin> {
+    let bytes = testing::zip_of(&[("plugin.json", m.to_string().as_bytes()), ("plugin.wasm", &testing::wasm())]);
+    crate::load(Package::from_zip(&bytes).unwrap(), "test").unwrap()
+}
+
+/// A layer held in EPSG:32637 by the map, which the run reads as a copy in longitude/latitude.
+struct Utm {
+    lonlat: rustgis_data::Dataset,
+    own: rustgis_data::Dataset,
+    selection: Vec<usize>,
+    map: Option<rustgis_data::raster::Crs>,
+}
+
+impl Utm {
+    fn new() -> Self {
+        use rustgis_data::raster::Crs;
+        let utm = Crs::from_epsg(32637).unwrap();
+        let (mut own, _) =
+            rustgis_data::io::read_geojson(r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"v":1},"geometry":{"type":"Point","coordinates":[39,30]}},{"type":"Feature","properties":{"v":2},"geometry":{"type":"Point","coordinates":[39.5,30.5]}}]}"#, "Wells").unwrap();
+        own.hold_as(utm, Some(utm)).unwrap();
+        let lonlat = own.in_lonlat().unwrap().into_owned();
+        Utm { lonlat, own, selection: vec![], map: None }
+    }
+}
+
+impl rustgis_analysis::Inputs for Utm {
+    fn dataset(&self, l: &str) -> Option<&rustgis_data::Dataset> {
+        l.eq_ignore_ascii_case("Wells").then_some(&self.lonlat)
+    }
+    fn own_dataset(&self, l: &str) -> Option<Result<&rustgis_data::Dataset, String>> {
+        l.eq_ignore_ascii_case("Wells").then_some(Ok(&self.own))
+    }
+    fn selection(&self, _: &str) -> &[usize] {
+        &self.selection
+    }
+    fn map_crs(&self) -> Result<rustgis_data::raster::Crs, String> {
+        self.map.ok_or_else(|| "no map in this test".to_string())
+    }
+}
+
+/// The request a tool is given, as text.
+fn request_text(plugin: &std::sync::Arc<crate::Plugin>, inputs: &dyn rustgis_analysis::Inputs, params: &Value) -> Result<String, String> {
+    crate::tools::prepare_pinned(plugin, "m", inputs, params).map(|j| j.request.to_string())
+}
+
+/// A layer parameter without a `crs`, or with one naming WGS 84, gives the tool what it was given
+/// before (#1934): the same request byte for byte, in longitude/latitude with no `crs` member, and
+/// the same parameter help.
+#[test]
+fn tool_layer_crs_absent_or_wgs84_keeps_the_request_as_it_was() {
+    let inputs = Utm::new();
+    let params = json!({"input": "Wells", "other": "Wells"});
+    let before = load_manifest(&crs_manifest("unit-crs-none", None, None));
+    let want = request_text(&before, &inputs, &params).unwrap();
+    let sent: Value = serde_json::from_str(&want).unwrap();
+    assert!(sent["layers"]["Wells"].get("crs").is_none());
+    let c = &sent["layers"]["Wells"]["features"][0]["geometry"]["coordinates"];
+    assert!((c[0].as_f64().unwrap() - 39.0).abs() < 1e-9 && (c[1].as_f64().unwrap() - 30.0).abs() < 1e-9, "{c}");
+    // A manifest without `crs` is written back without one.
+    assert!(!serde_json::to_string(&before.manifest).unwrap().contains("\"crs\""));
+    crate::tools::register();
+    for (n, crs) in [json!("EPSG:4326"), json!("4326"), json!(" epsg:4326 "), json!(""), Value::Null].into_iter().enumerate() {
+        let id = format!("unit-crs-wgs{n}");
+        let plugin = load_manifest(&crs_manifest(&id, Some(crs.clone()), Some(crs.clone())));
+        assert_eq!(request_text(&plugin, &inputs, &params).unwrap(), want, "{crs}");
+        let spec = rustgis_analysis::tool(&format!("plugin:{id}/m")).unwrap();
+        assert_eq!(spec.params[0].help, "", "{crs}: no system to name");
+        crate::unload(&id);
+    }
+    crate::unload("unit-crs-none");
+}
+
+/// A layer parameter's `crs` gives the tool its features in that system, with the GeoJSON `crs`
+/// member naming it: the layer's own exactly as held, the map's, or an EPSG code; and its
+/// schema's help says so (#1934).
+#[test]
+fn tool_layer_crs_gives_features_in_the_system_asked_for() {
+    crate::tools::register();
+    let mut inputs = Utm::new();
+    let params = json!({"input": "Wells"});
+    let utm = |p: &str| -> Value { serde_json::from_str::<Value>(p).unwrap()["layers"]["Wells"].clone() };
+
+    let layer = load_manifest(&crs_manifest("unit-crs-layer", Some(json!("layer")), None));
+    let got = utm(&request_text(&layer, &inputs, &params).unwrap());
+    assert_eq!(got["crs"], json!({"type": "name", "properties": {"name": "EPSG:32637"}}));
+    // The layer's own coordinates, as held, with no conversion there and back.
+    let own = inputs.own.features.geometry(0).unwrap().into_owned();
+    let rustgis_data::Geometry::Point(p) = own else { panic!("{own:?}") };
+    assert_eq!(got["features"][0]["geometry"]["coordinates"], json!([p.x, p.y]));
+    assert!((p.x - 500_000.0).abs() < 1e-3, "{p:?}");
+    let spec = rustgis_analysis::tool("plugin:unit-crs-layer/m").unwrap();
+    assert_eq!(spec.params[0].help, "The tool is given its features in the layer's own coordinate system.");
+
+    // A selection gives its rows only.
+    inputs.selection = vec![1];
+    let got = utm(&request_text(&layer, &inputs, &params).unwrap());
+    assert_eq!(got["features"].as_array().unwrap().len(), 1);
+    assert_eq!(got["features"][0]["properties"]["v"], 2);
+    inputs.selection = vec![];
+
+    let mut m = crs_manifest("unit-crs-epsg", Some(json!("EPSG:3857")), None);
+    m["tools"][0]["params"][0]["help"] = json!("Wells to map.");
+    let epsg = load_manifest(&m);
+    let got = utm(&request_text(&epsg, &inputs, &params).unwrap());
+    assert_eq!(got["crs"]["properties"]["name"], "EPSG:3857");
+    let x = got["features"][0]["geometry"]["coordinates"][0].as_f64().unwrap();
+    assert!((x - 39f64.to_radians() * 6_378_137.0).abs() < 1e-3, "{x}");
+    let spec = rustgis_analysis::tool("plugin:unit-crs-epsg/m").unwrap();
+    assert_eq!(spec.params[0].help, "The tool is given its features in EPSG:3857. Wells to map.");
+
+    let map = load_manifest(&crs_manifest("unit-crs-map", Some(json!("map")), None));
+    let e = request_text(&map, &inputs, &params).unwrap_err();
+    assert!(e.starts_with("input: crs: no map in this test"), "{e}");
+    inputs.map = rustgis_data::raster::Crs::from_epsg(32617);
+    let got = utm(&request_text(&map, &inputs, &params).unwrap());
+    assert_eq!(got["crs"]["properties"]["name"], "EPSG:32617");
+    // A map in WGS 84 gives the default answer.
+    inputs.map = Some(rustgis_data::raster::Crs::LonLat);
+    assert!(utm(&request_text(&map, &inputs, &params).unwrap()).get("crs").is_none());
+    for id in ["unit-crs-layer", "unit-crs-epsg", "unit-crs-map"] {
+        crate::unload(id);
+    }
+}
+
+/// Two layer parameters given the same layer in different systems are refused, naming both; in
+/// the same system, the tool gets the layer once (#1934).
+#[test]
+fn tool_layer_crs_refuses_one_layer_asked_for_in_two_systems() {
+    let inputs = Utm::new();
+    let params = json!({"input": "Wells", "other": "Wells"});
+    let two = load_manifest(&crs_manifest("unit-crs-two", Some(json!("layer")), None));
+    let e = request_text(&two, &inputs, &params).unwrap_err();
+    assert!(e.contains("'input' and 'other'") && e.contains("EPSG:32637") && e.contains("longitude/latitude"), "{e}");
+    // Different layers, or one parameter left out, are fine.
+    assert!(request_text(&two, &inputs, &json!({"input": "Wells"})).is_ok());
+    // The same system named two ways is one.
+    let same = load_manifest(&crs_manifest("unit-crs-same", Some(json!("layer")), Some(json!("EPSG:32637"))));
+    let sent: Value = serde_json::from_str(&request_text(&same, &inputs, &params).unwrap()).unwrap();
+    assert_eq!(sent["layers"].as_object().unwrap().len(), 1);
+    assert_eq!(sent["layers"]["Wells"]["crs"]["properties"]["name"], "EPSG:32637");
+    // The same layer spelt in another case is the same layer.
+    let e = request_text(&two, &inputs, &json!({"input": "Wells", "other": "wells"})).unwrap_err();
+    assert!(e.contains("'input' and 'other'"), "{e}");
+    crate::unload("unit-crs-two");
+    crate::unload("unit-crs-same");
+}
+
+/// WGS 84 named for a local engineering drawing gives it as no `crs` does, in its own metres
+/// (#1971), not a refusal; another system is refused with `crs:` (#1934).
+#[test]
+fn tool_layer_crs_wgs84_on_an_engineering_drawing_is_the_default() {
+    struct Drawing(rustgis_data::Dataset);
+    impl rustgis_analysis::Inputs for Drawing {
+        fn dataset(&self, _: &str) -> Option<&rustgis_data::Dataset> {
+            Some(&self.0)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+    }
+    let (ds, _) = rustgis_data::io::read_geojson(
+        r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"ENGINEERING"}},"features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[12,34]}}]}"#,
+        "Plan",
+    )
+    .unwrap();
+    assert_eq!(ds.coord_crs(), rustgis_data::raster::Crs::Engineering);
+    let inputs = Drawing(ds);
+    let params = json!({"input": "Plan", "other": "Plan"});
+    let none = load_manifest(&crs_manifest("unit-crs-eng0", None, None));
+    let want = request_text(&none, &inputs, &params).unwrap();
+    assert!(want.contains("ENGINEERING"), "{want}");
+    let wgs = load_manifest(&crs_manifest("unit-crs-eng1", Some(json!("EPSG:4326")), None));
+    assert_eq!(request_text(&wgs, &inputs, &params).unwrap(), want);
+    let utm = load_manifest(&crs_manifest("unit-crs-eng2", Some(json!("EPSG:32637")), None));
+    assert!(request_text(&utm, &inputs, &params).unwrap_err().starts_with("input: crs:"));
+    for id in ["unit-crs-eng0", "unit-crs-eng1", "unit-crs-eng2"] {
+        crate::unload(id);
+    }
+}
+
+/// A `crs` the manifest can't hold is refused when the plugin is read, never at a run: on a
+/// parameter that isn't a tool's layer, WKT or PROJ text, an unknown code, not text (#1934).
+#[test]
+fn tool_layer_crs_hostile_manifests_are_refused() {
+    let refused = |m: &Value| Manifest::parse(&m.to_string()).unwrap_err();
+    for bad in [json!("+proj=utm +zone=37"), json!("GEOGCS[\"x\"]"), json!("EPSG:999999"), json!("epsg:"), json!("layer2")] {
+        let e = refused(&crs_manifest("unit-crs-bad", Some(bad.clone()), None));
+        assert!(e.starts_with("plugin.json:"), "{bad}: {e}");
+    }
+    assert!(refused(&crs_manifest("unit-crs-bad", Some(json!("x".repeat(3000))), None)).contains("too long"));
+    for bad in [json!(4326), json!(["layer"]), json!({"crs": "layer"}), json!(true)] {
+        refused(&crs_manifest("unit-crs-bad", Some(bad), None));
+    }
+    let mut m = crs_manifest("unit-crs-bad", None, None);
+    m["tools"][0]["params"][1]["crs"] = json!("layer");
+    assert!(refused(&m).contains("only a tool's layer parameter"));
+    let mut m = crs_manifest("unit-crs-bad", None, None);
+    m["commands"][0]["form"] = json!([{"name": "l", "label": "L", "kind": "layer", "crs": "map"}]);
+    assert!(refused(&m).contains("only a tool's layer parameter"));
+    for ok in ["layer", " MAP ", "EPSG:32637", "32637", "engineering"] {
+        Manifest::parse(&crs_manifest("unit-crs-ok", Some(json!(ok)), None).to_string()).unwrap();
+    }
+}
+
+/// A package file is read no further than a package may be large, whatever its size.
+#[test]
+fn a_package_file_that_is_too_large_is_refused() {
+    let dir = std::env::temp_dir().join(format!("rustgis-test-large-package-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("large.rgplugin");
+    std::fs::File::create(&path).unwrap().set_len(crate::package::MAX_PACKAGE as u64 + 1).unwrap();
+    assert!(crate::package::read_file(&path).unwrap_err().ends_with("large.rgplugin is larger than 64 MB"));
+    std::fs::write(&path, b"small").unwrap();
+    assert_eq!(crate::package::read_file(&path).unwrap(), b"small");
+    assert!(crate::package::read_file(&dir.join("none.rgplugin")).unwrap_err().contains("none.rgplugin: "));
+    std::fs::remove_dir_all(&dir).ok();
 }

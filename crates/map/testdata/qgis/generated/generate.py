@@ -5,9 +5,11 @@ the QGIS API (run in the QGIS Flatpak). Output: OUT (argv[1]).
   qml/       one style per symbol layer type, renderer, paint effect, label setting,
              data-defined property and raster renderer
   qgs/       projects: every provider, project structure (groups, themes, bookmarks, variables,
-             relations, joins, virtual fields, time), a layout with every item, annotations
+             relations, joins, virtual fields, time), a layout with every item, map sheets,
+             annotations
   types.txt  the element types this QGIS knows (the inventory to cover)
   log.txt    what was written, and what failed
+  renders/   QGIS's PNG export of each map sheet, for comparing (not part of the corpus)
 
 The projects are then scrubbed of the user's name and absolute paths (scrub.py).
 
@@ -29,7 +31,7 @@ from qgis.core import (
     QgsVectorLayerJoinInfo, QgsPrintLayout, QgsLayoutItemMap, QgsLayoutItemLabel,
     QgsLayoutItemLegend, QgsLayoutItemScaleBar, QgsLayoutItemPicture, QgsLayoutItemShape,
     QgsLayoutItemPolygon, QgsLayoutItemPolyline, QgsLayoutItemAttributeTable, QgsLayoutFrame,
-    QgsLayoutItemHtml, QgsLayoutItemMarker, QgsLayoutPoint, QgsLayoutSize, QgsUnitTypes,
+    QgsLayoutItemHtml, QgsLayoutItemMarker, QgsLayoutPoint, QgsLayoutSize, QgsUnitTypes, QgsLayoutMeasurement,
     QgsAnnotationLayer, QgsAnnotationPointTextItem, QgsAnnotationMarkerItem,
     QgsAnnotationLineItem, QgsAnnotationPolygonItem, QgsAnnotationPictureItem,
     QgsAnnotationRectangleTextItem, QgsAnnotationLineTextItem, QgsPoint, QgsLineString,
@@ -44,7 +46,7 @@ from qgis.core import (
     QgsLinearlyInterpolatedDiagramRenderer, QgsPieDiagram, QgsHistogramDiagram,
     QgsStackedBarDiagram, QgsTextDiagram, QgsGroupLayer, QgsPolymorphicRelation,
 )
-from qgis.PyQt.QtCore import QVariant, QMetaType, QDateTime, QDate, QTime, QSizeF
+from qgis.PyQt.QtCore import Qt, QVariant, QMetaType, QDateTime, QDate, QTime, QSizeF
 from qgis.PyQt.QtGui import QColor, QPainter
 
 OUT = os.path.abspath(sys.argv[1])
@@ -216,6 +218,41 @@ for eff in sorted(QgsApplication.paintEffectRegistry().effects()):
     attempt(f"effect {eff}", one)
 
 
+# Effects as QGIS's Draw Effects dialog makes them, the source drawn after: a drop shadow on the
+# renderer (the whole layer's), an outer glow on the symbol layer, each set off its defaults.
+def effects_with_source():
+    vl = layer("polygons")
+    sym = QgsSymbol.defaultSymbol(vl.geometryType())
+    shadow = QgsApplication.paintEffectRegistry().createEffect("dropShadow")
+    shadow.setOffsetDistance(1.5)
+    shadow.setOffsetAngle(90)
+    shadow.setOpacity(0.6)
+    stack = QgsEffectStack()
+    stack.appendEffect(shadow)
+    stack.appendEffect(QgsApplication.paintEffectRegistry().createEffect("drawSource"))
+    stack.setEnabled(True)
+    renderer = QgsSingleSymbolRenderer(sym)
+    renderer.setPaintEffect(stack)
+    vl.setRenderer(renderer)
+    save_qml(vl, "effect-renderer-dropShadow-source")
+
+    vl = layer("polygons")
+    sym = QgsSymbol.defaultSymbol(vl.geometryType())
+    glow = QgsApplication.paintEffectRegistry().createEffect("outerGlow")
+    glow.setColor(QColor(0, 0, 255))
+    glow.setSpread(1)
+    stack = QgsEffectStack()
+    stack.appendEffect(glow)
+    stack.appendEffect(QgsApplication.paintEffectRegistry().createEffect("drawSource"))
+    stack.setEnabled(True)
+    sym.symbolLayer(0).setPaintEffect(stack)
+    vl.setRenderer(QgsSingleSymbolRenderer(sym))
+    save_qml(vl, "effect-outerGlow-source")
+
+
+attempt("effects with their source", effects_with_source)
+
+
 # ---------------------------------------------------------------------------------------------
 # Renderers
 
@@ -265,6 +302,172 @@ def write_renderers():
 
 
 attempt("renderers", write_renderers)
+
+
+def write_25d():
+    """2.5D renderers with their height and angle set, as QGIS's renderer widget sets them: layer
+    variables (`qgis_25d_height`, an expression; `qgis_25d_angle`, degrees)."""
+    def custom(r):
+        r.setRoofColor(QColor(200, 80, 60))
+        r.setWallColor(QColor(90, 90, 90))
+        r.setShadowEnabled(False)
+        r.setWallShadingEnabled(False)
+
+    def shadowed(r):
+        r.setShadowColor(QColor(40, 0, 80))
+        r.setShadowSpread(9)
+
+    for name, height, angle, setup in [
+        ("25dRenderer-height-number", "25", 70, lambda r: None),
+        ("25dRenderer-height-field-custom", '"value" * 2', 45, custom),
+        ("25dRenderer-height-expression-shadow", 'CASE WHEN "kind" = \'a\' THEN 30 ELSE 10 END', 90, shadowed),
+    ]:
+        def one(name=name, height=height, angle=angle, setup=setup):
+            vl = layer("polygons")
+            r = Qgs25DRenderer()
+            setup(r)
+            vl.setRenderer(r)
+            QgsExpressionContextUtils.setLayerVariable(vl, "qgis_25d_height", height)
+            QgsExpressionContextUtils.setLayerVariable(vl, "qgis_25d_angle", angle)
+            save_qml(vl, f"renderer-{name}")
+        attempt(f"renderer {name}", one)
+
+
+attempt("2.5D renderers", write_25d)
+
+
+def write_wrappers():
+    """Inverted polygon and merged feature renderers around other renderers, inside each other,
+    with QGIS's "Merge polygons before rendering", and a merged feature renderer of lines."""
+    def fill():
+        return QgsSymbol.defaultSymbol(layer("polygons").geometryType())
+
+    def cats():
+        return QgsCategorizedSymbolRenderer("kind", [QgsRendererCategory(v, fill(), v) for v in ("a", "b")])
+
+    def merged_first():
+        r = QgsInvertedPolygonRenderer(QgsSingleSymbolRenderer(fill()))
+        r.setPreprocessingEnabled(True)
+        return r
+
+    line = QgsSymbol.defaultSymbol(layer("lines").geometryType())
+    for name, lname, make in [
+        ("invertedPolygonRenderer-merged-first", "polygons", merged_first),
+        ("invertedPolygonRenderer-categorizedSymbol", "polygons", lambda: QgsInvertedPolygonRenderer(cats())),
+        ("invertedPolygonRenderer-mergedFeatureRenderer", "polygons",
+         lambda: QgsInvertedPolygonRenderer(QgsMergedFeatureRenderer(QgsSingleSymbolRenderer(fill())))),
+        ("mergedFeatureRenderer-invertedPolygonRenderer", "polygons",
+         lambda: QgsMergedFeatureRenderer(QgsInvertedPolygonRenderer(QgsSingleSymbolRenderer(fill())))),
+        ("mergedFeatureRenderer-categorizedSymbol", "polygons", lambda: QgsMergedFeatureRenderer(cats())),
+        ("mergedFeatureRenderer-lines", "lines", lambda: QgsMergedFeatureRenderer(QgsSingleSymbolRenderer(line.clone()))),
+    ]:
+        def one(name=name, lname=lname, make=make):
+            vl = layer(lname)
+            vl.setRenderer(make())
+            save_qml(vl, f"renderer-{name}")
+        attempt(f"renderer {name}", one)
+
+
+attempt("wrapping renderers", write_wrappers)
+
+
+def write_heatmaps():
+    """Heat map renderers with their radius, unit, weight, maximum, quality and ramp set, as
+    QGIS's renderer widget sets them."""
+    from qgis.core import QgsGradientStop, QgsPresetSchemeColorRamp
+
+    def faded(r):
+        # From transparent through orange to dark red, by the `value` field, 8 mm.
+        ramp = QgsGradientColorRamp(QColor(255, 255, 178, 0), QColor(189, 0, 38), False, [QgsGradientStop(0.5, QColor(253, 141, 60))])
+        r.setColorRamp(ramp)
+        r.setRadius(8)
+        r.setRadiusUnit(Qgis.RenderUnit.Millimeters)
+        r.setWeightExpression("value")
+
+    def map_units(r):
+        # 200 map units (metres in EPSG:2056), a fixed maximum, the best quality, the default ramp.
+        r.setRadius(200)
+        r.setRadiusUnit(Qgis.RenderUnit.MapUnits)
+        r.setMaximumValue(2.5)
+        r.setRenderQuality(1)
+
+    def preset(r):
+        # 20 points, weighed by an expression, a preset ramp of three colours.
+        r.setColorRamp(QgsPresetSchemeColorRamp([QColor(0, 0, 255, 0), QColor(0, 200, 0), QColor(255, 255, 0)]))
+        r.setRadius(20)
+        r.setRadiusUnit(Qgis.RenderUnit.Points)
+        r.setWeightExpression('"value" / 10 + 1')
+
+    for name, setup in [
+        ("heatmapRenderer-weight-field-faded", faded),
+        ("heatmapRenderer-map-units-fixed-max", map_units),
+        ("heatmapRenderer-points-expression-preset", preset),
+    ]:
+        def one(name=name, setup=setup):
+            vl = layer("points")
+            r = QgsHeatmapRenderer()
+            setup(r)
+            vl.setRenderer(r)
+            save_qml(vl, f"renderer-{name}")
+        attempt(f"renderer {name}", one)
+
+
+attempt("heat map renderers", write_heatmaps)
+
+
+def write_point_groupings():
+    """Point cluster and displacement renderers with their distance, symbols, placement and ring
+    set, as QGIS's renderer widgets set them."""
+    def cluster(r):
+        # 5 mm apart; a blue 6 mm circle without an outline, the number in yellow at 4.8 mm.
+        r.setTolerance(5)
+        r.setToleranceUnit(Qgis.RenderUnit.Millimeters)
+        sym = r.clusterSymbol()
+        circle = sym.symbolLayer(0)
+        circle.setColor(QColor(30, 100, 200))
+        circle.setStrokeStyle(Qt.PenStyle.NoPen)
+        circle.setSize(6)
+        count = sym.symbolLayer(1)
+        count.setColor(QColor(255, 230, 0))
+        count.setSize(4.8)
+
+    def rings(r):
+        # 10 points apart on concentric rings 0.8 mm wide in blue, 1.5 mm more room, a green
+        # 3 mm centre, each point labelled by its `name`.
+        r.setTolerance(10)
+        r.setToleranceUnit(Qgis.RenderUnit.Points)
+        r.setPlacement(QgsPointDisplacementRenderer.Placement.ConcentricRings)
+        r.setCircleWidth(0.8)
+        r.setCircleColor(QColor(0, 0, 255))
+        r.setCircleRadiusAddition(1.5)
+        r.setLabelAttributeName("name")
+        centre = r.centerSymbol().symbolLayer(0)
+        centre.setColor(QColor(0, 160, 0))
+        centre.setSize(3)
+
+    def grid(r):
+        # 0.001 map units apart on a grid with no lines, a square centre.
+        r.setTolerance(0.001)
+        r.setToleranceUnit(Qgis.RenderUnit.MapUnits)
+        r.setPlacement(QgsPointDisplacementRenderer.Placement.Grid)
+        r.setCircleColor(QColor(0, 0, 0, 0))
+        r.centerSymbol().symbolLayer(0).setShape(Qgis.MarkerShape.Square)
+
+    for name, make, setup in [
+        ("pointCluster-symbol-mm", QgsPointClusterRenderer, cluster),
+        ("pointDisplacement-rings-labels", QgsPointDisplacementRenderer, rings),
+        ("pointDisplacement-grid-map-units", QgsPointDisplacementRenderer, grid),
+    ]:
+        def one(name=name, make=make, setup=setup):
+            vl = layer("points")
+            r = make()
+            setup(r)
+            vl.setRenderer(r)
+            save_qml(vl, f"renderer-{name}")
+        attempt(f"renderer {name}", one)
+
+
+attempt("point cluster and displacement renderers", write_point_groupings)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -583,6 +786,215 @@ def save_project(p, name):
         raise RuntimeError(p.error())
 
 
+# Raster image markers (#2266): a PNG and a JPEG, in a file and embedded; sizes in each unit,
+# rotation, an offset, anchor points, a fixed aspect ratio, opacity, and markers along a line.
+# Each style also has a layer in `raster-markers.qgs`, which names the image files relative to it.
+def marker_images():
+    from qgis.PyQt.QtGui import QImage
+    png = QImage(32, 16, QImage.Format.Format_ARGB32)
+    png.fill(QColor(0, 0, 0, 0))
+    paint = QPainter(png)
+    paint.fillRect(0, 0, 16, 16, QColor(200, 30, 30))
+    paint.fillRect(16, 0, 16, 8, QColor(30, 90, 200))
+    paint.end()
+    png.save(os.path.join(OUT, "data", "marker.png"))
+    jpg = QImage(24, 24, QImage.Format.Format_RGB32)
+    jpg.fill(QColor(30, 150, 60))
+    paint = QPainter(jpg)
+    paint.fillRect(0, 0, 12, 12, QColor(240, 200, 0))
+    paint.end()
+    jpg.save(os.path.join(OUT, "data", "marker.jpg"), "JPG", 90)
+
+
+attempt("marker images", marker_images)
+
+
+def raster_marker_layer(path, size=6, unit=Qgis.RenderUnit.Millimeters, angle=0, offset=None, anchor=None, ratio=0, opacity=1):
+    from qgis.core import QgsRasterMarkerSymbolLayer
+    from qgis.PyQt.QtCore import QPointF
+    sl = QgsRasterMarkerSymbolLayer(path)
+    sl.setSize(size)
+    sl.setSizeUnit(unit)
+    sl.setAngle(angle)
+    if offset:
+        sl.setOffset(QPointF(*offset))
+        sl.setOffsetUnit(Qgis.RenderUnit.Millimeters)
+    if anchor:
+        sl.setHorizontalAnchorPoint(getattr(Qgis.HorizontalAnchorPoint, anchor[0]))
+        sl.setVerticalAnchorPoint(getattr(Qgis.VerticalAnchorPoint, anchor[1]))
+    sl.setFixedAspectRatio(ratio)
+    sl.setOpacity(opacity)
+    return sl
+
+
+def raster_marker_styles():
+    import base64
+    png = os.path.join(OUT, "data", "marker.png")
+    jpg = os.path.join(OUT, "data", "marker.jpg")
+    with open(png, "rb") as fh:
+        embedded = "base64:" + base64.b64encode(fh.read()).decode("ascii")
+    return {
+        "png": lambda: raster_marker_layer(png),
+        "jpeg": lambda: raster_marker_layer(jpg),
+        "embedded": lambda: raster_marker_layer(embedded),
+        "size-points": lambda: raster_marker_layer(png, 18, Qgis.RenderUnit.Points),
+        "size-pixels": lambda: raster_marker_layer(png, 24, Qgis.RenderUnit.Pixels),
+        "size-map-units": lambda: raster_marker_layer(png, 60, Qgis.RenderUnit.MapUnits),
+        "rotated": lambda: raster_marker_layer(png, angle=30),
+        "offset": lambda: raster_marker_layer(png, offset=(3, -2)),
+        "anchor-top-left": lambda: raster_marker_layer(png, anchor=("Left", "Top")),
+        "anchor-bottom-right": lambda: raster_marker_layer(png, anchor=("Right", "Bottom")),
+        "fixed-aspect-ratio": lambda: raster_marker_layer(png, ratio=1.0),
+        "opacity": lambda: raster_marker_layer(png, opacity=0.5),
+    }
+
+
+def marker_symbol(make):
+    from qgis.core import QgsMarkerSymbol
+    return QgsMarkerSymbol([make()])
+
+
+def markers_along_a_line(make):
+    from qgis.core import QgsLineSymbol, QgsMarkerLineSymbolLayer
+    ml = QgsMarkerLineSymbolLayer(True, 8)
+    ml.setSubSymbol(marker_symbol(make))
+    return QgsLineSymbol([ml])
+
+
+def scrub_qml(name):
+    # Image files relative to the style's folder, as in the projects (scrub.py).
+    path = os.path.join(OUT, "qml", f"{name}.qml")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text.replace(os.path.join(OUT, "data") + "/", "../data/"))
+
+
+def raster_markers():
+    styles = raster_marker_styles()
+    p = new_project()
+    for name, make in styles.items():
+        vl = layer("points")
+        vl.setRenderer(QgsSingleSymbolRenderer(marker_symbol(make)))
+        save_qml(vl, f"symbol-raster-marker-{name}")
+        scrub_qml(f"symbol-raster-marker-{name}")
+        vl.setName(f"raster marker {name}")
+        p.addMapLayer(vl)
+    vl = layer("lines")
+    vl.setRenderer(QgsSingleSymbolRenderer(markers_along_a_line(styles["png"])))
+    save_qml(vl, "symbol-raster-marker-along-a-line")
+    scrub_qml("symbol-raster-marker-along-a-line")
+    vl.setName("raster markers along a line")
+    p.addMapLayer(vl)
+    save_project(p, "raster-markers")
+
+
+attempt("raster markers", raster_markers)
+
+
+# SVG markers (#2266): an SVG with QGIS's parameters (`param(fill)` and the like) and one without,
+# in a file and embedded, one from QGIS's own library; colours with alpha and an outline width;
+# sizes in each unit, rotation, an offset, anchor points, a fixed aspect ratio, opacity, and
+# markers along a line. Each style also has a layer in `svg-markers.qgs`, which names the SVG files
+# relative to it.
+SVG_ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16" viewBox="0 0 32 16">
+  <rect width="16" height="16" fill="#c81e1e"/>
+  <rect x="16" width="16" height="8" fill="#1e5ac8"/>
+</svg>
+"""
+
+SVG_PARAMS = """<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10" viewBox="0 0 200 100">
+  <path d="M10 90 L100 10 L190 90 Z" fill="param(fill) #ff0000" fill-opacity="param(fill-opacity)"
+    stroke="param(outline) #000000" stroke-opacity="param(outline-opacity)" stroke-width="param(outline-width) 2"/>
+  <rect x="20" y="20" width="40" height="30"
+    style="fill:param(fill);stroke:param(outline);stroke-width:param(outline-width)"/>
+</svg>
+"""
+
+
+def svg_marker_images():
+    for name, text in (("icon.svg", SVG_ICON), ("marker.svg", SVG_PARAMS)):
+        with open(os.path.join(OUT, "data", name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+
+attempt("SVG marker images", svg_marker_images)
+
+
+def svg_marker_layer(path, size=6, unit=Qgis.RenderUnit.Millimeters, angle=0, offset=None, anchor=None, ratio=0,
+                     fill=(30, 150, 60), stroke=(40, 40, 40), width=0.4):
+    from qgis.core import QgsSvgMarkerSymbolLayer
+    from qgis.PyQt.QtCore import QPointF
+    sl = QgsSvgMarkerSymbolLayer(path)
+    sl.setSize(size)
+    sl.setSizeUnit(unit)
+    sl.setAngle(angle)
+    sl.setFillColor(QColor(*fill))
+    sl.setStrokeColor(QColor(*stroke))
+    sl.setStrokeWidth(width)
+    sl.setStrokeWidthUnit(Qgis.RenderUnit.Millimeters)
+    if offset:
+        sl.setOffset(QPointF(*offset))
+        sl.setOffsetUnit(Qgis.RenderUnit.Millimeters)
+    if anchor:
+        sl.setHorizontalAnchorPoint(getattr(Qgis.HorizontalAnchorPoint, anchor[0]))
+        sl.setVerticalAnchorPoint(getattr(Qgis.VerticalAnchorPoint, anchor[1]))
+    sl.setFixedAspectRatio(ratio)
+    return sl
+
+
+def svg_marker_styles():
+    import base64
+    icon = os.path.join(OUT, "data", "icon.svg")
+    params = os.path.join(OUT, "data", "marker.svg")
+    with open(icon, "rb") as fh:
+        embedded = "base64:" + base64.b64encode(fh.read()).decode("ascii")
+    library = os.path.join(QgsApplication.pkgDataPath(), "svg", "arrows", "Arrow_01.svg")
+    return {
+        "no-params": lambda: svg_marker_layer(icon),
+        "embedded": lambda: svg_marker_layer(embedded),
+        "library": lambda: svg_marker_layer(library),
+        "params": lambda: svg_marker_layer(params),
+        "params-alpha": lambda: svg_marker_layer(params, fill=(30, 150, 60, 128), stroke=(200, 30, 30, 128)),
+        "params-outline-width": lambda: svg_marker_layer(params, width=1.2),
+        "size-points": lambda: svg_marker_layer(icon, 18, Qgis.RenderUnit.Points),
+        "size-pixels": lambda: svg_marker_layer(icon, 24, Qgis.RenderUnit.Pixels),
+        "size-map-units": lambda: svg_marker_layer(icon, 60, Qgis.RenderUnit.MapUnits),
+        "rotated": lambda: svg_marker_layer(icon, angle=30),
+        "offset": lambda: svg_marker_layer(icon, offset=(3, -2)),
+        "anchor-top-left": lambda: svg_marker_layer(icon, anchor=("Left", "Top")),
+        "anchor-bottom-right": lambda: svg_marker_layer(icon, anchor=("Right", "Bottom")),
+        "fixed-aspect-ratio": lambda: svg_marker_layer(icon, ratio=1.0),
+        "opacity": lambda: svg_marker_layer(icon),
+    }
+
+
+def svg_markers():
+    styles = svg_marker_styles()
+    p = new_project()
+    for name, make in styles.items():
+        symbol = marker_symbol(make)
+        # An SVG marker layer has no opacity of its own, as a raster one has: the symbol's.
+        if name == "opacity":
+            symbol.setOpacity(0.5)
+        vl = layer("points")
+        vl.setRenderer(QgsSingleSymbolRenderer(symbol))
+        save_qml(vl, f"symbol-svg-marker-{name}")
+        scrub_qml(f"symbol-svg-marker-{name}")
+        vl.setName(f"SVG marker {name}")
+        p.addMapLayer(vl)
+    vl = layer("lines")
+    vl.setRenderer(QgsSingleSymbolRenderer(markers_along_a_line(styles["no-params"])))
+    save_qml(vl, "symbol-svg-marker-along-a-line")
+    scrub_qml("symbol-svg-marker-along-a-line")
+    vl.setName("SVG markers along a line")
+    p.addMapLayer(vl)
+    save_project(p, "svg-markers")
+
+
+attempt("SVG markers", svg_markers)
+
+
 # Each provider: one layer (offline ones valid, services and databases written as configured).
 PROVIDERS = [
     ("ogr-gpkg", lambda: QgsVectorLayer(f"{GPKG}|layername=points", "ogr gpkg", "ogr")),
@@ -598,6 +1010,12 @@ PROVIDERS = [
     ("wcs", lambda: QgsRasterLayer("cache=PreferNetwork&crs=EPSG:2056&format=GTiff&identifier=dem&url=https://example.invalid/wcs", "wcs", "wcs")),
     ("arcgisfeatureserver", lambda: QgsVectorLayer("crs='EPSG:2056' url='https://example.invalid/arcgis/rest/services/Roads/FeatureServer/0'", "afs", "arcgisfeatureserver")),
     ("arcgismapserver", lambda: QgsRasterLayer("crs='EPSG:2056' format='PNG32' layer='0' url='https://example.invalid/arcgis/rest/services/Topo/MapServer'", "ams", "arcgismapserver")),
+    # Web services the importer adds through RustGIS's service commands (#882 piece 10b).
+    ("oapif", lambda: QgsVectorLayer("typename='roads' url='https://example.invalid/ogcapi'", "oapif", "OAPIF")),
+    ("wfs-filtered", lambda: QgsVectorLayer("sql='SELECT * FROM roads WHERE kind = \\'a\\'' typename='ms:roads' url='https://example.invalid/wfs' version='2.0.0'", "wfs filtered", "WFS")),
+    ("arcgisimageserver", lambda: QgsRasterLayer("crs='EPSG:2056' format='png' url='https://example.invalid/arcgis/rest/services/Elev/ImageServer'", "ais", "arcgisimageserver")),
+    ("arcgisvectortileservice", lambda: vector_tiles("serviceType=arcgis&type=xyz&url=https://example.invalid/arcgis/rest/services/Base/VectorTileServer", "avts")),
+    ("wmts", lambda: QgsRasterLayer("crs=EPSG:2056&format=image/png&layers=roads&styles=default&tileMatrixSet=EPSG:2056&url=https://example.invalid/wmts/WMTSCapabilities.xml", "wmts", "wms")),
     ("vectortile", lambda: __import__("qgis.core", fromlist=["QgsVectorTileLayer"]).QgsVectorTileLayer("type=xyz&url=https://example.invalid/tiles/%7Bz%7D/%7Bx%7D/%7By%7D.pbf&zmax=14&zmin=0", "vector tiles")),
     ("postgres", lambda: QgsVectorLayer("dbname='gis' host=db.invalid port=5432 user='me' password='secret' sslmode=disable key='id' srid=2056 type=Point table=\"public\".\"towns\" (geom)", "postgis", "postgres")),
     ("mssql", lambda: QgsVectorLayer("dbname='gis' host=db.invalid user='me' password='secret' srid=2056 type=Point table=\"dbo\".\"towns\" (geom)", "mssql", "mssql")),
@@ -788,6 +1206,128 @@ def layouts():
 
 
 attempt("layouts", layouts)
+
+
+# Print layouts as map sheets (piece 12a): an A4 landscape sheet of two pages with a framed map
+# turned 10°, a title and a note (fonts, colours, alignment, margins, a turned one, an expression),
+# a picture, a rounded rectangle, an ellipse, a triangle and a line, items placed in cm, in and pt,
+# a hidden item, one excluded from exports, two grouped and a translucent one; and a Letter
+# portrait sheet in inches. Each is also exported to `renders/` as a PNG at 96 dpi, for comparing
+# RustGIS's import with QGIS's own drawing (not part of the corpus).
+def layout_sheets():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutItemGroup, QgsLayoutExporter, QgsTextFormat, QgsFillSymbol, QgsLineSymbol
+    from qgis.PyQt.QtGui import QPolygonF, QFont
+    from qgis.PyQt.QtCore import QPointF, Qt
+    mm, cm, inch, pt = (Qgis.LayoutUnit.Millimeters, Qgis.LayoutUnit.Centimeters, Qgis.LayoutUnit.Inches, Qgis.LayoutUnit.Points)
+    p = new_project()
+    # (Clearing the project keeps an earlier project's polymorphic relations.)
+    p.relationManager().setPolymorphicRelations([])
+    p.setTitle("Sheets")
+    pts, polys = layer("points"), layer("polygons")
+    p.addMapLayers([pts, polys])
+
+    def label(lay, text, x, y, w, h, unit=mm, size=12, bold=False, color=QColor(0, 0, 0), halign=Qt.AlignmentFlag.AlignLeft, valign=Qt.AlignmentFlag.AlignTop, rotation=0, margin=None):
+        lbl = QgsLayoutItemLabel(lay)
+        lbl.setText(text)
+        fmt = QgsTextFormat()
+        font = QFont("DejaVu Sans")
+        font.setBold(bold)
+        fmt.setFont(font)
+        fmt.setSize(size)
+        fmt.setColor(color)
+        lbl.setTextFormat(fmt)
+        lbl.setHAlign(halign)
+        lbl.setVAlign(valign)
+        if margin is not None:
+            lbl.setMarginX(margin[0])
+            lbl.setMarginY(margin[1])
+        lay.addLayoutItem(lbl)
+        lbl.attemptMove(QgsLayoutPoint(x, y, unit))
+        lbl.attemptResize(QgsLayoutSize(w, h, unit))
+        lbl.setItemRotation(rotation)
+        return lbl
+
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Sheet A4")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    second = QgsLayoutItemPage(lay)
+    second.setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    lay.pageCollection().addPage(second)
+    m = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(m)
+    m.attemptMove(QgsLayoutPoint(10, 25, mm))
+    m.attemptResize(QgsLayoutSize(200, 150, mm))
+    m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    m.setMapRotation(10)
+    m.setFrameEnabled(True)
+    m.setFrameStrokeColor(QColor(40, 40, 120))
+    m.setFrameStrokeWidth(QgsLayoutMeasurement(0.6, mm))
+    m.setBackgroundColor(QColor(235, 245, 255))
+    label(lay, "Sample sheet", 10, 5, 200, 15, size=20, bold=True, color=QColor(20, 60, 140), halign=Qt.AlignmentFlag.AlignHCenter, valign=Qt.AlignmentFlag.AlignVCenter)
+    label(lay, "Made [% format_date(now(), 'yyyy-MM-dd') %] for [% @project_title %]", 21.5, 20.1, 7, 0.8, unit=cm, size=9, color=QColor(90, 90, 90), halign=Qt.AlignmentFlag.AlignRight, margin=(1, 0.5))
+    note = label(lay, "Turned note", 230, 120, 50, 10, size=11, rotation=-30)
+    note.setBackgroundEnabled(True)
+    note.setBackgroundColor(QColor(255, 250, 200))
+    note.setFrameEnabled(True)
+    note.setFrameStrokeColor(QColor(160, 120, 0))
+    pic = QgsLayoutItemPicture(lay)
+    pic.setPicturePath(os.path.join(OUT, "data", "picture.png"))
+    pic.setResizeMode(QgsLayoutItemPicture.ResizeMode.ZoomResizeFrame)
+    lay.addLayoutItem(pic)
+    pic.attemptMove(QgsLayoutPoint(8.9, 0.4, inch))
+    pic.attemptResize(QgsLayoutSize(1.6, 0.8, inch))
+    rect = QgsLayoutItemShape(lay)
+    rect.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+    rect.setCornerRadius(QgsLayoutMeasurement(3, mm))
+    rect.setSymbol(QgsFillSymbol.createSimple({"color": "255,230,200,255", "outline_color": "200,100,0,255", "outline_width": "0.8", "outline_width_unit": "MM"}))
+    lay.addLayoutItem(rect)
+    rect.attemptMove(QgsLayoutPoint(650, 100, pt))
+    rect.attemptResize(QgsLayoutSize(150, 70, pt))
+    ell = QgsLayoutItemShape(lay)
+    ell.setShapeType(QgsLayoutItemShape.Shape.Ellipse)
+    ell.setSymbol(QgsFillSymbol.createSimple({"color": "120,200,120,255", "outline_color": "0,90,0,255", "outline_width": "0.4"}))
+    lay.addLayoutItem(ell)
+    ell.attemptMove(QgsLayoutPoint(225, 140, mm))
+    ell.attemptResize(QgsLayoutSize(40, 25, mm))
+    ell.setItemOpacity(0.5)
+    tri = QgsLayoutItemPolygon(QPolygonF([QPointF(240, 175), QPointF(280, 175), QPointF(260, 200)]), lay)
+    tri.setSymbol(QgsFillSymbol.createSimple({"color": "200,200,255,255", "outline_color": "0,0,160,255", "outline_width": "0.5"}))
+    lay.addLayoutItem(tri)
+    line = QgsLayoutItemPolyline(QPolygonF([QPointF(10, 182), QPointF(120, 182), QPointF(140, 195)]), lay)
+    line.setSymbol(QgsLineSymbol.createSimple({"line_color": "200,0,0,255", "line_width": "1.2", "line_style": "dash"}))
+    lay.addLayoutItem(line)
+    hidden = label(lay, "Hidden", 150, 190, 30, 8)
+    hidden.setVisibility(False)
+    kept_out = label(lay, "Not exported", 185, 190, 30, 8)
+    kept_out.setExcludeFromExports(True)
+    a = label(lay, "Grouped A", 230, 20, 40, 8)
+    b = label(lay, "Grouped B", 230, 30, 40, 8)
+    group = QgsLayoutItemGroup(lay)
+    group.addItem(a)
+    group.addItem(b)
+    lay.addLayoutItem(group)
+    label(lay, "Second page", 10, 220, 100, 12, size=16)
+    p.layoutManager().addLayout(lay)
+
+    letter = QgsPrintLayout(p)
+    letter.initializeDefaults()
+    letter.setName("Sheet Letter")
+    letter.pageCollection().page(0).setPageSize("Letter", QgsLayoutItemPage.Orientation.Portrait)
+    lm = QgsLayoutItemMap(letter)
+    letter.addLayoutItem(lm)
+    lm.attemptMove(QgsLayoutPoint(0.5, 1.2, inch))
+    lm.attemptResize(QgsLayoutSize(7.5, 6, inch))
+    lm.setExtent(QgsRectangle(2696300, 1261000, 2698100, 1262440))
+    label(letter, "Letter sheet", 0.5, 0.4, 7.5, 0.6, unit=inch, size=18, halign=Qt.AlignmentFlag.AlignHCenter)
+    p.layoutManager().addLayout(letter)
+    save_project(p, "layout-sheets")
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    for l in (lay, letter):
+        settings = QgsLayoutExporter.ImageExportSettings()
+        settings.dpi = 96
+        QgsLayoutExporter(l).exportToImage(os.path.join(OUT, "renders", l.name().replace(" ", "-") + ".png"), settings)
+
 
 
 # The annotation layer with each item type.
@@ -1046,6 +1586,342 @@ class zipfile_qgz:
         return False
 
 
+# (After the annotations, which write `picture.png`.)
+attempt("layout sheets", layout_sheets)
+
+
+# A sheet with the surrounds tied to a map (piece 12b): scale bars in the styles RustGIS draws
+# (fitted to their box) and a numeric one, a north arrow following the map, and an overview map
+# outlining the main map's extent. QGIS's own export is written to `renders/` for comparing.
+def layout_surrounds():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutItemScaleBar, QgsLayoutItemMapOverview, QgsLayoutExporter, QgsFillSymbol, QgsTextFormat
+    from qgis.PyQt.QtGui import QFont
+    mm = Qgis.LayoutUnit.Millimeters
+    p = new_project()
+    p.relationManager().setPolymorphicRelations([])
+    p.setTitle("Surrounds")
+    pts, polys = layer("points"), layer("polygons")
+    p.addMapLayers([pts, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Surrounds")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    m = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(m)
+    m.attemptMove(QgsLayoutPoint(10, 10, mm))
+    m.attemptResize(QgsLayoutSize(180, 130, mm))
+    m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    m.setFrameEnabled(True)
+    ov = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(ov)
+    ov.attemptMove(QgsLayoutPoint(200, 10, mm))
+    ov.attemptResize(QgsLayoutSize(85, 65, mm))
+    ov.setExtent(QgsRectangle(2694000, 1259500, 2700000, 1264000))
+    ov.setFrameEnabled(True)
+    o = QgsLayoutItemMapOverview("Overview", ov)
+    ov.overviews().addOverview(o)
+    o.setLinkedMap(m)
+    o.setFrameSymbol(QgsFillSymbol.createSimple({"style": "no", "outline_color": "200,0,0,255", "outline_width": "0.6"}))
+    fmt = QgsTextFormat()
+    fmt.setFont(QFont("DejaVu Sans"))
+    fmt.setSize(9)
+    for i, style in enumerate(["Single Box", "Line Ticks Up", "stepped"]):
+        sb = QgsLayoutItemScaleBar(lay)
+        lay.addLayoutItem(sb)
+        sb.setLinkedMap(m)
+        sb.setStyle(style)
+        sb.setTextFormat(fmt)
+        sb.setUnits(Qgis.DistanceUnit.Meters)
+        sb.setUnitLabel("m")
+        sb.setNumberOfSegments(4)
+        sb.setNumberOfSegmentsLeft(0)
+        sb.setSegmentSizeMode(Qgis.ScaleBarSegmentSizeMode.FitWidth)
+        sb.setMinimumBarWidth(50)
+        sb.setMaximumBarWidth(60)
+        sb.attemptMove(QgsLayoutPoint(10 + i * 80, 150, mm))
+        sb.attemptResize(QgsLayoutSize(60, 15, mm))
+    num = QgsLayoutItemScaleBar(lay)
+    lay.addLayoutItem(num)
+    num.setLinkedMap(m)
+    num.setStyle("Numeric")
+    num.setTextFormat(fmt)
+    num.attemptMove(QgsLayoutPoint(10, 175, mm))
+    num.attemptResize(QgsLayoutSize(60, 10, mm))
+    na = QgsLayoutItemPicture(lay)
+    lay.addLayoutItem(na)
+    na.setLinkedMap(m)
+    na.setNorthMode(QgsLayoutItemPicture.NorthMode.GridNorth)
+    na.setPicturePath(":/images/north_arrows/layout_default_north_arrow.svg")
+    na.attemptMove(QgsLayoutPoint(230, 90, mm))
+    na.attemptResize(QgsLayoutSize(20, 25, mm))
+    p.layoutManager().addLayout(lay)
+    save_project(p, "layout-surrounds")
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Surrounds.png"), settings)
+
+
+attempt("layout surrounds", layout_surrounds)
+
+
+# A sheet with legends (piece 12b): one listing the project's layers, one with its own list (a
+# layer renamed, another left out, in two columns), and one filtered by its map. QGIS sizes a
+# legend as it draws it, so the sheet is exported (to `renders/`) before it is saved.
+def layout_legends():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutItemLegend, QgsLayoutExporter, QgsMarkerSymbol
+    mm = Qgis.LayoutUnit.Millimeters
+    p = new_project()
+    p.relationManager().setPolymorphicRelations([])
+    p.setTitle("Legends")
+    pts, polys, lines = layer("points"), layer("polygons"), layer("lines")
+    # The points in two classes, as a legend lists them.
+    cats = [QgsRendererCategory(v, QgsMarkerSymbol.createSimple({"color": c, "size": "3"}), v.upper()) for v, c in (("a", "200,40,40,255"), ("b", "40,40,200,255"))]
+    pts.setRenderer(QgsCategorizedSymbolRenderer("kind", cats))
+    p.addMapLayers([pts, lines, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Legends")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    m = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(m)
+    m.attemptMove(QgsLayoutPoint(10, 10, mm))
+    m.attemptResize(QgsLayoutSize(150, 120, mm))
+    m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    m.setFrameEnabled(True)
+    legends = []
+    auto = QgsLayoutItemLegend(lay)
+    lay.addLayoutItem(auto)
+    auto.setLinkedMap(m)
+    auto.setTitle("All layers")
+    auto.attemptMove(QgsLayoutPoint(170, 10, mm))
+    legends.append(auto)
+    own = QgsLayoutItemLegend(lay)
+    lay.addLayoutItem(own)
+    own.setLinkedMap(m)
+    own.setTitle("Own list")
+    own.setAutoUpdateModel(False)
+    root = own.model().rootGroup()
+    root.findLayer(lines.id()).setCustomProperty("legend/title-label", "Paths")
+    root.removeLayer(polys)
+    own.setColumnCount(2)
+    own.attemptMove(QgsLayoutPoint(170, 90, mm))
+    legends.append(own)
+    filt = QgsLayoutItemLegend(lay)
+    lay.addLayoutItem(filt)
+    filt.setLinkedMap(m)
+    filt.setTitle("On the map")
+    filt.setLegendFilterByMapEnabled(True)
+    filt.attemptMove(QgsLayoutPoint(10, 140, mm))
+    legends.append(filt)
+    p.layoutManager().addLayout(lay)
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Legends.png"), settings)
+    for l in legends:
+        l.adjustBoxSize()
+    save_project(p, "layout-legends")
+
+
+attempt("layout legends", layout_legends)
+
+
+# A sheet with map grids (piece 12b): a measured grid in the map's own system, with ticks inside
+# and annotations inside the map (as RustGIS draws a grid), and a second grid on the same map,
+# which a RustGIS frame doesn't draw; and a graticule of crosses in degrees, minutes and seconds,
+# with a zebra frame and annotations outside, said as drawn differently.
+def layout_grids():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutItemMapGrid, QgsLayoutExporter, QgsTextFormat
+    from qgis.PyQt.QtGui import QFont
+    mm = Qgis.LayoutUnit.Millimeters
+    G = QgsLayoutItemMapGrid
+    p = new_project()
+    p.relationManager().setPolymorphicRelations([])
+    p.setTitle("Grids")
+    pts, polys = layer("points"), layer("polygons")
+    p.addMapLayers([pts, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Grids")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    fmt = QgsTextFormat()
+    fmt.setFont(QFont("DejaVu Sans"))
+    fmt.setSize(8)
+
+    def map_at(x, w):
+        m = QgsLayoutItemMap(lay)
+        lay.addLayoutItem(m)
+        m.attemptMove(QgsLayoutPoint(x, 20, mm))
+        m.attemptResize(QgsLayoutSize(w, 120, mm))
+        m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+        m.setFrameEnabled(True)
+        return m
+
+    m = map_at(10, 120)
+    g = G("Measured", m)
+    m.grids().addGrid(g)
+    g.setIntervalX(500)
+    g.setIntervalY(500)
+    g.setFrameStyle(G.FrameStyle.InteriorTicks)
+    g.setFrameWidth(2)
+    g.setAnnotationEnabled(True)
+    g.setAnnotationPrecision(0)
+    g.setAnnotationTextFormat(fmt)
+    for side in (G.BorderSide.Left, G.BorderSide.Right, G.BorderSide.Top, G.BorderSide.Bottom):
+        g.setAnnotationPosition(G.AnnotationPosition.InsideMapFrame, side)
+    second = G("Second", m)
+    m.grids().addGrid(second)
+    second.setIntervalX(100)
+    second.setIntervalY(100)
+    off = G("Off", m)
+    m.grids().addGrid(off)
+    off.setEnabled(False)
+    n = map_at(160, 105)
+    d = G("Degrees", n)
+    n.grids().addGrid(d)
+    d.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+    d.setStyle(G.GridStyle.Cross)
+    d.setIntervalX(0.005)
+    d.setIntervalY(0.005)
+    d.setFrameStyle(G.FrameStyle.Zebra)
+    d.setAnnotationEnabled(True)
+    d.setAnnotationFormat(G.AnnotationFormat.DegreeMinuteSecond)
+    d.setAnnotationTextFormat(fmt)
+    p.layoutManager().addLayout(lay)
+    save_project(p, "layout-grids")
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Grids.png"), settings)
+
+
+attempt("layout grids", layout_grids)
+
+
+# Print layouts' attribute tables (piece 12c): a table of the points as QGIS makes one (every
+# field, the GeoPackage's fid among them); one of a heading of its own, an expression column, the
+# five largest values first and a second frame; and one on a page without a map.
+def layout_tables():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutExporter, QgsLayoutTableColumn, QgsLayoutMultiFrame
+    from qgis.PyQt.QtGui import QFont
+    from qgis.PyQt.QtCore import Qt
+    mm = Qgis.LayoutUnit.Millimeters
+    p = new_project()
+    p.relationManager().setPolymorphicRelations([])
+    p.setTitle("Tables")
+    pts, polys = layer("points"), layer("polygons")
+    p.addMapLayers([pts, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Tables")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    page = QgsLayoutItemPage(lay)
+    page.setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    lay.pageCollection().addPage(page)
+    m = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(m)
+    m.attemptMove(QgsLayoutPoint(10, 10, mm))
+    m.attemptResize(QgsLayoutSize(120, 90, mm))
+    m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    m.setFrameEnabled(True)
+    fmt = QgsTextFormat()
+    fmt.setFont(QFont("DejaVu Sans"))
+    fmt.setSize(8)
+
+    def table(x, y, w, h, page=0):
+        t = QgsLayoutItemAttributeTable.create(lay)
+        t.setVectorLayer(pts)
+        t.setHeaderTextFormat(fmt)
+        t.setContentTextFormat(fmt)
+        lay.addMultiFrame(t)
+        f = QgsLayoutFrame(lay, t)
+        f.attemptMove(QgsLayoutPoint(x, y, mm), page=page)
+        f.attemptResize(QgsLayoutSize(w, h, mm))
+        t.addFrame(f)
+        return t
+
+    table(140, 10, 145, 90).refresh()
+    t = table(10, 110, 100, 30)
+    name = QgsLayoutTableColumn("Place")
+    name.setAttribute("name")
+    value = QgsLayoutTableColumn("value")
+    value.setAttribute("value")
+    twice = QgsLayoutTableColumn("Twice")
+    twice.setAttribute('"value" * 2')
+    t.setColumns([name, value, twice])
+    by = QgsLayoutTableColumn()
+    by.setAttribute("value")
+    by.setSortOrder(Qt.SortOrder.DescendingOrder)
+    t.setSortColumns([by])
+    t.setMaximumNumberOfFeatures(5)
+    f2 = QgsLayoutFrame(lay, t)
+    f2.attemptMove(QgsLayoutPoint(120, 110, mm))
+    f2.attemptResize(QgsLayoutSize(100, 30, mm))
+    t.addFrame(f2)
+    t.refresh()
+    table(10, 10, 145, 90, page=1).refresh()
+    p.layoutManager().addLayout(lay)
+    save_project(p, "layout-tables")
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Tables.png"), settings)
+
+
+attempt("layout tables", layout_tables)
+
+
+# A layout's atlas (piece 12c of #882, second part): the polygons as its coverage layer, its pages
+# named by their "name", a map following it at its margin and an overview map that doesn't, and a
+# label printing the page's name, its number and how many pages there are.
+def layout_atlas():
+    from qgis.core import QgsLayoutItemPage, QgsLayoutExporter
+    mm = Qgis.LayoutUnit.Millimeters
+    p = new_project()
+    p.setTitle("Atlas")
+    pts, polys = layer("points"), layer("polygons")
+    p.addMapLayers([pts, polys])
+    lay = QgsPrintLayout(p)
+    lay.initializeDefaults()
+    lay.setName("Atlas")
+    lay.pageCollection().page(0).setPageSize("A4", QgsLayoutItemPage.Orientation.Landscape)
+    m = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(m)
+    m.attemptMove(QgsLayoutPoint(10, 20, mm))
+    m.attemptResize(QgsLayoutSize(180, 150, mm))
+    m.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    m.setFrameEnabled(True)
+    m.setAtlasDriven(True)
+    m.setAtlasMargin(0.25)
+    m.setAtlasScalingMode(QgsLayoutItemMap.AtlasScalingMode.Auto)
+    o = QgsLayoutItemMap(lay)
+    lay.addLayoutItem(o)
+    o.attemptMove(QgsLayoutPoint(200, 20, mm))
+    o.attemptResize(QgsLayoutSize(87, 70, mm))
+    o.setExtent(QgsRectangle(2696300, 1261200, 2698000, 1262475))
+    o.setFrameEnabled(True)
+    title = QgsLayoutItemLabel(lay)
+    lay.addLayoutItem(title)
+    title.setText("[% @atlas_pagename %], page [% @atlas_featurenumber %] of [% @atlas_totalfeatures %]")
+    title.attemptMove(QgsLayoutPoint(10, 5, mm))
+    title.attemptResize(QgsLayoutSize(180, 10, mm))
+    atlas = lay.atlas()
+    atlas.setCoverageLayer(polys)
+    atlas.setPageNameExpression('"name"')
+    atlas.setEnabled(True)
+    p.layoutManager().addLayout(lay)
+    save_project(p, "layout-atlas")
+    os.makedirs(os.path.join(OUT, "renders"), exist_ok=True)
+    settings = QgsLayoutExporter.ImageExportSettings()
+    settings.dpi = 96
+    atlas.beginRender()
+    atlas.seekTo(0)
+    QgsLayoutExporter(lay).exportToImage(os.path.join(OUT, "renders", "Atlas.png"), settings)
+    atlas.endRender()
+
+
+attempt("layout atlas", layout_atlas)
 attempt("all styles project", all_styles)
 
 

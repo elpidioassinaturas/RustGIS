@@ -144,6 +144,11 @@ pub fn has_token() -> bool {
     lock(token_store()).is_some()
 }
 
+/// Whether the token kept has expired, as its JWT says (it is forgotten when next used).
+pub fn token_expired() -> bool {
+    lock(token_store()).as_deref().is_some_and(|t| expired(t, now_secs()))
+}
+
 /// When the token kept expires (Unix seconds), as its JWT `exp` claim says, if it says.
 pub fn token_expiry() -> Option<i64> {
     lock(token_store()).as_deref().and_then(jwt_expiry)
@@ -435,6 +440,27 @@ pub fn refused_message(url: &str) -> String {
             "{file}: NASA asks for an Earthdata Login token for this file: give one in Web Data › NASA Earthaccess (or earthdata.login)"
         )
     }
+}
+
+/// The Earthdata data hosts that answer a web page's requests with the token: their preflight
+/// allows `Authorization`, and their answers carry CORS headers (checked 5 December 2026, #3884).
+/// The DAACs' file servers (TEA) answer the preflight with `405` and send no CORS headers, so no
+/// web page can read their files, with the token or without it.
+const PAGE_HOSTS: &[&str] = &["harmony.earthdata.nasa.gov"];
+
+/// Whether a web page can read `url` with the token: an Earthdata data host in [`PAGE_HOSTS`].
+pub fn answers_pages(url: &str) -> bool {
+    is_data_host(url) && https_host(url).is_some_and(|h| PAGE_HOSTS.contains(&h.as_str()))
+}
+
+/// The Earthdata data host of `url` when it doesn't answer web pages: a browser's refusal of it is
+/// that server's, which the web app then says, with where to read the file instead (#3884). `None`
+/// for Harmony and any other address.
+pub fn refusing_pages(url: &str) -> Option<String> {
+    if !is_data_host(url) || answers_pages(url) {
+        return None;
+    }
+    https_host(url)
 }
 
 /// A CMR collection.
@@ -797,6 +823,7 @@ pub fn recent(days: i64) -> (String, String) {
     (date_of(now - days * 86_400), date_of(now))
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,6 +866,32 @@ mod tests {
         assert!(!is_login("https://data.lpdaac.earthdatacloud.nasa.gov/login"));
     }
 
+    /// Harmony answers web pages; the DAACs' file servers don't, and a refusal names theirs (#3884).
+    #[test]
+    fn a_web_page_reads_harmony_and_knows_the_servers_that_refuse_it() {
+        let harmony = "https://harmony.earthdata.nasa.gov/C1-ASF/ogc-api-coverages/1.0.0/collections/v/coverage/rangeset";
+        assert!(answers_pages(harmony) && answers_pages("https://Harmony.Earthdata.NASA.gov./x"));
+        assert_eq!(refusing_pages(harmony), None);
+        assert_eq!(
+            refusing_pages("https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMIT/a.nc").as_deref(),
+            Some("data.lpdaac.earthdatacloud.nasa.gov")
+        );
+        assert_eq!(
+            refusing_pages("https://Cumulus.ASF.earthdatacloud.nasa.gov/RTC/a.tif").as_deref(),
+            Some("cumulus.asf.earthdatacloud.nasa.gov")
+        );
+        for other in [
+            "http://harmony.earthdata.nasa.gov/x",
+            "https://harmony.earthdata.nasa.gov.evil.com/x",
+            "https://cmr.earthdata.nasa.gov/search/granules.json",
+            "https://urs.earthdata.nasa.gov/oauth/authorize",
+            "https://example.org/a.tif",
+        ] {
+            assert!(!answers_pages(other), "{other}");
+            assert_eq!(refusing_pages(other), None, "{other}");
+        }
+    }
+
     #[test]
     fn the_token_is_kept_checked_remembered_and_given_where_it_may_go() {
         // One test owns the token and its store, so tests running at once don't race on them.
@@ -871,6 +924,7 @@ mod tests {
         set_token(Some(LASTING)).unwrap();
         assert!(has_token());
         assert_eq!(token_expiry(), Some(4_000_000_000));
+        assert!(!token_expired());
         assert_eq!(authorization(DATA).as_deref(), Some(format!("Bearer {LASTING}").as_str()));
         assert_eq!(authorization("https://urs.earthdata.nasa.gov/a"), None);
         assert_eq!(authorization("https://d1.cloudfront.net/a.tif"), None);
@@ -882,6 +936,10 @@ mod tests {
         // Not a JWT: kept, with no expiry.
         set_token(Some("abc")).unwrap();
         assert_eq!(token_expiry(), None);
+        assert!(!token_expired());
+        // An expired token is kept until it is next used; the ribbon's key shows it isn't usable.
+        set_token(Some(EXPIRED)).unwrap();
+        assert!(has_token() && token_expired());
         set_token(Some("  ")).unwrap();
         assert!(!has_token());
     }

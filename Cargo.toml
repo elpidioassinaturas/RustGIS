@@ -4,10 +4,10 @@ members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "apps/rustgis", "apps/rustgis-cli", "xtask"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.14.0"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.92"
+rust-version = "1.95"
 repository = "https://github.com/opengeos/RustGIS"
 
 [workspace.dependencies]
@@ -25,6 +25,7 @@ rustgis-plugins = { path = "crates/plugins" }
 rustgis-tiles = { path = "crates/tiles" }
 rustgis-assistant = { path = "crates/assistant" }
 rustgis-keychain = { path = "crates/keychain" }
+rustgis-cli = { path = "apps/rustgis-cli" }
 
 # foundation
 thiserror = "2"
@@ -32,6 +33,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 # float_roundtrip: projects must read back the exact coordinates they wrote, or source-edit
 # baselines (row hashes) see every reopened row as changed.
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+serde_ignored = "0.1"
 sha2 = "0.11"
 # JSON Schema of the project file, generated from the saved types (`cargo xtask schema`); only
 # behind the `schema` features, so the app, the browser build and the packages never compile it.
@@ -39,6 +41,14 @@ schemars = "1.2"
 log = "0.4"
 # std::time that also works in the browser (std panics on wasm32-unknown-unknown).
 web-time = "1"
+# The computer's time zone, for the clock `{date}` and `{time}` print (#4214); `wasmbind` reads
+# the browser's.
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
+# Named time zones for date-times without one (#1994): the rules, with where clocks skip or repeat
+# a time, and the IANA database as data built in, so every computer and the browser answer alike.
+# No `std` or `tzdb-*` feature: with one, jiff reads the system's own copy first.
+jiff = { version = "1.1", default-features = false, features = ["alloc"] }
+jiff-tzdb = "1"
 
 # geo / formats / rendering
 geo = "0.33"
@@ -46,10 +56,21 @@ geo = "0.33"
 geographiclib-rs = { version = "0.2", default-features = false }
 # A5, the equal-area pentagonal DGGS (opengeos/RustGIS#551)
 a5 = "1"
+# H3 hexagons and S2 cells for Generate Tessellation; both pure Rust and build for wasm32
+h3o = { version = "0.12", features = ["geo"] }
+s2 = { version = "0.2", default-features = false }
 shapefile = { version = "0.9", features = ["encoding_rs", "yore"] }
 encoding_rs = "0.8"
 csv = "1"
 tiny-skia = "0.12"
+# Picture markers drawn from SVG (opengeos/RustGIS#2266): no text, fonts, compressed SVG or raster
+# images, so an SVG reads no files and passes no image caps. 0.51 bounds how deep it nests.
+resvg = { version = "0.51", default-features = false }
+# What resvg's reader (usvg) builds an SVG's paths and arcs with and matches its style sheets with,
+# read ahead to bound it (crates/render/src/picture/svg.rs): the versions it already brings in.
+svgtypes = "0.16"
+simplecss = "0.2.2"
+kurbo = "0.13"
 # GPU map backend: vertex data shared with wgpu in ui-egui (derive only; unsafe stays forbidden).
 bytemuck = { version = "1", features = ["derive"] }
 # GPU map backend: polygon/line tessellation for the GPU scene (same major as SpatialOS's 1.x).
@@ -63,15 +84,19 @@ unicode-segmentation = "1.13"
 # Zstandard decoder `rustgis-data` turns on, C that clang compiles for the browser build too).
 tiff = "0.11"
 # Reading PDF pages (GeoPDFs, and plain PDFs as scans) on the desktop (#2336).
-hayro = "0.9"
+hayro = "0.10"
+# The version hayro reads fonts with: to tell a font program in the file it can't load.
+hayro-font = "0.6"
 # LZW chunks the tiff crate fails on (issue #350), decoded with the version it uses.
 weezl = "0.2"
 # The tests' Zstandard-compressed GeoTIFFs (the version the tiff crate decodes with).
 zstd = { version = "0.14", default-features = false }
 # Coordinate systems and transformations: EPSG, ESRI and IAU tables, datum shifts and grids, in pure
-# Rust (opengeos/RustGIS#2032). From opengeos/terrio until a release after terrio-crs 0.2.4 carries
-# the WKT reading RustGIS uses (opengeos/terrio#1012).
-terrio-crs = { git = "https://github.com/opengeos/terrio", rev = "bbc0aaef92c21844c4adfaa8808e9ba15f0faa8f", default-features = false }
+# Rust (opengeos/RustGIS#2032). From opengeos/terrio until a release after terrio-crs 0.5.0 carries
+# the tables of EPSG v13.108 (PROJ 9.9.1, opengeos/terrio#2264) and datum shifts at a point's
+# height between compound systems (opengeos/terrio#2277).
+terrio-crs = { git = "https://github.com/opengeos/terrio", rev = "f98dbe8699a1c8098683dd7795ae952560e2d92d", default-features = false }
+terrio = { git = "https://github.com/opengeos/terrio", rev = "f98dbe8699a1c8098683dd7795ae952560e2d92d", default-features = false, features = ["hdf4"] }
 base64 = "0.23"
 # Deflate for PDF image streams.
 miniz_oxide = "0.9"
@@ -84,11 +109,11 @@ ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 roxmltree = "0.21"
 # CityGML: where each city object lies in a document, found without building its tree (already in
 # the tree through calamine).
-quick-xml = "0.42"
+quick-xml = "0.43"
 url = "2.5.8"
 # Property tests (dev-dependency): only what generating values and shrinking need.
 proptest = { version = "1", default-features = false, features = ["std"] }
-epaint_default_fonts = "0.37"
+epaint_default_fonts = "0.38"
 # Vector data providers: GeoParquet (pure Rust, so the browser reads it too), FlatGeobuf and
 # GeoPackage (SQLite, desktop only).
 # Read without Arrow, which would make the web app's WebAssembly far larger (Arrow is only used
@@ -97,9 +122,9 @@ parquet = { version = "60", default-features = false, features = ["snap", "lz4",
 arrow-array = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
 bytes = "1"
-flatgeobuf = { version = "6", default-features = false }
+flatgeobuf = { version = "7.1", default-features = false }
 geozero = { version = "0.15", default-features = false, features = ["with-wkb"] }
-rusqlite = { version = "0.41", features = ["bundled", "functions", "hooks"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions", "hooks", "limits"] }
 # PostgreSQL/PostGIS, in pure Rust: the client, and TLS through rustls (ring, as ureq has it).
 postgres = { version = "0.19", default-features = false }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
@@ -110,10 +135,12 @@ mysql = { version = "28", default-features = false, features = ["minimal-rust", 
 tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls", "winauth", "sql-browser-tokio"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
+# The trait tiberius hands out rows through, to read them one at a time (in the build through it).
+futures-core = { version = "0.3", default-features = false }
 webpki-roots = "1"
 # Excel and OpenDocument spreadsheets, in pure Rust (the browser too).
-calamine = { version = "0.38", default-features = false }
-laz = { version = "0.13", default-features = false }
+calamine = { version = "0.41", default-features = false }
+laz = { version = "0.14", default-features = false }
 # Zarr chunk codecs, in pure Rust (the browser too): LZ4 (blosc's usual codec; already in the
 # build through parquet) and a zstd decoder.
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
@@ -125,11 +152,11 @@ lerc-core = { version = "0.5", default-features = false }
 brotli-decompressor = { version = "~6.0.1", default-features = false, features = ["std"] }
 
 # ui
-egui = "0.37"
-egui-wgpu = "0.37"
-egui_extras = { version = "0.37", default-features = false }
-eframe = { version = "0.37", default-features = false }
-egui_kittest = "0.37"
+egui = "0.38"
+egui-wgpu = "0.38"
+egui_extras = { version = "0.38", default-features = false }
+eframe = { version = "0.38", default-features = false }
+egui_kittest = "0.38"
 rfd = "0.18"
 pollster = "1.0"
 
@@ -150,18 +177,36 @@ type_complexity = "allow"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Keep dev/test compilation fast for UI, engine, CLI and test binaries while keeping the
+# compute-heavy geometry, data, analysis and rendering crates optimized so tests stay fast.
+# `rustgis-render` uses opt-level 2 to avoid the Windows ARM64 codegen bug at opt-level 1 (#1222).
 [profile.dev]
+opt-level = 0
+
+[profile.dev.package.rustgis-geom]
 opt-level = 1
+
+[profile.dev.package.rustgis-data]
+opt-level = 1
+
+[profile.dev.package.rustgis-analysis]
+opt-level = 1
+
+# `rustgis-plugins` (wasmi 2) hits `0xc0000005` access violations on x86_64-pc-windows-msvc at opt-level 0.
+[profile.dev.package.rustgis-plugins]
+opt-level = 1
+
+[profile.dev.package.rustgis-render]
+opt-level = 2
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 16
 
-# The web app's build (Trunk, `data-cargo-profile` in apps/rustgis-web/index.html): whole-program
-# LTO in one codegen unit makes the WebAssembly about a sixth smaller, a quicker download for
-# the web app. Slower to build, so native releases keep thin LTO.
+# The web app's build (Trunk, `data-cargo-profile` in apps/rustgis-web/index.html), as native
+# releases are built: thin LTO. Whole-program LTO in one codegen unit makes the download a little
+# smaller, but needs several times the memory to build, more than CI's runners have (#3590 has
+# the measurements).
 [profile.web]
 inherits = "release"
-lto = "fat"
-codegen-units = 1

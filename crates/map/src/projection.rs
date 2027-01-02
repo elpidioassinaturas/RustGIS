@@ -469,11 +469,28 @@ impl Domain {
                 let (lo, hi) = (a.min(b) - 35.0, a.max(b) + 35.0);
                 Domain::Box(Extent::new(lon0 - 90.0, lo.max(-89.0), lon0 + 90.0, hi.min(89.0)))
             }
+            // Round the middle of its two points, as an azimuthal one's: its edge is no meridian.
+            "tpeqd" => {
+                let point = |lat: &str, lon: &str| {
+                    let (lat, lon) = (param(lat).unwrap_or(0.0).to_radians(), (param(lon).unwrap_or(0.0) + pm).to_radians());
+                    (lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin())
+                };
+                let (a, b) = (point("lat_1", "lon_1"), point("lat_2", "lon_2"));
+                let (x, y, z) = (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+                // Points opposite each other have no middle, and one that isn't a number no place.
+                let apart = x.hypot(y).hypot(z);
+                if apart.is_nan() || apart < 1e-6 {
+                    return Domain::World;
+                }
+                let center = Coord::new(y.atan2(x).to_degrees(), z.atan2(x.hypot(y)).to_degrees());
+                Domain::Cap { center, radius: 120.0 }
+            }
             "geos" => Domain::Cap { center: Coord::new(lon0, 0.0), radius: 75.0 },
             _ => Domain::World,
         }
     }
 
+    #[expect(clippy::disallowed_methods, reason = "a cap's radius is an angle on the sphere, so the sphere decides what it holds")]
     pub fn contains(&self, c: Coord) -> bool {
         match *self {
             Domain::World => true,
@@ -498,6 +515,10 @@ pub struct Projector {
     lon0: f64,
     /// Where the map's edge runs in WGS84 longitudes, worked out on first use (see [`Projector::edge`]).
     edge: std::sync::OnceLock<Edge>,
+    /// The system it projects to as data names it, when that system's transformer is the one it
+    /// projects with: an EPSG or ESRI code. `None` for a preset, a `local:` view or a PROJ
+    /// definition.
+    crs: Option<Crs>,
 }
 
 /// The edge is sampled every `EDGE_STEP`° of latitude from 90°S to 90°N: `EDGE_SAMPLES` latitudes,
@@ -598,22 +619,30 @@ impl Projector {
             .and_then(|n| n.parse::<u16>().ok())
             .filter(|c| rustgis_data::raster::crs::epsg_proj4(*c) == Some(def.as_str()));
         // An ESRI code likewise, by the WKT terrio-crs's catalog gives it, as a layer in it is
-        // (`esri_crs`). Built from the WKT directly, so a map takes no place in the table of
-        // file-defined systems; a WKT that can't be built is refused, not drawn by the PROJ text.
+        // (`esri_crs`, which takes no room from files' own systems). Built from the WKT directly: one
+        // that can't be built is refused, not drawn by the PROJ text.
         let esri = esri_wkt_of(&def, &label);
         // Noted as used, so a background export of a map drawn in it says its missing grid: under
         // the key its transformer is kept by ([`transformer_key`]).
-        rustgis_data::raster::crs::note_used(&transformer_key(&def, &label), || label.to_string());
-        let t = match (epsg, esri) {
+        let key = transformer_key(&def, &label);
+        rustgis_data::raster::crs::note_used(&key, || label.to_string());
+        let crs = match (epsg, esri) {
+            (Some(c), _) => Some(Crs::Epsg(c)),
+            (None, Some(_)) => {
+                label.strip_prefix("ESRI:").and_then(|n| n.parse::<u32>().ok()).and_then(rustgis_data::raster::crs::esri_crs)
+            }
+            (None, None) => None,
+        };
+        let engine = match (epsg, esri) {
             // Without the code its error already starts with.
             (Some(c), _) => rustgis_data::raster::Crs::Epsg(c)
                 .transformer()
                 .map_err(|e| e.strip_prefix(&format!("{label}: ")).unwrap_or(&e).to_string()),
-            (None, Some(wkt)) => rustgis_data::raster::crs::transformer_of_wkt(wkt),
-            (None, None) => rustgis_data::raster::crs::transformer_of(&def),
+            (None, Some(wkt)) => rustgis_data::raster::crs::transformer_of_wkt(wkt).map(|t| t.marked(&key, || label.to_string())),
+            (None, None) => rustgis_data::raster::crs::transformer_of(&def).map(|t| t.marked(&key, || label.to_string())),
         }
         .map_err(|e| refusal(code, proj, &e))?;
-        let params = t.params().cloned();
+        let params = engine.params().cloned();
         let to_meter = params.as_ref().map_or(1.0, |p| p.to_meter);
         // The prime and central meridians the projection is computed with, so the area of use,
         // the edge and the projection all agree.
@@ -622,9 +651,24 @@ impl Projector {
         let lon0 = params.as_ref().map_or(0.0, |p| finite(p.lon_0)) + pm;
         let lat0 = params.as_ref().map_or(0.0, |p| finite(p.lat_0));
         let domain = Domain::of(preset, &def, (lon0, lat0), pm);
-        let engine = t;
         let to_meter = if to_meter.is_finite() && to_meter > 0.0 { to_meter } else { 1.0 };
-        Ok(Projector { engine, to_meter, domain, lon0, edge: std::sync::OnceLock::new() })
+        Ok(Projector { engine, to_meter, domain, lon0, edge: std::sync::OnceLock::new(), crs })
+    }
+
+    /// This projector, its conversions not noted: for camera positioning rather than placing data.
+    pub fn unnoted(&self) -> Projector {
+        let edge = std::sync::OnceLock::new();
+        if let Some(e) = self.edge.get() {
+            let _ = edge.set(*e);
+        }
+        Projector {
+            engine: self.engine.clone().unnoted(),
+            to_meter: self.to_meter,
+            domain: self.domain,
+            lon0: self.lon0,
+            edge,
+            crs: self.crs,
+        }
     }
 
     /// The central meridian, in WGS84 longitudes, of a projection that shows the whole world: the
@@ -695,19 +739,40 @@ impl Projector {
         (m.is_finite() && m.x.abs() < LIMIT && m.y.abs() < LIMIT).then_some(m)
     }
 
+    /// [`Projector::forward`], not noted
+    /// ([`rustgis_data::raster::Transformer::from_lonlat_unchecked_unnoted`]).
+    fn forward_unnoted(&self, c: Coord) -> Option<Coord> {
+        if !c.is_finite() {
+            return None;
+        }
+        let m = self.engine.from_lonlat_unchecked_unnoted(Coord::new(c.x, c.y.clamp(-90.0, 90.0)))?;
+        (m.is_finite() && m.x.abs() < LIMIT && m.y.abs() < LIMIT).then_some(m)
+    }
+
     /// Like [`Projector::forward`], but also rejects points that don't map back to themselves
     /// (wrapped or folded parts of a projection, such as the far hemisphere of a polar one).
     pub fn forward_checked(&self, c: Coord) -> Option<Coord> {
+        self.forward_checked_with(c, true)
+    }
+
+    /// [`Projector::forward_checked`], not noted: for a measure that places nothing (a frame's
+    /// centre on its map, its scale there).
+    pub fn forward_checked_unnoted(&self, c: Coord) -> Option<Coord> {
+        self.forward_checked_with(c, false)
+    }
+
+    /// [`Projector::forward_checked`], its conversions noted or not.
+    fn forward_checked_with(&self, c: Coord, noted: bool) -> Option<Coord> {
         if !self.domain.contains(c) {
             return None;
         }
-        let m = self.forward(c)?;
+        let m = if noted { self.forward(c)? } else { self.forward_unnoted(c)? };
         // World projections don't fold, and on their edges (±180°) the inverse is too imprecise
         // to compare: only projections limited to an area of use need the round trip.
         if self.domain == Domain::World {
             return Some(m);
         }
-        let back = self.inverse(m)?;
+        let back = if noted { self.inverse(m)? } else { self.inverse_unnoted(m)? };
         let dlon = ((back.x - c.x + 540.0).rem_euclid(360.0) - 180.0).abs();
         // At a pole every longitude is the same point.
         let same = (dlon < 1e-3 && (back.y - c.y).abs() < 1e-3) || (c.y.abs() > 89.99 && (back.y - c.y).abs() < 1e-3);
@@ -722,6 +787,22 @@ impl Projector {
         self.engine.to_lonlat(m).filter(|c| c.y.abs() <= 90.0 + 1e-9)
     }
 
+    /// [`Projector::inverse`], not noted
+    /// ([`rustgis_data::raster::Transformer::to_lonlat_unnoted`]): for a measure that places
+    /// nothing (the map's scale, its centre).
+    pub fn inverse_unnoted(&self, m: Coord) -> Option<Coord> {
+        if !m.is_finite() {
+            return None;
+        }
+        self.engine.to_lonlat_unnoted(m).filter(|c| c.y.abs() <= 90.0 + 1e-9)
+    }
+
+    /// Which way its map coordinates point
+    /// ([`rustgis_data::raster::Transformer::axis_directions`]): east, then north, for most.
+    pub fn axis_directions(&self) -> [(f64, f64); 2] {
+        self.engine.axis_directions()
+    }
+
     pub fn to_meter(&self) -> f64 {
         self.to_meter
     }
@@ -730,14 +811,15 @@ impl Projector {
     /// bar's direction; north-south on the projection's edge) compared with the great-circle
     /// distance it covers, on the sphere Web Mercator's scale uses so both agree. Falls back to
     /// the unit size where no step stays in the projection.
+    #[expect(clippy::disallowed_methods, reason = "Web Mercator's scale is the sphere's: with `MERCATOR_R` this matches its scale factor")]
     pub fn ground_per_unit(&self, at: Coord) -> f64 {
-        let Some(c) = self.inverse(at) else { return self.to_meter };
+        let Some(c) = self.inverse_unnoted(at) else { return self.to_meter };
         let step = 1000.0 / self.to_meter;
         let radius_ratio = rustgis_geom::MERCATOR_R / rustgis_geom::EARTH_RADIUS_M;
         let steps = [Coord::new(step, 0.0), Coord::new(-step, 0.0), Coord::new(0.0, step), Coord::new(0.0, -step)];
         steps
             .iter()
-            .filter_map(|s| self.inverse(Coord::new(at.x + s.x, at.y + s.y)))
+            .filter_map(|s| self.inverse_unnoted(Coord::new(at.x + s.x, at.y + s.y)))
             .map(|d| rustgis_geom::haversine_m(c, d) * radius_ratio / step)
             .find(|k| k.is_finite() && *k > 0.0)
             .unwrap_or(self.to_meter)
@@ -745,6 +827,12 @@ impl Projector {
 
     pub fn domain(&self) -> Domain {
         self.domain
+    }
+
+    /// The system it projects to, as data in it names it: an EPSG or ESRI code; `None` for a
+    /// preset, a `local:` view or a PROJ definition.
+    pub fn crs(&self) -> Option<Crs> {
+        self.crs
     }
 }
 
@@ -770,6 +858,14 @@ impl Flat {
         match self {
             Flat::Mercator => self.forward(c),
             Flat::Custom(p) => p.forward_checked(c),
+        }
+    }
+
+    /// [`Flat::forward_checked`], not noted ([`Projector::forward_checked_unnoted`]).
+    pub fn forward_checked_unnoted(&self, c: Coord) -> Option<Coord> {
+        match self {
+            Flat::Mercator => self.forward(c),
+            Flat::Custom(p) => p.forward_checked_unnoted(c),
         }
     }
 
@@ -820,6 +916,26 @@ impl Flat {
         Ok(())
     }
 
+    /// This projection, its conversions not noted: for camera positioning (`Map::fit_lonlat`,
+    /// `place_at`) rather than placing data onto the map.
+    pub fn unnoted(&self) -> Flat {
+        match self {
+            Flat::Mercator => Flat::Mercator,
+            Flat::Custom(p) => Flat::Custom(std::sync::Arc::new(p.unnoted())),
+        }
+    }
+
+    /// [`Flat::project`] of a layer's row, made from where the row is kept: `None` without a
+    /// geometry.
+    pub fn project_row(&self, row: rustgis_data::RowRef<'_>) -> Option<rustgis_data::Geometry> {
+        if let Flat::Custom(p) = self
+            && p.edge().is_some()
+        {
+            return row.geometry().map(|g| self.project(&g));
+        }
+        row.map_coords(&|c: Coord| self.forward_checked(c).unwrap_or(Coord::new(f64::NAN, f64::NAN)))
+    }
+
     /// A longitude/latitude geometry in map coordinates, for drawing. Under a world projection it
     /// is first cut along the map's edge, so a feature across it (Russia under a 90°W central
     /// meridian) is drawn on both sides rather than as a band across the map (#209). Points the
@@ -845,11 +961,49 @@ impl Flat {
         Some(if to_lonlat.is_identity() { self.project(g) } else { self.project(&to_lonlat.geometry(g)) })
     }
 
+    /// The map's own coordinate system, when geometry in another can be drawn straight into it
+    /// ([`Flat::held`]): an EPSG or ESRI code whose map has no edge to cut along (a system limited
+    /// to an area of use; a world projection's cut needs longitude/latitude). `None` for Web
+    /// Mercator, which draws from longitude/latitude as before, and every other map.
+    pub fn direct_system(&self) -> Option<Crs> {
+        match self {
+            Flat::Custom(p) if p.edge().is_none() => p.crs(),
+            _ => None,
+        }
+    }
+
+    /// How geometry in `crs` (a layer's own system) is drawn on this map: as it is on a map in that
+    /// system (Web Mercator's too, whose map coordinates are its metres); on another a
+    /// [`Flat::direct_system`] names, by the direct operation between the two ([`Crs::to`]: the
+    /// datum transformation PROJ picks for the pair) where its place through longitude/latitude is
+    /// one the map shows, so what the map leaves out (a place past its area of use, or one it
+    /// folds) stays left out; on every other map, through longitude/latitude ([`Flat::project`]).
+    /// An error when `crs` can't be converted to longitude/latitude, when none of it can be drawn.
+    pub fn held(&self, crs: Crs) -> Result<HeldDrawing<'_>, String> {
+        let map = self.direct_system();
+        // A local engineering drawing is laid on Web Mercator's plane, as it is.
+        if map == Some(crs) || (matches!(self, Flat::Mercator) && matches!(crs, Crs::WebMercator | Crs::Engineering)) {
+            return Ok(HeldDrawing { flat: self, to_lonlat: None, to_map: None });
+        }
+        let to_lonlat = crs.to(Crs::LonLat)?;
+        // A pair with no conversion between them is drawn through longitude/latitude.
+        let to_map = map.and_then(|m| crs.to(m).ok());
+        Ok(HeldDrawing { flat: self, to_lonlat: Some(to_lonlat), to_map })
+    }
+
     /// Map coordinates to longitude/latitude.
     pub fn inverse(&self, m: Coord) -> Option<Coord> {
         match self {
             Flat::Mercator => m.is_finite().then(|| merc_to_lonlat(m)),
             Flat::Custom(p) => p.inverse(m),
+        }
+    }
+
+    /// [`Flat::inverse`], not noted ([`Projector::inverse_unnoted`]).
+    pub fn inverse_unnoted(&self, m: Coord) -> Option<Coord> {
+        match self {
+            Flat::Mercator => m.is_finite().then(|| merc_to_lonlat(m)),
+            Flat::Custom(p) => p.inverse_unnoted(m),
         }
     }
 
@@ -875,6 +1029,55 @@ impl Flat {
     }
 }
 
+/// Geometry in a layer's own system drawn on a map ([`Flat::held`]).
+pub struct HeldDrawing<'a> {
+    flat: &'a Flat,
+    /// `None` on a map in the layer's own system, which draws it as it is.
+    to_lonlat: Option<Reprojection>,
+    /// The direct operation to the map's system, when the map has one ([`Flat::direct_system`]).
+    to_map: Option<Reprojection>,
+}
+
+impl HeldDrawing<'_> {
+    /// Whether it draws geometry as it is (a map in the layer's own system).
+    pub fn is_identity(&self) -> bool {
+        self.to_lonlat.is_none()
+    }
+
+    /// `g` in map coordinates, and whether a place of it that is a number couldn't be given in
+    /// longitude/latitude (what [`crate::Layer::unplaced`] counts: such a place isn't drawn).
+    /// Places the map can't show are NaN, which drawing skips. On a map in its own system, `g`
+    /// exactly as it is, with nothing lost.
+    pub fn geometry(&self, g: &rustgis_data::Geometry) -> (rustgis_data::Geometry, bool) {
+        let Some(to_lonlat) = &self.to_lonlat else { return (g.clone(), false) };
+        let Some(to_map) = &self.to_map else {
+            let lonlat = to_lonlat.geometry(g);
+            let lost = missing(&lonlat) > missing(g);
+            return (self.flat.project(&lonlat), lost);
+        };
+        let lost = std::cell::Cell::new(false);
+        let nan = Coord::new(f64::NAN, f64::NAN);
+        let out = g.map_coords(&|c| {
+            if !c.is_finite() {
+                return nan;
+            }
+            let Some(lonlat) = to_lonlat.point(c) else {
+                lost.set(true);
+                return nan;
+            };
+            self.flat.forward_checked(lonlat).map_or(nan, |m| to_map.point_near(c, m))
+        });
+        (out, lost.get())
+    }
+}
+
+/// How many of a geometry's coordinates aren't numbers.
+fn missing(g: &rustgis_data::Geometry) -> usize {
+    let mut n = 0usize;
+    g.for_each_coord(|c| n += usize::from(!c.is_finite()));
+    n
+}
+
 thread_local! {
     static PROJECTORS: std::cell::RefCell<std::collections::HashMap<String, Option<std::sync::Arc<Projector>>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -898,6 +1101,7 @@ impl Flat {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,6 +1287,25 @@ mod tests {
         assert!(p.inverse(Coord::new(19_000_000.0, 9_000_000.0)).is_none());
     }
 
+    /// Two-Point Equidistant (ESRI:54031, from 0° 0° and 60°N 60°E) has no meridian for an edge: its
+    /// area of use is round the middle of its two points.
+    #[test]
+    fn two_point_equidistant_is_drawn_round_its_points() {
+        for code in ["ESRI:54031", "ESRI:53031"] {
+            let p = Projector::new(code).unwrap();
+            let Domain::Cap { center, radius } = p.domain() else { panic!("{:?}", p.domain()) };
+            let away = |lon, lat| rustgis_geom::haversine_m(center, Coord::new(lon, lat));
+            assert!((away(0.0, 0.0) - away(60.0, 60.0)).abs() < 1.0 && radius == 120.0, "{center:?}");
+            assert!(p.central_meridian().is_none());
+            assert!(p.forward_checked(Coord::new(10.0, 50.0)).is_some() && p.forward_checked(Coord::new(-150.0, -40.0)).is_none());
+        }
+        // Two points opposite each other, or one that isn't a number, have no middle to be round.
+        for points in ["+lat_1=0 +lon_1=0 +lat_2=0 +lon_2=180", "+lat_1=nan +lon_1=0 +lat_2=0 +lon_2=10"] {
+            let domain = Domain::of(None, &format!("+proj=tpeqd {points}"), (0.0, 0.0), 0.0);
+            assert!(matches!(domain, Domain::World), "{points}: {domain:?}");
+        }
+    }
+
     /// A map in EPSG:4087 (and the Equirectangular preset, its definition) uses the same
     /// ellipsoidal formula as the data crate: a raster in EPSG:4087 is drawn in its own
     /// coordinates on such a map, so both must put a place at the same point. PROJ 9.8.1 (pyproj
@@ -1191,6 +1414,10 @@ mod tests {
             let p = Projector::new(&code);
             assert!(p.is_ok(), "{code}: {:?}", p.err());
         }
+        // And leaves the room files' own systems need.
+        let own = "+proj=tmerc +lat_0=0 +lon_0=13.4568 +k=0.9996 +x_0=500000 +y_0=0 +ellps=clrk80 +units=m +no_defs";
+        let own = Crs::custom(rustgis_data::raster::crs::CustomCrs { proj4: own.into(), label: "Mine".into(), ..Default::default() });
+        assert!(own.is_ok(), "{own:?}");
     }
 
     /// How closely a projection brings a place back, in degrees: Robinson's inverse settles

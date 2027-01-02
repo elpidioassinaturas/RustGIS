@@ -3,6 +3,7 @@
 //!
 //! Each test uses names, buckets and a server of its own: the S3 login registry is shared by
 //! every test of the process.
+#![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -862,7 +863,15 @@ fn s3_saved_sources_without_keys_zero_matches_and_older_addresses_stay_blocked_o
     assert!(scene.data.is_none() && scene.error.as_deref() == Some(s3::UNRESOLVED), "{:?}", scene.error);
     // One notice (the project's maps each hold the layer: one line naming them all).
     let said = |s: &Session| {
-        s.notices.iter().filter(|n| n.error && n.text.contains("couldn't be read in place") && n.text.contains("Scene")).count()
+        s.notices
+            .iter()
+            .filter(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)
+                    && !n.error
+                    && n.text.contains("couldn't be read in place")
+                    && n.text.contains("Scene")
+            })
+            .count()
     };
     assert_eq!(said(&none), 1, "{:?}", none.notices);
     none.run("map.zoomIn", &Value::Null).unwrap();
@@ -1110,7 +1119,7 @@ fn s3_saved_raster_pixels_wait_for_selection_then_reload_with_style_intact() {
     let raster_id = unique.map().layers.iter().find(|l| l.dataset.name == "Saved raster").unwrap().id;
     read_view(&mut unique, raster_id);
     let raster = unique.map().layers.iter().find(|l| l.dataset.name == "Saved raster").unwrap();
-    let data = raster.raster.as_ref().unwrap().data.as_ref().expect("unique saved raster must reload");
+    let data = raster.raster.as_ref().unwrap().preview_ok("test fixture").expect("unique saved raster must reload");
     assert_eq!((data.width, data.height), (256, 256));
     assert_eq!(raster.transparency, 0.25);
     assert_eq!(srv.key_ids(0), BTreeSet::from(["RASTERKEYA".to_string()]));
@@ -1130,7 +1139,7 @@ fn s3_saved_raster_pixels_wait_for_selection_then_reload_with_style_intact() {
     let raster_id = ambiguous.map().layers.iter().find(|l| l.dataset.name == "Saved raster").unwrap().id;
     read_view(&mut ambiguous, raster_id);
     let raster = ambiguous.map().layers.iter().find(|l| l.dataset.name == "Saved raster").unwrap();
-    assert_eq!(raster.raster.as_ref().unwrap().data.as_ref().unwrap().width, 256);
+    assert_eq!(raster.raster.as_ref().unwrap().preview_ok("test fixture").unwrap().width, 256);
     assert_eq!(raster.transparency, 0.25);
     assert_eq!(srv.key_ids(from), BTreeSet::from(["RASTERKEYB".to_string()]));
     s3::disconnect("sv-raster-second");
@@ -1373,4 +1382,76 @@ fn s3_saved_changing_away_from_keys_forgets_the_pair() {
     let r = s.run("connection.edit", &json!({"id": id, "options": {"credentials": "none", "buckets": "sv-mode-change"}})).unwrap();
     assert_eq!(r["savedKeys"], false);
     assert!(spy.raw(&id).is_none());
+}
+
+#[test]
+fn project_choices_return_when_a_script_resolves_s3_then_fails() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::tests::isolate_process_test("s3_saved_tests::project_choices_return_when_a_script_resolves_s3_then_fails") {
+        return;
+    }
+    let p = saved_project("sv-proj-rollback");
+    let mut s = reopened(&p, &p.store, 2);
+    s.run("project.openText", &json!({"text": p.text})).unwrap();
+    let before = s.s3_pending.clone();
+    let choice = json!({"source": before[0].source, "id": "c2"});
+    let script = format!("connection.resolveS3 {choice}\nno.suchCommand");
+    let error = s.run("script.run", &json!({"script": script})).unwrap_err();
+    assert!(error.contains("no.suchCommand"), "{error}");
+    assert_eq!(s.s3_pending, before);
+    s.run("connection.resolveS3", &choice).unwrap();
+    assert!(s.s3_pending.is_empty());
+}
+
+#[test]
+fn project_choices_wait_for_a_new_connection_after_undo_with_no_candidates() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::tests::isolate_process_test("s3_saved_tests::project_choices_wait_for_a_new_connection_after_undo_with_no_candidates") {
+        return;
+    }
+    let p = saved_project("sv-proj-wait");
+    let store = Arc::new(Spy::default());
+    let mut s = reopened(&p, &store, 2);
+    s.run("project.openText", &json!({"text": p.text})).unwrap();
+    let source = s.s3_pending[0].source.clone();
+    let requests = p.srv.requests();
+    s.run("map.rename", &json!({"name":"Changed"})).unwrap();
+    s.connections.connections.clear();
+    let mark = s.notice_mark();
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.s3_pending.len(), 1);
+    assert!(s.s3_pending[0].candidates.is_empty());
+    assert_eq!(s.notices_since(mark).iter().filter(|n| n.text.contains("1 pending S3")).count(), 1);
+    // A translation gets the sentence and its count apart (#6407).
+    assert_translatable(&s, mark, "pending S3", "1");
+    let id = saved(&mut s, "replacement", &p.srv.base, "sv-proj-wait", "keys");
+    assert_eq!(s.s3_pending[0].candidates, [id.as_str()]);
+    assert_eq!(s.run("connection.resolveS3", &json!({"source":source,"id":id})).unwrap_err(), s3_keys::NONE_SAVED);
+    assert_eq!(p.srv.requests(), requests);
+}
+
+#[test]
+fn s3_saved_waiting_choice_for_an_unopened_project_is_translatable() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::tests::isolate_process_test("s3_saved_tests::s3_saved_waiting_choice_for_an_unopened_project_is_translatable") {
+        return;
+    }
+    let p = saved_project("sv-peer-wait");
+    let mut s = reopened(&p, &p.store, 1);
+    // As read for a caller that may not use saved logins by itself: nothing is bound.
+    s.project = Project::from_json(&p.text).unwrap();
+    let mark = s.notice_mark();
+    s.with_scope(crate::policy::Scope::peer(), crate::s3_connections::resolve_project_s3).unwrap();
+    assert_translatable(&s, mark, "S3 bucket(s) that saved connections could read", "1");
+}
+
+/// The one notice since `mark` holding `words` gives a front end its template, with `count` apart.
+fn assert_translatable(s: &Session, mark: u64, words: &str, count: &str) {
+    let notices = s.notices_since(mark);
+    let notice = notices.iter().find(|n| n.text.contains(words)).unwrap();
+    let translated = notice.translated(|key, args| {
+        assert!(key.starts_with("{count} ") && args.iter().any(|(name, value)| *name == "count" && &**value == count), "{key}");
+        format!("<{key}>")
+    });
+    assert!(translated.is_some_and(|t| t.starts_with("<{count} ") && t.contains(words)), "{}", notice.text);
 }

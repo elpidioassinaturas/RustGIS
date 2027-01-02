@@ -103,6 +103,46 @@ fn write_state(st: &State) -> Result<(), String> {
     rustgis_data::io::replace_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn package_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rgplugin"))
+}
+
+/// Files and development folders used at startup. Permission checks use these paths even if
+/// a package is a link or a development folder couldn't be loaded. `None` means the caller
+/// should ask the user because the store could not be inspected within the inline budget.
+pub fn startup_paths() -> Option<Vec<PathBuf>> {
+    const MAX_INLINE_STATE_BYTES: u64 = 1 << 20;
+    const MAX_INLINE_ENTRIES: usize = 4096;
+    let Some(dir) = dir() else { return Some(Vec::new()) };
+    let state_path = dir.join("state.json");
+    let state = match std::fs::metadata(&state_path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_INLINE_STATE_BYTES => read_state(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => State::default(),
+        _ => return None,
+    };
+    if state.unreadable.is_some() {
+        return None;
+    }
+    let mut paths = vec![state_path, dir.join("blocklist.json"), dir.join("unpacked")];
+    paths.extend(state.folders.into_iter().map(PathBuf::from));
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => {
+            for (index, entry) in entries.enumerate() {
+                if index >= MAX_INLINE_ENTRIES {
+                    return None;
+                }
+                let path = entry.ok()?.path();
+                if package_path(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(paths)
+}
+
 /// Loads every installed package and plugin folder (and the cached blocklist); returns what
 /// couldn't be loaded.
 pub fn load_installed() -> Vec<String> {
@@ -135,9 +175,8 @@ pub fn load_installed() -> Vec<String> {
         ));
         return errors;
     }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rgplugin"))).collect())
-        .unwrap_or_default();
+    let mut paths: Vec<PathBuf> =
+        std::fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| package_path(p)).collect()).unwrap_or_default();
     paths.sort();
     // Folders after packages: a development copy wins over an installed one.
     paths.extend(st.folders.iter().map(PathBuf::from));
@@ -159,11 +198,7 @@ fn read_package(path: &Path) -> Result<Package, String> {
     if path.is_dir() {
         return Package::from_dir(path);
     }
-    let len = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
-    if len > crate::package::MAX_PACKAGE as u64 {
-        return Err(format!("{} is larger than {} MB", path.display(), crate::package::MAX_PACKAGE / (1024 * 1024)));
-    }
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = crate::package::read_file(path)?;
     let mut pkg = Package::from_zip(&bytes)?;
     unpack(&bytes, &mut pkg)?;
     Ok(pkg)
@@ -335,13 +370,7 @@ pub fn install_bytes(bytes: &[u8]) -> Result<Arc<Plugin>, String> {
 pub fn install_path(path: &Path) -> Result<Arc<Plugin>, String> {
     crate::may_install()?;
     if !path.is_dir() {
-        // Size-checked before reading: a huge file isn't read into memory.
-        let len = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
-        if len > crate::package::MAX_PACKAGE as u64 {
-            return Err(format!("{} is larger than {} MB", path.display(), crate::package::MAX_PACKAGE / (1024 * 1024)));
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        return install_bytes(&bytes);
+        return install_bytes(&crate::package::read_file(path)?);
     }
     let pkg = Package::from_dir(path)?;
     let mut st = read_state();
@@ -381,7 +410,7 @@ pub fn uninstall(id: &str) -> Result<(), String> {
     // tried again from here (it is gone), so a step that fails now says where they are when they
     // stay (a later install of the id would find them).
     let erase = is_package || package.is_none();
-    let file = dir().map(|d| d.join("settings").join(format!("{id}.json")));
+    let file = crate::settings::file(id);
     let kept = |e: String| match file.as_ref().filter(|f| erase && f.exists()) {
         Some(f) => format!("{e} (the plugin was uninstalled; its saved settings were kept: remove {} by hand)", f.display()),
         None => e,

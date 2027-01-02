@@ -99,7 +99,7 @@ const WRAP_BUDGET: usize = 1 << 30;
 const LINK_READS: usize = 4;
 
 /// The namespace every CityGML version's core namespace starts with.
-const CITYGML: &str = "http://www.opengis.net/citygml/";
+pub(crate) const CITYGML: &str = "http://www.opengis.net/citygml/";
 
 /// CityGML 3.0's core namespace.
 const CITYGML_3: &str = "http://www.opengis.net/citygml/3.0";
@@ -217,7 +217,7 @@ pub(crate) fn read_member(file_name: &str, bytes: &[u8], given: Option<Crs>) -> 
 fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool) -> Result<Vec<(Dataset, ReadReport)>> {
     let max = crate::io::max_bytes();
     if bytes.len() as u64 > max {
-        return Err(DataError::Format(crate::io::file_size_error(file_name, max)));
+        return Err(DataError::Format(crate::io::file_too_large(file_name, bytes.len() as u64, max)));
     }
     // A file cut inside a character is read up to it, as one cut inside a tag is.
     let text = match std::str::from_utf8(bytes) {
@@ -244,7 +244,14 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
     // member's links read is by the member's; the points implicit geometries place, by as many as
     // the file could write out ([`POINT_BYTES`]).
     let (link_bytes, placing) = (text.len().saturating_mul(LINK_READS), text.len() / POINT_BYTES);
-    let mut reading = Reading { budget: MAX_FILE_FACES, swap, link_bytes, placing, ..Reading::default() };
+    let mut reading = Reading {
+        budget: MAX_FILE_FACES,
+        swap,
+        link_bytes,
+        placing,
+        model_vertical: index.model_vertical.as_deref().and_then(line_vertical_code).filter(|&c| vertical_of_code(c).is_some()),
+        ..Reading::default()
+    };
     reading.said.appearances = index.appearances;
     reading.said.versions = index.versions;
     reading.said.links = index.links;
@@ -335,13 +342,13 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
                 // A property or a geometry where a feature belongs (malformed): left out, and said.
                 name if !name.starts_with(char::is_uppercase) || is_gml(&object) => reading.said.not_features += 1,
                 _ if only_link(&object) => reading.said.links += 1,
-                _ => reading.object(object, None, &mut targets),
+                _ => reading.object(object, None, &mut targets)?,
             }
         }
     }
     let Reading { counts, mut built, rows, reach, mut said, relations, .. } = reading;
     said.object_links += relate(&mut built, relations);
-    let mut notes = Vec::new();
+    let mut notes = crate::loss::Notes::new();
     let crs = coordinate_system(file_name, given, named, index.vertical_named, &reach, &mut notes)?;
     if let Some(other) = &index.other {
         notes.push(format!(
@@ -358,7 +365,7 @@ fn read_with(file_name: &str, bytes: &[u8], given: Option<Crs>, keep_named: bool
         ));
     }
     notes.extend(said.notes(index.cut));
-    finish(file_name, stem, rows, built, counts, notes, crs)
+    finish(file_name, stem, rows, built, counts, notes, crs, None)
 }
 
 /// Most vertical systems a file's `srsName`s name that are said one by one, so crafted names can't
@@ -387,6 +394,8 @@ struct Index {
     /// Whether an `srsName` names a vertical part, in metres or not: its unit is the heights', so
     /// the horizontal system's isn't said as theirs.
     vertical_named: bool,
+    /// The root or its envelope's system, inherited by lines without a local name.
+    model_vertical: Option<String>,
     /// A system is given in place of those the file names, so `srsName`s that disagree are kept to
     /// the first rather than refused.
     overridden: bool,
@@ -434,6 +443,8 @@ struct Spot {
     declarations: usize,
     /// The `srsDimension` its nearest ancestor in its member gives, written as an attribute.
     dim: Option<Box<str>>,
+    /// The `srsName` its nearest ancestor in its member gives, written as an attribute.
+    srs: Option<Box<str>>,
 }
 
 /// What a link finds at a `gml:id`.
@@ -458,6 +469,8 @@ struct Open {
     own: bool,
     /// The `srsDimension` its children stand in, written as an attribute.
     dim: Option<Box<str>>,
+    /// The `srsName` its children stand in, written as an attribute.
+    srs: Option<Box<str>>,
     /// It is in a prototype, or where this reader draws nothing (its own name included).
     prototype: bool,
     undrawn: bool,
@@ -569,6 +582,25 @@ fn written_dim(e: &BytesStart) -> Option<Box<str>> {
     Some(written_attribute("srsDimension", value).into())
 }
 
+/// An `srsName` as written, for the elements a copy wraps. A value past 256 bytes is written as
+/// `?` so copies record an unrecognised declaration rather than falling back to an ancestor's.
+fn written_srs(e: &BytesStart) -> Option<Box<str>> {
+    let a = e.attributes().flatten().find(|a| a.key.local_name().into_inner() == "srsName")?;
+    let value = a.value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let value = if value.len() <= 256 { value } else { "?" };
+    Some(written_attribute("srsName", value).into())
+}
+
+/// Whether the `<!` markup error at `at` is the text ending at `<!` (a cut), not markup that `<!`
+/// starts and nothing knows, earlier in the text.
+fn bang_at_end(text: &str, at: u64) -> bool {
+    // The error is placed at the `<` of the markup.
+    usize::try_from(at).ok().and_then(|at| text.get(at..)).is_some_and(|rest| rest.trim_end() == "<!")
+}
+
 fn position(reader: &Reader<&[u8]>) -> usize {
     usize::try_from(reader.buffer_position()).unwrap_or(usize::MAX)
 }
@@ -651,6 +683,7 @@ impl Index {
         empty: bool,
         depth: usize,
         base: usize,
+        holder_srs: Option<&str>,
         scopes: &mut Scopes,
         open: &mut Vec<Open>,
     ) {
@@ -660,8 +693,9 @@ impl Index {
             return;
         }
         let name = e.local_name().into_inner();
-        let (around, dim, prototype, hidden) =
-            open.last().map_or((base, None, false, false), |o| (o.scope, o.dim.clone(), o.prototype, o.undrawn));
+        let (around, dim, srs, prototype, hidden) = open.last().map_or((base, None, holder_srs.map(Box::from), false, false), |o| {
+            (o.scope, o.dim.clone(), o.srs.clone(), o.prototype, o.undrawn)
+        });
         let kind = match () {
             _ if hidden || undrawn(name) || !linkable_name(name) => Kind::Other,
             _ if prototype => Kind::Prototype,
@@ -680,7 +714,7 @@ impl Index {
                     let context = scopes.context(around, &mut self.contexts);
                     first = (context.is_some() && !empty).then(|| v.key().clone());
                     let end = context.and(empty.then_some(end));
-                    v.insert(Spot { start, end, kind, declarations: context.unwrap_or_default(), dim: dim.clone() });
+                    v.insert(Spot { start, end, kind, declarations: context.unwrap_or_default(), dim: dim.clone(), srs: srs.clone() });
                 }
                 Entry::Occupied(_) => self.repeated += usize::from(kind != Kind::Other),
             }
@@ -692,13 +726,15 @@ impl Index {
         if let Some(scope) = mine {
             scopes.stack.push(scope);
         }
+        let in_prototype = prototype || prototype_name(name, self.three);
         open.push(Open {
             depth,
             id: first,
             scope: if own { scopes.stack.len() - 1 } else { around },
             own,
             dim: written_dim(e).or(dim),
-            prototype: prototype || prototype_name(name, self.three),
+            srs: if in_prototype { None } else { written_srs(e).or(srs) },
+            prototype: in_prototype,
             undrawn: hidden || undrawn(name),
         });
     }
@@ -726,8 +762,9 @@ impl Index {
         let (mut depth, mut rooted) = (0usize, false);
         // The member being read: where it starts, and the depth its end tag brings back.
         let mut member: Option<(usize, usize)> = None;
-        // The `featureMembers` being read, by its place in `holders`.
+        // The `featureMembers` being read, by its place in `holders`, and any `srsName` it carries.
         let mut holder: Option<usize> = None;
+        let mut holder_srs: Option<Box<str>> = None;
         // The objects finished inside the member being read, and the one open now.
         let mut finished: Vec<(usize, usize)> = Vec::new();
         let mut child_start: Option<usize> = None;
@@ -740,7 +777,10 @@ impl Index {
                 // A syntax error is the text ending inside markup (a tag, a comment): a file cut
                 // short, as one cut between tags is. But for `<!` followed by what no markup
                 // starts with, which is a file broken there.
-                Err(quick_xml::Error::Syntax(e)) if !matches!(e, SyntaxError::InvalidBangMarkup) || text.ends_with("<!") => {
+                // The `<!` must be the one the text ends at, not one earlier in it.
+                Err(quick_xml::Error::Syntax(e))
+                    if !matches!(e, SyntaxError::InvalidBangMarkup) || bang_at_end(text, reader.error_position()) =>
+                {
                     let at = usize::try_from(reader.error_position()).unwrap_or(usize::MAX);
                     in_root_end = depth == 1 && text.get(at..).is_some_and(|rest| rest.starts_with("</"));
                     break;
@@ -772,6 +812,7 @@ impl Index {
                     }
                     if depth == 1 {
                         holder = None;
+                        holder_srs = None;
                         scopes.stack.truncate(1);
                         base = 0;
                     }
@@ -795,6 +836,9 @@ impl Index {
             if prototype.is_none()
                 && let Some(srs) = start_attribute(e, "srsName").filter(|s| !s.trim().is_empty())
             {
+                if index.model_vertical.is_none() && (depth == 0 || depth == 2 && e.local_name().into_inner() == "Envelope") {
+                    index.model_vertical = Some(srs.trim().to_string());
+                }
                 index.see_system(file_name, srs.trim())?;
             }
             if prototype.is_none() && !empty && prototype_name(e.local_name().into_inner(), index.three) {
@@ -815,6 +859,7 @@ impl Index {
                         let tag = text.get(start..position(&reader)).unwrap_or_default().to_string();
                         index.holders.push((tag, format!("</{}>", e.name().into_inner())));
                         holder = Some(index.holders.len() - 1);
+                        holder_srs = written_srs(e);
                         if let Some(scope) = scopes.within(0, e) {
                             scopes.stack.push(scope);
                             base = scopes.stack.len() - 1;
@@ -837,7 +882,7 @@ impl Index {
                 _ => {}
             }
             if !index.named.is_empty() && member.is_some() {
-                index.spot(e, (start, position(&reader)), empty, depth, base, &mut scopes, &mut open);
+                index.spot(e, (start, position(&reader)), empty, depth, base, holder_srs.as_deref(), &mut scopes, &mut open);
             }
             if !empty {
                 depth += 1;
@@ -900,6 +945,21 @@ impl Index {
                 self.others += 1;
                 self.other.get_or_insert_with(|| cut(srs));
                 Ok(())
+            }
+            // One RustGIS doesn't know may be the same system as the other: said as unknown.
+            (a, b) if a.is_none() || b.is_none() => {
+                let (unknown, other) = if a.is_none() { (first.as_str(), srs) } else { (srs, first.as_str()) };
+                let both = if a.is_none() && b.is_none() { "two coordinate systems" } else { "a coordinate system" };
+                let then = if self.archive {
+                    "which aren't read together in a model in an archive"
+                } else {
+                    "which aren't read together; give the coordinate system (crs) to read it in one"
+                };
+                Err(DataError::Unsupported(format!(
+                    "{file_name}: it names {both} RustGIS doesn't know ({} beside {}), {then}",
+                    cut(unknown),
+                    cut(other)
+                )))
             }
             _ if self.archive => Err(DataError::Unsupported(format!(
                 "{file_name}: it names different coordinate systems ({} and {}), which aren't read together; in an archive a model keeps the systems it names, so a coordinate system given doesn't apply to it",
@@ -1229,20 +1289,27 @@ impl Said {
     }
 
     /// The notices, and whether the file ends inside a member.
-    fn notes(&self, cut: bool) -> Vec<String> {
+    fn notes(&self, cut: bool) -> Vec<crate::loss::Note> {
+        use crate::loss::{LossCode as L, Note};
         let mut out = Vec::new();
         if cut {
-            out.push(
-                "the file ends before its city model closes, as if cut short: any city object from the cut on is left out".to_string(),
-            );
+            out.push(Note::loss(
+                L::DroppedFeature,
+                "the file ends before its city model closes, as if cut short: any city object from the cut on is left out",
+            ));
         }
-        let mut say = |n: usize, text: String| {
+        // Each loss with its code, so --strict, Python and MCP see it; `None` for what isn't one.
+        let mut say = |n: usize, code: Option<L>, text: String| {
             if n > 0 {
-                out.push(text);
+                out.push(match code {
+                    Some(code) => Note::loss(code, text),
+                    None => text.into(),
+                });
             }
         };
         say(
             self.bad_coordinates,
+            Some(L::DroppedGeometry),
             format!(
                 "{} geometries of city objects have coordinates that can't be read (not numbers, or not as many as their dimension asks for) or lack a part they need, and are left out",
                 self.bad_coordinates
@@ -1250,6 +1317,7 @@ impl Said {
         );
         say(
             self.links,
+            Some(L::DroppedGeometry),
             format!(
                 "{} geometries or objects are given only by a link to another element (xlink:href), which isn't followed: they are left out, and what they point to is drawn only where it is written out",
                 self.links
@@ -1257,6 +1325,7 @@ impl Said {
         );
         say(
             self.not_geometry_links,
+            Some(L::DroppedGeometry),
             format!(
                 "{} links (xlink:href) where a geometry belongs point to an element that isn't a geometry, or to a geometry where nothing is drawn (a terrain intersection, an appearance) or that only an implicit geometry places, and are left out",
                 self.not_geometry_links
@@ -1264,6 +1333,7 @@ impl Said {
         );
         say(
             self.links_past_limit,
+            Some(L::DroppedOverLimit),
             format!(
                 "{} links (xlink:href) to geometries aren't followed, as they would read their city object member, or the file, over many times: what they point to is left out where they stand",
                 self.links_past_limit
@@ -1271,6 +1341,7 @@ impl Said {
         );
         say(
             self.anonymous,
+            None,
             format!(
                 "{} city objects have no gml:id: their parts are kept without a parent, and their heights don't take in their parts'",
                 self.anonymous
@@ -1278,10 +1349,12 @@ impl Said {
         );
         say(
             self.repeated_ids,
+            None,
             format!("{} city objects have a gml:id another object has too: their parts' heights go to only one of them", self.repeated_ids),
         );
         say(
             self.repeated_geometry_ids,
+            None,
             format!(
                 "{} geometries have a gml:id an earlier element of the file has too: a link to that id reads the one in its city object member, or else the first",
                 self.repeated_geometry_ids
@@ -1289,31 +1362,48 @@ impl Said {
         );
         say(
             self.object_links,
+            None,
             format!(
                 "{} links between city objects (consistsOfBuildingPart, buildingPart, bridgePart, tunnelPart, groupMember, a group's parent) name no other city object of the file, or are made by one with no gml:id: the link is kept as an attribute, but no parent is",
                 self.object_links
             ),
         );
-        say(self.group_roles, format!("{} members of groups (groupMember) have a role in their group, which isn't kept", self.group_roles));
+        say(
+            self.group_roles,
+            Some(L::DroppedValue),
+            format!("{} members of groups (groupMember) have a role in their group, which isn't kept", self.group_roles),
+        );
         say(
             self.object_relations,
+            Some(L::DroppedValue),
             format!("{} relations between city objects (CityObjectRelation) aren't read and are left out", self.object_relations),
         );
         say(
             self.versions,
+            Some(L::DroppedFeature),
             format!("the file's versions (versionMember, versionTransitionMember) aren't read: {} are left out", self.versions),
         );
         say(
             self.terrain_intersections,
+            Some(L::DroppedGeometry),
             format!(
                 "{} terrain intersection curves (where objects meet the ground) aren't read and are left out",
                 self.terrain_intersections
             ),
         );
-        say(self.appearances, format!("the file's appearances (textures and materials) aren't read: {} are left out", self.appearances));
-        say(self.curved, format!("{} curves have arcs or splines, read as straight lines through their points", self.curved));
+        say(
+            self.appearances,
+            Some(L::DroppedValue),
+            format!("the file's appearances (textures and materials) aren't read: {} are left out", self.appearances),
+        );
+        say(
+            self.curved,
+            Some(L::ApproximatedCurve),
+            format!("{} curves have arcs or splines, read as straight lines through their points", self.curved),
+        );
         say(
             self.multi_position_points,
+            Some(L::DroppedGeometry),
             format!(
                 "{} gml:Points give more than one position, but a GML Point holds one: only the first is read",
                 self.multi_position_points
@@ -1321,10 +1411,12 @@ impl Said {
         );
         say(
             self.not_objects,
+            Some(L::DroppedFeature),
             format!("{} nested features with no gml:id and no geometry, beside city objects, are left out", self.not_objects),
         );
         say(
             self.code_spaces,
+            Some(L::DroppedValue),
             format!(
                 "{} values name the code list they are taken from (codeSpace), which isn't kept: the code is kept on its own",
                 self.code_spaces
@@ -1332,6 +1424,7 @@ impl Said {
         );
         say(
             self.set_code_spaces,
+            Some(L::DroppedValue),
             format!(
                 "{} sets of generic attributes (genericAttributeSet) name a code list (codeSpace), which isn't kept",
                 self.set_code_spaces
@@ -1339,6 +1432,7 @@ impl Said {
         );
         say(
             self.value_attributes,
+            Some(L::DroppedValue),
             format!(
                 "{} values have attributes other than their unit (uom) or code list (codeSpace), such as a language (xml:lang), which aren't kept: the value is kept on its own",
                 self.value_attributes
@@ -1346,6 +1440,7 @@ impl Said {
         );
         say(
             self.unnamed_generic,
+            Some(L::DroppedValue),
             format!(
                 "{} generic attributes (genericAttribute, or a member of a genericAttributeSet) have no name, and are left out",
                 self.unnamed_generic
@@ -1353,6 +1448,7 @@ impl Said {
         );
         say(
             self.not_features,
+            Some(L::DroppedFeature),
             format!(
                 "{} elements in city object members aren't city objects (a gml:name, a property where a feature belongs), and are left out",
                 self.not_features
@@ -1360,6 +1456,7 @@ impl Said {
         );
         say(
             self.surface_properties,
+            Some(L::DroppedValue),
             format!(
                 "{} thematic surfaces or openings (walls, roofs, windows, doors) have properties of their own (a name, generic attributes), which aren't kept: their faces are kept as their object's",
                 self.surface_properties
@@ -1520,15 +1617,16 @@ fn copy_far(
         };
         let wrap = if spot.kind == Kind::Prototype { "relativeGMLGeometry" } else { "copied" };
         let dim = spot.dim.as_deref().unwrap_or_default();
+        let srs = if spot.kind == Kind::Prototype { "" } else { spot.srs.as_deref().unwrap_or_default() };
         let declarations = index.contexts.get(spot.declarations).map_or("", String::as_str);
-        let cost = written.len() + declarations.len() + dim.len() + 2 * wrap.len() + index.namespaces.len() + 10;
+        let cost = written.len() + declarations.len() + dim.len() + srs.len() + 2 * wrap.len() + index.namespaces.len() + 10;
         if cost > *left {
             copied.refused.insert(id);
             continue;
         }
         *left -= cost;
         queue.extend(hrefs_in(written));
-        out.push((spot.start, format!("<f{}><{wrap}{declarations}{dim}>{written}</{wrap}></f>", index.namespaces)));
+        out.push((spot.start, format!("<f{}><{wrap}{declarations}{dim}{srs}>{written}</{wrap}></f>", index.namespaces)));
     }
     copied
 }
@@ -1564,8 +1662,9 @@ struct Pending<'a, 'i> {
     at: At,
     /// It is a solid's exterior: the solid is lost with what it points to.
     solid: bool,
-    /// An implicit geometry's: where its prototype is placed.
-    place: Option<Placement>,
+    /// An implicit geometry's: where its prototype is placed, and any vertical reference declared
+    /// on its reference point (used only when the prototype line declares none).
+    place: Option<(Placement, DeclaredVertical)>,
 }
 
 /// A geometry of an object, by where it is written ([`place_in`]) and the level of detail it is read
@@ -1714,6 +1813,7 @@ struct Root {
 /// The reading of a document's objects.
 #[derive(Default)]
 struct Reading {
+    model_vertical: Option<u32>,
     counts: Counts,
     said: Said,
     budget: usize,
@@ -1778,11 +1878,11 @@ impl Reading {
     /// size ([`LINK_READS`]) and the file's, as parsing the member is, and Cancel is looked at
     /// between members. A link that makes another object its part, or makes it a group's part, is
     /// kept to resolve once every member is read.
-    fn object<'a, 'i>(&mut self, e: Node<'a, 'i>, parent: Option<&str>, targets: &mut Targets<'a, 'i>) {
+    fn object<'a, 'i>(&mut self, e: Node<'a, 'i>, parent: Option<&str>, targets: &mut Targets<'a, 'i>) -> Result<()> {
         let ty = local(&e);
         if ty == "TINRelief" {
             self.counts.tin_reliefs += 1;
-            return;
+            return Ok(());
         }
         let id = gml_id(&e);
         let mut parts = ObjectParts::default();
@@ -1892,7 +1992,7 @@ impl Reading {
         self.said.bad_coordinates += links.unexplained();
         self.counts.addresses += usize::from(address);
         let at_row = self.built.len();
-        let made = object_rows(parts, at_row, &mut self.counts, &mut self.budget);
+        let made = object_rows(parts, at_row, &mut self.counts, &mut self.budget)?;
         if made.rows.is_empty() {
             self.counts.no_geometry += 1;
             self.rows.push(Row::without_geometry(at_row));
@@ -1912,15 +2012,16 @@ impl Reading {
             attributes: attributes.into_iter().collect(),
         });
         for child in children {
-            self.object(child, id, targets);
+            self.object(child, id, targets)?;
         }
         for head in heads {
             match (id, gml_id(&head)) {
                 (Some(group), Some(parent)) => self.relations.push((group.to_string(), parent.to_string())),
                 _ => self.said.object_links += 1,
             }
-            self.object(head, None, targets);
+            self.object(head, None, targets)?;
         }
+        Ok(())
     }
 
     /// The element a link points to, in its member or copied from another (`far`), or why it isn't
@@ -1961,8 +2062,8 @@ impl Reading {
     /// Reads the geometry a link points to, in its member or another, as if written where the link
     /// stands. One an implicit geometry points to is its prototype, placed ([`Self::instance`]).
     fn follow<'a, 'i>(&mut self, link: Pending<'a, 'i>, targets: &mut Targets<'a, 'i>, parts: &mut ObjectParts, links: &mut Links<'a, 'i>) {
-        if let Some(place) = link.place {
-            self.instance(link, place, targets, parts, links);
+        if let Some((place, reference_vertical)) = link.place {
+            self.instance(link, place, reference_vertical, targets, parts, links);
             return;
         }
         let Pending { to: To::Href(href), wait, at, solid, .. } = link else { return };
@@ -2063,6 +2164,7 @@ impl Reading {
         &mut self,
         link: Pending<'a, 'i>,
         place: Placement,
+        reference_vertical: DeclaredVertical,
         targets: &mut Targets<'a, 'i>,
         parts: &mut ObjectParts,
         links: &mut Links<'a, 'i>,
@@ -2128,7 +2230,7 @@ impl Reading {
         match placed {
             Some(placed) => {
                 placed.reach(&mut self.reach);
-                self.add(parts, at, placed);
+                self.add_with_fallback(parts, at, placed, reference_vertical);
             }
             None => reference(parts),
         }
@@ -2250,7 +2352,11 @@ impl Reading {
 
     /// A geometry read into the object's parts at `at`.
     fn add(&mut self, parts: &mut ObjectParts, at: At, got: Got) {
-        let Got { faces, surface, mut lines, points, heights, solid } = got;
+        self.add_with_fallback(parts, at, got, DeclaredVertical::Absent);
+    }
+
+    fn add_with_fallback(&mut self, parts: &mut ObjectParts, at: At, got: Got, instance_vertical: DeclaredVertical) {
+        let Got { faces, surface, lines, points, heights, solid } = got;
         parts.heights.add(&heights);
         parts.solid |= solid;
         let (rank, lod) = (at.rank(), at.lod.map(|l| l.to_string()));
@@ -2258,9 +2364,17 @@ impl Reading {
             self.counts.dropped_rings += faces.dropped_rings;
             parts.surfaces.push(Surface { lod: lod.clone(), rank, faces });
         }
-        lines.retain(|l| !l.is_empty());
+        let model = self.model_vertical.map_or(DeclaredVertical::Absent, DeclaredVertical::Known);
+        let lines: Vec<(Vec<P3>, Option<u32>)> = lines
+            .into_iter()
+            .filter(|(line, _)| !line.is_empty())
+            .map(|(line, declared)| {
+                let code = if line.iter().any(|p| p[2].is_finite()) { declared.or(instance_vertical).or(model).known() } else { None };
+                (line, code)
+            })
+            .collect();
         if !lines.is_empty() {
-            parts.lines.add_lines(rank, || lod.clone(), lines);
+            parts.lines.add_named_lines(rank, || lod.clone(), lines);
         }
         if !points.is_empty() {
             parts.points.add_points(rank, || lod, points);
@@ -2313,13 +2427,51 @@ fn place_in(n: &Node, wrap_at: (usize, usize), copies: &HashMap<usize, (usize, u
     }
 }
 
+/// Vertical reference declared by the nearest `srsName` on a geometry or its ancestors.
+#[derive(Clone, Copy, Default)]
+enum DeclaredVertical {
+    /// No non-empty `srsName` was found; fall back to an enclosing reference point or model.
+    #[default]
+    Absent,
+    /// The nearest `srsName` named no recognized vertical system (such as a horizontal-only CRS).
+    Unknown,
+    /// The nearest `srsName` named this recognized vertical or 3D geographic EPSG code.
+    Known(u32),
+}
+
+impl DeclaredVertical {
+    fn or(self, fallback: Self) -> Self {
+        match self {
+            Self::Absent => fallback,
+            declared => declared,
+        }
+    }
+
+    fn known(self) -> Option<u32> {
+        match self {
+            Self::Known(code) => Some(code),
+            Self::Absent | Self::Unknown => None,
+        }
+    }
+}
+
+fn nearest_vertical(node: &Node) -> DeclaredVertical {
+    let Some(srs) = node.ancestors().find_map(|n| attribute(&n, "srsName").map(str::trim).filter(|s| !s.is_empty())) else {
+        return DeclaredVertical::Absent;
+    };
+    match line_vertical_code(srs).filter(|&c| vertical_of_code(c).is_some()) {
+        Some(code) => DeclaredVertical::Known(code),
+        None => DeclaredVertical::Unknown,
+    }
+}
+
 /// What one geometry holds.
 #[derive(Default)]
 struct Got {
     faces: Faces,
     /// It holds surfaces, kept or not.
     surface: bool,
-    lines: Vec<Vec<P3>>,
+    lines: Vec<(Vec<P3>, DeclaredVertical)>,
     /// Its points, each with whether it is an implicit geometry's reference point.
     points: Vec<(P3, bool)>,
     /// The positions given with a height, which an object's heights come from (not an implicit
@@ -2362,21 +2514,35 @@ impl Got {
         Some(Got {
             faces,
             surface: self.surface,
-            lines: rings(&self.lines)?,
+            lines: self
+                .lines
+                .iter()
+                .map(|(line, code)| {
+                    let line = line.iter().map(|p| place.place_line_vertex(p)).collect::<Option<Vec<_>>>()?;
+                    Some((line, *code))
+                })
+                .collect::<Option<Vec<_>>>()?,
             points: self.points.iter().map(|(p, reference)| Some((place.place(p)?, *reference))).collect::<Option<_>>()?,
-            heights: self.heights.iter().map(|p| place.place(p)).collect::<Option<_>>()?,
+            heights: self.heights.iter().filter(|p| !p[2].is_nan()).map(|p| place.place_line_vertex(p)).collect::<Option<_>>()?,
             solid: self.solid,
         })
     }
 
     /// The points placing it costs: those of its rings and lines, its points and its heights.
     fn size(&self) -> usize {
-        self.faces.rings().chain(&self.lines).map(Vec::len).sum::<usize>() + self.points.len() + self.heights.len()
+        self.faces.rings().chain(self.lines.iter().map(|(line, _)| line)).map(Vec::len).sum::<usize>()
+            + self.points.len()
+            + self.heights.len()
     }
 
     /// Takes its points into the file's reach.
     fn reach(&self, reach: &mut Reach) {
-        self.faces.rings().chain(&self.lines).flatten().chain(self.points.iter().map(|(p, _)| p)).for_each(|p| reach.add(p));
+        self.faces
+            .rings()
+            .chain(self.lines.iter().map(|(line, _)| line))
+            .flatten()
+            .chain(self.points.iter().map(|(p, _)| p))
+            .for_each(|p| reach.add(p));
     }
 }
 
@@ -2508,8 +2674,8 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
                     self.said.links += 1;
                     return Some(());
                 }
-                let line = self.positions(g)?;
-                self.got.lines.push(line);
+                let line = self.line_positions(g)?;
+                self.add_line(g, line);
                 self.drawn += 1;
             }
             "MultiCurve" | "CompositeCurve" => self.members(g, &["curveMember"], "curveMembers")?,
@@ -2523,11 +2689,18 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
                     return Some(());
                 }
                 self.said.curved += usize::from(curved(&base));
-                let mut line = self.positions(g)?;
+                let mut line = self.line_positions(g)?;
                 if attribute(g, "orientation").map(str::trim) == Some("-") {
                     line.reverse();
                 }
-                self.got.lines.push(line);
+                let mut curve = elements(base).next().unwrap_or(base);
+                while local(&curve) == "OrientableCurve" {
+                    let Some(inner) = elements(curve).find(|c| local(c) == "baseCurve").and_then(|b| elements(b).next()) else {
+                        break;
+                    };
+                    curve = inner;
+                }
+                self.add_line(&curve, line);
                 self.drawn += 1;
             }
             "Polygon" | "Triangle" | "Rectangle" | "PolygonPatch" => self.face(g)?,
@@ -2599,7 +2772,7 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
     fn implicit(&mut self, g: &Node<'a, 'i>) -> Option<()> {
         if self.local {
             // A prototype's geometries are GML's: one that is an implicit geometry places nothing.
-            self.counts.unknown.insert("ImplicitGeometry in a prototype".to_string());
+            self.counts.nested_instances += 1;
             return Some(());
         }
         let at = elements(*g).find(|c| local(c) == "referencePoint")?;
@@ -2627,8 +2800,11 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
             Some(rel) => elements(rel).next().map(To::Node),
             None => None,
         };
+        let reference_vertical = nearest_vertical(&point);
         match (place, to) {
-            (Some(place), Some(to)) => self.links.push(Pending { to, wait: None, at: self.at, solid: false, place: Some(place) }),
+            (Some(place), Some(to)) => {
+                self.links.push(Pending { to, wait: None, at: self.at, solid: false, place: Some((place, reference_vertical)) });
+            }
             _ => self.got.points.push((reference, true)),
         }
         Some(())
@@ -2701,6 +2877,26 @@ impl<'a, 'i> Walk<'_, 'a, 'i> {
     /// none is left (an arc given by its centre gives no points on the curve).
     fn positions(&mut self, n: &Node) -> Option<Vec<P3>> {
         Some(self.tagged(n)?.into_iter().map(|(p, _)| p).collect())
+    }
+
+    fn add_line(&mut self, geometry: &Node, line: Vec<P3>) {
+        let declared = if self.local { DeclaredVertical::Absent } else { nearest_vertical(geometry) };
+        self.got.lines.push((line, declared));
+    }
+
+    fn line_positions(&mut self, node: &Node) -> Option<Vec<P3>> {
+        let positions = self.tagged(node)?;
+        Some(
+            positions
+                .into_iter()
+                .map(|(mut point, has_height)| {
+                    if !has_height {
+                        point[2] = f64::NAN;
+                    }
+                    point
+                })
+                .collect(),
+        )
     }
 
     /// The same positions, each with whether it was given with a height (a 3D position).

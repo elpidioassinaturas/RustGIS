@@ -93,6 +93,9 @@ pub fn portal_base(input: &str) -> Result<String, String> {
     }
     let (origin, path) =
         split(raw).ok_or_else(|| rustgis_data::diagnostics::message_with_address(raw, "a portal is given by its https:// address"))?;
+    if crate::address::reach(&origin) == crate::address::Reach::Forbidden {
+        return Err(rustgis_data::diagnostics::message_with_address(raw, "that address is never fetched"));
+    }
     if origin == "https://arcgis.com" {
         return Ok(ONLINE.to_string());
     }
@@ -151,7 +154,7 @@ pub fn valid_client_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-fn valid_token(t: &str) -> bool {
+pub(crate) fn valid_token(t: &str) -> bool {
     !t.is_empty() && t.len() <= MAX_TOKEN && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b))
 }
 
@@ -255,9 +258,13 @@ impl Scope {
     }
 
     fn covers(&self, origin: &str, path: &str) -> bool {
-        // A path whose dot segments a client would resolve (`/server/../other/`) is judged by
+        // A path whose dot segments or encoded/backslash separators a client or server would
+        // resolve (`/server/../other/`, `/server/%2f../other/`, `/server\..\other`) is judged by
         // where it leads, so it gets no token at all.
         let lower = path.to_ascii_lowercase();
+        if lower.contains('\\') || lower.contains("%5c") || lower.contains("%2f") {
+            return false;
+        }
         if lower.split('/').any(|seg| {
             let seg = seg.replace("%2e", ".");
             seg == "." || seg == ".."
@@ -269,7 +276,6 @@ impl Scope {
                 if o != origin {
                     return false;
                 }
-                let lower = path.to_ascii_lowercase();
                 lower.starts_with(p.as_str()) || format!("{lower}/") == *p
             }
             Scope::Org(id) => {
@@ -338,6 +344,14 @@ struct Session {
     scopes: Vec<Scope>,
     /// Unix seconds before which a renewal isn't tried again (after the portal couldn't be reached).
     retry_at: i64,
+}
+
+impl Session {
+    /// Whether it is a sign-in that still gives a token at `now`: it renews itself, or it hasn't
+    /// expired. A token given with an address isn't a sign-in.
+    fn signed_in_at(&self, now: i64) -> bool {
+        !self.client_id.is_empty() && (self.refresh_token.is_some() || self.expires_at > now)
+    }
 }
 
 /// An immutable, exact runtime account snapshot, never an output representation. It contains
@@ -434,7 +448,25 @@ fn keep(session: Session) {
 }
 
 /// Keeps a sign-in to `portal` for the session, its token covering `scopes`.
+#[cfg(target_arch = "wasm32")]
+static WASM_NOT_REVOKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records how many sessions were forgotten locally on wasm without portal revocation.
+#[cfg(target_arch = "wasm32")]
+pub fn record_wasm_sign_out(count: usize) {
+    WASM_NOT_REVOKED.store(count, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many sessions were forgotten locally in the last browser sign-out (0 if none, or cleared
+/// by a later sign-in or token).
+#[cfg(target_arch = "wasm32")]
+pub fn wasm_not_revoked() -> usize {
+    WASM_NOT_REVOKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn sign_in(portal: &str, client_id: &str, grant: Grant, scopes: Vec<Scope>) {
+    #[cfg(target_arch = "wasm32")]
+    WASM_NOT_REVOKED.store(0, std::sync::atomic::Ordering::Relaxed);
     keep(Session {
         portal: portal.to_string(),
         client_id: client_id.to_string(),
@@ -471,6 +503,8 @@ pub fn add_token(url: &str, token: &str) -> Result<String, String> {
         )
     })?;
     let scopes = Scope::prefix(&root).into_iter().collect();
+    #[cfg(target_arch = "wasm32")]
+    WASM_NOT_REVOKED.store(0, std::sync::atomic::Ordering::Relaxed);
     keep(Session {
         portal: root.trim_end_matches('/').to_string(),
         client_id: String::new(),
@@ -679,6 +713,8 @@ pub fn web_sign_in(portal: &str, client_id: &str, redirect: &str, verifier: &str
         .filter(|c| valid_client_id(c))
         .ok_or("give the OAuth client id of an app registered on the portal (Content › New item › Developer credentials)")?;
     let url = authorize_url(&portal, &client_id, redirect, &pkce_challenge(verifier), state);
+    #[cfg(target_arch = "wasm32")]
+    WASM_NOT_REVOKED.store(0, std::sync::atomic::Ordering::Relaxed);
     Ok(WebSignIn { url, portal, client_id, redirect: redirect.to_string(), verifier: verifier.to_string(), state: state.to_string() })
 }
 
@@ -743,6 +779,14 @@ pub fn signed_in(portal: &str) -> Option<Info> {
     list().into_iter().find(|s| s.portal == portal && !s.token)
 }
 
+/// Whether a sign-in kept still gives a token: one that renews itself or hasn't expired. A sign-in
+/// past its expiry with nothing to renew it stays in memory but isn't counted (no request uses
+/// it); a token given with an address covers its server only and isn't counted either.
+pub fn kept() -> bool {
+    let now = now_secs();
+    sessions().iter().any(|s| s.signed_in_at(now))
+}
+
 /// A revocation to send after a sign-out: the endpoint and its form.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Revocation {
@@ -804,19 +848,170 @@ mod native {
         Failed(String),
     }
 
+    /// How the last sign-out's revocation at the portal went.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Revoked {
+        Sending,
+        Done,
+        Failed(String),
+        /// A static token's sign-out: forgotten here, not revoked at the portal.
+        NotRevoked,
+    }
+
+    /// Structured failure details from a background sign-out revocation, so the UI can localize
+    /// its own warning text without losing queued failures.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RevocationFailure {
+        pub failed: usize,
+        pub why: Unconfirmed,
+    }
+
+    /// Why the portal didn't confirm revoking a token. `Display` says it in English, for the
+    /// status and scripts; the UI words it in its own language.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Unconfirmed {
+        /// The portal refused it, in its own words.
+        Refused(String),
+        /// It answered with this HTTP status.
+        Status(u16),
+        /// Its answer doesn't say the token was revoked.
+        Unsaid,
+        /// Its answer isn't JSON.
+        NotJson,
+        /// It couldn't be reached: the system's words.
+        Unreachable(String),
+        /// Its answer couldn't be read: the reader's words.
+        Unread(String),
+        /// The system refused a thread to send it on, so it was never sent.
+        NoThread,
+    }
+
+    impl std::fmt::Display for Unconfirmed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Refused(detail) => write!(f, "the portal refused it: {detail}"),
+                Self::Status(status) => write!(f, "the portal answered HTTP {status}"),
+                Self::Unsaid => f.write_str("the portal didn't confirm revoking the token"),
+                Self::NotJson => f.write_str("the portal's answer isn't JSON"),
+                Self::Unreachable(e) => write!(f, "couldn't reach the portal: {e}"),
+                Self::Unread(e) => f.write_str(e),
+                Self::NoThread => f.write_str("the system refused a thread to send them on"),
+            }
+        }
+    }
+
+    /// The latest failures, at most [`MAX_SESSIONS`](super::MAX_SESSIONS) of them, and how many
+    /// tokens the earlier ones left out were for.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct RevocationFailures {
+        pub failures: Vec<RevocationFailure>,
+        pub left_out: usize,
+    }
+
+    impl RevocationFailures {
+        const NONE: Self = Self { failures: Vec::new(), left_out: 0 };
+
+        fn push(&mut self, failure: RevocationFailure) {
+            if self.failures.len() >= super::MAX_SESSIONS {
+                self.left_out = self.left_out.saturating_add(self.failures.remove(0).failed);
+            }
+            self.failures.push(failure);
+        }
+    }
+
     struct Flow {
         progress: Progress,
         cancel: Option<Arc<AtomicBool>>,
+        revoked: Option<Revoked>,
+        /// Static tokens forgotten in the same sign-out (not revoked at the portal).
+        not_revoked: usize,
+        /// Which sign-out [`revoked`] tells: an earlier revocation finishing late doesn't
+        /// overwrite a later sign-in or sign-out.
+        revocations: u64,
+        /// Number of background or cancelled-sign-in revocation requests currently in flight.
+        in_flight_revocations: usize,
+        /// Completed sign-out or cancelled-sign-in revocation failures waiting for the desktop UI.
+        revocation_notices: RevocationFailures,
+        /// Every one of them since the app started, said or not: the tokens may still be valid,
+        /// whatever was signed in or out since.
+        unconfirmed: RevocationFailures,
     }
 
     fn flow() -> std::sync::MutexGuard<'static, Flow> {
-        static F: Mutex<Flow> = Mutex::new(Flow { progress: Progress::Idle, cancel: None });
+        static F: Mutex<Flow> = Mutex::new(Flow {
+            progress: Progress::Idle,
+            cancel: None,
+            revoked: None,
+            not_revoked: 0,
+            revocations: 0,
+            in_flight_revocations: 0,
+            revocation_notices: RevocationFailures::NONE,
+            unconfirmed: RevocationFailures::NONE,
+        });
         F.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push_revocation_notice(f: &mut Flow, failure: RevocationFailure) {
+        f.unconfirmed.push(failure.clone());
+        f.revocation_notices.push(failure);
+    }
+
+    struct InFlightRevocation;
+
+    impl InFlightRevocation {
+        fn enter() -> Self {
+            let mut f = flow();
+            f.in_flight_revocations = f.in_flight_revocations.saturating_add(1);
+            Self
+        }
+    }
+
+    impl Drop for InFlightRevocation {
+        fn drop(&mut self) {
+            let mut f = flow();
+            f.in_flight_revocations = f.in_flight_revocations.saturating_sub(1);
+        }
+    }
+
+    /// Whether any background or cancelled-sign-in revocation request is currently in flight.
+    pub fn revoking() -> bool {
+        flow().in_flight_revocations > 0
     }
 
     /// The sign-in under way, or how the last one ended.
     pub fn progress() -> Progress {
         flow().progress.clone()
+    }
+
+    /// How the last sign-out's revocation went, if a session was signed out.
+    pub fn revoked() -> Option<Revoked> {
+        flow().revoked.clone()
+    }
+
+    /// How the last sign-out's revocation went together with how many static tokens were also
+    /// forgotten locally without portal revocation.
+    pub fn revocation_status() -> Option<(Revoked, usize)> {
+        let f = flow();
+        f.revoked.clone().map(|state| (state, f.not_revoked))
+    }
+
+    /// Records a static token's sign-out: forgotten here, not revoked at the portal.
+    pub fn not_revoked(count: usize) {
+        let mut f = flow();
+        f.revoked = Some(Revoked::NotRevoked);
+        f.not_revoked = count;
+        f.revocations = f.revocations.wrapping_add(1);
+    }
+
+    /// Drains all completed revocation failures so the UI can warn the user about each one.
+    pub fn take_revocation_notices() -> RevocationFailures {
+        std::mem::take(&mut flow().revocation_notices)
+    }
+
+    /// The tokens forgotten here since the app started that a portal didn't confirm revoking,
+    /// kept past later sign-ins and sign-outs for callers with no notices to read.
+    pub fn unconfirmed_revocations() -> RevocationFailures {
+        flow().unconfirmed.clone()
     }
 
     /// Stops a sign-in under way.
@@ -830,7 +1025,7 @@ mod native {
         }
     }
 
-    fn random_token() -> Result<String, String> {
+    pub(crate) fn random_token() -> Result<String, String> {
         use base64::Engine;
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| format!("no random numbers: {e}"))?;
@@ -840,50 +1035,100 @@ mod native {
     /// The agent for token requests (`forms`: an error status is answered, for the caller to
     /// read) or portal reads (an error status fails). Each is made once, so its TLS setup (the
     /// system's certificates, read from disk on Linux) is too; connections aren't kept, as before.
-    fn agent(forms: bool) -> &'static ureq::Agent {
+    pub(crate) fn agent(forms: bool) -> &'static ureq::Agent {
         static FORMS: OnceLock<ureq::Agent> = OnceLock::new();
         static READS: OnceLock<ureq::Agent> = OnceLock::new();
         (if forms { &FORMS } else { &READS }).get_or_init(|| {
             // A token request is never redirected: a redirect would replay the code or the refresh token.
-            ureq::Agent::config_builder()
+            let config = ureq::Agent::config_builder()
                 .tls_config(rustgis_data::http::tls_config())
                 .http_status_as_error(!forms)
                 .timeout_global(Some(REQUEST_TIMEOUT))
                 .user_agent(concat!("RustGIS/", env!("CARGO_PKG_VERSION"), " (+https://rustgis.app)"))
+                .proxy(None)
                 .max_redirects(0)
                 .max_idle_connections(0)
-                .build()
-                .into()
+                .build();
+            crate::cache::checked_local_agent(config)
         })
     }
 
     /// POSTs a form; a refusal's answer (an OAuth `error`, often with HTTP 400) is returned for
     /// the caller to read, while a server error (5xx) counts as the portal not being reached.
-    fn post_form(url: &str, body: &str) -> Result<Vec<u8>, String> {
+    pub(crate) fn post_form(url: &str, body: &str) -> Result<Vec<u8>, String> {
         post_form_claimed(url, body, &None)
+    }
+
+    /// [`post_form`] to `who`'s endpoint (`"Google"`), whose errors name it.
+    pub(crate) fn post_form_to(who: &str, url: &str, body: &str) -> Result<Vec<u8>, String> {
+        post_form_named(who, url, body, &None)
     }
 
     /// Checks a download's owned predicate after request preparation, directly at renewal send.
     /// Interactive sign-in and sign-out use `post_form` without a download predicate.
     fn post_form_claimed(url: &str, body: &str, still: &Option<crate::cache::Still>) -> Result<Vec<u8>, String> {
+        post_form_named("the portal", url, body, still)
+    }
+
+    fn post_form_named(who: &str, url: &str, body: &str, still: &Option<crate::cache::Still>) -> Result<Vec<u8>, String> {
+        answered(who, post_form_answer(url, body, still)).map(|(_, answer)| answer)
+    }
+
+    /// [`post_form_to`], with the answer's HTTP status (below 500) beside it.
+    pub(crate) fn post_form_status(who: &str, url: &str, body: &str) -> Result<(u16, Vec<u8>), String> {
+        answered(who, post_form_answer(url, body, &None))
+    }
+
+    /// Why a form has no answer to read.
+    enum Unanswered {
+        Unreachable(String),
+        Other(String),
+    }
+
+    impl From<String> for Unanswered {
+        fn from(why: String) -> Self {
+            Self::Other(why)
+        }
+    }
+
+    /// `answer` with its failure in words naming `who`; a server error (5xx) is one.
+    fn answered(who: &str, answer: Result<(u16, Vec<u8>), Unanswered>) -> Result<(u16, Vec<u8>), String> {
+        match answer {
+            Ok((status, _)) if status >= 500 => Err(format!("{who} answered HTTP {status}")),
+            Ok(answer) => Ok(answer),
+            Err(Unanswered::Unreachable(e)) => Err(format!("couldn't reach {who}: {e}")),
+            Err(Unanswered::Other(e)) => Err(e),
+        }
+    }
+
+    /// Sends a revocation: the portal's status and answer.
+    fn post_revocation(url: &str, body: &str) -> Result<(u16, Vec<u8>), Unconfirmed> {
+        post_form_answer(url, body, &None).map_err(|e| match e {
+            Unanswered::Unreachable(e) => Unconfirmed::Unreachable(e),
+            Unanswered::Other(e) => Unconfirmed::Unread(e),
+        })
+    }
+
+    fn post_form_answer(url: &str, body: &str, still: &Option<crate::cache::Still>) -> Result<(u16, Vec<u8>), Unanswered> {
         let resp = send_form(
             still,
             || agent(true).post(url).header("Content-Type", "application/x-www-form-urlencoded").header("Accept", "application/json"),
-            |req| req.send(body).map_err(|e| format!("couldn't reach the portal: {e}")),
+            |req| req.send(body).map_err(|e| Unanswered::Unreachable(e.to_string())),
         )?;
         let status = resp.status().as_u16();
+        // A server error's answer isn't read: its status says it.
         if status >= 500 {
-            return Err(format!("the portal answered HTTP {status}"));
+            return Ok((status, Vec::new()));
         }
-        resp.into_body().with_config().limit(1 << 20).read_to_vec().map_err(|e| e.to_string())
+        Ok((status, crate::cache::read_bounded(resp.into_body(), 1 << 20)?))
     }
 
     /// Request preparation (including TLS setup) can wait; the final send has its own check.
-    fn send_form<T, R>(
+    fn send_form<T, R, E: From<String>>(
         still: &Option<crate::cache::Still>,
         prepare: impl FnOnce() -> T,
-        send: impl FnOnce(T) -> Result<R, String>,
-    ) -> Result<R, String> {
+        send: impl FnOnce(T) -> Result<R, E>,
+    ) -> Result<R, E> {
         let prepared = prepare();
         crate::cache::check_still(still)?;
         send(prepared)
@@ -896,7 +1141,7 @@ mod native {
             .header("Accept", "application/json")
             .call()
             .map_err(|e| e.to_string())?;
-        resp.into_body().with_config().limit(4 << 20).read_to_vec().map_err(|e| e.to_string())
+        crate::cache::read_bounded(resp.into_body(), 4 << 20)
     }
 
     /// Starts signing in to `portal` (blank: ArcGIS Online) with an OAuth app's `client_id`:
@@ -921,10 +1166,13 @@ mod native {
             let mut f = flow();
             f.progress = Progress::Pending { portal: portal.clone() };
             f.cancel = Some(cancel.clone());
+            f.revoked = None;
+            f.not_revoked = 0;
+            f.revocations = f.revocations.wrapping_add(1);
         }
         let pending = Pending { portal, client_id: client_id.to_string(), redirect, verifier, state };
-        std::thread::spawn(move || {
-            let result = serve(&listener, &cancel, &pending);
+        let spawned = std::thread::Builder::new().name("rustgis-portal-sign-in".into()).spawn(move || {
+            let result = serve(listener, &cancel, &pending);
             let mut f = flow();
             // A newer sign-in replaced this one: its outcome isn't this one's to tell.
             if !cancel.load(Ordering::SeqCst) {
@@ -935,12 +1183,19 @@ mod native {
                 f.cancel = None;
             }
         });
+        if let Err(e) = spawned {
+            let why = format!("the system refused a thread to wait for the sign-in on ({e})");
+            let mut f = flow();
+            f.progress = Progress::Failed(why.clone());
+            f.cancel = None;
+            return Err(why);
+        }
         Ok(url)
     }
 
     /// Binds the callback server. A sign-in just cancelled lets go of the port when its thread
     /// next looks (within a few seconds): until then, try again.
-    fn bind(port: u16) -> Result<TcpListener, String> {
+    pub(crate) fn bind(port: u16) -> Result<TcpListener, String> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match TcpListener::bind(("127.0.0.1", port)) {
@@ -965,7 +1220,39 @@ mod native {
         state: String,
     }
 
-    fn serve(listener: &TcpListener, cancel: &AtomicBool, p: &Pending) -> Result<Info, String> {
+    fn serve(listener: TcpListener, cancel: &AtomicBool, p: &Pending) -> Result<Info, String> {
+        let callback = Callback { path: super::CALLBACK, state: &p.state, who: "the portal" };
+        serve_callback(
+            listener,
+            cancel,
+            &callback,
+            |code| finish(p, code, cancel),
+            |info| {
+                let who = if info.username.is_empty() { String::new() } else { format!(" as {}", info.username) };
+                format!("RustGIS is signed in to {}{who}. You can close this tab.", info.portal)
+            },
+        )
+    }
+
+    /// What a sign-in's callback server waits for: the browser coming back to `path` with
+    /// `state`. `who` names the server that signs in, in its refusals ("the portal said …").
+    pub(crate) struct Callback<'a> {
+        pub path: &'a str,
+        pub state: &'a str,
+        pub who: &'a str,
+    }
+
+    /// Waits on `listener` for the browser to come back with a code, gives the code to `finish`,
+    /// and answers the browser with `done`'s text or the error. A request for another path, or
+    /// with another state, is refused and waited past. Shared by the ArcGIS and Earth Engine
+    /// sign-ins.
+    pub(crate) fn serve_callback<T>(
+        listener: TcpListener,
+        cancel: &AtomicBool,
+        cb: &Callback,
+        finish: impl FnOnce(&str) -> Result<T, String>,
+        done: impl FnOnce(&T) -> String,
+    ) -> Result<T, String> {
         let deadline = Instant::now() + SIGN_IN_TIMEOUT;
         loop {
             if cancel.load(Ordering::SeqCst) {
@@ -995,13 +1282,13 @@ mod native {
                 continue;
             };
             let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-            if path != super::CALLBACK {
+            if path != cb.path {
                 respond(&mut stream, 404, "Not found");
                 continue;
             }
             let params = super::query_params(query);
             let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or("");
-            if params.iter().filter(|(k, _)| k == "state").count() != 1 || get("state") != p.state {
+            if params.iter().filter(|(k, _)| k == "state").count() != 1 || get("state") != cb.state {
                 respond(&mut stream, 400, "State mismatch");
                 continue;
             }
@@ -1009,7 +1296,7 @@ mod native {
                 let why = if get("error") == "access_denied" {
                     "the sign-in was declined".to_string()
                 } else {
-                    format!("the portal said {}", get("error"))
+                    format!("{} said {}", cb.who, get("error"))
                 };
                 respond(&mut stream, 200, &page("Sign-in failed", &why));
                 return Err(why);
@@ -1019,16 +1306,11 @@ mod native {
                 respond(&mut stream, 400, "Missing authorization code");
                 continue;
             }
-            let result = finish(p, code, cancel);
+            // Release the callback port before token exchange or revocation waits on the network.
+            drop(listener);
+            let result = finish(code);
             match &result {
-                Ok(info) => {
-                    let who = if info.username.is_empty() { String::new() } else { format!(" as {}", info.username) };
-                    respond(
-                        &mut stream,
-                        200,
-                        &page("Signed in", &format!("RustGIS is signed in to {}{who}. You can close this tab.", info.portal)),
-                    );
-                }
+                Ok(signed) => respond(&mut stream, 200, &page("Signed in", &done(signed))),
                 Err(e) => respond(&mut stream, 200, &page("Sign-in failed", e)),
             }
             return result;
@@ -1041,18 +1323,28 @@ mod native {
         let grant = super::parse_grant(&body, super::now_secs())?;
         let scopes = discover(&p.portal, &grant.access_token);
         if cancel.load(Ordering::SeqCst) {
-            revoke_all(vec![Revocation {
+            let revocation = Revocation {
                 endpoint: super::endpoint(&p.portal, "revokeToken"),
                 body: match &grant.refresh_token {
                     Some(r) => super::revoke_body(&p.client_id, r, true),
                     None => super::revoke_body(&p.client_id, &grant.access_token, false),
                 },
-            }]);
+            };
+            // On the sign-in's own thread already: wait for the portal's answer, so a grant
+            // RustGIS has discarded isn't left live without a word.
+            let _in_flight = InFlightRevocation::enter();
+            if let Some(why) = unconfirmed_revocation(post_revocation(&revocation.endpoint, &revocation.body)) {
+                push_revocation_notice(&mut flow(), RevocationFailure { failed: 1, why });
+                return Err(
+                    "the sign-in was cancelled, but the portal didn't confirm revoking its token: it may stay valid there until it expires"
+                        .into(),
+                );
+            }
             return Err("the sign-in was cancelled".into());
         }
         super::sign_in(&p.portal, &p.client_id, grant, scopes);
-        // Tiles and documents refused before the sign-in are asked for again.
-        crate::cache::clear();
+        // Another account's reads go, late answers included, and what was refused before is asked for again.
+        crate::cache::sign_out();
         super::signed_in(&p.portal).ok_or_else(|| "the sign-in wasn't kept".into())
     }
 
@@ -1095,16 +1387,263 @@ mod native {
         super::authorization(url)
     }
 
-    /// Sends revocations off the caller's thread, on a best-effort basis.
-    pub fn revoke_all(revocations: Vec<Revocation>) {
-        if revocations.is_empty() {
-            return;
+    /// Why a portal's answer to a revocation doesn't confirm it, if it doesn't. ArcGIS confirms a
+    /// revocation with HTTP 2xx and `{"success": true}`; any transport error, non-2xx status,
+    /// OAuth error, or non-JSON answer leaves the token unconfirmed.
+    fn unconfirmed_revocation(answer: Result<(u16, Vec<u8>), Unconfirmed>) -> Option<Unconfirmed> {
+        let (status, body) = match answer {
+            Ok(answer) => answer,
+            Err(e) => return Some(e),
+        };
+        let json = serde_json::from_slice::<serde_json::Value>(&body);
+        if let Ok(v) = &json
+            && let Some(err) = v.get("error")
+        {
+            let detail = v
+                .get("error_description")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| err.get("error_description").and_then(serde_json::Value::as_str))
+                .or_else(|| err.get("message").and_then(serde_json::Value::as_str))
+                .or_else(|| err.get("error").and_then(serde_json::Value::as_str))
+                .or_else(|| err.as_str())
+                .unwrap_or("error");
+            return Some(Unconfirmed::Refused(detail.chars().take(300).collect()));
         }
-        std::thread::spawn(move || {
-            for r in revocations {
-                let _ = post_form(&r.endpoint, &r.body);
+        if !(200..300).contains(&status) {
+            return Some(Unconfirmed::Status(status));
+        }
+        match json {
+            Ok(v) if v.get("success").and_then(serde_json::Value::as_bool) == Some(true) => None,
+            Ok(_) => Some(Unconfirmed::Unsaid),
+            Err(_) => Some(Unconfirmed::NotJson),
+        }
+    }
+
+    fn unrevoked_message(failed: usize, why: &Unconfirmed) -> String {
+        if failed == 1 {
+            format!(
+                "the sign-in was forgotten here, but the portal didn't confirm revoking its token ({why}): it may stay valid on the portal until it expires"
+            )
+        } else {
+            format!(
+                "the sign-ins were forgotten here, but {failed} portal token(s) weren't confirmed revoked ({why}): they may stay valid on the portal until they expire"
+            )
+        }
+    }
+
+    /// Sends every revocation in `revocations` through `post` and summarizes whether all were
+    /// confirmed, returning structured failure details when any were not.
+    fn run_revocations(
+        revocations: &[Revocation],
+        mut post: impl FnMut(&str, &str) -> Result<(u16, Vec<u8>), Unconfirmed>,
+    ) -> (Revoked, Option<RevocationFailure>) {
+        let mut failed = 0usize;
+        let mut first_why = None;
+        for r in revocations {
+            if let Some(why) = unconfirmed_revocation(post(&r.endpoint, &r.body)) {
+                failed += 1;
+                if first_why.is_none() {
+                    first_why = Some(why);
+                }
+            }
+        }
+        match first_why {
+            None => (Revoked::Done, None),
+            Some(why) => {
+                let msg = unrevoked_message(failed, &why);
+                (Revoked::Failed(msg), Some(RevocationFailure { failed, why }))
+            }
+        }
+    }
+
+    /// Only a 2xx answer that says `{"success": true}` confirms a revocation.
+    #[cfg(test)]
+    #[test]
+    fn a_revocation_is_confirmed_only_by_success() {
+        assert_eq!(unconfirmed_revocation(Ok((200, br#"{"success": true}"#.to_vec()))), None);
+        assert!(unconfirmed_revocation(Ok((200, br#"{"success": false}"#.to_vec()))).is_some());
+        assert!(unconfirmed_revocation(Ok((400, br#"{"success": true}"#.to_vec()))).is_some());
+        assert!(
+            unconfirmed_revocation(Ok((200, br#"{"error": {"code": 400, "error": "invalid_request"}}"#.to_vec())))
+                .is_some_and(|e| e.to_string().contains("invalid_request"))
+        );
+        assert!(
+            unconfirmed_revocation(Ok((400, br#"{"error": "invalid_request", "error_description": "Token already expired"}"#.to_vec())))
+                .is_some_and(|e| e.to_string().contains("Token already expired"))
+        );
+        assert!(unconfirmed_revocation(Ok((200, b"<html>Bad Gateway</html>".to_vec()))).is_some());
+        assert_eq!(unconfirmed_revocation(Ok((503, Vec::new()))), Some(Unconfirmed::Status(503)));
+        let offline = unconfirmed_revocation(Err(Unconfirmed::Unreachable("offline".into())));
+        assert_eq!(offline.map(|e| e.to_string()).as_deref(), Some("couldn't reach the portal: offline"));
+    }
+
+    /// A form's errors name the server it went to: the portal, or Google for Earth Engine.
+    #[cfg(test)]
+    #[test]
+    fn form_errors_name_their_server() {
+        let blocked = "http://169.254.169.254/";
+        assert!(post_form(blocked, "").unwrap_err().starts_with("couldn't reach the portal: "));
+        assert!(post_form_to("Google", blocked, "").unwrap_err().starts_with("couldn't reach Google: "));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn agent_disables_proxy() {
+        assert!(agent(true).config().proxy().is_none(), "forms agent must not use an ambient proxy");
+        assert!(agent(false).config().proxy().is_none(), "reads agent must not use an ambient proxy");
+        let err = agent(true).get("http://169.254.169.254/").call().unwrap_err();
+        assert!(matches!(err, ureq::Error::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied), "{err:?}");
+    }
+
+    /// Sends revocations off the caller's thread and records their outcome in [`revoked`] (and
+    /// [`take_revocation_notices`] on failure), alongside `not_revoked` static tokens forgotten
+    /// locally in the same sign-out. When the system refuses a thread, they come back unsent, for
+    /// the caller to report immediately.
+    pub fn revoke_all(revocations: Vec<Revocation>, not_revoked: usize) -> Result<(), Vec<Revocation>> {
+        revoke_all_with(
+            |send| std::thread::Builder::new().name("rustgis-portal-revoke".into()).spawn(send).map(drop),
+            post_revocation,
+            revocations,
+            not_revoked,
+        )
+    }
+
+    /// [`revoke_all`], its thread started by `spawn` and requests sent through `post`, so tests
+    /// can exercise refused threads and portal replies without network I/O.
+    fn revoke_all_with(
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+        post: impl FnMut(&str, &str) -> Result<(u16, Vec<u8>), Unconfirmed> + Send + 'static,
+        revocations: Vec<Revocation>,
+        not_revoked: usize,
+    ) -> Result<(), Vec<Revocation>> {
+        if revocations.is_empty() {
+            return Ok(());
+        }
+        let generation = {
+            let mut f = flow();
+            f.revoked = Some(Revoked::Sending);
+            f.not_revoked = not_revoked;
+            f.revocations = f.revocations.wrapping_add(1);
+            f.in_flight_revocations = f.in_flight_revocations.saturating_add(1);
+            f.revocations
+        };
+        let unsent = revocations.clone();
+        let started = spawn(Box::new(move || {
+            let _in_flight = InFlightRevocation;
+            let (outcome, failure) = run_revocations(&revocations, post);
+            let mut f = flow();
+            if f.revocations == generation {
+                f.revoked = Some(outcome);
+            }
+            if let Some(failure) = failure {
+                push_revocation_notice(&mut f, failure);
+            }
+        }));
+        if started.is_err() {
+            let msg = unrevoked_message(unsent.len(), &Unconfirmed::NoThread);
+            let mut f = flow();
+            // Kept for the status; the caller says it now.
+            f.unconfirmed.push(RevocationFailure { failed: unsent.len(), why: Unconfirmed::NoThread });
+            f.in_flight_revocations = f.in_flight_revocations.saturating_sub(1);
+            if f.revocations == generation {
+                f.revoked = Some(Revoked::Failed(msg));
+            }
+            return Err(unsent);
+        }
+        Ok(())
+    }
+
+    /// Revocations a thread is refused for come back unsent, and portal replies decide whether
+    /// revocation succeeded or failed. Multiple failed sign-outs preserve every unread notice.
+    #[cfg(test)]
+    #[test]
+    fn revocations_refused_a_thread_come_back_unsent() {
+        let r = || Revocation { endpoint: "https://portal.example/sharing/rest/oauth2/revokeToken".into(), body: "token=t".into() };
+        let refuse = |_| Err(std::io::Error::other("no threads left"));
+        let ok_post = |_: &str, _: &str| Ok((200, br#"{"success": true}"#.to_vec()));
+        let err_post = |_: &str, _: &str| Err(Unconfirmed::Unreachable("offline".into()));
+        assert!(revoke_all_with(refuse, ok_post, vec![r(), r()], 0).is_err_and(|unsent| unsent == vec![r(), r()]));
+        assert!(!revoking());
+        {
+            let _guard = InFlightRevocation::enter();
+            assert!(revoking());
+        }
+        assert!(!revoking());
+        assert!(
+            revoke_all_with(
+                |job| {
+                    job();
+                    Ok(())
+                },
+                ok_post,
+                vec![r()],
+                0
+            )
+            .is_ok()
+        );
+        assert!(!revoking());
+        assert!(revoke_all_with(refuse, ok_post, Vec::new(), 0).is_ok());
+        assert_eq!(run_revocations(&[r(), r()], ok_post), (Revoked::Done, None));
+        assert!(matches!(
+            run_revocations(&[r(), r()], err_post),
+            (Revoked::Failed(msg), Some(RevocationFailure { failed: 2, .. }))
+                if msg.contains("2 portal token(s)") && msg.contains("offline")
+        ));
+        let mut calls = 0;
+        let partial = run_revocations(&[r(), r()], |_, _| {
+            calls += 1;
+            if calls == 1 {
+                Ok((200, br#"{"success": true}"#.to_vec()))
+            } else {
+                Ok((200, br#"{"error": {"error_description": "Invalid token"}}"#.to_vec()))
             }
         });
+        assert!(matches!(
+            partial,
+            (Revoked::Failed(msg), Some(RevocationFailure { failed: 1, ref why }))
+                if msg.contains("Invalid token") && msg.contains("forgotten here") && *why == Unconfirmed::Refused("Invalid token".into())
+        ));
+        // Consecutive failed revocations preserve every unread notice until drained.
+        let _ = take_revocation_notices();
+        let run_inline = |job: Box<dyn FnOnce() + Send>| {
+            job();
+            Ok(())
+        };
+        assert!(revoke_all_with(run_inline, |_, _| Err(Unconfirmed::Unreachable("first".into())), vec![r()], 0).is_ok());
+        assert!(revoke_all_with(run_inline, |_, _| Err(Unconfirmed::Unreachable("second".into())), vec![r()], 1).is_ok());
+        let notices = take_revocation_notices();
+        let first = RevocationFailure { failed: 1, why: Unconfirmed::Unreachable("first".into()) };
+        let second = RevocationFailure { failed: 1, why: Unconfirmed::Unreachable("second".into()) };
+        assert_eq!(notices, RevocationFailures { failures: vec![first.clone(), second.clone()], left_out: 0 });
+        assert_eq!(take_revocation_notices(), RevocationFailures::default());
+        // Said, and superseded by a sign-out that was confirmed: still kept, with the one no thread was given for.
+        assert!(revoke_all_with(run_inline, ok_post, vec![r()], 0).is_ok());
+        let kept = unconfirmed_revocations();
+        assert!(kept.failures.contains(&first) && kept.failures.contains(&second), "{kept:?}");
+        assert!(kept.failures.contains(&RevocationFailure { failed: 2, why: Unconfirmed::NoThread }), "{kept:?}");
+    }
+
+    /// Past the bound the earliest go, and the tokens they were for are counted.
+    #[cfg(test)]
+    #[test]
+    fn revocation_failures_past_the_bound_are_counted() {
+        let mut all = RevocationFailures::default();
+        for status in 0..super::MAX_SESSIONS as u16 {
+            all.push(RevocationFailure { failed: 2, why: Unconfirmed::Status(status) });
+        }
+        assert_eq!((all.failures.len(), all.left_out), (super::MAX_SESSIONS, 0));
+        for _ in 0..3 {
+            all.push(RevocationFailure { failed: 1, why: Unconfirmed::Unsaid });
+        }
+        assert_eq!((all.failures.len(), all.left_out), (super::MAX_SESSIONS, 6));
+        assert_eq!(all.failures[0].why, Unconfirmed::Status(3));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn sign_in_agents_use_no_proxy() {
+        assert!(agent(true).config().proxy().is_none());
+        assert!(agent(false).config().proxy().is_none());
     }
 
     /// The request line's target of an HTTP request.
@@ -1156,6 +1695,7 @@ mod native {
         )
     }
 
+    #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
     #[cfg(test)]
     mod renewal_tests {
         use super::*;
@@ -1184,7 +1724,7 @@ mod native {
                     },
                     |()| {
                         posted.fetch_add(1, SeqCst);
-                        Ok(())
+                        Ok::<_, String>(())
                     },
                 )
             });

@@ -1,7 +1,12 @@
 //! The WHERE clause parser and evaluator as they were before the expression language, kept
 //! verbatim as the oracle of the differential tests (every clause it accepts must select the
-//! same rows through the new one) but for the one rule the expression language changes: a NULL
-//! in an IN list matches nothing, where the text `<Null>` once matched it.
+//! same rows through the new one). Among the rules the expression language changes: a NULL in an
+//! IN list matches nothing, where the text `<Null>` once matched it; a whole number within the
+//! `i64` range is exact there, where this parser reads every number as `f64` and rounds it; a
+//! decimal literal (or a whole number past `i64`) whose whole-number digits a decimal read would
+//! change (`9007199254740993.0`) is refused there, where this one rounds it (#3155); and `=`
+//! ignores the case of every letter there (`'MÜNCHEN' = 'München'`), where this one ignores only
+//! A to Z's. The generated clauses of the differential tests use no literal where the two differ.
 
 use crate::{Dataset, Value};
 
@@ -291,9 +296,9 @@ pub fn parse(text: &str, ds: &Dataset) -> Result<Expr, String> {
     Ok(e)
 }
 
-fn eq(a: &Value, b: &Value) -> bool {
+fn eq(a: crate::ValueRef<'_>, b: crate::ValueRef<'_>) -> bool {
     match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) if !matches!(a, Value::Text(_)) || !matches!(b, Value::Text(_)) => x == y,
+        (Some(x), Some(y)) if !matches!(a, crate::ValueRef::Text(_)) || !matches!(b, crate::ValueRef::Text(_)) => x == y,
         _ => a.to_string().eq_ignore_ascii_case(&b.to_string()),
     }
 }
@@ -356,7 +361,7 @@ fn eval3(e: &Expr, ds: &Dataset, row: usize) -> Option<bool> {
         }
         Expr::In { field, values, negate } => {
             let v = ds.value(row, *field);
-            (!v.is_null()).then(|| values.iter().any(|x| !x.is_null() && eq(v, x)) != *negate)
+            (!v.is_null()).then(|| values.iter().any(|x| !x.is_null() && eq(v, x.view())) != *negate)
         }
         Expr::Cmp { field, op, lit } => {
             let v = ds.value(row, *field);
@@ -364,9 +369,9 @@ fn eval3(e: &Expr, ds: &Dataset, row: usize) -> Option<bool> {
                 return None;
             }
             Some(match op {
-                Op::Eq => eq(v, lit),
-                Op::Ne => !eq(v, lit),
-                _ => match v.partial_cmp(lit) {
+                Op::Eq => eq(v, lit.view()),
+                Op::Ne => !eq(v, lit.view()),
+                _ => match v.partial_cmp(&lit.view()) {
                     Some(o) => match op {
                         Op::Lt => o.is_lt(),
                         Op::Le => o.is_le(),

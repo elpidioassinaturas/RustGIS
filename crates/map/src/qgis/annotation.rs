@@ -14,11 +14,12 @@
 
 use roxmltree::Node;
 
-use super::{Report, child, color, labels, symbol};
+use super::{NoteKind, Report, child, color, labels, symbol};
 use crate::Rgba;
 use crate::graphics::{self, Graphic};
 use crate::layout::TextAlign;
 use rustgis_data::Geometry;
+use rustgis_data::loss::LossCode;
 use rustgis_geom::Coord;
 
 /// The most items read from one annotation layer.
@@ -39,14 +40,23 @@ pub struct Annotation {
 /// The items of an annotation layer's `<items>`, bottom first. Notes go to `report` under
 /// `layer`.
 pub(super) fn read(node: Node, dir: &str, layer: &str, report: &mut Report) -> Vec<Annotation> {
+    read_capped(node, dir, layer, MAX_ITEMS, report)
+}
+
+fn read_capped(node: Node, dir: &str, layer: &str, max_items: usize, report: &mut Report) -> Vec<Annotation> {
     let Some(items) = child(node, "items") else { return Vec::new() };
     let all: Vec<Node> = items.children().filter(|c| c.has_tag_name("item")).collect();
-    if all.len() > MAX_ITEMS {
-        report.skipped(layer, format!("{} annotations past the first {MAX_ITEMS}", all.len() - MAX_ITEMS));
+    if all.len() > max_items {
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            LossCode::DroppedOverLimit,
+            format!("{} annotations past the first {max_items}", all.len() - max_items),
+        );
     }
     let mut read = Reading::default();
     let mut drawn: Vec<(f64, Vec<Annotation>)> = Vec::new();
-    for item in all.into_iter().take(MAX_ITEMS) {
+    for item in all.into_iter().take(max_items) {
         if item.attribute("enabled") == Some("0") {
             read.off += 1;
             continue;
@@ -90,6 +100,8 @@ struct Reading {
     expressions: usize,
     reference_scale: usize,
     along_lines: usize,
+    ordinates: usize,
+    collection_members: usize,
     rect_aligned: usize,
     fixed_size: usize,
     relative: usize,
@@ -111,6 +123,8 @@ struct Reading {
     plain_symbols: usize,
     /// Markers of other shapes than a circle.
     round_markers: usize,
+    /// Symbols with an arrow line, drawn as their top layers' lines.
+    arrows: usize,
     /// Text settings RustGIS's text graphics have no place for, by name.
     unread_text: Vec<&'static str>,
 }
@@ -119,6 +133,38 @@ impl Reading {
     fn notes(&self, layer: &str, report: &mut Report) {
         // One or `count` of them, each in its own words.
         let n = |count: usize, one: &str, many: &str| if count == 1 { one.to_string() } else { format!("{count} {many}") };
+        if self.arrows > 0 {
+            report.lost(
+                layer,
+                NoteKind::Approximated,
+                LossCode::ApproximatedArrowLine,
+                n(
+                    self.arrows,
+                    "an annotation's symbol with an arrow line, drawn as one plain line in its top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, dashes, markers or the layers under it",
+                    "annotations' symbols with an arrow line, drawn as one plain line in their top layer's colour and width (an arrow as wide as its body), without heads, outline, offset, dashes, markers or the layers under it",
+                ),
+            );
+        }
+        if self.ordinates > 0 {
+            report.lost(
+                layer,
+                NoteKind::Skipped,
+                LossCode::DroppedZm,
+                n(self.ordinates, "an annotation's vertex heights or measures", "annotations' vertex heights or measures"),
+            );
+        }
+        if self.collection_members > 0 {
+            report.lost(
+                layer,
+                NoteKind::Skipped,
+                LossCode::DroppedGeometry,
+                n(
+                    self.collection_members,
+                    "1 annotation geometry collection member beyond the first was left out",
+                    "annotation geometry collection members beyond the first were left out",
+                ),
+            );
+        }
         let mut skipped = |text: String| report.skipped(layer, text);
         if self.off > 0 {
             skipped(n(
@@ -259,8 +305,8 @@ impl Reading {
         if self.plain_symbols > 0 {
             approximated(n(
                 self.plain_symbols,
-                "an annotation's symbol of dashes, offsets, patterns or several layers, drawn in one colour and outline",
-                "annotations' symbols of dashes, offsets, patterns or several layers, drawn in one colour and outline",
+                "an annotation's symbol of dashes, offsets, patterns, gradients or several layers, drawn in one colour and outline",
+                "annotations' symbols of dashes, offsets, patterns, gradients or several layers, drawn in one colour and outline",
             ));
         }
         if self.round_markers > 0 {
@@ -292,18 +338,23 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
         read.callouts += 1;
     }
     let point = || Some(Geometry::Point(Coord::new(num(item, "x")?, num(item, "y")?)));
-    let wkt = || item.attribute("wkt").and_then(|w| rustgis_data::interop::parse_wkt(w).ok()).and_then(|(g, _)| g);
+    let wkt = || {
+        let (shape, _, losses) = rustgis_data::interop::parse_wkt_zm(item.attribute("wkt")?).ok()?;
+        let (g, zm) = shape?.into_parts();
+        let has_values = zm.is_some_and(|values| [values.z(), values.m()].into_iter().flatten().flatten().any(|v| v.is_finite()));
+        Some((g, losses.ordinates || has_values, losses.collection_members))
+    };
     let one = |g: Graphic| vec![Annotation { graphic: g, picture: None, keep_aspect: false }];
     let symbol_of = |want: &str, report: &mut Report| {
         item.children()
             .find(|c| c.has_tag_name("symbol"))
             .filter(|s| s.attribute("type") == Some(want))
-            .map(|s| symbol::read(s, None, false, layer, report))
+            .map(|s| symbol::read_alone(s, layer, report))
     };
     match kind {
         "marker" | "linestring" | "polygon" => {
-            let geometry = if kind == "marker" { point() } else { wkt() };
-            let Some(geometry) = geometry else {
+            let geometry = if kind == "marker" { point().map(|g| (g, false, 0)) } else { wkt() };
+            let Some((geometry, ordinates, collection_members)) = geometry else {
                 read.bad_geometry += 1;
                 return Vec::new();
             };
@@ -320,10 +371,15 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
                 "linestring" => ("line", "line"),
                 _ => ("polygon", "fill"),
             };
+            read.ordinates += usize::from(ordinates);
+            read.collection_members += collection_members;
             let mut g = Graphic::new(shape, geometry);
             if let Some(c) = symbol_of(want, report) {
                 let s = c.symbol;
-                read.plain_symbols += usize::from(c.stacked() || c.fills.len() > 1);
+                // A symbol with an arrow line is said once, as one (its note covers the rest).
+                let arrow = c.strokes.iter().any(|s| s.arrow.is_some());
+                read.plain_symbols += usize::from(!arrow && (c.stacked() || c.fills.len() > 1));
+                read.arrows += usize::from(arrow);
                 read.round_markers += usize::from(kind == "marker" && s.marker != crate::Marker::Circle);
                 match kind {
                     "linestring" => {
@@ -362,7 +418,7 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
             text.map_or_else(Vec::new, one)
         }
         "linetext" => {
-            let Some(Geometry::Line(parts)) = wkt() else {
+            let Some((Geometry::Line(parts), ordinates, collection_members)) = wkt() else {
                 read.bad_geometry += 1;
                 return Vec::new();
             };
@@ -371,7 +427,12 @@ fn item_graphics(item: Node, dir: &str, layer: &str, read: &mut Reading, report:
                 return Vec::new();
             };
             read.along_lines += 1;
-            text_graphic(item, Geometry::Point(middle), TextAlign::Center, layer, read, report).map_or_else(Vec::new, one)
+            let graphic = text_graphic(item, Geometry::Point(middle), TextAlign::Center, layer, read, report);
+            if graphic.is_some() {
+                read.ordinates += usize::from(ordinates);
+                read.collection_members += collection_members;
+            }
+            graphic.map_or_else(Vec::new, one)
         }
         "recttext" | "picture" => boxed(item, kind, dir, layer, read, report),
         other => {
@@ -413,7 +474,7 @@ fn boxed(item: Node, kind: &str, dir: &str, layer: &str, read: &mut Reading, rep
     let symbol_named = |name: &str, report: &mut Report| {
         item.descendants()
             .find(|d| d.has_tag_name("symbol") && d.attribute("name") == Some(name))
-            .map(|s| symbol::read(s, None, false, layer, report))
+            .map(|s| symbol::read_alone(s, layer, report))
     };
     let none = Rgba::new(0, 0, 0, 0);
     let named = |name: &str| item.descendants().any(|d| d.has_tag_name("symbol") && d.attribute("name") == Some(name));
@@ -487,13 +548,23 @@ fn boxed(item: Node, kind: &str, dir: &str, layer: &str, read: &mut Reading, rep
         read.no_picture += 1;
         return Vec::new();
     }
-    if fixed {
-        read.pictures_fixed += 1;
-    }
-    let picture = if path.starts_with("base64:") { path.to_string() } else { super::source::absolute(path, dir) };
     out.extend(background.map(wrap));
-    let g = Graphic::new("picture", rect());
-    out.push(Annotation { graphic: g, picture: Some(picture), keep_aspect: item.attribute("lockAspect") != Some("0") });
+    match super::source::local_image_source(path, dir) {
+        Ok(source) => {
+            if fixed {
+                read.pictures_fixed += 1;
+            }
+            let picture = match source {
+                super::source::ImageSource::Base64 => path.to_string(),
+                super::source::ImageSource::File(p) => p,
+            };
+            let g = Graphic::new("picture", rect());
+            out.push(Annotation { graphic: g, picture: Some(picture), keep_aspect: item.attribute("lockAspect") != Some("0") });
+        }
+        Err(why) => {
+            report.skipped(layer, format!("picture annotations {why}"));
+        }
+    }
     out.extend(frame.map(wrap));
     out
 }
@@ -554,13 +625,13 @@ fn text_graphic(item: Node, geometry: Geometry, align: TextAlign, layer: &str, r
 
 /// A font family that only names a kind of font (QGIS's default "Sans Serif"): RustGIS's is one
 /// too.
-fn generic(family: &str) -> bool {
+pub(super) fn generic(family: &str) -> bool {
     matches!(family.to_ascii_lowercase().as_str(), "sans serif" | "sans-serif" | "sans" | "ms shell dlg 2")
 }
 
 /// HTML's text without its tags, `<br>` and the ends of paragraphs as line breaks, and the common
 /// entities read.
-fn plain(html: &str) -> String {
+pub(super) fn plain(html: &str) -> String {
     // What HTML draws of `html`, as lines: tags dropped (and what's in a head, style, script or
     // title), a `<` that opens no tag kept, runs of white space one space as HTML draws them,
     // a line broken at `<br>` and between blocks, entities read.
@@ -707,4 +778,72 @@ fn middle(parts: &[Vec<Coord>]) -> Option<Coord> {
         gone += d;
     }
     part.first().copied().filter(|c| c.x.is_finite() && c.y.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_annotation_counts_the_members_it_leaves_out() {
+        let read = |wkt| {
+            let xml = format!(r#"<maplayer><items><item type="linestring" wkt="{wkt}"/></items></maplayer>"#);
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let mut report = Report::default();
+            let kept = read_capped(doc.root_element(), "", "Annotations", 5, &mut report);
+            assert_eq!(kept.len(), 1);
+            report.notes.into_iter().map(|n| (n.text, n.loss)).collect::<Vec<_>>()
+        };
+        assert!(read("GEOMETRYCOLLECTION (LINESTRING (1 2,3 4),POINT EMPTY)").is_empty());
+        assert_eq!(
+            read("GEOMETRYCOLLECTION (LINESTRING (1 2,3 4),GEOMETRYCOLLECTION (POINT (1 2),POINT (3 4)))"),
+            vec![("2 annotation geometry collection members beyond the first were left out".to_string(), Some(LossCode::DroppedGeometry))]
+        );
+    }
+
+    #[test]
+    fn annotation_reports_dropped_vertex_ordinates_both_ways() {
+        let read = |items: &[&str]| {
+            let mut xml = String::from("<maplayer><items>");
+            for wkt in items {
+                xml.push_str(&format!(r#"<item type="linestring" wkt="{wkt}"/>"#));
+            }
+            xml.push_str("</items></maplayer>");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let mut report = Report::default();
+            let kept = read_capped(doc.root_element(), "", "Annotations", 5, &mut report);
+            assert_eq!(kept.len(), items.len());
+            report.notes.into_iter().map(|n| (n.text, n.loss)).collect::<Vec<_>>()
+        };
+        assert!(read(&["LINESTRING (1 2, 3 4)"]).is_empty());
+        assert!(read(&["LINESTRING Z (1 2 NaN, 3 4 NaN)"]).is_empty());
+        assert_eq!(
+            read(&["LINESTRING Z (1 2 3, 4 5 6)"]),
+            vec![("an annotation's vertex heights or measures".to_string(), Some(LossCode::DroppedZm))]
+        );
+        assert_eq!(
+            read(&["LINESTRING Z (1 2 1e999, 3 4 NaN)"]),
+            vec![("an annotation's vertex heights or measures".to_string(), Some(LossCode::DroppedZm))]
+        );
+        assert_eq!(
+            read(&["LINESTRING Z (1 2 3, 4 5 6)", "LINESTRING M (1 2 7, 4 5 8)"]),
+            vec![("2 annotations' vertex heights or measures".to_string(), Some(LossCode::DroppedZm))]
+        );
+    }
+
+    /// Annotations past the cap are left out as a coded `dropped.over-limit` loss; an annotation
+    /// layer within the cap says nothing of it (#4599).
+    #[test]
+    fn annotations_past_the_cap_are_a_coded_loss() {
+        let run = |n: usize, cap: usize| {
+            let items = r#"<item type="marker" x="1" y="2"/>"#.repeat(n);
+            let xml = format!("<maplayer><items>{items}</items></maplayer>");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let mut report = Report::default();
+            let kept = read_capped(doc.root_element(), "", "Annotations", cap, &mut report);
+            (kept.len(), report.notes.into_iter().map(|n| (n.text, n.loss)).collect::<Vec<_>>())
+        };
+        assert_eq!(run(3, 2), (2, vec![("1 annotations past the first 2".to_string(), Some(LossCode::DroppedOverLimit))]));
+        assert_eq!(run(2, 2), (2, vec![]));
+    }
 }

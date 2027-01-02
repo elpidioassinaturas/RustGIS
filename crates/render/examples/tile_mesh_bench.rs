@@ -20,6 +20,7 @@ fn main() {
         layers: Vec::new(),
         style_layers: String::new(),
         hidden_layers: Vec::new(),
+        nearest: false,
     };
     for (name, lon, lat, zoom) in
         [("Manhattan z14.3", -73.98, 40.75, 14.3f64), ("Manhattan z12.3", -73.98, 40.75, 12.3), ("Paris z15.3", 2.35, 48.86, 15.3)]
@@ -49,7 +50,8 @@ fn main() {
         let (mut vertices, mut indices, mut tiles) = (0, 0, 0);
         for d in &v.tiles {
             let Payload::Vector(tile) = &*d.payload else { continue };
-            let m = tessellate(tile, &shapes(&v.style, &v.source, tile, v.level).runs, d.z);
+            let s = shapes(&v.style, &v.source, tile, v.level);
+            let m = tessellate(tile, &s.runs, d.z, &s.patterns);
             vertices += m.vertices.len();
             indices += m.indices.len();
             tiles += 1;

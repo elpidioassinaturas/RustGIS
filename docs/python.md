@@ -24,7 +24,7 @@ through what follows; [open it in Colab](https://colab.research.google.com/githu
 import rustgis
 
 s = rustgis.Session(sample=True)                    # the World Atlas sample
-s.layer_names()                                     # ['Cities', 'Rivers', 'Lakes', 'Countries']
+s.layer_names()                                     # ['Cities', 'Rivers', 'Lakes', 'Disputed areas', 'Countries']
 buffers = s.run_tool("buffer", input=s["Cities"], distance=100)
 s["Countries"].style("graduated", field="pop_est")
 s.zoom_to(buffers)
@@ -148,6 +148,73 @@ unchanged, uniquely matched sources from its last exchange that still match its 
 Changing or replacing a source can require signing in again in Python. Exchange notices are
 available through `m.notices()` on the `Map` or `MapWidget`.
 
+## The open desktop app
+
+`rustgis.connect()` works on the project you have open in the RustGIS desktop app, from any Python
+on the same computer: a notebook in JupyterLab or VS Code, a script, a prompt. The map changes as
+you call it.
+
+```python
+app = rustgis.connect()
+
+app.layer_names()
+app["Cities"].style("graduated", field="pop_max")
+buffers = app.run_tool("buffer", input=app["Cities"], distance=100)
+app.zoom_to(buffers)
+app                                                 # the map as it is now, in a notebook
+```
+
+First let it in: in RustGIS, open **Analyze › AI Assistant**, choose **Connect my agent** and click
+**Let your Agents Control RustGIS** (RustGIS remembers it). The connection uses the app's [MCP server](mcp.md#mcp-over-http), so it follows
+the same **Connected agent access**: at Ask or Project folder, a call that reads or writes other
+files, uses the internet or replaces the project waits for your approval in RustGIS, for up to 15
+minutes. No separate setup is needed: the address and token come from the app's own port and token
+file, or from the `RUSTGIS_MCP_URL` and `RUSTGIS_MCP_TOKEN` environment variables. Only this
+computer's own addresses are taken.
+
+### Open in JupyterLab
+
+**Analyze › Notebook › Open in JupyterLab** does all of that for you (desktop only). It starts
+JupyterLab on this computer, tells its notebooks how to reach RustGIS, and opens *Welcome to
+RustGIS*, a notebook that draws on your map through `rustgis.connect()`, in your browser.
+
+- It runs the `jupyter-lab` on your PATH, or the one the `RUSTGIS_JUPYTER` environment variable
+  names. Install the package beside it, or bring it up to date:
+  `pip install -U "rustgis[jupyter,geopandas]"`. An app started from the Dock or the Start menu may
+  not have your shell's PATH.
+- Without one, it downloads uv, Python, JupyterLab and the `rustgis` package into RustGIS's own
+  folder the first time (about 1 GB on disk). A `RUSTGIS_UV` you set is used instead of its uv.
+- Notebooks are in `Documents/RustGIS/Notebooks`. The starter notebook is written there once; your
+  changes to it are kept.
+- While it runs, programs that have this app's token can control RustGIS, as with **Let your Agents
+  Control RustGIS** and under the same access level. When it stops, that goes back to what it was;
+  what RustGIS remembers for next time doesn't change.
+- JupyterLab listens on 127.0.0.1 only and needs a token made for the run, whatever your own Jupyter
+  settings say. The browser opens it through a page that is there while it runs: in your temporary
+  folder, or on Linux in `Documents/RustGIS`, where only you can read it. Clicking again opens
+  another browser tab on it. **JupyterLab** in the status bar stops it, and so does closing RustGIS:
+  save your notebooks first. If RustGIS is killed or crashes, JupyterLab may go on running: end
+  `jupyter-lab` yourself. On Windows, what JupyterLab started may also go on running if JupyterLab
+  ends by itself.
+
+### What it can do
+
+It has the methods of `Session`, with these differences:
+
+- `app.undo()` takes back only what was done through a connection, and `ui.*` commands are refused.
+- `project_json()` isn't there: `app.save("copy.rgis")` writes the project to a file.
+- Relative paths given to its methods are Python's, and `app.run(...)` sends paths as they are.
+- `to_geojson` and `to_geopandas` go through a temporary file the app writes, as `to_png` does past
+  2048 pixels a side or at another `dpi`: at Ask or Project folder, that asks. They give the
+  features the layer's definition query shows, and can't give only the selected ones.
+- A call sends at most 16 MB: write larger data to a file and add the file. A result of more than 64
+  MB is refused after the command has run, with an error that says so.
+- `connect(timeout=300)` gives the app longer for a slow command: 60 seconds to start it and as long
+  again to finish it when left out, 600 at most. A command still running then goes on in the app.
+
+`rustgis.NotConnectedError` says when the app isn't open, doesn't let agents in, or is too old. A
+command's failure is a `RustGISError`, and what it lost a `DataLossWarning`, as in a `Session`.
+
 ## The app in a Qt application
 
 `rustgis.qt.MapWidget` is the same app in a Qt widget, for a desktop tool or a script that opens a
@@ -188,7 +255,12 @@ Engine actions are commands with an id and JSON parameters: the same ids the rib
 [command line](cli.md) and the [AI Assistant](user-guide/assistant.md) use.
 `Session.run(id, ...)` runs them, with parameters as keyword arguments, a positional dict, or
 both (keyword arguments win). It returns the decoded command result and raises
-`rustgis.RustGISError` when the command fails. UI-only commands (`ui.*`) need
+`rustgis.RustGISError` when the command fails. The exception has three attributes, each `None` when
+not known: `code` (an [error code](user-guide/error-codes.md)), `subject`
+(`{"kind": "layer", "id": 3}`, the one layer of the active map the call names) and `outcome`,
+`"unchanged"` when the project is as it was and the command reaches nothing else, or
+`"projectUnchanged"` when the project is as it was but a file, service or setting the command
+reaches may not be. UI-only commands (`ui.*`) need
 `Map.run_in_app`, as in the notebook example above.
 
 A command runs to its end before `run` returns, but not holding Python's interpreter lock (the
@@ -212,6 +284,31 @@ s.undo()
 s.redo()
 ```
 
+A command's `path` of `~`, `~/…` (or `~\…` on Windows) is in your home folder; `~x.png` and
+`~user/file` are used as given. A relative one is read from the saved project's folder, or, before
+the project is saved, from Python's working folder. On Windows, `C:out.png` stays relative to drive
+C's working folder: give a full path. Not paths to resolve, and used as given: `sourcecoop.list`'s
+`path` (a prefix in the bucket), `gp.setGeolibre`'s `path` (a program) and a plugin command's
+parameters.
+
+A notice that says a command lost data, and has a [loss code](user-guide/loss-codes.md), is also raised
+as a Python warning: `rustgis.DroppedWarning`, `ChangedWarning`, `ApproximatedWarning` or
+`AssumedWarning`, all subclasses of `rustgis.DataLossWarning`. The warning's `code` (such as
+`"dropped.ring"`) and `kind` say which, `url` is the code's entry in the guide, and its message is the notice's text with the code. The
+notice stays in `s.notices()`. Python's warning filters decide what happens, so a script can turn
+losses into errors and allow the ones it expects:
+
+```python
+import warnings
+
+warnings.filterwarnings("error", category=rustgis.DataLossWarning)
+warnings.filterwarnings("ignore", category=rustgis.DroppedWarning, message=r"(?s).*\[dropped\.ring\]")
+s.add_data("storms.rss")                            # raises on any other loss
+```
+
+A warning turned into an error is raised after the command has run, so what it changed is kept.
+Losses that don't have a code yet are only in `s.notices()`.
+
 `run_tool` runs a geoprocessing tool and returns the layer it made (a list when it made several),
 or the tool's own result for one that selects or makes a table. Layers can be given as `Layer`
 objects or by name; tools take layers by name, so of two layers with the same name the upper one
@@ -230,6 +327,7 @@ s.set_center(114.1, 22.4, scale=2_000_000)          # bearing= and pitch= tilt a
 s.zoom_to(s["Cities"])                              # or a box: (west, south, east, north)
 s.bounds                                            # what the map shows now
 s.set_basemap("paper")                              # paper, midnight, ocean, atlas, blank
+s.set_basemap("blank", color="#F1EADF")             # blank on a coloured page
 s.add_tiles("https://tile.openstreetmap.org/{z}/{x}/{y}.png", name="OpenStreetMap")
 ```
 
@@ -240,6 +338,13 @@ The GeoLibre and Whitebox tools run as they do in the app, through the `geolibre
 `Session(threads=4)` sets the most threads one piece of work uses (1 to 1024, never more than the
 cores), for the whole process, every session in it included; `s.run("gp.threads", threads=None)`
 goes back to the default, the cores up to 16 (see [Environments](user-guide/analysis.md#analysis-workflows)).
+
+`Session(read_budget_mib=512)` caps the memory for complete chunked feature reads across all
+sessions in the process. The cap is given up to three-quarters of the computer's memory less
+what RustGIS holds, and no more than is free; a larger cap is lowered to that, and `s.notices()`
+says so. Omitting the argument leaves the current setting in place. Use
+`s.run("gp.readBudget", mib=None)` to return to Automatic.
+See [Large files](user-guide/data.md#large-files).
 
 ### Saved connections and secrets
 
@@ -313,19 +418,23 @@ big.to_file("big-cities.gpkg", mode="replaceTable")   # its table named for the 
 multiple layers (every feature table of a GeoPackage, or the layers GDAL reads from one file,
 such as points and lines split into a layer each), or the command result when the file adds
 only standalone tables. For example, a CSV without geometry is a table. Standalone tables added
-together with layers are listed in `s.info()["tables"]`; a GeoPackage's attribute-only tables
-are not added when the whole file is. A GeoPackage of more than 32 feature tables adds the
-first 32 (a notice says so); add the other feature tables by name with `layer=`. Extra `add_data` keyword
+together with layers, a GeoPackage's attribute tables among them, are listed in
+`s.info()["tables"]`. A GeoPackage of more than 32 tables adds the first 32, its feature tables
+first (a notice says so); add the others by name with `layer=`. Extra `add_data` keyword
 arguments go to `layer.addData`, such as `layer=` to choose a GeoPackage table, or `x=` and `y=`
 to choose coordinate columns.
 
 Every format the app reads works here: GeoJSON, CSV, Shapefile, GeoPackage, GeoParquet,
 FlatGeobuf, KML/KMZ, GPX, GeoTIFF and the rest of [Supported Data
 Formats](user-guide/data-formats.md). A layer read in place (a large file, a database table)
-keeps only the features of the last view in memory; `to_geojson` and `to_geopandas` read all of
+keeps only the features of the last view in memory (`Layer.count` is its source's total when the source says it,
+the planner's estimate for a large PostGIS table, and otherwise the number
+loaded now, which may be only part of the layer; for a feature layer `s.layers()` gives `features`,
+the source's total or `None`, and `loaded`, what is in memory; a raster's entry has neither); `to_geojson` and `to_geopandas` read all of
 its features from the source each time they're called (unless asked for the selected features
 only), as Load All Features does, and rows that can't be read are left out and said in
-`s.notices()`. `to_file` can be cheaper for a large layer: to GeoJSON, CSV,
+`s.notices()`. A feature's `properties` in `to_geojson` come in the order of
+`layer.fields`. `to_file` can be cheaper for a large layer: to GeoJSON, CSV,
 FlatGeobuf, GeoPackage or GeoParquet it writes a chunk at a time where the source allows;
 otherwise it reads the layer whole too.
 

@@ -22,6 +22,12 @@ impl Shape {
             Self::RotatedBox(s) => s.geometry(),
         }
     }
+    pub(crate) fn built(&self) -> Result<crate::construction::Built, String> {
+        match self {
+            Self::Circle(s) => s.built(),
+            Self::RotatedBox(s) => s.built(),
+        }
+    }
 }
 /// An ephemeral preview, bound to this source instance, revision and exact geometry. Not a file
 /// format or a recovered construction: callers explicitly apply the proposed replacement.
@@ -52,8 +58,8 @@ impl Proposal {
                     && l.geometry_rev == self.revision
                     && l.dataset
                         .features
-                        .get(self.row)
-                        .is_some_and(|f| f.id == self.feature_id && f.geometry.as_ref() == Some(&self.source_geometry))
+                        .row(self.row)
+                        .is_some_and(|f| f.id() == self.feature_id && f.geometry().as_deref() == Some(&self.source_geometry))
             })
     }
 }
@@ -176,7 +182,7 @@ pub(crate) fn apply_inputs(input: &crate::cmd::InputContext<'_>, p: &Value) -> R
     crate::cmd::Inputs::primary(input, &json!({"layer":layer}))
 }
 pub(crate) fn need_editing(s: &Session) -> Option<&'static str> {
-    (!s.map().editing.settings.enabled).then_some("editing is turned off (Edit › Edit)")
+    (!s.map().editing.settings.enabled).then_some(crate::cmd::design::EDITING_DISABLED)
 }
 fn check_layer(s: &Session, layer: u32) -> Result<(), String> {
     if s.map().body != "earth" {
@@ -192,68 +198,51 @@ fn target(s: &Session, p: &Value) -> Result<Proposal, String> {
     check_layer(s, layer)?;
     let row = p.get("row").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()).ok_or("row is required")?;
     let l = s.map().layer(layer).ok_or("no layer")?;
-    let feature = l.dataset.features.get(row).ok_or("no such feature")?;
-    if p.get("featureId").is_some_and(|v| v.as_u64() != Some(feature.id)) {
+    let feature = l.dataset.features.row(row).ok_or("no such feature")?;
+    if p.get("featureId").is_some_and(|v| v.as_u64() != Some(feature.id())) {
         return Err("feature changed; preview again".into());
     }
-    let geometry = feature.geometry.as_ref().ok_or("missing polygon geometry")?;
-    polygon(geometry)?;
+    let geometry = feature.geometry().ok_or("missing polygon geometry")?;
+    polygon(&geometry)?;
     Ok(Proposal {
         request: p.get("request").and_then(Value::as_u64).unwrap_or(0),
         layer,
         row,
-        feature_id: feature.id,
+        feature_id: feature.id(),
         map_instance: s.map().instance_id(),
         layer_instance: l.instance_id(),
         replacement: l.replacement_revision(),
         revision: l.geometry_rev,
-        source_geometry: geometry.clone(),
+        source_geometry: geometry.into_owned(),
         shape: Shape::Circle(CircleSpec { frame: Frame::default(), center: [0., 0.], radius: 1., tolerance: 0.25 }),
     })
 }
-fn frame(raster: Option<&rustgis_map::raster::RasterLayer>, p: &Value) -> Result<Frame, String> {
+fn frame(raster: Option<&rustgis_map::raster::RasterLayer>, p: &Value, crs: rustgis_data::raster::Crs) -> Result<Frame, String> {
     if let Some(r) = raster {
-        let grid = if let Some(bytes) = &r.embedded {
-            rustgis_data::raster::geotiff::read_image_grid(std::io::Cursor::new(bytes.as_slice()))
-        } else {
-            let path = r
-                .path
-                .as_deref()
-                .filter(|p| rustgis_map::paths::is_local(p))
-                .ok_or("choose a local or embedded GeoTIFF; remote original grids are not read by conversion")?;
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let input = std::fs::File::open(path).map_err(|e| e.to_string())?;
-                rustgis_data::raster::geotiff::read_image_grid(input)
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = path;
-                return Err("upload the original GeoTIFF to use its grid in the browser".into());
-            }
-        }
-        .map_err(|e| e.to_string())?;
-        Frame::from_grid(&grid)
+        crate::image_grid::read(r)
     } else if let Some(f) = p.get("frame") {
         serde_json::from_value(f.clone()).map_err(|e| e.to_string())
     } else {
-        Ok(Frame::default())
+        // The layer's own grid when it has one (#2032 C2f-6), else Web Mercator grid metres.
+        Ok(Frame::for_crs(crs))
     }
 }
 struct Prepared {
     dataset: Dataset,
     target: Proposal,
+    image: Option<crate::image_grid::Source>,
     result: Result<Proposal, String>,
 }
 fn gather(dataset: &Dataset, mut t: Proposal, raster: Option<&rustgis_map::raster::RasterLayer>, p: &Value) -> Result<Proposal, String> {
     if raster.is_some() && p.get("frame").is_some() {
         return Err("choose image or frame, not both".into());
     }
-    let f = frame(raster, p)?;
+    let f = frame(raster, p, dataset.coord_crs())?;
     // Fitted in longitude/latitude, from the layer's own coordinates, as its shape's geometry is
     // given (`replace_geometry` writes it back in them).
-    let polygon = dataset.features.get(t.row).and_then(|f| f.geometry.as_ref()).ok_or("missing polygon")?;
-    let polygon = dataset.geometry_to_lonlat(polygon)?;
+    let feature = dataset.features.row(t.row).ok_or("missing polygon")?;
+    let polygon = feature.geometry().ok_or("missing polygon")?;
+    let polygon = dataset.feature_to_lonlat(feature.id(), &polygon)?;
     t.shape = fit(&polygon, f, p.get("kind").and_then(Value::as_str).ok_or("kind is required")?)?;
     Ok(t)
 }
@@ -265,23 +254,46 @@ fn source(s: &Session, p: &Value) -> Result<Option<rustgis_map::raster::RasterLa
 pub(crate) fn ahead(s: &Session, p: &Value) -> Option<crate::cmd::reads::ReadWork> {
     let t = target(s, p).ok()?;
     let dataset = s.map().layer(t.layer)?.dataset.clone();
+    let image = p
+        .get("image")
+        .and_then(|image| s.layer_id(&json!({"layer": image})).ok())
+        .and_then(|id| crate::image_grid::Source::capture(s, id).ok());
     let raster = source(s, p);
     let p = p.clone();
     Some(crate::cmd::reads::ahead("Preview Shape Conversion", "shapeConversion".into(), move || {
         let result = raster.and_then(|r| gather(&dataset, t.clone(), r.as_ref(), &p));
-        Prepared { dataset, target: t, result }
+        Prepared { dataset, target: t, image, result }
     }))
+}
+/// Whether a prepared preview saw a pending image overview that has since landed, so the desktop
+/// read queue should re-run the fit on its worker thread instead of fitting during delivery.
+/// Also checks that `p["layer"]` and `p["image"]` still resolve to the captured layers so a
+/// rename/swap cannot redirect the retry to a different target or image.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn needs_overview_retry(s: &Session, ready: Option<&crate::cmd::reads::Ready>, p: &Value) -> bool {
+    ready.filter(|r| r.key == "shapeConversion").and_then(|r| r.value.downcast_ref::<Prepared>()).is_some_and(|a| {
+        a.target.current(s)
+            && s.layer_id(p).ok() == Some(a.target.layer)
+            && a.result.as_ref().is_err_and(|e| e.ends_with(crate::cmd::raster::OVERVIEW_PENDING))
+            && a.image.as_ref().is_some_and(|img| {
+                img.overview_landed(s) && p.get("image").and_then(|image| s.layer_id(&json!({"layer": image})).ok()) == Some(img.layer_id())
+            })
+    })
 }
 pub(crate) fn preview(s: &mut Session, p: &Value) -> CmdResult {
     let t = target(s, p)?;
     let ready = crate::cmd::reads::take::<Prepared>(s, "shapeConversion");
     #[cfg(not(target_arch = "wasm32"))]
     if ready.is_none() && s.statistics_window_thread == Some(std::thread::current().id()) {
-        return Err("shape fitting needs the desktop background preview queue; use Convert to or a direct MCP preview request".into());
+        return Err("shape fitting needs the desktop background preview queue; use Convert Polygon to Shape… (its Preview Conversion), or ask for edit.previewShapeConversion through MCP".into());
     }
     let done = if let Some(a) = ready {
         let l = s.map().layer(t.layer).ok_or("no layer")?;
-        if !a.target.current(s) || !a.dataset.features.shares(&l.dataset.features) || a.target.row != t.row {
+        if !a.target.current(s)
+            || !a.dataset.features.shares(&l.dataset.features)
+            || a.target.row != t.row
+            || !a.image.as_ref().is_none_or(|img| img.current(s))
+        {
             return Err("source changed during fitting; preview again".into());
         }
         a.result?
@@ -302,15 +314,15 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> CmdResult {
         return Err("source changed; preview the conversion again".into());
     }
     let l = s.map().layer(proposal.layer).ok_or("no layer")?;
-    polygon(l.dataset.features.get(proposal.row).and_then(|f| f.geometry.as_ref()).ok_or("missing polygon")?)?;
+    let source = l.dataset.features.geometry(proposal.row).ok_or("missing polygon")?;
+    polygon(&source)?;
     s.constructions.room()?;
-    let attributes = l.dataset.features.get(proposal.row).ok_or("no feature")?.attrs.clone();
-    let g = proposal.shape.geometry()?;
-    crate::cmd::design::replace_geometry(s, proposal.layer, proposal.row, g)?;
+    let attributes: Vec<_> = l.dataset.features.row(proposal.row).ok_or("no feature")?.values().map(|v| v.to_value()).collect();
+    proposal.shape.built()?.replace(s, proposal.layer, proposal.row)?;
     if s.map()
         .layer(proposal.layer)
-        .and_then(|l| l.dataset.features.get(proposal.row))
-        .is_none_or(|f| f.attrs != attributes || f.id != proposal.feature_id)
+        .and_then(|l| l.dataset.features.row(proposal.row))
+        .is_none_or(|f| !f.values().eq(attributes.iter()) || f.id() != proposal.feature_id)
     {
         return Err("an edit rule changed the feature identity or attributes; conversion was refused".into());
     }
@@ -428,6 +440,37 @@ mod tests {
             let fresh: Value = serde_json::from_str(&serde_json::to_string(&fresh).unwrap()).unwrap();
             s.run("edit.applyShapeConversion", &json!({"preview":fresh,"confirm":true})).unwrap();
         }
+    }
+
+    #[test]
+    fn composite_preview_conditions_preserve_execution_default() {
+        let mut outcomes = Vec::new();
+        for scripted in [false, true] {
+            let (mut s, a) = ordinary(rectangle(Frame::default()).geometry().unwrap());
+            let preview = s.run("edit.previewShapeConversion", &json!({"layer":a,"row":0,"kind":"rotatedBox"})).unwrap();
+            let b = s.map_mut().add_dataset(Dataset::new("Other", GeometryType::Point, vec![]));
+            s.active_layer = Some(b);
+            let params = json!({"preview":preview,"confirm":true});
+            if scripted {
+                s.run("script.run", &json!({"script":format!("edit.applyShapeConversion {params}\nedit.addField {{\"name\":\"default_edit\",\"type\":\"text\"}}\nlayer.visibility {{}} ")})).unwrap();
+            } else {
+                s.run(
+                    "task.new",
+                    &json!({"name":"Convert", "steps":[
+                        {"title":"Apply", "command":"edit.applyShapeConversion", "params":params},
+                        {"title":"Edit default", "command":"edit.addField", "params":{"name":"default_edit","type":"text"}},
+                        {"title":"Toggle", "command":"layer.visibility", "params":{}}
+                    ]}),
+                )
+                .unwrap();
+                s.run("task.run", &json!({"task":"Convert"})).unwrap();
+            }
+            assert!(s.box_spec(a, 0).is_some());
+            assert!(s.map().layer(b).unwrap().dataset.fields.iter().any(|f| f.name == "default_edit"));
+            assert!(!s.map().layer(a).unwrap().dataset.fields.iter().any(|f| f.name == "default_edit"));
+            outcomes.push((scripted, s.map().layer(a).unwrap().visible, s.map().layer(b).unwrap().visible, s.active_layer == Some(b)));
+        }
+        assert_eq!(outcomes, [(false, true, false, true), (true, true, false, true)]);
     }
 
     #[test]
@@ -563,6 +606,161 @@ mod tests {
         }
     }
 
+    /// A preview fitted ahead while its image's overview was still being read never fits on the
+    /// window thread during delivery once that overview lands: direct delivery reports the source
+    /// changed rather than running `gather` inline, while `retry_shape_conversion` re-prepares a
+    /// background read that produces the fitted shape.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_shape_read_ahead_before_its_images_overview_landed_is_fitted_again() {
+        use crate::cmd::reads;
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let original = Raster::new(
+            "original",
+            8,
+            6,
+            vec![vec![1.; 48]],
+            GeoTransform { origin_x: 500000., origin_y: 5700000., pixel_width: 2., pixel_height: -3. },
+            Crs::from_epsg(32630).unwrap(),
+            None,
+            ColorHint::Gray,
+            "UInt8",
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-shape-preview-{}.tif", std::process::id()));
+        std::fs::write(&path, geotiff::write(&original, 0).unwrap()).unwrap();
+        let frame = Frame::from_grid(&geotiff::read_image_grid(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap()).unwrap();
+        let c = CircleSpec { frame, center: [4., 3.], radius: 1., tolerance: 0.01 };
+        let (mut s, id) = ordinary(c.geometry().unwrap());
+        s.statistics_need_read_ahead(true);
+        let mut finish = None;
+        let layer =
+            rustgis_map::RasterLayer::opening_tiled(path.display().to_string(), original.clone(), false, |done| finish = Some(done));
+        let image = s.map_mut().add_raster("Image".to_string(), layer);
+        let p = json!({"layer": id, "row": 0, "kind": "circle", "image": image});
+        let stale_work = reads::read_ahead(&mut s, "edit.previewShapeConversion", &p).unwrap();
+        let stale_read = stale_work.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+        let retry_work = reads::read_ahead(&mut s, "edit.previewShapeConversion", &p).unwrap();
+        let retry_read = retry_work.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+        // Landed as a read of the file does, with the file revision the original grid checks.
+        let mut landed = original;
+        landed.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
+        finish.take().unwrap()(Ok((landed, false)));
+        s.notice_landed_rasters();
+        assert!(s.map().layer(image).unwrap().raster.as_ref().unwrap().data.is_some());
+        // Direct delivery refuses the stale read without calling `gather` on the window thread.
+        let stale = reads::read_land(&mut s, stale_read).unwrap_err();
+        assert!(stale.contains("source changed"), "{stale}");
+        // The background retry path re-prepares the fit on a worker and delivers the fitted shape.
+        let retried = retry_read.retry_shape_conversion(&mut s).unwrap_or_else(|_| panic!("expected background retry"));
+        let done = retried.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+        let proposal = reads::read_land(&mut s, done);
+        std::fs::remove_file(&path).unwrap();
+        assert!(proposal.as_ref().is_ok_and(|p| p.get("shape").is_some()), "{proposal:?}");
+    }
+
+    /// Renaming the captured image layer and introducing a different layer under its old name must
+    /// prevent `retry_shape_conversion` from rebuilding the fit against the substitute image.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_renamed_image_selector_does_not_retry_against_a_replacement_layer() {
+        use crate::cmd::reads;
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let original = Raster::new(
+            "original",
+            8,
+            6,
+            vec![vec![1.; 48]],
+            GeoTransform { origin_x: 500000., origin_y: 5700000., pixel_width: 2., pixel_height: -3. },
+            Crs::from_epsg(32630).unwrap(),
+            None,
+            ColorHint::Gray,
+            "UInt8",
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-shape-rename-{}.tif", std::process::id()));
+        std::fs::write(&path, geotiff::write(&original, 0).unwrap()).unwrap();
+        let frame = Frame::from_grid(&geotiff::read_image_grid(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap()).unwrap();
+        let c = CircleSpec { frame, center: [4., 3.], radius: 1., tolerance: 0.01 };
+        let (mut s, id) = ordinary(c.geometry().unwrap());
+        let mut finish = None;
+        let layer =
+            rustgis_map::RasterLayer::opening_tiled(path.display().to_string(), original.clone(), false, |done| finish = Some(done));
+        let image_a = s.map_mut().add_raster("Image".to_string(), layer);
+        let p = json!({"layer": id, "row": 0, "kind": "circle", "image": "Image"});
+        let work = reads::read_ahead(&mut s, "edit.previewShapeConversion", &p).unwrap();
+        let read = work.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+        // Land A's overview, then rename A and add B under the old name "Image".
+        let mut landed = original.clone();
+        landed.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
+        finish.take().unwrap()(Ok((landed, false)));
+        s.notice_landed_rasters();
+        s.map_mut().layer_mut(image_a).unwrap().name = "Image Old".to_string();
+        let _image_b =
+            s.map_mut().add_raster("Image".to_string(), rustgis_map::RasterLayer::from_path(original, path.display().to_string()));
+        let kept = read.retry_shape_conversion(&mut s).err().expect("must not retry against substitute layer");
+        let err = reads::read_land(&mut s, *kept).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.contains("source changed"), "{err}");
+    }
+
+    /// Renaming the captured target layer and giving its old name to a substitute layer must
+    /// prevent `retry_shape_conversion` from rebuilding a scoped fit against the substitute target.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_renamed_target_selector_does_not_retry_against_a_replacement_layer() {
+        use crate::cmd::reads;
+        use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        use std::sync::Arc;
+        struct Live;
+        impl Revocation for Live {
+            fn allows(&self, _: Effects) -> bool {
+                true
+            }
+        }
+        let original = Raster::new(
+            "original",
+            8,
+            6,
+            vec![vec![1.; 48]],
+            GeoTransform { origin_x: 500000., origin_y: 5700000., pixel_width: 2., pixel_height: -3. },
+            Crs::from_epsg(32630).unwrap(),
+            None,
+            ColorHint::Gray,
+            "UInt8",
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-shape-target-rename-{}.tif", std::process::id()));
+        std::fs::write(&path, geotiff::write(&original, 0).unwrap()).unwrap();
+        let frame = Frame::from_grid(&geotiff::read_image_grid(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap()).unwrap();
+        let c = CircleSpec { frame, center: [4., 3.], radius: 1., tolerance: 0.01 };
+        let (mut s, target_a) = ordinary(c.geometry().unwrap());
+        let old_name = s.map().layer(target_a).unwrap().name.clone();
+        let mut finish = None;
+        let layer =
+            rustgis_map::RasterLayer::opening_tiled(path.display().to_string(), original.clone(), false, |done| finish = Some(done));
+        let image_id = s.map_mut().add_raster("Image".to_string(), layer);
+        let p = json!({"layer": old_name, "row": 0, "kind": "circle", "image": image_id});
+        let call = Call::command("edit.previewShapeConversion", p);
+        let scope = Scope::assistant(2275, Arc::new(Live));
+        let Outcome::NeedsApproval(pending) = s.review(&scope, &call) else { panic!("preview needs Files approval") };
+        let work = s.start_scoped_archive_read(scope, &call, Some(pending.allow())).unwrap();
+        let read = work.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+        let mut landed = original;
+        landed.set_embedded_source_revision(rustgis_data::raster::FileRevision::of(&path).unwrap());
+        finish.take().unwrap()(Ok((landed, false)));
+        s.notice_landed_rasters();
+        s.map_mut().layer_mut(target_a).unwrap().name = format!("{old_name} Old");
+        let mut sub = Dataset::new(&old_name, GeometryType::Polygon, vec![]);
+        sub.push(Some(c.geometry().unwrap()), vec![]);
+        s.map_mut().add_dataset(sub);
+        let kept = read.retry_shape_conversion(&mut s).err().expect("must not retry against substitute target");
+        let err = reads::read_land(&mut s, *kept).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.contains("changed") || err.contains("approved"), "{err}");
+    }
+
     #[test]
     fn shape_conversion_background_preview_is_cancellable_and_rejects_changed_rows() {
         let (mut s, id) = ordinary(rectangle(Frame::default()).geometry().unwrap());
@@ -620,6 +818,147 @@ mod tests {
         assert!((fit.radius - 1.).abs() < 1e-5);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    mod linked_images {
+        use super::*;
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        fn pixels() -> Raster {
+            Raster::new(
+                "image",
+                64,
+                64,
+                vec![vec![1.; 4096]],
+                GeoTransform { origin_x: 100., origin_y: 2000., pixel_width: 2., pixel_height: -3. },
+                Crs::from_epsg(3857).unwrap(),
+                None,
+                ColorHint::Gray,
+                "UInt8",
+            )
+            .unwrap()
+        }
+        fn setup(case: &str, kind: &str, queued: bool, pam: bool) -> (Dir, Session, u32, u32, Frame) {
+            let dir = Dir(std::env::temp_dir().join(format!("rustgis-conversion-linked-{}-{case}-{kind}-{queued}", std::process::id())));
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let path = dir.0.join("image.tif");
+            let bytes = geotiff::write(&pixels(), 0).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let mut frame = Frame::from_grid(&geotiff::read_image_grid(std::io::Cursor::new(&bytes)).unwrap()).unwrap();
+            if pam {
+                std::fs::write(
+                    path.with_extension("tif.aux.xml"),
+                    "<PAMDataset><GeoTransform>110,2,0,1980,0,-3</GeoTransform></PAMDataset>",
+                )
+                .unwrap();
+                frame.affine = [110., 2., 0., 1980., 0., -3.];
+            }
+            let geometry = if kind == "circle" {
+                CircleSpec { frame: frame.clone(), center: [32., 32.], radius: 5., tolerance: 0.01 }.geometry().unwrap()
+            } else {
+                BoxSpec { frame: frame.clone(), center: [32., 32.], width: 12., height: 8., angle: 27. }.geometry().unwrap()
+            };
+            let (mut s, layer) = ordinary(geometry);
+            let image = s.map_mut().add_raster(
+                "Image",
+                rustgis_map::RasterLayer::from_path(rustgis_data::raster::read_path(&path).unwrap(), path.display().to_string()),
+            );
+            (dir, s, layer, image, frame)
+        }
+        fn preview(s: &mut Session, params: &Value, queued: bool) -> Result<Value, String> {
+            if queued {
+                let read = crate::cmd::reads::read_ahead(s, "edit.previewShapeConversion", params)?;
+                let done = read.run(&rustgis_analysis::control::Control::new())?;
+                crate::cmd::reads::read_land(s, done)
+            } else {
+                s.run("edit.previewShapeConversion", params)
+            }
+        }
+        fn apply(s: &mut Session, layer: u32, params: &Value, queued: bool, expected: &Frame) {
+            let before = s.map().layer(layer).unwrap().dataset.features[0].clone();
+            let depth = s.undo_depth();
+            let value = preview(s, params, queued).unwrap();
+            let proposal: Proposal = serde_json::from_value(value.clone()).unwrap();
+            let frame = match proposal.shape {
+                Shape::Circle(c) => c.frame,
+                Shape::RotatedBox(b) => b.frame,
+            };
+            assert_eq!(&frame, expected);
+            assert_eq!(s.undo_depth(), depth);
+            assert_eq!(s.map().layer(layer).unwrap().dataset.features[0], before);
+            s.run("edit.applyShapeConversion", &json!({"preview":value,"confirm":true})).unwrap();
+            assert_eq!(s.undo_depth(), depth + 1);
+            let after = &s.map().layer(layer).unwrap().dataset.features[0];
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.attrs, before.attrs);
+            assert!(s.circle_spec(layer, 0).is_some() || s.box_spec(layer, 0).is_some());
+        }
+
+        #[test]
+        fn pam_grid_guides_shape_conversion_in_both_read_paths() {
+            for queued in [false, true] {
+                let (_dir, mut s, layer, image, frame) = setup("pam", "circle", queued, true);
+                apply(&mut s, layer, &json!({"layer":layer,"row":0,"kind":"circle","image":image}), queued, &frame);
+            }
+        }
+
+        #[test]
+        fn shape_conversion_verified_local_images_preview_and_apply_in_both_read_paths() {
+            for queued in [false, true] {
+                for kind in ["circle", "rotatedBox"] {
+                    let (_dir, mut s, layer, image, frame) = setup("verified", kind, queued, false);
+                    apply(&mut s, layer, &json!({"layer":layer,"row":0,"kind":kind,"image":image}), queued, &frame);
+                }
+            }
+        }
+
+        #[test]
+        fn shape_conversion_local_image_failures_preserve_features_and_recover_after_reload() {
+            for queued in [false, true] {
+                for kind in ["circle", "rotatedBox"] {
+                    for case in ["missing", "unverified", "changed"] {
+                        let (dir, mut s, layer, image, frame) = setup(case, kind, queued, false);
+                        let raster = s.map_mut().layer_mut(image).unwrap().raster.as_mut().unwrap();
+                        let expected = match case {
+                            "missing" => {
+                                raster.data = None;
+                                "pixels are not loaded"
+                            }
+                            "unverified" => {
+                                raster.data = Some(rustgis_data::raster::LayerPixels::new(std::sync::Arc::new(pixels())));
+                                "no verified original file revision"
+                            }
+                            _ => {
+                                let path = dir.0.join("image.tif");
+                                let mut bytes = std::fs::read(&path).unwrap();
+                                bytes.push(0); // Valid TIFF, deterministically different length even on coarse-timestamp filesystems.
+                                std::fs::write(path, bytes).unwrap();
+                                "file changed"
+                            }
+                        };
+                        let before = s.map().layer(layer).unwrap().dataset.features[0].clone();
+                        let depth = s.undo_depth();
+                        let params = json!({"layer":layer,"row":0,"kind":kind,"image":image});
+                        let error = preview(&mut s, &params, queued).unwrap_err();
+                        assert!(error.contains(expected), "{error}");
+                        assert!(error.contains("Reload Data") && error.contains("retry"), "{error}");
+                        assert!(!error.contains("Reload Grid"), "conversion has no Reload Grid action: {error}");
+                        assert_eq!(s.undo_depth(), depth);
+                        assert_eq!(s.map().layer(layer).unwrap().dataset.features[0], before);
+                        assert!(s.box_spec(layer, 0).is_none() && s.circle_spec(layer, 0).is_none());
+                        s.run("layer.reloadData", &json!({"layer":image})).unwrap();
+                        apply(&mut s, layer, &params, queued, &frame);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn shape_conversion_enclosing_fits_are_stable_for_concave_polygons() {
         let frame = Frame::default();
@@ -629,5 +968,37 @@ mod tests {
         assert!((b.width * b.height - 10000.).abs() < 1e-5);
         let Shape::Circle(c) = fit(&g, frame, "circle").unwrap() else { panic!() };
         assert!((c.radius - 50_f64.hypot(50.)).abs() < 1e-5);
+    }
+
+    /// On a layer held in a projected system, a conversion with no frame fits in the layer's own
+    /// grid, and the shape is written there as built: a rectangle stored in UTM comes back as
+    /// that rectangle, its corners where they were.
+    #[test]
+    fn a_conversion_on_a_projected_layer_fits_in_its_own_grid() {
+        use rustgis_data::raster::Crs;
+        use rustgis_geom::Coord;
+        let mut ds = Dataset::new("Lots", GeometryType::Polygon, vec![Field::new("class", FieldType::Text)]);
+        ds.hold_in(Crs::Epsg(32632)).unwrap();
+        let rect = [
+            Coord::new(684_000., 5_397_000.),
+            Coord::new(684_120., 5_397_000.),
+            Coord::new(684_120., 5_397_040.),
+            Coord::new(684_000., 5_397_040.),
+            Coord::new(684_000., 5_397_000.),
+        ];
+        ds.push(Some(Geometry::Polygon(vec![vec![rect.to_vec()]])), vec![rustgis_data::Value::Text("lot".into())]);
+        let mut s = Session::new(crate::Project::default());
+        let id = s.map_mut().add_dataset(ds);
+        s.active_layer = Some(id);
+        s.run("edit.enable", &json!({"on":true})).unwrap();
+        let p = s.run("edit.previewShapeConversion", &json!({"layer":id,"row":0,"kind":"rotatedBox"})).unwrap();
+        s.run("edit.applyShapeConversion", &json!({"preview":p,"confirm":true})).unwrap();
+        let b = s.box_spec(id, 0).unwrap();
+        assert_eq!(b.frame, Frame::for_crs(Crs::Epsg(32632)));
+        let mut got = Vec::new();
+        s.map().layer(id).unwrap().dataset.features[0].geometry.as_ref().unwrap().for_each_coord(|c| got.push(c));
+        for c in &rect {
+            assert!(got.iter().any(|g| (g.x - c.x).abs() < 1e-6 && (g.y - c.y).abs() < 1e-6), "{c:?} in {got:?}");
+        }
     }
 }

@@ -8,14 +8,17 @@ use serde_json::Value;
 pub mod area;
 pub mod bands;
 pub mod catalog;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod dated;
+pub mod pages;
 
 /// Element 84's Earth Search (Sentinel-2, Landsat, Copernicus DEM and more, on AWS), the default.
 pub const EARTH_SEARCH: &str = "https://earth-search.aws.element84.com/v1";
 /// Microsoft's Planetary Computer, whose assets are signed with a token of their collection's
-/// (see [`sas_token_url`]).
+/// (see [`sas_token_url`]), for items read from this API ([`is_planetary_computer`]).
 pub const PLANETARY_COMPUTER: &str = "https://planetarycomputer.microsoft.com/api/stac/v1";
+/// The Planetary Computer's host and the path of its STAC API, as [`PLANETARY_COMPUTER`] is made of them.
+const PC_HOST: &str = "planetarycomputer.microsoft.com";
+const PC_API_PATH: &str = "/api/stac/v1";
 /// The Planetary Computer's token service.
 const SAS_API: &str = "https://planetarycomputer.microsoft.com/api/sas/v1/token";
 /// How long a token is used: the service's last an hour; a shorter reuse leaves a COG read in
@@ -24,12 +27,16 @@ const TOKEN_REUSE: web_time::Duration = web_time::Duration::from_secs(30 * 60);
 
 /// The most items a search asks for.
 pub const MAX_ITEMS: usize = 200;
+
+/// The most collections one search asks: the rest are left out of its request.
+pub const MOST_COLLECTIONS: usize = 50;
+
 /// The most collections read from an API.
 const MAX_COLLECTIONS: usize = 2000;
 /// The most assets read from an item.
 const MAX_ASSETS: usize = 100;
 /// The longest text kept (titles, ids, addresses).
-const MAX_TEXT: usize = 2000;
+pub const MAX_TEXT: usize = 2000;
 /// The most coordinates a footprint keeps.
 const MAX_FOOTPRINT: usize = 20_000;
 /// The most properties kept with an item.
@@ -264,6 +271,9 @@ pub struct Item {
     /// missing, and `datetime` stands in with `start_datetime` (which an API sorting on
     /// `datetime` did not sort by).
     pub own_datetime: bool,
+    /// `properties.end_datetime` when present as non-empty text, kept outside `properties`'s
+    /// display cap so range items (`datetime: null`) do not lose their end date.
+    pub end_datetime: Option<String>,
     /// West, south, east, north.
     pub bbox: Option<[f64; 4]>,
     /// Its footprint, a GeoJSON geometry.
@@ -273,6 +283,11 @@ pub struct Item {
     pub assets: Vec<Asset>,
     /// Its own address (its `self` link), which relative asset addresses are resolved against.
     pub url: Option<String>,
+    /// It has a `self` link, but one longer than [`MAX_TEXT`], which is not kept (so `url` is `None`).
+    pub url_too_long: bool,
+    /// Its `root` link is the Planetary Computer's API ([`is_planetary_computer`]): what an item given
+    /// whole (with no fetch address) says of where it came from, as its `self` link does.
+    pub root_is_planetary_computer: bool,
     /// The address it was fetched from, which its asset addresses are judged by (never its own
     /// `self` link, which it could point anywhere); `None` for an item given whole, whose assets
     /// may then only be public web addresses.
@@ -326,7 +341,7 @@ pub fn collections_url(api: &str) -> String {
 /// The request for a search (STAC API's `GET /search`).
 pub fn search_url(api: &str, s: &Search) -> Result<String, String> {
     let mut q = vec![format!("limit={}", s.limit.clamp(1, MAX_ITEMS))];
-    let ids: Vec<&str> = s.collections.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).take(50).collect();
+    let ids: Vec<&str> = s.collections.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).take(MOST_COLLECTIONS).collect();
     if !ids.is_empty() {
         q.push(format!("collections={}", encode(&ids.join(","))));
     }
@@ -442,7 +457,7 @@ pub fn search_post_url(api: &str) -> String {
 /// The body of a POST search (STAC API's `POST /search`), which carries a shape of any size.
 pub fn search_body(s: &Search) -> Result<Value, String> {
     let mut b = serde_json::json!({"limit": s.limit.clamp(1, MAX_ITEMS)});
-    let ids: Vec<&str> = s.collections.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).take(50).collect();
+    let ids: Vec<&str> = s.collections.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).take(MOST_COLLECTIONS).collect();
     if !ids.is_empty() {
         b["collections"] = serde_json::json!(ids);
     }
@@ -536,22 +551,81 @@ fn text(v: Option<&Value>) -> String {
     v.and_then(Value::as_str).unwrap_or("").chars().take(MAX_TEXT).collect()
 }
 
+/// A document of any size parsed: in a run that can be cancelled, Cancel is looked at before each
+/// 64 KiB of it.
 fn json(bytes: &[u8]) -> Result<Value, String> {
-    serde_json::from_slice(bytes).map_err(|_| "the STAC API's answer isn't JSON".to_string())
+    use rustgis_data::progress;
+    struct Checked<'a>(&'a [u8]);
+    impl std::io::Read for Checked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            progress::check().map_err(std::io::Error::other)?;
+            self.0.read(buf)
+        }
+    }
+    let not_json = |_| "the STAC API's answer isn't JSON".to_string();
+    // Without a run to cancel, or in one look, straight from the slice, which is faster.
+    if bytes.len() <= CHECK_EVERY || progress::current().is_none() {
+        return serde_json::from_slice(bytes).map_err(not_json);
+    }
+    let parsed = serde_json::from_reader(std::io::BufReader::with_capacity(CHECK_EVERY, Checked(bytes)));
+    progress::check().map_err(|e| e.to_string())?;
+    parsed.map_err(not_json)
 }
 
-/// The collections in an API's `/collections` answer.
-pub fn parse_collections(bytes: &[u8]) -> Result<Vec<Collection>, String> {
+/// How much of a document is parsed between two looks at Cancel.
+const CHECK_EVERY: usize = 64 << 10;
+
+/// An API's collections, and how many of them the listing leaves out.
+#[derive(Debug, Default)]
+pub struct CollectionListing {
+    /// The first `MAX_COLLECTIONS` ids, in the answer's order, each once.
+    pub collections: Vec<Collection>,
+    /// Entries without an id, which can't be searched.
+    pub skipped: usize,
+    /// Collections with an id past the limit, each once.
+    pub omitted: usize,
+    /// Collections the server says it has and didn't send: only the first page is asked for.
+    pub unsent: usize,
+    /// Whether the server has another page without saying how many collections are on it.
+    pub more: bool,
+}
+
+impl CollectionListing {
+    /// Whether the list isn't all the API has.
+    pub fn truncated(&self) -> bool {
+        self.skipped > 0 || self.omitted > 0 || self.unsent > 0 || self.more
+    }
+}
+
+/// The collections in an API's `/collections` answer. Every entry is passed over, to count those left
+/// out, with looks at Cancel. An id given again is the same collection, so it isn't counted.
+pub fn parse_collections(bytes: &[u8]) -> Result<CollectionListing, String> {
     let v = json(bytes)?;
     let list = v.get("collections").and_then(Value::as_array).ok_or("the answer has no collections (is this a STAC API?)")?;
-    Ok(list
-        .iter()
-        .take(MAX_COLLECTIONS)
-        .filter_map(|c| {
-            let id = text(c.get("id"));
-            (!id.is_empty()).then(|| Collection { title: text(c.get("title")), id })
-        })
-        .collect())
+    let mut listing = CollectionListing::default();
+    // A total that covers what was sent says whether there is more; without one, a next page does.
+    let sent = list.len() as u64;
+    match matched(&v).filter(|m| *m >= sent) {
+        Some(m) => listing.unsent = usize::try_from(m - sent).unwrap_or(usize::MAX),
+        None => listing.more = any_next(&v),
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (i, c) in list.iter().enumerate() {
+        if i % catalog::LOOK_EVERY == 0 {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        let id = text(c.get("id"));
+        if id.is_empty() {
+            listing.skipped += 1;
+        } else if !seen.insert(id.clone()) {
+            continue;
+        } else if listing.collections.len() == MAX_COLLECTIONS {
+            listing.omitted += 1;
+        } else {
+            listing.collections.push(Collection { title: text(c.get("title")), id });
+        }
+    }
+    Ok(listing)
 }
 
 /// The items of a search's answer (an ItemCollection), and the address of its next page. `from`
@@ -616,7 +690,7 @@ pub fn parse_items_noted(bytes: &[u8], origin: &crate::address::Origin) -> Resul
     let next = link(&v, "next", origin.url());
     let next_refused = next.as_ref().is_some_and(|url| origin.check(url).is_err());
     let next = next.filter(|_| !next_refused);
-    let matched = v.get("numberMatched").or_else(|| v.get("context").and_then(|c| c.get("matched"))).and_then(Value::as_u64);
+    let matched = matched(&v);
     Ok(ItemListing { items, next, next_refused, matched, losses })
 }
 
@@ -630,18 +704,22 @@ pub fn next_refused(bytes: &[u8], origin: &crate::address::Origin) -> bool {
 /// POST link (it needs its body, which isn't an address), so this tells a POST search that more
 /// items match than the page holds.
 pub fn has_next(bytes: &[u8]) -> bool {
-    json(bytes)
-        .ok()
-        .and_then(|v| {
-            v.get("links")?.as_array().map(|ls| ls.iter().take(100).any(|l| l.get("rel").and_then(Value::as_str) == Some("next")))
-        })
-        .unwrap_or(false)
+    json(bytes).is_ok_and(|v| any_next(&v))
+}
+
+fn any_next(v: &Value) -> bool {
+    v.get("links")
+        .and_then(Value::as_array)
+        .is_some_and(|ls| ls.iter().take(100).any(|l| l.get("rel").and_then(Value::as_str) == Some("next")))
 }
 
 /// How many items a search's answer says match in all (`numberMatched`, or the context
 /// extension's `matched`).
 pub fn parse_matched(bytes: &[u8]) -> Option<u64> {
-    let v = json(bytes).ok()?;
+    matched(&json(bytes).ok()?)
+}
+
+fn matched(v: &Value) -> Option<u64> {
     v.get("numberMatched").or_else(|| v.get("context").and_then(|c| c.get("matched"))).and_then(Value::as_u64)
 }
 
@@ -695,14 +773,24 @@ pub fn item_from_json(v: &Value, from: Option<&str>) -> Option<Item> {
     item(v, from)
 }
 
-/// A link's address by its relation, resolved against `from`.
-fn link(v: &Value, rel: &str, from: &str) -> Option<String> {
+/// A link by its relation: its plain GET entry, if it has one.
+fn link_entry<'a>(v: &'a Value, rel: &str) -> Option<&'a Value> {
     let l = v.get("links")?.as_array()?.iter().take(100).find(|l| l.get("rel").and_then(Value::as_str) == Some(rel))?;
     // A POST link needs its body: only a plain GET is followed.
     if l.get("method").and_then(Value::as_str).is_some_and(|m| !m.eq_ignore_ascii_case("GET")) {
         return None;
     }
-    resolve(from, l.get("href")?.as_str()?)
+    Some(l)
+}
+
+/// A link's address by its relation, resolved against `from`.
+fn link(v: &Value, rel: &str, from: &str) -> Option<String> {
+    resolve(from, link_entry(v, rel)?.get("href")?.as_str()?)
+}
+
+/// Whether a link has an address longer than the text limit, which [`link`] refuses.
+fn link_too_long(v: &Value, rel: &str) -> bool {
+    link_entry(v, rel).and_then(|l| l.get("href")?.as_str()).is_some_and(|h| h.trim().len() > MAX_TEXT)
 }
 
 fn item(f: &Value, from: Option<&str>) -> Option<Item> {
@@ -722,6 +810,13 @@ pub(crate) fn item_with_reach(f: &Value, from: Option<&str>, reach: Option<crate
         Some(from) => link(f, "self", from),
         None => link(f, "self", "").filter(|u| is_web(u)),
     };
+    // Kept on every item of a search only up to the text limit; a longer one is said to be so.
+    let url_too_long = url.is_none() && link_too_long(f, "self");
+    let root_is_planetary_computer = match from {
+        Some(from) => link(f, "root", from),
+        None => link(f, "root", "").filter(|u| is_web(u)),
+    }
+    .is_some_and(|root| is_planetary_computer(&root));
     let base = url.clone().or_else(|| from.map(str::to_string));
     let props = f.get("properties");
     let bbox = f.get("bbox").and_then(Value::as_array).and_then(|b| {
@@ -745,6 +840,8 @@ pub(crate) fn item_with_reach(f: &Value, from: Option<&str>, reach: Option<crate
         .chars()
         .take(40)
         .collect();
+    let end_datetime =
+        props.and_then(|p| p.get("end_datetime")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| s.chars().take(40).collect());
     let mut assets: Vec<Asset> = f
         .get("assets")
         .and_then(Value::as_object)
@@ -821,11 +918,14 @@ pub(crate) fn item_with_reach(f: &Value, from: Option<&str>, reach: Option<crate
         collection: text(f.get("collection")),
         datetime,
         own_datetime,
+        end_datetime,
         bbox,
         geometry,
         cloud,
         assets,
         url,
+        url_too_long,
+        root_is_planetary_computer,
         origin: from.map(str::to_string),
         origin_reach,
         properties,
@@ -898,46 +998,99 @@ fn footprint_size(g: &Value) -> usize {
 /// An address relative to another, as a browser would resolve it (`s3://` and others are kept
 /// as they are, so they can be refused by name).
 pub fn resolve(base: &str, href: &str) -> Option<String> {
+    resolve_up_to(base, href, MAX_TEXT, false)
+}
+
+/// [`resolve`] for an address from an item's own document, which is not cut to the parsed item's
+/// text limit: up to [`MAX_DOCUMENT_HREF`] bytes (64 KB), so a long relative address still resolves.
+pub fn resolve_document_href(base: &str, href: &str) -> Option<String> {
+    resolve_up_to(base, href, MAX_DOCUMENT_HREF, true)
+}
+
+/// The most bytes of an address taken from an item's own document.
+pub const MAX_DOCUMENT_HREF: usize = 64 << 10;
+
+fn resolve_up_to(base: &str, href: &str, limit: usize, schemes: bool) -> Option<String> {
     // A login binding rides along only to an address on the base's own origin (`inherit`).
     let plain_base = rustgis_data::login_address::parse(base).ok()?.map_or(base, |b| b.url);
     rustgis_data::login_address::parse(href).ok()?;
-    let resolved = resolve_plain(plain_base, crate::logins::inner(href))?;
+    let resolved = resolve_plain(plain_base, crate::logins::inner(href), limit, schemes)?;
     Some(crate::logins::inherit(base, &resolved))
 }
 
-fn resolve_plain(base: &str, href: &str) -> Option<String> {
+/// Whether `s` begins with an RFC 3986 scheme followed by `://`.
+fn has_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else { return false };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Whether `href` begins with a URI scheme even without `//` (`data:`, `mailto:`): a letter, then
+/// letters, digits, `+`, `-` or `.`, then a colon. A single letter (`c:/a.tif`) is a drive, not a
+/// scheme, which matches what `check_asset_scheme` names.
+fn has_uri_scheme(href: &str) -> bool {
+    href.split_once(':').is_some_and(|(s, rest)| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && (s.len() > 1 || !rest.starts_with(['/', '\\']))
+    })
+}
+
+fn resolve_plain(base: &str, href: &str, limit: usize, schemes: bool) -> Option<String> {
     let href = href.trim();
-    if href.is_empty() || href.len() > MAX_TEXT || href.chars().any(char::is_control) {
+    if href.is_empty() || href.len() > limit || href.chars().any(char::is_control) {
         return None;
     }
-    if href.contains("://") {
+    // A document's address with a scheme of its own (`data:`, `mailto:`) is kept as written too.
+    if has_scheme(href) || (schemes && has_uri_scheme(href)) {
         return Some(href.to_string());
     }
     let (scheme, rest) = base.split_once("://")?;
-    let host_end = rest.find('/').unwrap_or(rest.len());
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let origin = format!("{scheme}://{}", rest.get(..host_end)?);
     if let Some(abs) = href.strip_prefix("//") {
         return Some(format!("{scheme}://{abs}"));
     }
-    if href.starts_with('/') {
-        return Some(format!("{origin}{href}"));
-    }
-    // Relative to the base's folder, with `./` and `../` worked out.
-    let path = rest.get(host_end..).unwrap_or("").split(['?', '#']).next().unwrap_or("");
-    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    if !path.ends_with('/') {
-        parts.pop();
-    }
-    for seg in href.split('/') {
-        match seg {
-            "." => {}
-            ".." => {
-                parts.pop();
+    let (href_path, tail) = match href.find(['?', '#']) {
+        Some(i) => (href.get(..i)?, href.get(i..)?),
+        None => (href, ""),
+    };
+    let normalize = |raw: &str| {
+        let mut out: Vec<&str> = Vec::new();
+        let segments: Vec<&str> = raw.split('/').collect();
+        let last = segments.len().saturating_sub(1);
+        for (i, seg) in segments.iter().enumerate() {
+            match *seg {
+                "." => {}
+                ".." => {
+                    if out.len() > 1 {
+                        out.pop();
+                    }
+                }
+                s => out.push(s),
             }
-            s => parts.push(s),
+            if i == last && matches!(*seg, "." | "..") {
+                out.push("");
+            }
         }
+        out.join("/")
+    };
+    if href.starts_with('/') {
+        return Some(format!("{origin}{}{tail}", normalize(href_path)));
     }
-    Some(format!("{origin}/{}", parts.join("/")))
+    let path = rest.get(host_end..).unwrap_or("").split(['?', '#']).next().unwrap_or("");
+    if href_path.is_empty() {
+        // RFC 3986 section 5.2.2: an empty reference path keeps the document path, and keeps its
+        // query only when the reference supplies none. A base fragment is never inherited.
+        let query = if href.starts_with('?') {
+            ""
+        } else {
+            rest.split('#').next().and_then(|r| r.find('?').and_then(|i| r.get(i..))).unwrap_or("")
+        };
+        return Some(format!("{origin}{path}{query}{tail}"));
+    }
+    let dir = path.rfind('/').map_or("/", |i| path.get(..=i).unwrap_or("/"));
+    Some(format!("{origin}{}{tail}", normalize(&format!("{dir}{href_path}"))))
 }
 
 impl Asset {
@@ -1000,6 +1153,18 @@ impl Item {
             .or_else(|| self.assets.iter().filter(picture).find(|a| a.roles.iter().any(|r| r == "overview")))
     }
 
+    /// Whether the item came from the Planetary Computer's STAC API, so that its unsigned Azure
+    /// Blob assets are read with a token from the Planetary Computer ([`needs_signing`]).
+    pub fn signs_with_planetary_computer(&self) -> bool {
+        // Where it was fetched from, not what its own links say (which could be anything); an item
+        // given whole has no fetch address, so its `self` or `root` link is all there is. Either one
+        // only asks the Planetary Computer's token service for a token for the asset's account and container.
+        match &self.origin {
+            Some(origin) => is_planetary_computer(origin),
+            None => self.root_is_planetary_computer || self.url.as_deref().is_some_and(is_planetary_computer),
+        }
+    }
+
     /// Checks `href` against the document origin and observed reach this item was read from.
     pub fn check_href(&self, href: &str) -> Result<(), String> {
         let origin = crate::address::Origin { url: self.origin.clone().unwrap_or_else(|| UNTRUSTED.to_string()), reach: self.origin_reach };
@@ -1010,19 +1175,47 @@ impl Item {
     /// may point to, not one that needs signing or a cloud store's own protocol.
     pub fn asset_href(&self, key: Option<&str>) -> Result<(String, String), String> {
         let a = self.pick(key)?;
-        let lower = crate::logins::inner(&a.href).to_ascii_lowercase();
-        if !(lower.starts_with("https://") || lower.starts_with("http://") || crate::s3::is_s3(&lower)) {
-            let scheme = lower.split("://").next().unwrap_or("");
-            return Err(format!(
-                "{}: asset '{}' is at {} (a {scheme}:// address); RustGIS adds assets by their web or s3:// address",
-                self.id, a.key, a.href
-            ));
-        }
+        self.check_asset_href(&a.key, &a.href)?;
+        Ok((a.key.clone(), a.href.clone()))
+    }
+
+    /// Checks an address given for asset `key` as [`Item::asset_href`] checks the item's own: a
+    /// web or s3:// address that the item's origin and reach allow.
+    pub fn check_asset_href(&self, key: &str, href: &str) -> Result<(), String> {
+        self.check_asset_scheme(key, href)?;
         // Judged by where the item came from; an item given whole may only point at public
         // addresses (as a document on the web may). A Planetary Computer asset is signed by the
         // caller ([`needs_signing`]).
-        self.check_href(&a.href)?;
-        Ok((a.key.clone(), a.href.clone()))
+        self.check_href(href)
+    }
+
+    /// The scheme half of [`Item::check_asset_href`], for an address judged against another
+    /// document's origin: a web or s3:// address, else an error naming what it is.
+    pub fn check_asset_scheme(&self, key: &str, href: &str) -> Result<(), String> {
+        let lower = crate::logins::inner(href).to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("http://") || crate::s3::is_s3(&lower) {
+            return Ok(());
+        }
+        // The scheme is the letters before the first colon (`data:` and `mailto:` have no `//`).
+        let scheme = lower
+            .split_once(':')
+            .filter(|(s, rest)| s.len() > 1 || !rest.starts_with(['/', '\\']))
+            .map(|(s, _)| s)
+            .filter(|s| s.starts_with(|c: char| c.is_ascii_alphabetic()))
+            .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')));
+        let slashes = lower.split_once(':').is_some_and(|(_, rest)| rest.starts_with("//"));
+        let what = match (scheme, slashes) {
+            (Some(scheme), true) => format!("a {scheme}:// address"),
+            (Some(scheme), false) => format!("a {scheme}: address"),
+            (None, _) => "a relative address that couldn't be made absolute".to_string(),
+        };
+        let cut = href.chars().count() > 200;
+        let shown: String = href.chars().take(200).chain(cut.then_some('…')).collect();
+        Err(format!(
+            "{}: asset '{}' is at {shown} ({what}); RustGIS adds assets by their web or s3:// address",
+            self.id,
+            key.chars().take(200).collect::<String>()
+        ))
     }
 }
 
@@ -1035,9 +1228,32 @@ fn host_of(url: &str) -> String {
     host.split(':').next().unwrap_or(host).to_ascii_lowercase()
 }
 
-/// Whether an asset's address is in Azure Blob Storage without a signature: a Microsoft
-/// Planetary Computer asset, read with a token from its token service ([`sas_token_url`]).
-pub fn needs_signing(href: &str) -> bool {
+/// Whether `url` is under the Planetary Computer's STAC API ([`PLANETARY_COMPUTER`]): the address
+/// itself or a path, query or fragment of it, never a longer name (`…/v1evil`, `….com.evil.org`).
+pub fn is_planetary_computer(url: &str) -> bool {
+    // Compared by parts, on the address as given: it can be megabytes long, so nothing is copied.
+    let url = crate::logins::inner(url).trim();
+    let Some(rest) = url.get(.."https://".len()).filter(|h| h.eq_ignore_ascii_case("https://")).and_then(|h| url.get(h.len()..)) else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (Some(authority), Some(path)) = (rest.get(..end), rest.get(end..)) else { return false };
+    // The default HTTPS port names the same host; a login or any other port does not.
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    let n = PC_API_PATH.len();
+    host.eq_ignore_ascii_case(PC_HOST)
+        && path.get(..n).is_some_and(|head| head.eq_ignore_ascii_case(PC_API_PATH))
+        && path.get(n..).is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
+}
+
+/// Whether an asset's address is in Azure Blob Storage without a signature and its item came from
+/// the Planetary Computer (`from_planetary_computer`: [`Item::signs_with_planetary_computer`], or
+/// [`is_planetary_computer`] of the API): read with a token from its token service
+/// ([`sas_token_url`]). The same address from any other API or catalog is read as it is.
+pub fn needs_signing(href: &str, from_planetary_computer: bool) -> bool {
+    if !from_planetary_computer {
+        return false;
+    }
     let lower = crate::logins::inner(href).to_ascii_lowercase();
     if !lower.starts_with("https://") || !host_of(&lower).ends_with(".blob.core.windows.net") {
         return false;
@@ -1113,11 +1329,11 @@ pub fn remember_token(token_url: &str, token: &str) {
     t.insert(token_url.to_string(), (token.to_string(), web_time::Instant::now()));
 }
 
-/// `href` signed if it needs it ([`needs_signing`]), waiting for the token service (the command
+/// `href` signed if it needs it ([`needs_signing`], given `from_planetary_computer`), waiting for the token service (the command
 /// line; the app fetches tokens off the frame).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn sign_blocking(href: &str) -> Result<String, String> {
-    if !needs_signing(href) {
+pub fn sign_blocking(href: &str, from_planetary_computer: bool) -> Result<String, String> {
+    if !needs_signing(href, from_planetary_computer) {
         return Ok(href.to_string());
     }
     let url = sas_token_url(href)?;
@@ -1136,8 +1352,9 @@ pub fn sign_blocking(href: &str) -> Result<String, String> {
 /// `stac.addIndex`), with its date and cloud cover as its properties: small, for the command line
 /// and the AI Assistant, except that it keeps each band's description (name, scale, offset,
 /// no-data) that the last two need to find and scale the bands: without the catalog's scale and
-/// offset a Sentinel-2 band's values would come out wrong. That is about 1.5 KB more for a Sentinel-2
-/// scene (about 15 KB for `stac.search`'s default 10 items, 290 KB for its most, 200).
+/// offset a Sentinel-2 band's values would come out wrong. That is about 1.5 KB more for each
+/// Sentinel-2 scene: about 15 KB more for `stac.search`'s default of 10 items, and 290 KB for the
+/// most it returns, 200.
 pub fn item_json(i: &Item) -> Value {
     item_json_with(i, false)
 }
@@ -1153,6 +1370,16 @@ pub fn item_json_with(i: &Item, all: bool) -> Value {
     if props.get("eo:cloud_cover").is_none_or(Value::is_null) {
         props.insert("eo:cloud_cover".into(), serde_json::json!(i.cloud));
     }
+    let signs = i.signs_with_planetary_computer();
+    // A `self` link claiming the Planetary Computer's API on an item that doesn't sign for it (fetched from
+    // another catalog) isn't written: read back with no fetch address, it would make the item sign.
+    let mut links: Vec<Value> =
+        i.url.iter().filter(|u| signs || !is_planetary_computer(u)).map(|u| serde_json::json!({"rel": "self", "href": u})).collect();
+    // An item fetched from the Planetary Computer whose own `self` link doesn't say so (it has none) would
+    // read back as another catalog's: its `root` link carries where it came from to the next command.
+    if signs && !i.url.as_deref().is_some_and(is_planetary_computer) {
+        links.push(serde_json::json!({"rel": "root", "href": PLANETARY_COMPUTER}));
+    }
     serde_json::json!({
         "type": "Feature",
         "id": i.id,
@@ -1161,7 +1388,7 @@ pub fn item_json_with(i: &Item, all: bool) -> Value {
         "geometry": i.geometry,
         "properties": props,
         "assets": i.assets.iter().map(|a| (a.key.clone(), asset_json(a))).collect::<serde_json::Map<_, _>>(),
-        "links": i.url.as_ref().map(|u| vec![serde_json::json!({"rel": "self", "href": u})]).unwrap_or_default(),
+        "links": links,
     })
 }
 
@@ -1497,14 +1724,57 @@ mod tests {
         assert!(search_url("https://x.org", &Search { bbox: Some([0.0, 50.0, 1.0, 40.0]), ..Default::default() }).is_err());
     }
 
+    /// What an API has and didn't send is said by its total, or else by a next page (#6560).
+    #[test]
+    fn a_collections_page_says_what_the_server_did_not_send() {
+        let next = serde_json::json!([{"rel": "self", "href": "x"}, {"rel": "next", "href": "https://x.org/collections?page=2"}]);
+        for (answer, unsent, more) in [
+            (serde_json::json!({}), 0, false),
+            (serde_json::json!({"links": [{"rel": "root", "href": "x"}]}), 0, false),
+            (serde_json::json!({"links": next}), 0, true),
+            (serde_json::json!({"links": next, "numberMatched": 443}), 441, false),
+            (serde_json::json!({"numberMatched": 3}), 1, false),
+            (serde_json::json!({"context": {"matched": 9}}), 7, false),
+            // The total is what was sent, entries without an id included: a next page would be empty.
+            (serde_json::json!({"links": next, "numberMatched": 2}), 0, false),
+            // A total below what was sent, or that is no count, says nothing.
+            (serde_json::json!({"links": next, "numberMatched": 1}), 0, true),
+            (serde_json::json!({"numberMatched": 0}), 0, false),
+            (serde_json::json!({"links": next, "numberMatched": "many"}), 0, true),
+        ] {
+            let mut body = answer.clone();
+            body["collections"] = serde_json::json!([{"id": "a"}, {"title": "no id"}]);
+            let listing = parse_collections(body.to_string().as_bytes()).unwrap();
+            assert_eq!((listing.unsent, listing.more, listing.skipped, listing.omitted), (unsent, more, 1, 0), "{answer}");
+        }
+    }
+
     #[test]
     fn answers() {
         let cols =
             br#"{"collections": [{"id": "sentinel-2-l2a", "title": "Sentinel-2 Level-2A"}, {"title": "no id"}, {"id": "cop-dem-glo-30"}]}"#;
-        let c = parse_collections(cols).unwrap();
+        let listing = parse_collections(cols).unwrap();
+        assert_eq!((listing.skipped, listing.omitted), (1, 0));
+        let c = listing.collections;
         assert_eq!(c.len(), 2);
         assert_eq!((c[0].id.as_str(), c[0].title.as_str()), ("sentinel-2-l2a", "Sentinel-2 Level-2A"));
         assert!(parse_collections(b"[]").is_err() && parse_collections(b"<html>").is_err());
+        // An entry without an id takes no place in the list, and one past the limit counts as without an id.
+        for (past, unnamed) in [(0, 0), (0, 3), (1, 0), (500, 3)] {
+            let mut entries: Vec<Value> = (0..MAX_COLLECTIONS + past).map(|i| serde_json::json!({"id": format!("c{i}")})).collect();
+            for at in [0, MAX_COLLECTIONS / 2, entries.len() + 2].into_iter().take(unnamed) {
+                entries.insert(at, serde_json::json!({"title": "no id", "id": 7}));
+            }
+            let listing = parse_collections(serde_json::json!({"collections": entries}).to_string().as_bytes()).unwrap();
+            assert_eq!((listing.collections.len(), listing.skipped, listing.omitted), (MAX_COLLECTIONS, unnamed, past));
+            assert_eq!(listing.collections[MAX_COLLECTIONS - 1].id, format!("c{}", MAX_COLLECTIONS - 1));
+        }
+        // An id given again is the same collection: listed once, and not left out when it is past the limit.
+        let mut entries: Vec<Value> = (0..MAX_COLLECTIONS).map(|i| serde_json::json!({"id": format!("c{i}")})).collect();
+        entries.insert(1, serde_json::json!({"id": "c0", "title": "again"}));
+        entries.push(serde_json::json!({"id": "c1"}));
+        let listing = parse_collections(serde_json::json!({"collections": entries}).to_string().as_bytes()).unwrap();
+        assert!(!listing.truncated() && listing.collections.len() == MAX_COLLECTIONS, "{} {}", listing.collections.len(), listing.omitted);
         let page = br#"{"type": "FeatureCollection", "features": [
             {"type": "Feature", "id": "S2A_1", "collection": "sentinel-2-l2a", "bbox": [7, 46, 8, 47],
              "geometry": {"type": "Polygon", "coordinates": [[[7, 46], [8, 46], [8, 47], [7, 47], [7, 46]]]},
@@ -1566,7 +1836,7 @@ mod tests {
         }];
         // A Planetary Computer asset is added after signing it with its container's token.
         let (_, href) = pc.asset_href(None).unwrap();
-        assert!(needs_signing(&href));
+        assert!(needs_signing(&href, true));
         assert_eq!(sas_token_url(&href).unwrap(), "https://planetarycomputer.microsoft.com/api/sas/v1/token/sentinel2l2a01/sentinel2-l2");
         let token =
             parse_sas(br#"{"msft:expiry": "2026-10-13T14:00:00Z", "token": "st=2026&se=2026&sp=rl&sv=2024&sr=c&sig=a%2Bb%3D"}"#).unwrap();
@@ -1575,8 +1845,8 @@ mod tests {
             signed,
             "https://sentinel2l2a01.blob.core.windows.net/sentinel2-l2/B04.tif?st=2026&se=2026&sp=rl&sv=2024&sr=c&sig=a%2Bb%3D"
         );
-        assert!(!needs_signing(&signed) && !needs_signing("https://data.org/x.tif"));
-        assert!(needs_signing("https://a.blob.core.windows.net/c/x.tif?mysig=1"));
+        assert!(!needs_signing(&signed, true) && !needs_signing("https://data.org/x.tif", true));
+        assert!(needs_signing("https://a.blob.core.windows.net/c/x.tif?mysig=1", true));
         // Tokens that aren't a plain query, and addresses that aren't a storage container's.
         for bad in [&br#"{"token": "sig=x\"<script>"}"#[..], br#"{"token": "st=1"}"#, b"[]", b"<html>"] {
             assert!(parse_sas(bad).is_err());
@@ -1611,6 +1881,92 @@ mod tests {
     }
 
     #[test]
+    fn azure_assets_are_signed_only_for_items_from_the_planetary_computer() {
+        let pc = "https://planetarycomputer.microsoft.com/api/stac/v1";
+        assert_eq!(pc, PLANETARY_COMPUTER);
+        assert_eq!(pc, format!("https://{PC_HOST}{PC_API_PATH}"));
+        for yes in [
+            pc,
+            "https://planetarycomputer.microsoft.com/api/stac/v1/",
+            "HTTPS://PlanetaryComputer.Microsoft.com/api/stac/V1/search?x=1",
+            "  https://planetarycomputer.microsoft.com/api/stac/v1#a ",
+            "https://planetarycomputer.microsoft.com:443/api/stac/v1/collections/c/items/a",
+            "https://PLANETARYCOMPUTER.microsoft.com:443/api/stac/v1?x",
+        ] {
+            assert!(is_planetary_computer(yes), "{yes}");
+        }
+        let junk = "a".repeat(1_000_000);
+        for no in [
+            "https://stac.overturemaps.org/2026-11-18.0/addresses/address/00000/00000.json",
+            "https://planetarycomputer.microsoft.com.evil.org/api/stac/v1",
+            "https://planetarycomputer.microsoft.com/api/stac/v1evil",
+            "https://planetarycomputer.microsoft.com/api/stac/v1@evil.org",
+            "http://planetarycomputer.microsoft.com/api/stac/v1",
+            "https://planetarycomputer.microsoft.com:8443/api/stac/v1",
+            "https://planetarycomputer.microsoft.com:/api/stac/v1",
+            "https://planetarycomputer.microsoft.com:443@evil.org/api/stac/v1",
+            "https://evil.org@planetarycomputer.microsoft.com/api/stac/v1",
+            "https://planetarycomputer.microsoft.com",
+            "https://planetarycomputer.microsoft.com/api/stac",
+            "https://planetarycomputer.microsoft.com?/api/stac/v1",
+            "",
+            "é",
+            junk.as_str(),
+        ] {
+            assert!(!is_planetary_computer(no), "{}", no.chars().take(80).collect::<String>());
+        }
+        // The same unsigned Azure address: signed for the Planetary Computer's items, read as it is for any other.
+        let azure = "https://overturemapswestus2.blob.core.windows.net/release/2026-11-18.0/a.parquet";
+        assert!(needs_signing(azure, true) && !needs_signing(azure, false));
+        assert!(!needs_signing("https://a.blob.core.windows.net/c/x.tif?sig=1", true) && !needs_signing("https://data.org/x.tif", true));
+        assert_eq!(sign_blocking(azure, false).as_deref(), Ok(azure), "no token is asked for");
+        // An item's source: where it was fetched from, else (an item given whole) its own link.
+        let item = |links: &str| {
+            serde_json::json!({"type": "Feature", "id": "a", "links": [{"rel": "self", "href": links}],
+                "assets": {"d": {"href": azure, "type": "application/vnd.apache.parquet"}}})
+        };
+        let from = |v: &Value, origin: Option<&str>| item_from_json(v, origin).unwrap();
+        assert!(from(&item(&format!("{pc}/collections/c/items/a")), Some(&format!("{pc}/search"))).signs_with_planetary_computer());
+        // A self link can't make an item the Planetary Computer's when it was fetched elsewhere.
+        assert!(
+            !from(&item(&format!("{pc}/collections/c/items/a")), Some("https://stac.example.org/search")).signs_with_planetary_computer()
+        );
+        assert!(from(&item(&format!("{pc}/collections/c/items/a")), None).signs_with_planetary_computer());
+        assert!(!from(&item("https://stac.example.org/items/a"), None).signs_with_planetary_computer());
+        // Written out and read back (`stac.search` to `stac.addAsset`).
+        let pc_item = from(&item(&format!("{pc}/collections/c/items/a")), Some(&format!("{pc}/search")));
+        assert!(item_from_json(&item_json(&pc_item), None).unwrap().signs_with_planetary_computer());
+        // An item fetched from the Planetary Computer without a `self` link keeps its source through `item_json` (stac.search to stac.addAsset).
+        let no_self =
+            serde_json::json!({"type": "Feature", "id": "a", "assets": {"d": {"href": azure, "type": "application/vnd.apache.parquet"}}});
+        let fetched = from(&no_self, Some(&format!("{pc}/search")));
+        assert!(fetched.signs_with_planetary_computer() && fetched.url.is_none());
+        assert!(item_from_json(&item_json(&fetched), None).unwrap().signs_with_planetary_computer());
+        // A self link claiming the API on an item fetched elsewhere doesn't survive `item_json`: read back with no
+        // fetch address it would sign (stac.search to stac.addAsset).
+        let hostile = from(&item(&format!("{pc}/collections/c/items/a")), Some("https://stac.example.org/search"));
+        assert!(hostile.url.as_deref().is_some_and(is_planetary_computer) && !hostile.signs_with_planetary_computer());
+        let written = item_json(&hostile);
+        assert!(!item_from_json(&written, None).unwrap().signs_with_planetary_computer(), "{written}");
+        // ...and an item of another catalog gains no source by it.
+        let other = from(&no_self, Some("https://stac.example.org/search"));
+        assert!(!item_from_json(&item_json(&other), None).unwrap().signs_with_planetary_computer());
+        assert!(item_json(&other)["links"].as_array().is_some_and(Vec::is_empty));
+        // An item given whole with only a `root` link to the API (the issue's own condition), a port or not; a root elsewhere is nothing.
+        let rooted = |root: &str| {
+            let mut v = no_self.clone();
+            v["links"] = serde_json::json!([{"rel": "root", "href": root}]);
+            from(&v, None).signs_with_planetary_computer()
+        };
+        assert!(rooted(pc) && rooted(&format!("{pc}/")) && rooted("https://planetarycomputer.microsoft.com:443/api/stac/v1"));
+        assert!(!rooted("https://stac.example.org/v1") && !rooted(&format!("{pc}evil")) && !rooted("/api/stac/v1"));
+        // Fetched from elsewhere, a root link claiming the API changes nothing (the fetch address wins).
+        let mut claims = no_self.clone();
+        claims["links"] = serde_json::json!([{"rel": "root", "href": pc}]);
+        assert!(!from(&claims, Some("https://stac.example.org/search")).signs_with_planetary_computer());
+    }
+
+    #[test]
     fn assets_are_judged_by_where_items_came_from() {
         let f = |self_link: &str, href: &str| {
             serde_json::json!({"type": "Feature", "id": "a", "links": [{"rel": "self", "href": self_link}],
@@ -1629,6 +1985,13 @@ mod tests {
         let i = item_from_json(&f("item.json", "https://data.example.org/x.tif"), None).unwrap();
         assert!(i.asset_href(None).is_ok());
         assert!(item_from_json(&f("item.json", "x.tif"), None).unwrap().assets.is_empty());
+        // A self address past the 2,000-byte text limit is not kept, and the item says so.
+        for n in [3000, 100_000] {
+            let long = format!("https://stac.example.org/items/{}", "a".repeat(n));
+            let i = item_from_json(&f(&long, "https://data.example.org/x.tif"), None).unwrap();
+            assert!(i.url.is_none() && i.url_too_long, "{n}");
+        }
+        assert!(!item_from_json(&f("item.json", "https://data.example.org/x.tif"), None).unwrap().url_too_long);
         // Dates: each side a date, a date and time, or open.
         for good in ["2024-06-01", "2024-06-01/2024-06-30", "2024-06-01/..", "../2024-06-30", "2024-06-01T10:00:00Z/.."] {
             assert!(datetime(good).is_ok(), "{good}");
@@ -1646,6 +2009,19 @@ mod tests {
         assert_eq!(resolve("https://x.org/a", "//y.org/d.tif").as_deref(), Some("https://y.org/d.tif"));
         assert_eq!(resolve("https://x.org/a", "s3://b/k").as_deref(), Some("s3://b/k"));
         assert_eq!(resolve("https://x.org/a", ""), None);
+        // RFC 3986 query/fragment links, scheme detection, and authority boundary on `?` and `#`.
+        assert_eq!(resolve("https://api.example/v1/search", "?token=page2").as_deref(), Some("https://api.example/v1/search?token=page2"));
+        assert_eq!(
+            resolve("https://api.example/v1/search?limit=10", "?next=https://other.example/x").as_deref(),
+            Some("https://api.example/v1/search?next=https://other.example/x")
+        );
+        assert_eq!(
+            resolve("https://api.example/v1/search?limit=10#old", "#new").as_deref(),
+            Some("https://api.example/v1/search?limit=10#new")
+        );
+        assert_eq!(resolve("https://stac.example?f=json", "/items/1").as_deref(), Some("https://stac.example/items/1"));
+        assert_eq!(resolve("https://stac.example?f=json", "items/1").as_deref(), Some("https://stac.example/items/1"));
+        assert_eq!(resolve("https://x.org/a/b", "rel/https://not-a-scheme").as_deref(), Some("https://x.org/a/rel/https://not-a-scheme"));
     }
 
     /// JAXA Earth's codes for a failed retrieval: read whole, or the asset says they weren't.

@@ -39,6 +39,10 @@ pub struct State {
     /// The frame the pane was last drawn on: one hidden in between drops what was being typed or
     /// dragged in it.
     drawn: u64,
+    /// The viewport and layer it was last drawn in: the right pane's, or the panel's own window.
+    place: Option<(egui::ViewportId, egui::LayerId)>,
+    /// Esc ended the pick from the panel's window, whose panel is still to be drawn.
+    ending_pick: bool,
     /// The month each date's calendar shows (year, month), by widget id.
     calendar: HashMap<String, (i32, u32)>,
     /// Each tree's open nodes, and what its search box holds, by widget id.
@@ -85,6 +89,11 @@ pub fn open(app: &mut RustGisApp, p: &Value) -> Result<Value, String> {
         app.ui.toggle_right(RightPane::Plugin);
         return Ok(Value::Null);
     };
+    // In its window already: the window comes forward, the panel as it was.
+    if app.ui.pane_out(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(id) {
+        app.ui.open_right(RightPane::Plugin);
+        return Ok(Value::Null);
+    }
     if app.ui.right == Some(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(id) {
         app.ui.close_right(RightPane::Plugin);
         return Ok(Value::Null);
@@ -103,6 +112,49 @@ pub fn open(app: &mut RustGisApp, p: &Value) -> Result<Value, String> {
         app.session.notify(e, true);
     }
     Ok(Value::Null)
+}
+
+/// Plugin command `id`, run by the user, answered at once: its plugin's panel opens when the
+/// answer asks for it (`"panel": {"open": true}`), as its ribbon button opens it, and stays as it
+/// is when it is already in view. A failed run opens nothing; a run by a script or the Assistant
+/// doesn't come here.
+pub(crate) fn open_if_asked(app: &mut RustGisApp, id: &str, answer: &Result<Value, String>) {
+    let Ok(answer) = answer else { return };
+    if !answer.get("panel").is_some_and(rustgis_engine::plugins::panel::asks_to_open) {
+        return;
+    }
+    // The command has just run, so its plugin is there; one removed meanwhile, or one without a
+    // panel (whose panel answers are not taken), has no panel to open.
+    let Some(command) = rustgis_engine::plugins::command(id).filter(|c| c.plugin.manifest.panel.is_some()) else { return };
+    let plugin = command.plugin.manifest.id.clone();
+    if app.ui.shows(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(plugin.as_str()) {
+        return;
+    }
+    if let Err(e) = open(app, &json!({ "id": plugin })) {
+        app.session.notify(e, true);
+    }
+}
+
+/// Plugin command `id` answered once what it waited for from the web came in, whoever ran it: an
+/// answer asking for its panel opens nothing then (the run may not be the user's), and says so
+/// unless that panel is in view already.
+pub(crate) fn not_opened_after_waiting(app: &mut RustGisApp, id: &str, answer: &Result<Value, String>) {
+    let Ok(answer) = answer else { return };
+    if !answer.get("panel").is_some_and(rustgis_engine::plugins::panel::asks_to_open) {
+        return;
+    }
+    // A plugin without a panel has none to open: its panel answers are not taken.
+    let Some(command) = rustgis_engine::plugins::command(id).filter(|c| c.plugin.manifest.panel.is_some()) else { return };
+    let plugin = &command.plugin.manifest;
+    if app.ui.shows(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(plugin.id.as_str()) {
+        return;
+    }
+    let name = plugin.name.clone();
+    let text = crate::i18n::fmt(
+        "{plugin} asked to show its panel, but a panel opens only for a command that answers at once, not after waiting for the web: open it from its ribbon button.",
+        &[("plugin", &name)],
+    );
+    app.session.notify(text, false);
 }
 
 fn run(app: &mut RustGisApp, id: &str, p: Value) {
@@ -131,8 +183,21 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let plugin = rustgis_engine::plugins::get(&pid).filter(|p| p.enabled);
     let (Some(plugin), Some(state)) = (plugin, app.session.plugin_panel(&pid).cloned()) else {
         app.ui.plugin_panel = State::default();
-        app.ui.close_right(RightPane::Plugin);
+        if !crate::panewindow::close(app, RightPane::Plugin) {
+            app.ui.close_right(RightPane::Plugin);
+        }
         return;
+    };
+    // A plugin updated while its panel is in view has its state made again from the new
+    // declaration: the state command fills it, as opening the panel does (#2550). A failure is in
+    // the status bar, and the panel stays open.
+    let state = if app.session.take_panel_refresh(&pid) {
+        if let Err(e) = app.run("plugin.panel", json!({"id": pid, "refresh": true})) {
+            app.session.notify(e, true);
+        }
+        app.session.plugin_panel(&pid).cloned().unwrap_or(state)
+    } else {
+        state
     };
     let m = &plugin.manifest;
     let Some(decl) = m.panel.as_ref() else { return };
@@ -157,7 +222,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     app.ui.plugin_panel.refused = false;
     // What was being typed or dragged in a pane, or a widget, out of sight since is let go: the
     // box would otherwise show the old text over what the plugin set meanwhile.
-    let frame = ui.ctx().cumulative_frame_nr();
+    // Counted by the main window's frames: its own window's count is another one, and coming back
+    // from it isn't time out of sight.
+    let frame = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
+    // The system window, or in the browser the window inside the app: a layer of its own.
+    let place = (ui.ctx().viewport_id(), ui.layer_id());
     let pane = &mut app.ui.plugin_panel;
     if pane.drawn.saturating_add(1) < frame {
         pane.date_text.clear();
@@ -166,6 +235,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         pane.range_drag = None;
     }
     pane.drawn = frame;
+    // Moved between the right pane and its window: a box being typed in (the only kind with a
+    // draft) takes the keys where it is now, so what is typed can still be confirmed.
+    let moved = pane.place.replace(place).is_some_and(|was| was != place);
     pane.date_text.retain(|k, _| items.iter().any(|d| d.kind == "date" && d.key() == k && enabled(d, &state)));
     let mut i = 0;
     let mut clicks: Vec<String> = Vec::new();
@@ -188,9 +260,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             "checkbox" => checkbox(app, ui, &pid, item, &state, &tr),
             "slider" => slider(app, ui, &pid, item, &state, &tr, t),
             "tree" => tree(app, ui, &pid, item, &state, &tr, t),
-            "form" => form(app, ui, &pid, item, &state, &tr, t),
+            "form" => form(app, ui, &pid, item, &state, &tr, moved, t),
             "choice" => choice(app, ui, &pid, item, &state, &tr, t),
-            "date" => date(app, ui, &pid, item, &state, &tr, t),
+            "tabs" => tabs(app, ui, &pid, item, &state, &tr, t),
+            "date" => date(app, ui, &pid, item, &state, &tr, moved, t),
             "range" => range(app, ui, &pid, item, &state, &tr, t),
             _ => {}
         }
@@ -266,7 +339,16 @@ fn button(ui: &mut Ui, pid: &str, m: &Manifest, item: &PanelItemDecl, state: &Pa
 /// A form: a label per field and its widget, the fields the plugin gave. A text or number
 /// sends when it loses focus, so the plugin is not run on every keystroke; a checkbox, a choice
 /// or a set of them at once. Every change carries the whole form, as the plugin set it.
-fn form(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, state: &PanelState, tr: &dyn Fn(&str) -> String, t: &Tokens) {
+fn form(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    pid: &str,
+    item: &PanelItemDecl,
+    state: &PanelState,
+    tr: &dyn Fn(&str) -> String,
+    moved: bool,
+    t: &Tokens,
+) {
     let id = item.key();
     let Some(st) = state.items.get(id) else { return };
     let label = label_of(item, state, tr);
@@ -362,6 +444,9 @@ fn form(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, stat
                             None => stored.clone(),
                         };
                         let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(160.0)).labelled_by(named);
+                        if moved && app.ui.plugin_panel.typing.contains_key(&key) {
+                            r.request_focus();
+                        }
                         let bad = kind == "number" && typed_value(f, &text).is_none();
                         if bad {
                             ui.painter().rect_stroke(r.rect, CornerRadius::same(3), Stroke::new(1.0, t.red), egui::StrokeKind::Inside);
@@ -440,6 +525,18 @@ fn typed_value(f: &FormField, text: &str) -> Option<Value> {
 /// corners.
 fn place_text(v: &serde_json::Map<String, Value>) -> Option<String> {
     let n = |v: Option<&Value>| v.and_then(Value::as_f64);
+    if v.get("crs").and_then(Value::as_str).is_some_and(|c| c.eq_ignore_ascii_case("ENGINEERING"))
+        && !v.contains_key("lon")
+        && !v.contains_key("bbox")
+    {
+        if let Some(e) = v.get("extent").and_then(Value::as_array) {
+            let (x0, y0, x1, y1) = (n(e.first())?, n(e.get(1))?, n(e.get(2))?, n(e.get(3))?);
+            let sw = format!("{x0:.2} m, {y0:.2} m");
+            let ne = format!("{x1:.2} m, {y1:.2} m");
+            return Some(crate::i18n::fmt("{southwest} to {northeast}", &[("southwest", &sw), ("northeast", &ne)]));
+        }
+        return Some(format!("{:.2} m, {:.2} m", n(v.get("x"))?, n(v.get("y"))?));
+    }
     if let Some(b) = v.get("bbox").and_then(Value::as_array) {
         let (w, s, e, north) = (n(b.first())?, n(b.get(1))?, n(b.get(2))?, n(b.get(3))?);
         let (sw, ne) = (rustgis_engine::geom::format_lonlat(Coord::new(w, s)), rustgis_engine::geom::format_lonlat(Coord::new(e, north)));
@@ -481,6 +578,10 @@ fn pick_item(
             }
             app.map.popup = None;
             app.ui.plugin_panel.picking = Some((pid.to_string(), id.to_string()));
+            // Picked from the panel's window: the map is in the main one.
+            if app.ui.pane_out(RightPane::Plugin) && !ui.ctx().embed_viewports() {
+                crate::detach::come_forward(ui.ctx(), egui::ViewportId::ROOT);
+            }
         }
     }
     let (line, color) = if waiting {
@@ -499,7 +600,7 @@ fn pick_item(
 /// tool, Esc among the ways to choose one, ends it). Anything else ends it.
 fn waiting_pick(app: &mut RustGisApp) -> Option<(String, PanelItemDecl)> {
     let (pid, id) = app.ui.plugin_panel.picking.clone()?;
-    let open = app.ui.right == Some(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(pid.as_str());
+    let open = app.ui.shows(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(pid.as_str());
     let item = (open && app.session.tool == Tool::Explore)
         .then(|| rustgis_engine::plugins::get(&pid))
         .flatten()
@@ -512,11 +613,38 @@ fn waiting_pick(app: &mut RustGisApp) -> Option<(String, PanelItemDecl)> {
     item.map(|i| (pid, i))
 }
 
+impl State {
+    /// Asks [`end_pick`] to end the pick waiting for the map, if there is one.
+    pub(crate) fn end_pick_once_drawn(&mut self) {
+        self.ending_pick = self.picking.is_some();
+    }
+}
+
+/// Ends the pick [`State::end_pick_once_drawn`] asked about. Whether it did.
+pub(crate) fn end_pick(app: &mut RustGisApp) -> bool {
+    let ending = std::mem::take(&mut app.ui.plugin_panel.ending_pick);
+    if ending {
+        cancel_pick(app);
+    }
+    ending
+}
+
 /// Ends a pick waiting for the map (another tool was chosen: Esc chooses Explore), dropping a box
 /// being dragged for it.
 pub(crate) fn cancel_pick(app: &mut RustGisApp) {
     if app.ui.plugin_panel.picking.take().is_some() {
         app.map.cancel_box_drag();
+    }
+}
+
+#[cfg(test)]
+impl State {
+    pub(crate) fn set_picking_for_tests(&mut self, plugin: &str, widget: &str) {
+        self.picking = Some((plugin.to_string(), widget.to_string()));
+    }
+
+    pub(crate) fn is_picking_for_tests(&self) -> bool {
+        self.picking.is_some()
     }
 }
 
@@ -619,7 +747,7 @@ fn box_of(grid: &[Option<Coord>], side: usize, globe: bool, pole: Option<f64>) -
 
 /// The places the open panel's picks hold, on the map: a point's marker, a box's outline.
 pub(crate) fn paint(app: &RustGisApp, p: &egui::Painter, t: &crate::theme::Tokens, to_screen: impl Fn(Coord) -> Option<egui::Pos2>) {
-    if app.ui.right != Some(RightPane::Plugin) {
+    if !app.ui.shows(RightPane::Plugin) {
         return;
     }
     let Some(pid) = app.ui.plugin_panel.plugin.as_deref() else { return };
@@ -971,12 +1099,51 @@ fn choice(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, st
     }
 }
 
-/// The weekday of a date, 0 for Monday.
+/// A tab row: the same options a dropdown holds, drawn as a row of labels with the current one
+/// marked, so all of them are visible and switching is one click. It wraps when the panel is too
+/// narrow for the row, because a plugin panel is often docked at a few hundred pixels.
+fn tabs(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, state: &PanelState, tr: &dyn Fn(&str) -> String, t: &Tokens) {
+    let id = item.key();
+    let Some(st) = state.items.get(id) else { return };
+    let label = label_of(item, state, tr);
+    if !label.is_empty() {
+        ui.label(RichText::new(&label).size(11.0).color(t.text_dim));
+    }
+    let chosen = state.chosen(id);
+    // An option declared in plugin.json shows its label in the interface language; one the plugin
+    // sent is worded by the plugin already.
+    let declared: HashMap<&str, &str> =
+        item.options.iter().filter_map(|o| Some((o.get("id")?.as_str()?, o.get("label")?.as_str()?))).collect();
+    let named = |n: &TreeNode| if declared.get(n.id.as_str()) == Some(&n.label.as_str()) { tr(&n.label) } else { n.label.clone() };
+    let on = enabled(item, state) && !st.nodes.is_empty();
+    let mut pick = None;
+    ui.add_enabled_ui(on, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for n in st.nodes.iter() {
+                let current = chosen == Some(n.id.as_str());
+                let resp = ui.selectable_label(current, RichText::new(named(n)).size(12.0));
+                let resp = resp.on_hover_text(if item.help.is_empty() { named(n) } else { tr(&item.help) });
+                if resp.clicked() && !current {
+                    pick = Some(n.id.clone());
+                }
+            }
+        });
+    });
+    ui.add_space(2.0);
+    if let Some(n) = pick {
+        send(app, pid, item, json!(n));
+    }
+}
+
+/// The weekday of a date, 0 for Monday. A month outside 1 to 12 (callers pass only those) gives
+/// some weekday rather than failing.
 fn weekday(y: i32, m: u32, d: u32) -> u32 {
     // Sakamoto's method, which counts from Sunday.
-    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    let y = if m < 3 { y - 1 } else { y };
-    let sunday = (y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] + d as i32).rem_euclid(7) as u32;
+    const T: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = i64::from(y) - i64::from(m < 3);
+    let offset = m.checked_sub(1).and_then(|i| T.get(i as usize)).copied().unwrap_or(0);
+    let sunday = (y + y / 4 - y / 100 + y / 400 + offset + i64::from(d)).rem_euclid(7) as u32;
     (sunday + 6) % 7
 }
 
@@ -988,7 +1155,16 @@ fn month_step(y: i32, m: u32, by: i32) -> (i32, u32) {
 
 /// A date: a box for `YYYY-MM-DD` and a calendar button. Picking a day, or confirming a date typed
 /// (Enter, or leaving the box), runs the widget's command; a date that isn't one is put back.
-fn date(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, state: &PanelState, tr: &dyn Fn(&str) -> String, t: &Tokens) {
+fn date(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    pid: &str,
+    item: &PanelItemDecl,
+    state: &PanelState,
+    tr: &dyn Fn(&str) -> String,
+    moved: bool,
+    t: &Tokens,
+) {
     use rustgis_engine::plugins::panel::{date as parse, days_in_month};
     let id = item.key();
     let label = label_of(item, state, tr);
@@ -1004,13 +1180,19 @@ fn date(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, stat
         let edit = egui::TextEdit::singleline(&mut text).hint_text("YYYY-MM-DD").desired_width(110.0).char_limit(10);
         let resp = ui.add_enabled(on, edit);
         let resp = if item.help.is_empty() { resp } else { resp.on_hover_text(tr(&item.help)) };
+        if moved && editing {
+            resp.request_focus();
+        }
         if resp.changed() || (editing && resp.has_focus()) {
             app.ui.plugin_panel.date_text.insert(id.to_string(), text.clone());
         }
         if resp.lost_focus() {
             app.ui.plugin_panel.date_text.remove(id);
             let typed = text.trim();
-            if typed != stored {
+            // In the panel's system window, Escape discards what was typed, as in a form's box.
+            // In the main window, the pane and a window inside the app send it.
+            let escaped = ui.ctx().viewport_id() != egui::ViewportId::ROOT && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if !escaped && typed != stored {
                 if typed.is_empty() {
                     picked = Some(Value::Null);
                 } else if parse(typed).is_some() {
@@ -1177,6 +1359,7 @@ fn range(app: &mut RustGisApp, ui: &mut Ui, pid: &str, item: &PanelItemDecl, sta
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1247,6 +1430,10 @@ mod tests {
         assert_eq!(weekday(2023, 4, 1), 5);
         assert_eq!(weekday(2024, 2, 29), 3);
         assert_eq!(weekday(2000, 1, 1), 5);
+        // A month outside 1 to 12, or a far year or day, gives a weekday rather than failing.
+        for (y, m, d) in [(2024, 0, 1), (2024, 13, 1), (i32::MAX, 2, u32::MAX), (i32::MIN, 0, 0)] {
+            assert!(weekday(y, m, d) < 7);
+        }
         assert_eq!(month_step(2023, 1, -1), (2022, 12));
         assert_eq!(month_step(2023, 12, 1), (2024, 1));
         assert_eq!(month_step(9999, 12, 1), (9999, 12), "kept within years 1 to 9999");
@@ -1368,10 +1555,137 @@ mod tests {
         plugins::unload("ui-cut");
     }
 
+    /// A plugin updated while its panel is in view shows the values its state command gives on the
+    /// next frame, as opening the panel shows them, not the new declaration's defaults; the panel
+    /// stays open (#2550).
+    #[test]
+    fn an_updated_plugins_panel_in_view_runs_its_state_command_again() {
+        let _turn = crate::fetching::turn();
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::plugins;
+        let id = "ui-updated";
+        let load = |note: Option<&str>| {
+            let mut m: Value = serde_json::from_str(&plugins::testing::panel_manifest(id)).unwrap();
+            if let Some(text) = note {
+                m["panel"]["items"].as_array_mut().unwrap().push(json!({"kind": "text", "id": "note", "label": "Note", "text": text}));
+            }
+            let manifest = m.to_string();
+            let zip = plugins::testing::zip_of(&[("plugin.json", manifest.as_bytes()), ("plugin.wasm", &plugins::testing::wasm())]);
+            plugins::load(plugins::Package::from_zip(&zip).unwrap(), "test").unwrap();
+        };
+        load(None);
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).with_step_dt(0.05).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            RustGisApp::with_sample(),
+        );
+        h.state_mut().run("ui.pane.plugin", json!({"id": id})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_all_by_label_contains("Release 13192").next().is_some(), "opened, its state command filled it");
+        load(Some("Updated"));
+        h.run_steps(3);
+        assert!(h.query_all_by_label_contains("Updated").next().is_some(), "the new declaration in view");
+        assert!(h.query_all_by_label_contains("Release 13192").next().is_some(), "the state command ran again");
+        assert_eq!(h.state().session.plugin_panels[id].slider("release"), 12);
+        assert_eq!(h.state().ui.right, Some(RightPane::Plugin), "the panel stays open");
+        plugins::unload(id);
+    }
+
+    /// A command clicked by the user that answers `"panel": {"open": true}` opens its plugin's
+    /// panel, filled by its state command, and leaves it open when it is already in view; one run
+    /// by a script or the Assistant (`run`) and one that doesn't ask open nothing.
+    #[test]
+    fn a_clicked_command_asking_for_its_panel_opens_it() {
+        let _turn = crate::fetching::turn();
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::plugins;
+        let id = "ui-opens";
+        plugins::load(plugins::Package::from_zip(&plugins::testing::panel_opening_package(id)).unwrap(), "test").unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).with_step_dt(0.05).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            RustGisApp::with_sample(),
+        );
+        let open = |app: &RustGisApp| app.ui.right == Some(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(id);
+        let show = plugins::command_id(id, "u");
+        // Run by a script or the Assistant: no panel.
+        let answer = h.state_mut().run(&show, json!({})).unwrap();
+        assert_eq!(answer["panel"]["open"], true);
+        h.run_steps(3);
+        assert!(!open(h.state()), "a script's run opens nothing");
+        // Clicked, a command that doesn't ask: no panel either.
+        h.state_mut().run_by_user(&plugins::command_id(id, "h"), json!({})).unwrap();
+        h.run_steps(6);
+        assert!(!open(h.state()), "h doesn't ask");
+        // Clicked, it opens, filled by the state command.
+        h.state_mut().run_by_user(&show, json!({})).unwrap();
+        h.run_steps(6);
+        assert!(open(h.state()), "a click opens it");
+        assert!(h.query_all_by_label_contains("Release 13192").next().is_some(), "its state command filled it");
+        // Clicked again with the panel in view: it stays open (not the button's toggle).
+        h.state_mut().run_by_user(&show, json!({})).unwrap();
+        h.run_steps(6);
+        assert!(open(h.state()), "stays open");
+        plugins::unload(id);
+    }
+
+    /// An answer asking for the panel, given by a run that waited for the web, opens nothing and
+    /// says so, naming the plugin; an answer that doesn't ask, or a failure, says nothing.
+    #[test]
+    fn an_answer_after_waiting_says_the_panel_did_not_open() {
+        let _turn = crate::fetching::turn();
+        use rustgis_engine::plugins;
+        let id = "ui-waited";
+        plugins::load(plugins::Package::from_zip(&plugins::testing::panel_opening_package(id)).unwrap(), "test").unwrap();
+        let mut app = RustGisApp::with_sample();
+        let show = plugins::command_id(id, "u");
+        let said = |app: &mut RustGisApp, answer: Result<Value, String>| {
+            let mark = app.session.notice_mark();
+            not_opened_after_waiting(app, &show, &answer);
+            app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>()
+        };
+        let asked = said(&mut app, Ok(json!({"panel": {"open": true}})));
+        assert_eq!(
+            asked,
+            [
+                "Test ui-waited asked to show its panel, but a panel opens only for a command that answers at once, not after waiting for the web: open it from its ribbon button."
+            ]
+        );
+        assert_ne!(app.ui.right, Some(RightPane::Plugin), "nothing opened");
+        assert!(said(&mut app, Ok(json!({"panel": {"open": false}}))).is_empty());
+        // Its panel in view already: nothing to say.
+        app.ui.plugin_panel = State { plugin: Some(id.to_string()), ..State::default() };
+        app.ui.open_right(RightPane::Plugin);
+        assert!(said(&mut app, Ok(json!({"panel": {"open": true}}))).is_empty(), "in view");
+        app.ui.close_right(RightPane::Plugin);
+        assert!(said(&mut app, Ok(json!({"layer": "Made"}))).is_empty());
+        assert!(said(&mut app, Err("nope".into())).is_empty());
+        // A plugin without a panel has none to open, and is told nothing about one.
+        let bare = "ui-waited-bare";
+        plugins::load(plugins::Package::from_zip(&plugins::testing::package(bare, &[])).unwrap(), "test").unwrap();
+        let mark = app.session.notice_mark();
+        not_opened_after_waiting(&mut app, &plugins::command_id(bare, "h"), &Ok(json!({"panel": {"open": true}})));
+        open_if_asked(&mut app, &plugins::command_id(bare, "h"), &Ok(json!({"panel": {"open": true}})));
+        assert!(app.session.notices_since(mark).is_empty(), "{:?}", app.session.notices_since(mark));
+        assert_ne!(app.ui.right, Some(RightPane::Plugin));
+        plugins::unload(bare);
+        plugins::unload(id);
+    }
+
     /// A plugin's command adding data by address doesn't wait for it: the app downloads it off
     /// the frame, as the browser does, and the layer lands as the plugin asked for it (#1144).
+    // The engine's hook letting plugins reach the test server exists only in debug test builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn a_plugin_adds_data_by_address_off_the_frame() {
+        // The plugin's downloads come from this computer (a test server or address).
+        rustgis_engine::cmd::plugins::fetch::plugins_reach_this_computer();
         let _turn = crate::fetching::turn();
         use rustgis_engine::plugins;
         use std::io::{Read, Write};
@@ -1417,8 +1731,12 @@ mod tests {
     }
 
     /// The real deferred request and probe loop refuse a withdrawn plugin before a fallback send.
+    // The engine's hook letting plugins reach the test server exists only in debug test builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn permission_policy_plugin_deferred_probe_refuses_before_fallback() {
+        // The plugin's downloads come from this computer (a test server or address).
+        rustgis_engine::cmd::plugins::fetch::plugins_reach_this_computer();
         let _turn = crate::fetching::turn();
         use rustgis_engine::{plugins, render::rustgis_tiles::cache};
         use std::sync::{
@@ -1490,8 +1808,12 @@ mod tests {
 
     /// A GeoTIFF asked for as a scan keeps only its pixels: the app downloads it whole, once,
     /// without first reading its header to see whether it could be read in place.
+    // The engine's hook letting plugins reach the test server exists only in debug test builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn a_scan_by_address_is_downloaded_whole_without_a_probe() {
+        // The plugin's downloads come from this computer (a test server or address).
+        rustgis_engine::cmd::plugins::fetch::plugins_reach_this_computer();
         let _turn = crate::fetching::turn();
         use rustgis_engine::plugins;
         use std::io::{Read, Write};
@@ -1538,8 +1860,12 @@ mod tests {
     /// A plugin's command asking for a window of a cloud-optimised GeoTIFF doesn't wait for it:
     /// the app reads it off the frame, adds it when it lands, and runs the command again, whose
     /// `layer.addUrl` answers what was added (#1330).
+    // The engine's hook letting plugins reach the test server exists only in debug test builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn a_plugin_reads_a_window_off_the_frame() {
+        // The plugin's downloads come from this computer (a test server or address).
+        rustgis_engine::cmd::plugins::fetch::plugins_reach_this_computer();
         let _turn = crate::fetching::turn();
         use rustgis_engine::plugins;
         use std::sync::atomic::Ordering;
@@ -2093,7 +2419,8 @@ mod tests {
         assert_eq!(taken.len(), 1);
         let id = app.session.download_started_for(&taken[0]).unwrap();
         let landed = crate::serviceui::Landed { id, url: url.to_string(), params: taken[0].params().clone(), origin: None };
-        crate::serviceui::go_on(&mut app, landed, 0, rustgis_engine::data::ogc::Step::Failed("its second page failed".into()));
+        let local = rustgis_engine::render::rustgis_tiles::address::Reach::Local;
+        crate::serviceui::go_on(&mut app, landed, 0, local, rustgis_engine::data::ogc::Step::Failed("its second page failed".into()));
         let ran = app.session.poll_plugin_retries();
         assert_eq!(ran.len(), 1, "{ran:?}");
         assert!(ran[0].1.as_ref().is_err_and(|e| e.contains("its second page failed")), "{ran:?}");
