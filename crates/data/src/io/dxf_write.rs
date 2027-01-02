@@ -591,6 +591,9 @@ struct Tally {
     /// Features of several parts, and polygons.
     several: usize,
     polygons: usize,
+    /// Features with a height, and those with a point or a whole line without one, which is drawn at 0.
+    raised: usize,
+    at_zero: usize,
     /// Texts cut or put in one line, and those without a place.
     texts: usize,
     unplaced_texts: usize,
@@ -620,6 +623,15 @@ impl Tally {
             say(
                 LossCode::ChangedCadEntities,
                 format!("{} feature(s) of several parts are written as an entity for each part, which nothing ties together", self.several),
+            );
+        }
+        if self.raised > 0 && self.at_zero > 0 {
+            say(
+                LossCode::ChangedCadEntities,
+                format!(
+                    "{} feature(s) have a point or a line without a height where others have one: a drawing puts those at height 0",
+                    self.at_zero
+                ),
             );
         }
         if self.vertices > 0 || self.parts > 0 {
@@ -767,11 +779,13 @@ fn entities_of<W: Write>(file: &mut Groups<W>, on: &On<'_>, geometry: &Geometry,
         (*coord, height)
     };
     let mut written = 0usize;
+    let mut at_zero = false;
     let mut points = |file: &mut Groups<W>, coords: &[Coord], tally: &mut Tally| -> Result<()> {
         for coord in coords {
             let (place, height) = placed(coord);
             if place.is_finite() {
                 file.point(on, place, height)?;
+                at_zero |= height.is_none();
                 written += 1;
             } else {
                 tally.vertices += 1;
@@ -804,6 +818,7 @@ fn entities_of<W: Write>(file: &mut Groups<W>, on: &On<'_>, geometry: &Geometry,
                     continue;
                 }
                 file.polyline(on, &places, closed)?;
+                at_zero |= places.iter().all(|(_, height)| height.is_none());
                 written += 1;
             }
         }
@@ -814,6 +829,8 @@ fn entities_of<W: Write>(file: &mut Groups<W>, on: &On<'_>, geometry: &Geometry,
             Geometry::MultiPoint(_) | Geometry::Line(_) => written,
             Geometry::Polygon(polygons) => polygons.len(),
         };
+        tally.raised += usize::from(z.is_some_and(|z| z.iter().any(|z| z.is_finite())));
+        tally.at_zero += usize::from(at_zero);
         tally.several += usize::from(parts > 1);
         tally.polygons += usize::from(matches!(geometry, Geometry::Polygon(_)));
     }

@@ -120,7 +120,24 @@ fn heights_are_kept_and_a_missing_one_stays_missing() {
     let mut wells = layer("Wells", GeometryType::Point, &[]);
     let zm = Zm::new(Some(vec![7.25]), None).unwrap();
     wells.push_shape(Some(Shape::with_zm(Geometry::Point(line[0]), zm).unwrap()), Vec::new());
-    assert_eq!(column(&layers_of(&drawn(&wells, &DxfLook::default()).0)[0], "elevation"), [Value::Float(7.25)]);
+    let (bytes, _, notes) = drawn(&wells, &DxfLook::default());
+    assert_eq!(column(&layers_of(&bytes)[0], "elevation"), [Value::Float(7.25)]);
+    assert!(notes.is_empty(), "{notes:?}");
+    // A point always has a height there, and a line with none is a flat one: both are at 0, which is
+    // said where others of the layer have a height. A layer without any has none to miss.
+    wells.push(Some(Geometry::Point(line[1])), Vec::new());
+    let zm = Zm::new(Some(vec![4.0, f64::NAN]), None).unwrap();
+    wells.push_shape(Some(Shape::with_zm(Geometry::MultiPoint(line[1..].to_vec()), zm).unwrap()), Vec::new());
+    pipes.push(Some(Geometry::Line(vec![line.clone()])), Vec::new());
+    for (ds, at_zero) in [(&wells, "2 feature(s)"), (&pipes, "1 feature(s)")] {
+        let (_, _, notes) = drawn(ds, &DxfLook::default());
+        let said: Vec<&Note> = notes.iter().filter(|n| n.as_str().contains("at height 0")).collect();
+        assert!(said.len() == 1 && said[0].as_str().contains(at_zero), "{notes:?}");
+        assert_eq!(said[0].loss, Some(LossCode::ChangedCadEntities));
+    }
+    let mut flat = layer("Flat", GeometryType::Point, &[]);
+    flat.push(Some(Geometry::Point(line[0])), Vec::new());
+    assert!(drawn(&flat, &DxfLook::default()).2.is_empty());
 }
 
 #[test]

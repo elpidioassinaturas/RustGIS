@@ -2095,8 +2095,8 @@ pub enum ZmHeld {
     Gpx,
     /// Heights alone, NaN at a vertex without one: GeoParquet 1.1's.
     HeightsOrNan,
-    /// A drawing's (DXF): heights alone, a vertex without one being written without it, and no
-    /// place for the system they are in.
+    /// A drawing's (DXF): heights alone, and no place for the system they are in. A vertex of a line
+    /// without one is written without it; a point, or a whole line, is at 0, which the export says.
     Drawing,
     /// Both, so nothing is left out; or what is left out is counted elsewhere.
     Both,
@@ -2152,12 +2152,14 @@ impl ZmHeld {
         matches!(self, ZmHeld::Heights | ZmHeld::Kml | ZmHeld::Drawing) && mixed_heights(zm.z())
     }
 
-    /// How many of `rows` use both two- and three-number tuples.
+    /// How many of `rows` use both two- and three-number tuples. A drawing's points always have three,
+    /// and its writer says which are at 0 for the lack of a height.
     pub(crate) fn heights_in_part<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
         if !matches!(self, ZmHeld::Heights | ZmHeld::Kml | ZmHeld::Drawing) {
             return 0;
         }
-        rows.into_iter().filter(|row| mixed_heights(row.zm_lists().0)).count()
+        let said_apart = |row: &RowRef<'_>| self == ZmHeld::Drawing && row.kind() == Some(GeometryType::Point);
+        rows.into_iter().filter(|row| mixed_heights(row.zm_lists().0) && !said_apart(row)).count()
     }
 
     pub(crate) fn writes_height(self, row: RowRef<'_>) -> bool {

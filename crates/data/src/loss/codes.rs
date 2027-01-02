@@ -866,8 +866,8 @@ loss_codes! {
     ChangedCadEntities => (
         "changed.cad-entities",
         Changed,
-        "Features were written to a DXF drawing as its entities: a polygon as the closed outlines of its rings, and a feature of several parts as one entity for each part, with nothing in the file to tie them together.",
-        "Export to GeoPackage, or keep the layer, to have the features whole.",
+        "Features were written to a DXF drawing as its entities: a polygon as the closed outlines of its rings, and a feature of several parts as one entity for each part, with nothing in the file to tie them together. A point or a whole line without a height, in a layer where others have one, was put at height 0.",
+        "Export to GeoPackage, or keep the layer, to have the features whole and a missing height still missing.",
         "exporting a layer as a drawing (`.dxf`).",
     ),
     ChangedPosition => (

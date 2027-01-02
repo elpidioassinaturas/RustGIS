@@ -1157,11 +1157,11 @@ A DXF drawing's layers can't have the names asked for: characters DXF doesn't al
 
 ### `changed.cad-entities` { #changed.cad-entities }
 
-Features were written to a DXF drawing as its entities: a polygon as the closed outlines of its rings, and a feature of several parts as one entity for each part, with nothing in the file to tie them together.
+Features were written to a DXF drawing as its entities: a polygon as the closed outlines of its rings, and a feature of several parts as one entity for each part, with nothing in the file to tie them together. A point or a whole line without a height, in a layer where others have one, was put at height 0.
 
 **Where you see it:** exporting a layer as a drawing (`.dxf`).
 
-**What to do:** Export to GeoPackage, or keep the layer, to have the features whole.
+**What to do:** Export to GeoPackage, or keep the layer, to have the features whole and a missing height still missing.
 
 ### `changed.position` { #changed.position }
 
