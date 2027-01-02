@@ -182,6 +182,29 @@ fn a_lobe_at_a_corner_keeps_three_corners() {
     }
 }
 
+/// Nor does a long one, thinner than the tolerance, at a corner no other polygon has: beside one, or
+/// alone.
+#[test]
+fn a_lobe_at_a_corner_of_its_own_keeps_three_corners() {
+    let ring: Ring =
+        [(0, 0), (100, 0), (100, 100), (200, 96), (200, 104), (100, 100), (0, 100), (0, 0)].map(|(x, y)| (x.into(), y.into())).into();
+    let beside = vec![vec![(0.0, 0.0), (0.0, 100.0), (-100.0, 100.0), (-100.0, 0.0), (0.0, 0.0)]];
+    for features in [vec![vec![ring.clone()], beside], vec![vec![ring.clone()]]] {
+        let n = features.len();
+        let (out, r) = simplify(&layer(features), 12.0);
+        assert_eq!(out[0][0], ring, "{n}");
+        assert!(r.losses.is_empty(), "{n}: {:?}", r.losses);
+    }
+}
+
+/// A vertex twice in a row isn't a place the ring comes back to: both go, as without a neighbour.
+#[test]
+fn a_vertex_twice_in_a_row_is_no_corner() {
+    let ring: Ring = [(0, 0), (50, 1), (50, 1), (100, 0), (100, 100), (0, 100), (0, 0)].map(|(x, y)| (x.into(), y.into())).into();
+    let (out, _) = simplify(&layer(vec![vec![ring]]), 5.0);
+    assert_eq!(out[0][0], [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)]);
+}
+
 /// A polygon that fills another's hole, its ring started elsewhere, is simplified with it, and the
 /// vertices kept keep each side's own heights.
 #[test]

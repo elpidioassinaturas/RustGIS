@@ -292,7 +292,7 @@ impl Visit {
     }
 }
 
-/// A place two rings or more have a vertex at.
+/// A place two rings or more have a vertex at, or one ring comes back to.
 #[derive(Clone, Copy, Debug)]
 struct Place {
     /// Its vertices' run in [`Places::visits`].
@@ -305,7 +305,7 @@ struct Place {
     done: bool,
 }
 
-/// The places two rings or more have a vertex at.
+/// The places two rings or more have a vertex at, or one ring comes back to.
 #[derive(Default)]
 pub(crate) struct Places {
     at: HashMap<(u64, u64), Place>,
@@ -318,9 +318,10 @@ fn open(ring: &Ring) -> &[Coord<f64>] {
 }
 
 impl Places {
-    /// The places the shapes share. A shape of `whole` keeps all its vertices, and so do its
-    /// neighbours along it. Holds up to about 100 bytes a vertex while they are
-    /// counted, then as much for each place shared and 12 bytes for each vertex at one.
+    /// The places the shapes share, and those a ring comes back to, where a lobe of it starts. A
+    /// shape of `whole` keeps all its vertices, and so do its neighbours along it. Holds up to about
+    /// 100 bytes a vertex while they are counted, then as much for each place found and 12 bytes for
+    /// each vertex at one.
     pub(crate) fn new(shapes: &[Option<Shape>], whole: &[bool], budget: &mut Budget) -> Result<Places, Halt> {
         let total: usize = shapes.iter().flatten().map(Shape::vertices).sum();
         let mut at: HashMap<(u64, u64), Place> = HashMap::new();
@@ -333,12 +334,14 @@ impl Places {
         };
         for (n, (_, _, ring)) in rings().enumerate() {
             budget.spend(ring.at.len())?;
-            for c in open(ring) {
+            let mut last = None;
+            for c in open(ring).iter().map(|c| key(*c)) {
                 // Until they are all counted, `from` is the first ring there, and `node` whether
-                // another has come.
-                let p = at.entry(key(*c)).or_insert(Place { from: n, len: 0, node: false, done: false });
-                p.node |= p.from != n;
+                // another has come, or the same one again: not by a vertex right after its double.
+                let p = at.entry(c).or_insert(Place { from: n, len: 0, node: false, done: false });
+                p.node |= p.from != n || p.len > 0 && last != Some(c);
                 p.len += 1;
+                last = Some(c);
             }
         }
         // In a map of their own: one keeps its room as entries leave it.
@@ -374,7 +377,7 @@ impl Places {
         self.at.get(&key(c))
     }
 
-    /// The vertices at `c`'s place, where two rings or more have one.
+    /// The vertices at `c`'s place, where there are two or more.
     fn visits(&self, c: Coord<f64>) -> &[Visit] {
         self.of(c).and_then(|p| self.visits.get(p.from..p.from + p.len)).unwrap_or_default()
     }
@@ -413,10 +416,10 @@ pub(crate) struct Arcs {
     pub(crate) cut: Vec<Option<bool>>,
 }
 
-/// Simplifies the rings that share places with another ring again, as arcs: each stretch of a ring
-/// between two nodes ([`Place::node`]), by `simplify`, and a border shared once for all the rings
-/// that have it, which then keep the same vertices. A ring without a shared place stays as it is,
-/// and so do the shapes of `whole`.
+/// Simplifies the rings that share places with another ring, or come back to one, again, as arcs:
+/// each stretch of a ring between two nodes ([`Place::node`]), by `simplify`, and a border shared
+/// once for all the rings that have it, which then keep the same vertices. A ring without such a
+/// place stays as it is, and so do the shapes of `whole`.
 pub(crate) fn simplify_arcs(
     shapes: &mut [Option<Shape>],
     places: &mut Places,
@@ -519,8 +522,8 @@ fn put_back(
     Ok(more)
 }
 
-/// The loops ring `ring` makes, as the places of their vertices in it: from a place shared with
-/// another ring that it passes again to where it does, without the loops inside that one. The last
+/// The loops ring `ring` makes, as the places of their vertices in it: from a place that it passes
+/// again to where it does, without the loops inside that one. The last
 /// is the ring from its first vertex to the one that closes it.
 fn loops(ring: &Ring, places: &Places) -> Result<Vec<Vec<usize>>, Halt> {
     let mut found = Vec::new();
@@ -550,9 +553,10 @@ fn loops(ring: &Ring, places: &Places) -> Result<Vec<Vec<usize>>, Halt> {
     Ok(found)
 }
 
-/// Puts back vertices of the shapes with a ring cut in arcs ([`simplify_arcs`]), for each of a ring's
-/// [`loops`] left with fewer than three corners not in one line: the vertex farthest from the line its others
-/// are on, as Simplify keeps three of any ring. One all in one line gets all of its vertices.
+/// Puts back vertices of the shapes with a ring cut in arcs ([`simplify_arcs`]), for each of a
+/// ring's [`loops`] left with fewer than three corners not in one line: the vertex farthest from
+/// the line its others are on, as Simplify keeps three of any ring. One all in one line gets all of
+/// its vertices.
 pub(crate) fn keep_corners(
     shapes: &mut [Option<Shape>],
     places: &Places,
