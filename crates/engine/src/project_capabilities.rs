@@ -1,7 +1,7 @@
 //! Required capabilities at saved-document boundaries. The derived Project fields stay the
 //! serialization source of truth; the header is computed from the payload, never cached.
 
-use rustgis_map::{Layer, Map, effects::Blend, raster::RasterRenderer};
+use rustgis_map::{Layer, Map, effects::Blend, palette::RampFormat, raster::RasterRenderer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::{Borrow, Cow};
@@ -317,15 +317,19 @@ const MAX_OPENED_DEPTH: usize = 32;
 
 /// What a step opens from its text.
 #[derive(Clone, Copy, Debug)]
-enum Opened {
+enum Opened<'a> {
     Project,
     Model,
     Task,
     Notebook,
     /// The style file `style.add` takes.
     Styles,
-    /// The color ramp file `ramp.add` takes: RustGIS's own, as another tool's lists nothing.
-    Ramps,
+    /// The color ramp file `ramp.add` takes, RustGIS's own or another tool's, in the `format` given or
+    /// that of the `file` name and the text.
+    Ramps {
+        format: Option<RampFormat>,
+        file: Option<&'a str>,
+    },
     /// The layer file, one layer or a group, that `layer.addLayerFile` takes.
     LayerFile,
     /// The map file or project that `map.import` takes.
@@ -345,7 +349,7 @@ enum Opened {
 /// - a layer file or a map file: what its header requires ([`layer_file_requires`],
 ///   [`group_file_requires`], [`map_file_requires`]), or a project's as above, each tried in the
 ///   order its command tries them.
-fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
+fn opened_capabilities(kind: Opened<'_>, text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
     match kind {
         Opened::Project => Project::from_peer_raw(text).map(|project| project.required_capabilities_at(depth, reads)).unwrap_or_default(),
         // The whole file stands for `model.new`'s params: `check_file` refuses one holding both a
@@ -367,7 +371,7 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
             .map(|notebook| notebook_requires(&notebook, depth, reads))
             .unwrap_or_default(),
         Opened::Styles => style_file_items(text).map(|styles| style_capabilities(&styles)).unwrap_or_default(),
-        Opened::Ramps => ramp_file_items(text).map(|ramps| ramp_file_requires(&ramps)).unwrap_or_default(),
+        Opened::Ramps { format, file } => ramp_file_items(text, file, format).map(|ramps| ramp_file_requires(&ramps)).unwrap_or_default(),
         Opened::LayerFile => {
             crate::project::check_format(text, "layer file").ok().and_then(|()| layer_text_requires(text)).unwrap_or_default()
         }
@@ -843,7 +847,10 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         "task.import" => (Opened::Task, data_else_text()),
         "notebook.open" => (Opened::Notebook, data_else_text()),
         "style.add" => (Opened::Styles, data_else_text()),
-        "ramp.add" => (Opened::Ramps, data_else_text()),
+        "ramp.add" => {
+            let Some((format, file)) = ramp_step_format(params) else { return };
+            (Opened::Ramps { format, file }, data_else_text())
+        }
         "style.import" => (Opened::StyleSource, data_else_text()),
         "layer.addLayerFile" => (Opened::LayerFile, data_else_text()),
         "map.import" => (Opened::MapFile, data_else_text()),
@@ -1466,11 +1473,33 @@ fn command_sets_color_stops(id: &str, params: &Value) -> bool {
     }
 }
 
+/// The `format` a saved `ramp.add` gives and the file name it goes by, as the command reads them, or
+/// `None` for a format it refuses.
+fn ramp_step_format(params: &Value) -> Option<(Option<RampFormat>, Option<&str>)> {
+    let format = match crate::cmd::ps(params, "format") {
+        Some(f) => Some(RampFormat::from_name(f)?),
+        None => None,
+    };
+    Some((format, crate::cmd::ps(params, "path").or(crate::cmd::ps(params, "file"))))
+}
+
 /// A saved `raster.symbology` that colours a raster at the values its ramp kept (#4002): an older
-/// reader runs it without the key, saying nothing, and would spread the ramp over the stretch.
+/// reader runs it without the key, saying nothing, and would spread the ramp over the stretch. Or a
+/// saved `ramp.add` of a linked file that may be a GDAL or GMT palette, which an older reader adds
+/// without its values, saying nothing; the file isn't opened to save a step. One given inline is
+/// read ([`collect_opened_project`]).
 fn command_takes_ramp_values(id: &str, params: &Value) -> bool {
     match id {
         "raster.symbology" => crate::cmd::raster::takes_stops(params) && params.get("stopsFromRamp") == Some(&Value::Bool(true)),
+        "ramp.add" => {
+            let inline = ["data", "text"].iter().any(|k| crate::cmd::ps(params, k).is_some());
+            // Without a text, a name that doesn't tell the format is taken for a GDAL file's.
+            !inline
+                && ramp_step_format(params).is_some_and(|(format, file)| {
+                    crate::cmd::ps(params, "path").is_some()
+                        && matches!(format.unwrap_or_else(|| RampFormat::detect(file, "")), RampFormat::Gdal | RampFormat::Cpt)
+                })
+        }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_takes_ramp_values)),
         _ => false,
     }
@@ -5810,13 +5839,15 @@ fn ramp_file_requires(ramps: &[rustgis_map::color::CustomRamp]) -> Vec<&'static 
     if keep_values(ramps) { vec![super::RAMP_VALUES] } else { Vec::new() }
 }
 
-/// The ramps of a RustGIS color ramp file's `text`, as `ramp.add` reads it, once its header is
-/// checked.
-fn ramp_file_items(text: &str) -> Result<Vec<rustgis_map::color::CustomRamp>, String> {
-    use rustgis_map::palette::{RampFormat, read_ramps};
+/// The ramps of a color ramp file's `text`, as `ramp.add` reads it, once the header of RustGIS's own
+/// is checked.
+fn ramp_file_items(text: &str, file: Option<&str>, format: Option<RampFormat>) -> Result<Vec<rustgis_map::color::CustomRamp>, String> {
     let text = text.trim_start_matches('\u{feff}');
-    crate::project::check_format(text, "color ramp file")?;
-    read_ramps(text, None, Some(RampFormat::Json), None, None)
+    let format = format.unwrap_or_else(|| RampFormat::detect(file, text));
+    if format == RampFormat::Json {
+        crate::project::check_format(text, "color ramp file")?;
+    }
+    rustgis_map::palette::read_ramps(text, file, Some(format), None, None)
 }
 
 /// What a layer file's header requires for `layer`.
@@ -7885,7 +7916,27 @@ mod tests {
                 json!({"text": r##"{"name": "a", "stops": [{"pos": 0, "color": "#000000", "value": 1}, {"pos": 1, "color": "#FFFFFF", "value": 9}]}"##}),
             ),
             (&[], "ramp.add", json!({"text": r##"{"name": "a", "stops": ["#000000", "#FFFFFF"]}"##})),
-            (&[], "ramp.add", json!({"text": "0 0 0 0\n9 255 255 255\n", "format": "gdal"})),
+            // Another tool's palette keeps its values too, where an older reader adds the ramp without them.
+            (&[crate::project::RAMP_VALUES], "ramp.add", json!({"text": "0 0 0 0\n9 255 255 255\n", "format": "gdal"})),
+            (&[crate::project::RAMP_VALUES], "ramp.add", json!({"text": "0 0 0 0\n9 255 255 255\n", "file": "a.txt"})),
+            (&[crate::project::RAMP_VALUES], "ramp.add", json!({"text": "0 0 0 0\n9 255 255 255\n", "file": "a.qml", "format": "gdal"})),
+            (&[crate::project::RAMP_VALUES], "ramp.add", json!({"text": "0 red 9 blue\n"})),
+            (&[crate::project::RAMP_VALUES], "ramp.add", json!({"data": "MCByZWQgOSBibHVlCg==", "file": "a.cpt"})),
+            (&[], "ramp.add", json!({"text": "0% 0 0 0\n100% 255 255 255\n", "file": "a.txt"})),
+            (&[], "ramp.add", json!({"text": "# CYCLIC\n0 red 9 blue\n", "file": "a.cpt"})),
+            // Read in the format the command would, by the name given.
+            (&[], "ramp.add", json!({"text": "0 red 9 blue\n", "file": "a.qml"})),
+            (&[], "ramp.add", json!({"text": "0 red 9 blue\n", "format": "nothing"})),
+            // A linked file isn't opened to save a step: one that may hold such a palette counts.
+            (&[crate::project::RAMP_VALUES], "ramp.add", json!({"path": "relief.cpt"})),
+            (&[crate::project::RAMP_VALUES], "ramp.add", json!({"path": "relief.TXT", "name": "Relief"})),
+            (&[crate::project::RAMP_VALUES], "ramp.add", json!({"path": "relief.dat"})),
+            (&[crate::project::RAMP_VALUES], "ramp.add", json!({"path": "relief.qml", "format": "gdal"})),
+            (&[], "ramp.add", json!({"path": "dem.qml"})),
+            (&[], "ramp.add", json!({"path": "mine.rgisramp"})),
+            (&[], "ramp.add", json!({"path": "relief.txt", "format": "nothing"})),
+            (&[], "ramp.add", json!({"path": "relief.txt", "text": "0% 0 0 0\n100% 255 255 255\n"})),
+            (&[], "ramp.add", json!({})),
             (&[], "raster.symbology", json!({"type": "stretch", "stops": [[9, "#000000"], [0, "#FFFFFF"]]})),
             (&[], "raster.symbology", json!({"type": "classify", "stops": [[0, "#000000"], [9, "#FFFFFF"]]})),
             (

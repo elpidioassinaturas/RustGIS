@@ -1352,9 +1352,11 @@ requires nothing for it.
 ## `ramp-values`
 
 A color ramp of the project's list that keeps the values of the GDAL or GMT file it was read from, stored as
-`value` beside each stop's `pos`, left out when none, or a saved `raster.symbology` step's
-`"stopsFromRamp": true`. An older reader would save the ramp again without them, or run the step without the
-key. The copy of a ramp a layer draws has no values, and requires nothing.
+`value` beside each stop's `pos`, left out when none; a saved `ramp.add` step that adds such a file; or a saved
+`raster.symbology` step's `"stopsFromRamp": true`. An older reader would save the ramp again without them, add it
+without them, or run the step without the key. Saving steps never opens linked files, so a `ramp.add` of a `path`
+needs it even for a palette whose values aren't kept, unless its name or `format` is RustGIS's own or QGIS's. The
+copy of a ramp a layer draws has no values, and requires nothing.
 
 ## `raster-class-style`
 
