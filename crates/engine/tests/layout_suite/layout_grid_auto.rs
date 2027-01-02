@@ -101,6 +101,13 @@ fn a_new_grid_given_what_only_a_graticule_reads_is_one() {
         // The widest one is taken as it is.
         s.run("layout.addElement", &json!({"kind": "grid", "frame": id, key: 90})).unwrap();
         assert_eq!(grids(&s)[0].kind, GridKind::Graticule);
+        // Nor on the graticule there is then.
+        let err = s.run("layout.update", &json!({"element": id, "grid": {key: 1000}})).unwrap_err();
+        assert!(err.contains("1000 is too wide for degrees"), "{err}");
+        assert_eq!((grids(&s)[0].step.max(grids(&s)[0].step_y.unwrap_or(0.0)), grids(&s).len()), (90.0, 1));
+        s.run("layout.update", &json!({"element": id, "grid": {"type": "measured", key: 1000}})).unwrap();
+        s.run("layout.update", &json!({"element": id, "grid": {key: 2000}})).unwrap();
+        assert_eq!(grids(&s)[0].kind, GridKind::Measured, "a measured grid's step is in its units");
     }
     // A step of 0 picks one, so it says nothing of the unit.
     let (mut s, id) = framed(SIRGAS_23S, 25_000.0);

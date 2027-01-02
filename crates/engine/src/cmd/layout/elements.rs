@@ -1785,6 +1785,9 @@ pub(in crate::cmd::layout) fn grids_changed(
             list.remove(index);
         }
     } else if let Some(g) = list.get_mut(index) {
+        if g.kind == GridKind::Graticule {
+            step_in_degrees(p)?;
+        }
         let changed = grid_params(p, g.clone(), auto)?;
         cleared = cleared_steps(p, g, &changed);
         *g = changed;

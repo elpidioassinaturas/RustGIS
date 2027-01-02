@@ -244,8 +244,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     read is refused. Not given (or `"auto"`), the grid is a **measured grid** in the map's own
     system when the map is drawn in a projected one by its EPSG or ESRI code, other than Web
     Mercator and the projections of the whole world, and the frame comes out at 1:1,000,000 or
-    larger; otherwise it is a graticule. `"both"` draws the two, as the sheets of a topographic
-    series do: the measured grid's lines labelled at the left and bottom, and the graticule as ticks
+    larger; otherwise it is a graticule. (The room the grid's labels take can move a frame that
+    comes out right at that scale just past it: the grid then keeps its type.) `"both"` draws the
+    two, as the sheets of a topographic series do: the measured grid's lines labelled at the left
+    and bottom, and the graticule as ticks
     labelled at the top and right; the reference names both, `{grid}` reads both steps, and the
     answer's `grid` lists them. `"grid"` also takes a frame grid's options (`{"step": 5}`,
     `{"type": "measured"}`, `{"edges": ["bottom"]}`; a graticule takes no `crs`, `short` or `mgrs`,
@@ -653,7 +655,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   whole world, at 1:1,000,000 or larger, and a graticule otherwise. The type is picked once: a grid
   keeps it when the map or the scale changes, and grids in saved layouts stay as they are. Given a
   `step`, a `format` or a `hemisphere` and no `type`, a new grid is a graticule, and `"auto"` with a
-  step is refused, as the type says what unit the step is in. A script that adds a grid and then
+  step is refused, as the type says what unit the step is in. A `step` over 90 with no `type` is
+  refused for a graticule, new or not: it isn't in degrees. A script that adds a grid and then
   changes its `step` or `format` should give the `type` when it adds it.
 - **MGRS labels**: a measured grid's **MGRS labels** name each 100 km square that shows with
   its grid zone designation and square letters (`32T MT`), in the middle of what shows of it, and
