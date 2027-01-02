@@ -385,13 +385,21 @@ fn a_reopened_layers_own_ramp_still_gives_its_values() {
 /// asked for.
 #[test]
 fn a_palette_added_without_its_values_says_so() {
-    let (mut s, _) = with_relief();
+    let (mut s, id) = with_relief();
     let said = |s: &Session| s.notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedRampValues)).count();
     s.run("ramp.add", &json!({"text": "0% 0 0 0\n100% 255 255 255", "file": "percent.txt"})).unwrap();
     assert_eq!(said(&s), 0, "nothing lost");
     s.run("ramp.add", &json!({"text": "INTERPOLATION:DISCRETE\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "file": "classes.txt"})).unwrap();
     assert_eq!(said(&s), 1);
     assert!(s.notices.last().unwrap().text.starts_with("classes: the file's colors were added, without the values"));
+    let qgis = include_str!("../../../map/testdata/qgis/generated/qml/raster-singlebandpseudocolor-interpolated.qml");
+    s.run("ramp.add", &json!({"text": qgis, "file": "dem.qml"})).unwrap();
+    assert_eq!(said(&s), 2);
+    // A cyclic palette would be drawn in its last colour past its end, where GMT starts it again.
+    s.run("ramp.add", &json!({"text": "# CYCLIC\n0 red 300 blue\n300 blue 600 red\n", "file": "aspect.cpt"})).unwrap();
+    assert_eq!(said(&s), 3);
+    let refused = s.run("raster.symbology", &json!({"layer": id, "ramp": "aspect", "stopsFromRamp": true})).unwrap_err();
+    assert!(refused.contains("'aspect' has no values of its own"), "{refused}");
 }
 
 /// A project requires `ramp-values` while a ramp of its list keeps a file's values, and no longer

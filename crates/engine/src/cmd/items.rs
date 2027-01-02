@@ -220,7 +220,7 @@ pub fn commands() -> Vec<C> {
                 s.project.ramps.push(r);
             }
             if values_lost {
-                // From a GDAL or GMT file, which holds one ramp.
+                // From a GDAL or GMT file, which holds one ramp, or a QGIS raster style.
                 s.notify_loss(
                     rustgis_data::loss::LossCode::DroppedRampValues,
                     crate::notice_text::NoticeText::format(

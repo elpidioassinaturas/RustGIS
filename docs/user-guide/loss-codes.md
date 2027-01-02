@@ -46,9 +46,9 @@ A map service offered legend pictures that RustGIS does not show, so they were l
 
 A palette file's colours were added as a colour ramp without the values it ties them to. The ramp is drawn as any other, spread over the layer's stretch.
 
-**Where you see it:** adding a GDAL color-relief or GMT palette file (`ramp.add`) that is a QGIS export of discrete or exact colours, has an endless value (`inf`) or a single one, or has more than 256 colours.
+**Where you see it:** adding a QGIS raster layer style with a colour map (`ramp.add`), or a GDAL color-relief or GMT palette file that is a QGIS export of discrete or exact colours, is a GMT palette marked `CYCLIC`, has an endless value (`inf`) or a single one, or has more than 256 colours.
 
-**What to do:** To draw a raster at the file's values, write it with up to 64 colours, each at its own finite value (from QGIS, export the colour map with linear interpolation), or type the values as "stops".
+**What to do:** To draw a raster at the file's values, write it with up to 64 colours, each at its own finite value (from QGIS, export the colour map with linear interpolation; from a cyclic GMT palette, take out its CYCLIC comment if it covers all the raster's values), or type the values as "stops".
 
 ### `dropped.ring` { #dropped.ring }
 

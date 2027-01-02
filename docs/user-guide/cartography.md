@@ -875,12 +875,14 @@ A ramp from a GDAL or GMT file also keeps the file's own values in the project, 
 colored at them instead of over its stretch: `raster.symbology` with `"stopsFromRamp": true` (see
 [Rasters](data.md#rasters)). The values aren't kept when they aren't the data's own or can't all
 be: percentages, a GMT palette with a `RANGE` or a hinge in its comments (its numbers are spread
-over the data), a QGIS color map export that is discrete or exact, a file with an endless value
-(`inf`) or a single one, or a file of more than 256 colors. A notice says when values in the data's
-units were left out. A project or a `.rgisramp` file with a ramp that keeps values needs
-`ramp-values`: an older RustGIS refuses it rather than lose them. Deleting the ramp takes that away,
-unless another such ramp or a saved step with `"stopsFromRamp": true` still needs it; layers already
-colored at its values keep them.
+over the data) or marked `CYCLIC` (GMT starts it again past its ends, where a raster would keep the
+end colors), a QGIS color map export that is discrete or exact, a file with an endless value (`inf`)
+or a single one, or a file of more than 256 colors. Nor are those of the color map in a QGIS layer
+style (`.qml`): export it from QGIS as a color map with linear interpolation to keep them. A notice
+says when values in the data's units were left out. A project or a `.rgisramp` file with a ramp that
+keeps values needs `ramp-values`: an older RustGIS refuses it rather than lose them. Deleting the
+ramp takes that away, unless another such ramp or a saved step with `"stopsFromRamp": true` still
+needs it; layers already colored at its values keep them.
 
 Sequential and diverging ramps blend between their stops; when there are as many classes as
 stops, each class takes a stop's color exactly, so a stepped palette keeps its colors. A

@@ -97,7 +97,7 @@ pub fn read_ramps_and_loss(
     };
     let (lost, mut ramps) = match format {
         RampFormat::Json => (false, read_json(text)?),
-        RampFormat::Qgis => (false, read_qgis(text, fallback)?),
+        RampFormat::Qgis => read_qgis(text, fallback)?,
         RampFormat::Gdal => valued(read_gdal(text)?)?,
         RampFormat::Cpt => valued(read_cpt(text)?)?,
     };
@@ -180,8 +180,9 @@ struct Valued {
 enum Numbers {
     /// Values in the data's units, each where its colour stands.
     Own,
-    /// Values in the data's units that bound classes, or that a colour is only drawn at.
-    Classes,
+    /// Values in the data's units that a raster's stops would draw otherwise: the bounds of classes,
+    /// the only values a colour is drawn at, or those of a palette that starts again past its ends.
+    Apart,
     /// Percentages, or numbers to spread over the data.
     Relative,
 }
@@ -222,7 +223,8 @@ fn sample(stops: &[(f64, Rgba)], t: f64) -> Rgba {
 
 // --- QGIS -------------------------------------------------------------------------------
 
-fn read_qgis(text: &str, fallback: &str) -> Result<Vec<CustomRamp>, String> {
+/// The ramps of a QGIS style, and whether it has a raster's colour map, whose values they don't keep.
+fn read_qgis(text: &str, fallback: &str) -> Result<(bool, Vec<CustomRamp>), String> {
     // QGIS writes a bare `<!DOCTYPE qgis_style>`; drop it rather than allow DTDs.
     let text = strip_doctype(text);
     let opts = ParsingOptions { allow_dtd: false, nodes_limit: MAX_LINES as u32, ..ParsingOptions::default() };
@@ -246,15 +248,18 @@ fn read_qgis(text: &str, fallback: &str) -> Result<Vec<CustomRamp>, String> {
             Err(e) => return Err(e),
         }
     }
+    let shader = doc.descendants().find(|n| n.has_tag_name("colorrampshader"));
+    let stops: Vec<(f64, Rgba)> = shader
+        .iter()
+        .flat_map(Node::children)
+        .filter(|n| n.has_tag_name("item"))
+        .filter_map(|n| Some((n.attribute("value")?.trim().parse().ok()?, qgis_color(n.attribute("color")?)?)))
+        .collect();
+    let valued = !stops.is_empty();
     // A raster layer style without a ramp element: its colour map.
     if ramps.is_empty()
-        && let Some(shader) = doc.descendants().find(|n| n.has_tag_name("colorrampshader"))
+        && let Some(shader) = shader
     {
-        let stops: Vec<(f64, Rgba)> = shader
-            .children()
-            .filter(|n| n.has_tag_name("item"))
-            .filter_map(|n| Some((n.attribute("value")?.trim().parse().ok()?, qgis_color(n.attribute("color")?)?)))
-            .collect();
         let discrete = shader.attribute("colorRampType") == Some("DISCRETE");
         let stops = if discrete { stepped_values(stops) } else { stops };
         ramps.push(ramp(fallback, RampKind::Sequential, stops)?);
@@ -262,7 +267,7 @@ fn read_qgis(text: &str, fallback: &str) -> Result<Vec<CustomRamp>, String> {
     if ramps.is_empty() && !skipped.is_empty() {
         return Err(format!("RustGIS reads QGIS gradient and preset colour ramps, not {}", skipped.join(", ")));
     }
-    Ok(ramps)
+    Ok((valued, ramps))
 }
 
 /// The text without a `<!DOCTYPE …>` that has no internal subset.
@@ -426,7 +431,7 @@ fn read_gdal(text: &str) -> Result<Valued, String> {
     let numbers = match (percent, blended) {
         (Some(true), _) => Numbers::Relative,
         (_, true) => Numbers::Own,
-        (_, false) => Numbers::Classes,
+        (_, false) => Numbers::Apart,
     };
     Ok(Valued { stops, numbers })
 }
@@ -488,7 +493,8 @@ fn looks_like_cpt(text: &str) -> bool {
 /// `z0 color0 z1 color1` lines: a colour is `r/g/b`, `r g b`, `#RRGGBB`, a grey level, a name,
 /// `h-s-v`, or `c/m/y/k`. Background, foreground and no-data (`B`, `F`, `N`) lines are skipped. In
 /// a file with a `RANGE` or a hinge in its comments the numbers are relative: GMT spreads them over
-/// that range, or the data's, on each side of the hinge. A `COLOR_MODEL` of HSV says how the file's
+/// that range, or the data's, on each side of the hinge. In a file marked `CYCLIC` they are the
+/// data's, but GMT starts the palette again past its ends. A `COLOR_MODEL` of HSV says how the file's
 /// triplets are written; only when it is `hsv` or `+HSV` does GMT also blend by hue, saturation and
 /// value, so the file's lines have the stops that takes ([`hsv_between`]).
 fn read_cpt(text: &str) -> Result<Valued, String> {
@@ -502,6 +508,8 @@ fn read_cpt(text: &str) -> Result<Valued, String> {
             let key = c.trim_start_matches('#').split('=').next().unwrap_or("").trim();
             if matches!(key, "RANGE" | "HINGE" | "SOFT_HINGE" | "HARD_HINGE") {
                 numbers = Numbers::Relative;
+            } else if numbers == Numbers::Own && written.contains("CYCLIC") {
+                numbers = Numbers::Apart;
             }
             if let Some((_, m)) = c.split_once("COLOR_MODEL") {
                 hsv = m.contains("HSV");
@@ -777,6 +785,12 @@ mod tests {
         );
         let r = read(&items, Some("dem.qml")).unwrap();
         assert_eq!(hexes(&r[0]), ["#000000", "#FFFFFF"]);
+        // Its values aren't kept, whether the colours come from its items or its ramp: a loss to say.
+        // A style without a colour map has none.
+        let lost = |text: &str| read_ramps_and_loss(text, Some("dem.qml"), None, None, None).unwrap().1;
+        assert_eq!([qml, &items, xml].map(lost), [true, true, false]);
+        let no_items = qml.replace("<item ", "<other ");
+        assert!(!lost(&no_items));
         assert!(read("<qgis_style><colorramps>", None).is_err());
     }
 
@@ -853,6 +867,10 @@ mod tests {
             ("INTERPOLATION:EXACT\n100,255,0,0,255,a\n200,0,255,0,255,b\n", "exact.txt", true),
             ("100 1 1 1\n200 2 2 2\ninf 3 3 3\n", "endless.txt", true),
             ("# HARD_HINGE\n-1 0/0/0 1 9/9/9\n", "hinge.cpt", false),
+            // GMT starts it again past its ends, where a raster's stops hold the end colours.
+            ("# CYCLIC\n0 red 180 blue\n180 blue 360 red\n", "cyclic.cpt", true),
+            ("# CYCLIC\n# RANGE = 0/360\n0 red 1 blue\n", "cyclic-range.cpt", false),
+            ("# RANGE = 0/360\n# CYCLIC\n0 red 1 blue\n", "range-cyclic.cpt", false),
         ] {
             let (ramps, lost) = read_ramps_and_loss(none, Some(file), None, None, None).unwrap();
             assert_eq!((ramps[0].values(), lost), (&[0.0; 0][..], loss), "{file}");
@@ -863,7 +881,9 @@ mod tests {
         let qgis = "# QGIS Generated Color Map Export File\nINTERPOLATION:INTERPOLATED\n100,255,0,0,255,a\n200,0,255,0,255,b\n";
         assert_eq!(read(qgis, Some("qgis.txt")).unwrap()[0].values(), [100.0, 200.0]);
         // Words in a comment that aren't GMT's own keys change nothing.
-        assert_eq!(read("# Range of hills = high\n0 0/0/0 9 9/9/9\n", Some("a.cpt")).unwrap()[0].values(), [0.0, 9.0]);
+        for comment in ["Range of hills = high", "a cyclic palette"] {
+            assert_eq!(read(&format!("# {comment}\n0 0/0/0 9 9/9/9\n"), Some("a.cpt")).unwrap()[0].values(), [0.0, 9.0], "{comment}");
+        }
         for bad in [
             r##"{"name": "some", "stops": [{"pos": 0, "color": "#000000", "value": 1}, "#ffffff"]}"##,
             r##"{"name": "down", "stops": [{"pos": 0, "color": "#000000", "value": 2}, {"pos": 1, "color": "#ffffff", "value": 1}]}"##,
